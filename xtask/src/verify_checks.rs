@@ -6223,18 +6223,85 @@ fn has_macro_use_attr(attrs: &[syn::Attribute], inherited_cfg: &CfgExpr) -> bool
     attrs.iter().any(|attr| meta_has_macro_use(&attr.meta, inherited_cfg))
 }
 
-fn merge_macro_use_exports(
-    parent_macros: &mut BTreeMap<String, bool>,
-    child_macros: &BTreeMap<String, bool>,
-    before_child: &BTreeMap<String, bool>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacroSafetyEntry {
+    cfg: CfgExpr,
+    is_safe: bool,
+}
+
+type MacroSafetyMap = BTreeMap<String, Vec<MacroSafetyEntry>>;
+
+fn record_macro_safety(
+    macro_safety: &mut MacroSafetyMap,
+    name: String,
+    def_cfg: &CfgExpr,
+    is_safe: bool,
 ) {
-    for (name, &is_safe) in child_macros {
-        if before_child.get(name) != Some(&is_safe) {
-            parent_macros
-                .entry(name.clone())
-                .and_modify(|existing| *existing = *existing && is_safe)
-                .or_insert(is_safe);
+    if !def_cfg.is_possibly_satisfiable() {
+        return;
+    }
+    let entries = macro_safety.entry(name).or_default();
+    let not_def = def_cfg.clone().negate();
+    let mut kept = Vec::with_capacity(entries.len() + 1);
+    for mut entry in entries.drain(..) {
+        entry.cfg = CfgExpr::and(entry.cfg, not_def.clone());
+        if entry.cfg.is_possibly_satisfiable() {
+            kept.push(entry);
         }
+    }
+    kept.push(MacroSafetyEntry { cfg: def_cfg.clone(), is_safe });
+    *entries = kept;
+}
+
+fn is_macro_safe_under_cfg(
+    macro_safety: &MacroSafetyMap,
+    name: &str,
+    invoke_cfg: &CfgExpr,
+) -> bool {
+    let Some(entries) = macro_safety.get(name) else {
+        return false;
+    };
+    let mut safe_covered = CfgExpr::False;
+    for entry in entries {
+        let active = CfgExpr::and(invoke_cfg.clone(), entry.cfg.clone());
+        if !active.is_possibly_satisfiable() {
+            continue;
+        }
+        if !entry.is_safe {
+            return false;
+        }
+        safe_covered = CfgExpr::or(safe_covered, entry.cfg.clone());
+    }
+    let uncovered = CfgExpr::and(invoke_cfg.clone(), safe_covered.negate());
+    uncovered.satisfiability() == Satisfiability::Unsat
+}
+
+fn merge_macro_use_exports(
+    parent_macros: &mut MacroSafetyMap,
+    child_macros: &MacroSafetyMap,
+    before_child: &MacroSafetyMap,
+    branch_cfg: &CfgExpr,
+) {
+    for (name, child_entries) in child_macros {
+        if before_child.get(name) == Some(child_entries) {
+            continue;
+        }
+        let parent_entries = parent_macros.entry(name.clone()).or_default();
+        let not_branch = branch_cfg.clone().negate();
+        let mut merged = Vec::new();
+        for mut entry in parent_entries.drain(..) {
+            entry.cfg = CfgExpr::and(entry.cfg, not_branch.clone());
+            if entry.cfg.is_possibly_satisfiable() {
+                merged.push(entry);
+            }
+        }
+        for entry in child_entries {
+            let scoped = CfgExpr::and(entry.cfg.clone(), branch_cfg.clone());
+            if scoped.is_possibly_satisfiable() {
+                merged.push(MacroSafetyEntry { cfg: scoped, is_safe: entry.is_safe });
+            }
+        }
+        *parent_entries = merged;
     }
 }
 
@@ -6713,7 +6780,7 @@ fn collect_pub_traits_in_file(
     is_root_or_path_attr: bool,
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
-    macro_safety: &mut BTreeMap<String, bool>,
+    macro_safety: &mut MacroSafetyMap,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
@@ -6767,7 +6834,7 @@ fn collect_pub_traits_in_items(
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
     items: &[syn::Item],
-    macro_safety: &mut BTreeMap<String, bool>,
+    macro_safety: &mut MacroSafetyMap,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
@@ -6791,63 +6858,21 @@ fn collect_pub_traits_in_items(
                 }
             }
             syn::Item::Mod(item_mod) => {
-                let mut child_mod_path = mod_path.to_vec();
-                child_mod_path.push(unraw_ident(&item_mod.ident));
-                let export_macros = has_macro_use_attr(&item_mod.attrs, &item_cfg);
-                let before_child = macro_safety.clone();
-                if let Some((_, mod_items)) = &item_mod.content {
-                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
-                        item_mod,
-                        path_attr_dir,
-                        submod_dir,
-                        file,
-                        &item_cfg,
-                    )? {
-                        let mut child_macros = before_child.clone();
-                        collect_pub_traits_in_items(
-                            pkg_dir,
-                            file,
-                            canonical_file,
-                            file_dir,
-                            &inner_dir,
-                            &inner_dir,
-                            &child_mod_path,
-                            &branch_cfg,
-                            mod_items,
-                            &mut child_macros,
-                            active_stack,
-                            reexports,
-                            out,
-                        )?;
-                        if export_macros {
-                            merge_macro_use_exports(macro_safety, &child_macros, &before_child);
-                        }
-                    }
-                } else {
-                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
-                        item_mod,
-                        path_attr_dir,
-                        submod_dir,
-                        file,
-                        &item_cfg,
-                    )? {
-                        let mut child_macros = before_child.clone();
-                        collect_pub_traits_in_file(
-                            pkg_dir,
-                            &mod_file,
-                            is_path_attr,
-                            &child_mod_path,
-                            &branch_cfg,
-                            &mut child_macros,
-                            active_stack,
-                            reexports,
-                            out,
-                        )?;
-                        if export_macros {
-                            merge_macro_use_exports(macro_safety, &child_macros, &before_child);
-                        }
-                    }
-                }
+                collect_pub_traits_in_mod(
+                    pkg_dir,
+                    file,
+                    canonical_file,
+                    file_dir,
+                    path_attr_dir,
+                    submod_dir,
+                    mod_path,
+                    &item_cfg,
+                    item_mod,
+                    macro_safety,
+                    active_stack,
+                    reexports,
+                    out,
+                )?;
             }
             syn::Item::Macro(item_macro) => {
                 collect_pub_traits_in_item_macro(
@@ -6871,6 +6896,77 @@ fn collect_pub_traits_in_items(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "module-tree trait discovery threads explicit module path, directories, cfg, macro scope, and cycle guard"
+)]
+fn collect_pub_traits_in_mod(
+    pkg_dir: &Path,
+    file: &Path,
+    canonical_file: &Path,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    mod_path: &[String],
+    item_cfg: &CfgExpr,
+    item_mod: &syn::ItemMod,
+    macro_safety: &mut MacroSafetyMap,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateExportGraph,
+    out: &mut Vec<DiscoveredPubTrait>,
+) -> Result<(), String> {
+    let mut child_mod_path = mod_path.to_vec();
+    child_mod_path.push(unraw_ident(&item_mod.ident));
+    let export_macros = has_macro_use_attr(&item_mod.attrs, item_cfg);
+    let before_child = macro_safety.clone();
+    if let Some((_, mod_items)) = &item_mod.content {
+        for (inner_dir, branch_cfg) in
+            resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, file, item_cfg)?
+        {
+            let mut child_macros = before_child.clone();
+            collect_pub_traits_in_items(
+                pkg_dir,
+                file,
+                canonical_file,
+                file_dir,
+                &inner_dir,
+                &inner_dir,
+                &child_mod_path,
+                &branch_cfg,
+                mod_items,
+                &mut child_macros,
+                active_stack,
+                reexports,
+                out,
+            )?;
+            if export_macros {
+                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &branch_cfg);
+            }
+        }
+    } else {
+        for (mod_file, is_path_attr, branch_cfg) in
+            resolve_out_of_line_mod_files_all(item_mod, path_attr_dir, submod_dir, file, item_cfg)?
+        {
+            let mut child_macros = before_child.clone();
+            collect_pub_traits_in_file(
+                pkg_dir,
+                &mod_file,
+                is_path_attr,
+                &child_mod_path,
+                &branch_cfg,
+                &mut child_macros,
+                active_stack,
+                reexports,
+                out,
+            )?;
+            if export_macros {
+                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &branch_cfg);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "item-macro trait discovery threads explicit crate, module path, cfg, macro scope, and cycle guard"
 )]
 fn collect_pub_traits_in_item_macro(
@@ -6880,7 +6976,7 @@ fn collect_pub_traits_in_item_macro(
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
     item_macro: &syn::ItemMacro,
-    macro_safety: &mut BTreeMap<String, bool>,
+    macro_safety: &mut MacroSafetyMap,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
@@ -6892,7 +6988,7 @@ fn collect_pub_traits_in_item_macro(
                 && arms
                     .into_iter()
                     .all(|(matcher, body)| !macro_rules_arm_may_emit_trait_or_mod(matcher, body));
-            macro_safety.insert(unraw_ident(name), is_safe);
+            record_macro_safety(macro_safety, unraw_ident(name), inherited_cfg, is_safe);
         }
         return Ok(());
     }
@@ -6928,7 +7024,7 @@ fn collect_pub_traits_in_item_macro(
     if item_macro.mac.path.leading_colon.is_none()
         && item_macro.mac.path.segments.len() == 1
         && let Some(first) = item_macro.mac.path.segments.first()
-        && macro_safety.get(&unraw_ident(&first.ident)) == Some(&true)
+        && is_macro_safe_under_cfg(macro_safety, &unraw_ident(&first.ident), inherited_cfg)
     {
         return Ok(());
     }
@@ -14865,6 +14961,59 @@ runs:
                 "case `{label}` got unexpected error: {err}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_macro_rules_definitions_combine_safety_across_cfg_branches() -> Result<(), String>
+    {
+        let dir = TempDir::new("macro-rules-cfg-branches")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // Trait-emitting macro under `cfg(feature = "x")` followed by harmless definition under
+        // `cfg(not(feature = "x"))` MUST fail closed on unconditional `m!()`.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub trait ClockPort {}\n",
+                "#[cfg(feature = \"x\")]\n",
+                "macro_rules! m { () => { pub trait HiddenPort {} }; }\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "macro_rules! m { () => {}; }\n",
+                "m!();\n",
+            ),
+        )?;
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected conditional unsafe macro followed by safe complement to fail closed"
+                .to_owned()
+        })?;
+        assert!(err.contains("unsupported item macro invocation `m!`"), "unexpected error: {err}");
+
+        // Invoking `m!()` exclusively under the safe `cfg(not(feature = "x"))` branch succeeds.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub trait ClockPort {}\n",
+                "#[cfg(feature = \"x\")]\n",
+                "macro_rules! m { () => { pub trait HiddenPort {} }; }\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "macro_rules! m { () => {}; }\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "m!();\n",
+            ),
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
