@@ -635,6 +635,23 @@ fn short_option_value_flag(arg: &str) -> Option<char> {
     None
 }
 
+fn short_option_empty_attached_flag(arg: &str) -> Option<&str> {
+    let cluster = arg.strip_prefix('-')?;
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return None;
+    }
+    let mut chars = cluster.chars();
+    while let Some(ch) = chars.next() {
+        if is_nextest_value_short_option(ch) {
+            if chars.as_str() == "=" {
+                return arg.strip_suffix('=');
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn option_accepts_negative_numeric_value(arg: &str) -> bool {
     matches!(arg, "--test-threads" | "--jobs" | "--build-jobs")
         || short_option_value_flag(arg) == Some('j')
@@ -726,6 +743,15 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
 
         if arg.starts_with('-') {
             reject_dst_coverage_target_selector(arg)?;
+            if let Some((flag, value)) = arg.split_once('=')
+                && is_nextest_value_long_option(flag)
+                && value.is_empty()
+            {
+                return Err(format!("option `{flag}` requires a non-empty value"));
+            }
+            if let Some(flag) = short_option_empty_attached_flag(arg) {
+                return Err(format!("option `{flag}` requires a non-empty value"));
+            }
             native_args.push(arg.clone());
             let takes_value = if arg.starts_with("--") {
                 !arg.contains('=') && is_nextest_value_long_option(arg)
@@ -736,6 +762,9 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
                 let Some(value) = pre_iter.next() else {
                     return Err(format!("option `{arg}` requires a value"));
                 };
+                if value.is_empty() {
+                    return Err(format!("option `{arg}` requires a non-empty value"));
+                }
                 if value.starts_with('-')
                     && !(option_accepts_negative_numeric_value(arg)
                         && is_negative_numeric_value(value))
@@ -2963,6 +2992,10 @@ TOTAL                                         600                70    88.33%   
             ])),
             Ok(dst_cov_base(&["-F", "adapters", "-Z", "panic-abort-tests", "--", "--ignored"]))
         );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-j=1", "-E=test(sim_01)", "--ignored"])),
+            Ok(dst_cov_base(&["-j=1", "-E=test(sim_01)", "--", "--ignored"]))
+        );
     }
 
     #[test]
@@ -3163,10 +3196,30 @@ TOTAL                                         600                70    88.33%   
     fn rejects_malformed_dst_coverage_option_values() {
         for invalid in [
             &["--test-threads"][..],
+            &["--test-threads="][..],
+            &["--test-threads", ""][..],
             &["--test-threads", "--ignored"][..],
             &["--run-ignored"][..],
+            &["--run-ignored="][..],
+            &["--run-ignored", ""][..],
+            &["--flaky-result="][..],
+            &["--flaky-result", ""][..],
             &["--filter-expr"][..],
             &["-E"][..],
+            &["-E="][..],
+            &["-E", ""][..],
+            &["-F="][..],
+            &["-F", ""][..],
+            &["-P="][..],
+            &["-P", ""][..],
+            &["-j="][..],
+            &["-j", ""][..],
+            &["-vj="][..],
+            &["-R="][..],
+            &["-R", ""][..],
+            &["-vR="][..],
+            &["-Z="][..],
+            &["-Z", ""][..],
             &["-vj"][..],
             &["--test-threads", "--", "--ignored"][..],
             &["fail", "--flaky-result"][..],
@@ -3177,10 +3230,12 @@ TOTAL                                         600                70    88.33%   
             &["-vR"][..],
             &["--skip"][..],
             &["--skip="][..],
+            &["--skip", ""][..],
             &["--skip", "--ignored"][..],
             &["--skip=--ignored"][..],
             &["--", "--skip"][..],
             &["--", "--skip="][..],
+            &["--", "--skip", ""][..],
             &["--ignored=true"][..],
             &["--include-ignored=true"][..],
             &["--exact=true"][..],
