@@ -6381,24 +6381,56 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        struct GatedSharedRunner {
+            inner: FakeProcessRunner,
+            gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+        }
+
+        impl ProcessRunner for GatedSharedRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                if let Some((entered_tx, release_rx)) = self.gate.take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                self.inner.run(spec)
+            }
+        }
+
+        #[derive(Clone)]
+        struct WaiterEntryProbeRunner {
+            inner: Arc<Mutex<GatedSharedRunner>>,
+            waiter_entered_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+        }
+
+        impl ProcessRunner for WaiterEntryProbeRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                self.inner.run(spec)
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                spec: &CommandSpec,
+                timeout: Option<CliTimeoutSecs>,
+                budget_ms: Option<u64>,
+                cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, super::super::ProcessFailure> {
+                if spec.program.as_str() == "cli-cancelled" {
+                    assert!(
+                        !cancelled
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    );
+                    if let Some(tx) = self.waiter_entered_tx.lock().ok().and_then(|mut s| s.take())
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+                self.inner.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+            }
+        }
+
         #[test]
         fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
             use std::sync::mpsc;
-
-            struct GatedSharedRunner {
-                inner: FakeProcessRunner,
-                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-            }
-
-            impl ProcessRunner for GatedSharedRunner {
-                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-                    if let Some((entered_tx, release_rx)) = self.gate.take() {
-                        let _ = entered_tx.send(());
-                        let _ = release_rx.recv();
-                    }
-                    self.inner.run(spec)
-                }
-            }
 
             let mut fake = FakeProcessRunner::new();
             fake.push_stdout("blocker-response");
@@ -6406,11 +6438,15 @@ mod tests {
             fake.push_stdout("second-response");
             let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
             let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let (waiter_entered_tx, waiter_entered_rx) = mpsc::sync_channel::<()>(1);
             let shared = Arc::new(Mutex::new(GatedSharedRunner {
                 inner: fake,
                 gate: Some((entered_tx, release_rx)),
             }));
-            let mut spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
+            let mut spawner = ThreadedProcessSpawner::new(WaiterEntryProbeRunner {
+                inner: Arc::clone(&shared),
+                waiter_entered_tx: Arc::new(Mutex::new(Some(waiter_entered_tx))),
+            });
 
             let checked = sample_spec("cli-blocker", &[], "hold")
                 .zip(sample_spec("cli-cancelled", &[], "skip"))
@@ -6422,19 +6458,26 @@ mod tests {
 
                     let cancelled_handle = spawner.spawn(&cancelled_spec);
                     assert!(cancelled_handle.is_ok());
+                    assert_eq!(waiter_entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    // Wait while cancelled is false so the waiter passes the pre-lock check and blocks on mutex.lock().
+                    thread::sleep(Duration::from_millis(15));
 
                     if let (Ok(mut blocker), Ok(mut cancelled)) = (blocker_handle, cancelled_handle)
                     {
-                        // Blocker deterministically holds the shared mutex right now.
                         assert!(blocker.kill().is_err());
                         assert!(blocker.is_cancelled());
                         assert_eq!(
                             blocker.poll_stop_status(),
                             super::super::ProcessStopStatus::StillRunning
                         );
-                        // Cancel the queued sibling before releasing the mutex.
-                        drop(cancelled.kill());
+                        // Cancel the waiter while blocked on the mutex and confirm it stays StillRunning until unlock.
+                        assert!(cancelled.kill().is_err());
                         assert!(cancelled.is_cancelled());
+                        thread::sleep(Duration::from_millis(15));
+                        assert_eq!(
+                            cancelled.poll_stop_status(),
+                            super::super::ProcessStopStatus::StillRunning
+                        );
 
                         let _ = release_tx.send(());
 
@@ -6442,10 +6485,7 @@ mod tests {
                         while blocker.poll_stop_status()
                             != super::super::ProcessStopStatus::ConfirmedStopped
                         {
-                            assert!(
-                                Instant::now() < deadline,
-                                "timed out waiting for blocker worker to exit"
-                            );
+                            assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert_eq!(blocker.kill(), Ok(()));
@@ -6453,10 +6493,7 @@ mod tests {
                         while cancelled.poll_stop_status()
                             != super::super::ProcessStopStatus::ConfirmedStopped
                         {
-                            assert!(
-                                Instant::now() < deadline,
-                                "timed out waiting for cancelled mutex worker to exit"
-                            );
+                            assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert_eq!(cancelled.kill(), Ok(()));
@@ -6772,18 +6809,21 @@ mod tests {
                 }));
                 let mut waiter = Arc::clone(&shared);
                 let hold_lock = |shared_ref: Arc<Mutex<BudgetSpyRunner>>| {
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
                     let handle = thread::spawn(move || {
                         let guard = shared_ref.lock();
-                        let _ = tx.send(());
-                        thread::sleep(Duration::from_millis(35));
+                        let _ = locked_tx.send(());
+                        let _ = start_rx.recv();
+                        thread::sleep(Duration::from_millis(60));
                         drop(guard);
                     });
-                    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                    handle
+                    assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    (start_tx, handle)
                 };
 
-                let holder = hold_lock(Arc::clone(&shared));
+                let (start_tx, holder) = hold_lock(Arc::clone(&shared));
+                let _ = start_tx.send(());
                 assert_eq!(
                     waiter.run_with_budget(&spec, limit, 15),
                     Err(ProcessError::TimedOut { timeout: limit })
@@ -6791,8 +6831,9 @@ mod tests {
                 assert_eq!(observed_mutex.load(Ordering::Acquire), u64::MAX);
                 drop(holder.join());
 
-                let holder2 = hold_lock(Arc::clone(&shared));
+                let (start_tx2, holder2) = hold_lock(Arc::clone(&shared));
                 let cancel = AtomicBool::new(false);
+                let _ = start_tx2.send(());
                 assert_eq!(
                     waiter.run_cancellable_with_budget(&spec, limit, 15, &cancel),
                     Err(ProcessError::TimedOut { timeout: limit })
@@ -6976,34 +7017,65 @@ mod tests {
 
         #[test]
         fn std_process_runner_anchors_deadline_before_spawn() {
-            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
             #[derive(Clone)]
-            struct SteppingClock(Arc<AtomicU64>);
+            struct SteppingClock {
+                now_ms: Arc<AtomicU64>,
+                reads: Arc<AtomicUsize>,
+            }
 
             impl ClockPort for SteppingClock {
                 fn now(&self) -> MonotonicInstant {
-                    // Advances 250 ms on each read so deadline anchored before spawn (100 + 200 = 300)
-                    // is already expired on the first post-spawn try_wait read (350 >= 300).
-                    let prev = self.0.fetch_add(250, Ordering::AcqRel);
+                    let _ = self.reads.fetch_add(1, Ordering::AcqRel);
+                    let prev = self.now_ms.fetch_add(250, Ordering::AcqRel);
                     MonotonicInstant::from_millis(prev)
                 }
 
                 fn sleep(&self, _duration: Duration) {}
             }
 
-            let checked = sample_spec("/bin/sh", &["-c", "sleep 5"], "").map(|spec| {
-                let clock = SteppingClock(Arc::new(AtomicU64::new(100)));
-                let mut runner = StdProcessRunner::with_clock(clock);
-                let handle = runner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<2>(), 200);
-                assert!(handle.is_ok());
-                if let Ok(mut h) = handle {
-                    assert_eq!(
-                        h.try_wait(),
-                        Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() })
-                    );
-                }
-            });
+            let checked = sample_spec("/bin/sh", &["-c", "sleep 5"], "")
+                .zip(sample_spec("/nonexistent/symbiote-anchor-before-spawn-probe", &[], ""))
+                .map(|(spec, missing_spec)| {
+                    // 1. Failing spawn MUST still read the clock once before command.spawn() fails;
+                    //    moving the anchor after spawn leaves reads == 0 and fails this assertion.
+                    let fail_reads = Arc::new(AtomicUsize::new(0));
+                    let fail_clock = SteppingClock {
+                        now_ms: Arc::new(AtomicU64::new(100)),
+                        reads: Arc::clone(&fail_reads),
+                    };
+                    let mut fail_runner = StdProcessRunner::with_clock(fail_clock);
+                    assert!(matches!(
+                        fail_runner.spawn_with_budget(
+                            &missing_spec,
+                            CliTimeoutSecs::const_new::<2>(),
+                            200
+                        ),
+                        Err(ProcessError::SpawnFailed { .. })
+                    ));
+                    assert_eq!(fail_reads.load(Ordering::Acquire), 1);
+
+                    // 2. Successful spawn anchors at 100 (+200 = 300) so post-spawn try_wait (350) times out.
+                    let ok_reads = Arc::new(AtomicUsize::new(0));
+                    let clock = SteppingClock {
+                        now_ms: Arc::new(AtomicU64::new(100)),
+                        reads: Arc::clone(&ok_reads),
+                    };
+                    let mut runner = StdProcessRunner::with_clock(clock);
+                    let handle =
+                        runner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<2>(), 200);
+                    assert!(handle.is_ok());
+                    assert_eq!(ok_reads.load(Ordering::Acquire), 1);
+                    if let Ok(mut h) = handle {
+                        assert_eq!(
+                            h.try_wait(),
+                            Err(ProcessError::TimedOut {
+                                timeout: CliTimeoutSecs::const_new::<2>(),
+                            })
+                        );
+                    }
+                });
             assert_eq!(checked, Some(()));
         }
 

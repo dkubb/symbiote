@@ -6172,30 +6172,57 @@ mod tests {
             assert_eq!(port.in_flight_count(), 1);
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum ClockReadKind {
+            Mono,
+            Epoch,
+        }
+
         struct ScriptedClock {
-            mono: Mutex<VecDeque<u64>>,
-            epoch: Mutex<VecDeque<u64>>,
+            steps: Mutex<VecDeque<(ClockReadKind, u64)>>,
+            transcript: Mutex<Vec<ClockReadKind>>,
+        }
+
+        impl ScriptedClock {
+            fn new(steps: impl IntoIterator<Item = (ClockReadKind, u64)>) -> Self {
+                Self {
+                    steps: Mutex::new(steps.into_iter().collect()),
+                    transcript: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn next_value(&self, expected: ClockReadKind) -> u64 {
+                if let Ok(mut log) = self.transcript.lock() {
+                    log.push(expected);
+                }
+                self.steps
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| {
+                        let (kind, value) = q.front().copied()?;
+                        if kind != expected {
+                            return None;
+                        }
+                        if q.len() > 1 {
+                            let _ = q.pop_front();
+                        }
+                        Some(value)
+                    })
+                    .unwrap_or(0)
+            }
+
+            fn transcript(&self) -> Vec<ClockReadKind> {
+                self.transcript.lock().map_or_default(|log| log.clone())
+            }
         }
 
         impl ClockPort for ScriptedClock {
             fn now(&self) -> MonotonicInstant {
-                let ms = self
-                    .mono
-                    .lock()
-                    .ok()
-                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
-                    .unwrap_or(0);
-                MonotonicInstant::from_millis(ms)
+                MonotonicInstant::from_millis(self.next_value(ClockReadKind::Mono))
             }
 
             fn now_epoch_millis(&self) -> symbiote_runtime::EpochMillis {
-                let ms = self
-                    .epoch
-                    .lock()
-                    .ok()
-                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
-                    .unwrap_or(0);
-                symbiote_runtime::EpochMillis::from_millis(ms)
+                symbiote_runtime::EpochMillis::from_millis(self.next_value(ClockReadKind::Epoch))
             }
 
             fn sleep(&self, _duration: Duration) {}
@@ -6219,12 +6246,14 @@ mod tests {
                 stderr: String::new(),
             };
 
-            // Case 1 (Pass 41 table): durable=1000, dispatch epoch=800, poll mono=950,
-            // poll epoch=1050 -> MUST reject as TimedOut even though mono < 1000.
-            let clock1 = Arc::new(ScriptedClock {
-                mono: Mutex::new(VecDeque::from([800, 950])),
-                epoch: Mutex::new(VecDeque::from([800, 1_050])),
-            });
+            // Case 1 (Pass 41 table): durable=1000, dispatch mono=800 then epoch=800,
+            // poll mono=950 then epoch=1050 -> MUST reject as TimedOut even though mono < 1000.
+            let clock1 = Arc::new(ScriptedClock::new([
+                (ClockReadKind::Mono, 800),
+                (ClockReadKind::Epoch, 800),
+                (ClockReadKind::Mono, 950),
+                (ClockReadKind::Epoch, 1_050),
+            ]));
             let killed1 = Arc::new(AtomicBool::new(false));
             let mut spawner1 = ScriptedSpawner::default();
             spawner1.next.push_back(Ok(ScriptedHandle::new(
@@ -6234,7 +6263,7 @@ mod tests {
             let mut port1 = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
                 spawner1,
-                clock1,
+                Arc::clone(&clock1),
                 Vec::new(),
             );
             let mut job1 =
@@ -6253,14 +6282,24 @@ mod tests {
                 })
             );
             assert!(killed1.load(Ordering::Acquire));
+            assert_eq!(
+                clock1.transcript(),
+                vec![
+                    ClockReadKind::Mono,
+                    ClockReadKind::Epoch,
+                    ClockReadKind::Mono,
+                    ClockReadKind::Epoch,
+                ]
+            );
 
             // Case 2: Preemption between monotonic anchor (800) and epoch sample (950) with
-            // durable=1000 anchors live_deadline=850 (800 + 50), so poll at mono=900,
-            // epoch=999 still rejects as TimedOut without extending the budget.
-            let clock2 = Arc::new(ScriptedClock {
-                mono: Mutex::new(VecDeque::from([800, 900])),
-                epoch: Mutex::new(VecDeque::from([950, 999])),
-            });
+            // durable=1000 anchors live_deadline=850 (800 + 50), so poll at mono=900
+            // rejects immediately on the monotonic deadline and proves monotonic-before-epoch order.
+            let clock2 = Arc::new(ScriptedClock::new([
+                (ClockReadKind::Mono, 800),
+                (ClockReadKind::Epoch, 950),
+                (ClockReadKind::Mono, 900),
+            ]));
             let killed2 = Arc::new(AtomicBool::new(false));
             let mut spawner2 = ScriptedSpawner::default();
             spawner2
@@ -6269,7 +6308,7 @@ mod tests {
             let mut port2 = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
                 spawner2,
-                clock2,
+                Arc::clone(&clock2),
                 Vec::new(),
             );
             let mut job2 =
@@ -6288,6 +6327,10 @@ mod tests {
                 })
             );
             assert!(killed2.load(Ordering::Acquire));
+            assert_eq!(
+                clock2.transcript(),
+                vec![ClockReadKind::Mono, ClockReadKind::Epoch, ClockReadKind::Mono]
+            );
         }
 
         #[test]
