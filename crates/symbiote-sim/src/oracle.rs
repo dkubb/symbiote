@@ -1543,15 +1543,16 @@ mod tests {
                     accepted: st.view().event_log().accepted().to_vec(),
                     rejected: Vec::new(),
                 };
-                assert!(
-                    InvariantOracle::verify_replay_confluence_with_contexts(
-                        &snap,
-                        &valid_contexts,
-                        19,
-                        8,
-                    )
-                    .is_ok()
+                let confluence = InvariantOracle::verify_replay_confluence_with_contexts(
+                    &snap,
+                    &valid_contexts,
+                    19,
+                    8,
                 );
+                assert!(matches!(
+                    confluence,
+                    Ok(ref rep) if rep.trials_passed == 8 && rep.seed == crate::SimSeed(19)
+                ));
 
                 // Empty ContextStore lacks ContextId(1) -> ReplayFailed(MissingContext).
                 let empty_contexts = ContextStore::<String>::new();
@@ -1572,6 +1573,115 @@ mod tests {
                     ),
                     Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
                 ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod invariant_oracle {
+        use super::*;
+
+        mod verify_replay_confluence_with_contexts {
+            use symbiote_context::ContextStore;
+            use symbiote_kernel::KernelError;
+
+            use crate::{InvariantOracle, OracleError, SimSeed};
+
+            use super::*;
+
+            #[test]
+            fn forwards_seed_and_trials_and_enforces_context_and_overlap_checks() {
+                let checked = build_fork_join_state().map(|st| {
+                    let mut valid_contexts = ContextStore::<String>::new();
+                    let _ = valid_contexts.intern(symbiote_context::Context::empty());
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    let report = InvariantOracle::verify_replay_confluence_with_contexts(
+                        &snapshot,
+                        &valid_contexts,
+                        42,
+                        16,
+                    );
+                    let verified = report.map(|rep| {
+                        assert_eq!(rep.seed, SimSeed(42));
+                        assert_eq!(rep.trials_passed, 16);
+                        assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                        assert!(rep.distinct_linearizations >= 2);
+                        assert!(rep.fingerprint.is_root_exited);
+                    });
+                    assert_eq!(verified, Ok(()));
+
+                    let empty_contexts = ContextStore::<String>::new();
+                    assert!(matches!(
+                        InvariantOracle::verify_replay_confluence_with_contexts(
+                            &snapshot,
+                            &empty_contexts,
+                            42,
+                            4,
+                        ),
+                        Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
+                    ));
+
+                    let overlap = EventLogSnapshot {
+                        accepted: snapshot.accepted.clone(),
+                        rejected: vec![snapshot.accepted[0].id()],
+                    };
+                    assert_eq!(
+                        InvariantOracle::verify_replay_confluence_with_contexts(
+                            &overlap,
+                            &valid_contexts,
+                            42,
+                            4,
+                        ),
+                        Err(OracleError::AcceptedRejectedOverlap(snapshot.accepted[0].id()))
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod verify_replay_confluence_with_contexts {
+        use crate::{SimSeed, verify_replay_confluence_with_contexts};
+
+        use super::*;
+
+        #[test]
+        fn proves_context_verified_confluence_and_rejects_missing_or_overlapping_snapshots() {
+            let checked = build_fork_join_state().map(|st| {
+                let mut valid_contexts = ContextStore::<String>::new();
+                let _ = valid_contexts.intern(symbiote_context::Context::empty());
+                let snapshot = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                let report =
+                    verify_replay_confluence_with_contexts(&snapshot, &valid_contexts, 73, 16);
+                let verified = report.map(|rep| {
+                    assert_eq!(rep.seed, SimSeed(73));
+                    assert_eq!(rep.trials_passed, 16);
+                    assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                    assert!(rep.distinct_linearizations >= 2);
+                    assert!(rep.fingerprint.is_root_exited);
+                });
+                assert_eq!(verified, Ok(()));
+
+                let empty_contexts = ContextStore::<String>::new();
+                assert!(matches!(
+                    verify_replay_confluence_with_contexts(&snapshot, &empty_contexts, 73, 4),
+                    Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
+                ));
+
+                let overlap = EventLogSnapshot {
+                    accepted: snapshot.accepted.clone(),
+                    rejected: vec![snapshot.accepted[0].id()],
+                };
+                assert_eq!(
+                    verify_replay_confluence_with_contexts(&overlap, &valid_contexts, 73, 4),
+                    Err(OracleError::AcceptedRejectedOverlap(snapshot.accepted[0].id()))
+                );
             });
             assert_eq!(checked, Some(()));
         }
@@ -3727,6 +3837,212 @@ mod proptests {
                     if let Ok(rep) = report {
                         prop_assert_eq!(rep.trials_passed, 6);
                     }
+                }
+            }
+        }
+    }
+
+    mod invariant_oracle {
+        use super::*;
+
+        mod verify_replay_confluence_with_contexts {
+            use symbiote_context::ContextStore;
+            use symbiote_kernel::KernelError;
+
+            use crate::{InvariantOracle, OracleError, SimSeed};
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_seed_and_nonzero_trial_count_across_seeds(
+                    seed in any::<u64>(),
+                    trials in 1usize..=8,
+                    include_context in any::<bool>(),
+                ) {
+                    let Ok(workflow) = fan_out_join(
+                        CapabilityId::const_new::<1>(),
+                        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                        CapabilityId::const_new::<4>(),
+                    ) else {
+                        return Err(TestCaseError::fail("failed to build fork_join workflow"));
+                    };
+                    let mut store = ContextStore::<String>::new();
+                    let Ok(ctx) = store.intern(symbiote_context::Context::empty()) else {
+                        return Err(TestCaseError::fail("failed to intern empty context"));
+                    };
+                    let tag = GuardTag::const_new::<1>();
+                    let mut st = ExecutionState::new();
+                    let steps = [
+                        (1, 1, Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow,
+                            initial_context_id: ctx,
+                            entry_outcome: tag,
+                            run_salt: None,
+                        }),
+                        (1, 2, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        }),
+                        (1, 3, Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                        }),
+                        (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
+                        (2, 2, Command::ReportSuccess {
+                            job: JobId::const_new::<1>(),
+                            outcome: tag,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        }),
+                        (1, 4, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<2>(),
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0],
+                        }),
+                        (1, 5, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<3>(),
+                            transition: TransitionId::const_new::<3>(),
+                            selected_indices: vec![0],
+                        }),
+                    ];
+                    for (p, s, cmd) in steps {
+                        let Ok(eid) = EventId::try_new(p, s) else {
+                            return Err(TestCaseError::fail("invalid EventId"));
+                        };
+                        prop_assert!(st.apply_with_contexts(Proposal::new(eid, cmd), &store).is_ok());
+                    }
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    let probe_store = if include_context { store } else { ContextStore::new() };
+                    let report = InvariantOracle::verify_replay_confluence_with_contexts(
+                        &snapshot,
+                        &probe_store,
+                        seed,
+                        trials,
+                    );
+                    if include_context {
+                        prop_assert!(report.is_ok());
+                        if let Ok(rep) = report {
+                            prop_assert_eq!(rep.seed, SimSeed(seed));
+                            prop_assert_eq!(rep.trials_passed, trials);
+                            prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                            prop_assert!(rep.distinct_linearizations >= 1);
+                        }
+                    } else {
+                        let is_missing = matches!(
+                            report,
+                            Err(OracleError::ReplayFailed(KernelError::MissingContext(id)))
+                                if id == ctx
+                        );
+                        prop_assert!(is_missing);
+                    }
+                }
+            }
+        }
+    }
+
+    mod verify_replay_confluence_with_contexts {
+        use symbiote_context::ContextStore;
+        use symbiote_kernel::KernelError;
+
+        use crate::{OracleError, SimSeed, verify_replay_confluence_with_contexts};
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn executes_requested_trials_with_contexts_and_rejects_missing_store(
+                seed in any::<u64>(),
+                trials in 1usize..=8,
+                include_context in any::<bool>(),
+            ) {
+                let Ok(workflow) = fan_out_join(
+                    CapabilityId::const_new::<1>(),
+                    vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                    CapabilityId::const_new::<4>(),
+                ) else {
+                    return Err(TestCaseError::fail("failed to build fork_join workflow"));
+                };
+                let mut store = ContextStore::<String>::new();
+                let Ok(ctx) = store.intern(symbiote_context::Context::empty()) else {
+                    return Err(TestCaseError::fail("failed to intern empty context"));
+                };
+                let tag = GuardTag::const_new::<1>();
+                let mut st = ExecutionState::new();
+                let steps = [
+                    (1, 1, Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow,
+                        initial_context_id: ctx,
+                        entry_outcome: tag,
+                        run_salt: None,
+                    }),
+                    (1, 2, Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    }),
+                    (1, 3, Command::SubmitJob {
+                        job: JobId::const_new::<1>(),
+                        deadline_epoch_ms: None,
+                    }),
+                    (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
+                    (2, 2, Command::ReportSuccess {
+                        job: JobId::const_new::<1>(),
+                        outcome: tag,
+                        output_context_id: ctx,
+                        proposed_expansion: None,
+                    }),
+                    (1, 4, Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<2>(),
+                        transition: TransitionId::const_new::<2>(),
+                        selected_indices: vec![0],
+                    }),
+                    (1, 5, Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<3>(),
+                        transition: TransitionId::const_new::<3>(),
+                        selected_indices: vec![0],
+                    }),
+                ];
+                for (p, s, cmd) in steps {
+                    let Ok(eid) = EventId::try_new(p, s) else {
+                        return Err(TestCaseError::fail("invalid EventId"));
+                    };
+                    prop_assert!(st.apply_with_contexts(Proposal::new(eid, cmd), &store).is_ok());
+                }
+                let snapshot = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                let probe_store = if include_context { store } else { ContextStore::new() };
+                let report =
+                    verify_replay_confluence_with_contexts(&snapshot, &probe_store, seed, trials);
+                if include_context {
+                    prop_assert!(report.is_ok());
+                    if let Ok(rep) = report {
+                        prop_assert_eq!(rep.seed, SimSeed(seed));
+                        prop_assert_eq!(rep.trials_passed, trials);
+                        prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                        prop_assert!(rep.distinct_linearizations >= 1);
+                    }
+                } else {
+                    let is_missing = matches!(
+                        report,
+                        Err(OracleError::ReplayFailed(KernelError::MissingContext(id)))
+                            if id == ctx
+                    );
+                    prop_assert!(is_missing);
                 }
             }
         }
