@@ -434,30 +434,102 @@ fn io_backend_error(operation: &str, path: &Path, err: &io::Error) -> StoreError
 
 const MAX_LOCK_IDENTITY_ATTEMPTS: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathIdentityCheck {
+    Matches,
+    Missing,
+    Mismatch,
+}
+
 #[cfg(unix)]
-fn locked_file_identity_matches(
+fn locked_file_identity_check(
     fd_meta: io::Result<fs::Metadata>,
     path_meta: io::Result<fs::Metadata>,
     path: &Path,
-) -> Result<bool, StoreError> {
+) -> Result<PathIdentityCheck, StoreError> {
     use std::os::unix::fs::MetadataExt as _;
 
     let fd_meta = fd_meta.map_err(|err| io_backend_error("verify locked file", path, &err))?;
     match path_meta {
-        Ok(path_meta) => Ok((fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(path_meta) => {
+            if (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino()) {
+                Ok(PathIdentityCheck::Matches)
+            } else {
+                Ok(PathIdentityCheck::Mismatch)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
         Err(err) => Err(io_backend_error("verify locked file path", path, &err)),
     }
 }
 
 #[cfg(unix)]
-fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError> {
-    locked_file_identity_matches(file.metadata(), fs::metadata(path), path)
+fn locked_file_path_identity(file: &File, path: &Path) -> Result<PathIdentityCheck, StoreError> {
+    locked_file_identity_check(file.metadata(), fs::metadata(path), path)
 }
 
 #[cfg(not(unix))]
-const fn locked_file_matches_path(_file: &File, _path: &Path) -> Result<bool, StoreError> {
-    Ok(true)
+const fn locked_file_path_identity(
+    _file: &File,
+    _path: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    Ok(PathIdentityCheck::Matches)
+}
+
+fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError> {
+    Ok(locked_file_path_identity(file, path)? == PathIdentityCheck::Matches)
+}
+
+fn verify_published_locked_file(
+    locked: LockedFile,
+    check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+    op: &str,
+) -> Result<LockedFile, StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(locked),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            Err(StoreError::Backend(format!(
+                "failed to {op} `{}`: published destination identity does not match locked descriptor",
+                path.display()
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_owned_locked_file_for_check<R>(
+    check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+    remove_fn: &mut R,
+) -> Result<bool, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match check {
+        Ok(PathIdentityCheck::Matches) => {
+            remove_file_ignoring_not_found_with(path, remove_fn)
+                .map_err(|err| io_backend_error("roll back newly created log", path, &err))?;
+            Ok(true)
+        }
+        Ok(PathIdentityCheck::Missing) => Ok(false),
+        Ok(PathIdentityCheck::Mismatch) => Err(StoreError::Backend(format!(
+            "refused to roll back replaced log `{}`",
+            path.display()
+        ))),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_owned_locked_file_with<R>(
+    file: &File,
+    path: &Path,
+    remove_fn: &mut R,
+) -> Result<bool, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    remove_owned_locked_file_for_check(locked_file_path_identity(file, path), path, remove_fn)
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
@@ -635,17 +707,15 @@ impl LockedFile {
         let link_res = fs::hard_link(&tmp_path, path);
         let unlink_res = remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn);
         match (link_res, unlink_res) {
-            (Ok(()), Ok(())) => Ok(locked),
+            (Ok(()), Ok(())) => {
+                let check = locked_file_path_identity(locked.as_file(), path);
+                verify_published_locked_file(locked, check, path, op)
+            }
             (Ok(()), Err(unlink_err)) => {
                 let err = io_backend_error("remove temporary log file", &tmp_path, &unlink_err);
-                Err(match remove_file_ignoring_not_found_with(path, &mut remove_fn) {
-                    Ok(()) => err,
-                    Err(rollback_err) => attach_cleanup_error(
-                        &err,
-                        "roll back newly created log",
-                        path,
-                        &rollback_err,
-                    ),
+                Err(match remove_owned_locked_file_with(locked.as_file(), path, &mut remove_fn) {
+                    Ok(_) => err,
+                    Err(rollback_err) => StoreError::Backend(format!("{err}; {rollback_err}")),
                 })
             }
             (Err(link_err), Ok(())) => Err(io_backend_error(op, path, &link_err)),
@@ -2829,7 +2899,7 @@ mod tests {
 
                     let existing_meta = fs::metadata(&churn_path).ok()?;
                     assert!(matches!(
-                        super::super::super::locked_file_identity_matches(
+                        super::super::super::locked_file_identity_check(
                             Err(io::Error::other("fd stat fail")),
                             Ok(existing_meta),
                             &churn_path,
@@ -2838,7 +2908,7 @@ mod tests {
                     ));
                     let existing_meta2 = fs::metadata(&churn_path).ok()?;
                     assert!(matches!(
-                        super::super::super::locked_file_identity_matches(
+                        super::super::super::locked_file_identity_check(
                             Ok(existing_meta2),
                             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
                             &churn_path,
@@ -2846,6 +2916,94 @@ mod tests {
                         Err(StoreError::Backend(ref msg))
                             if msg.contains("verify locked file path")
                     ));
+
+                    // Pure helper branches for publication verification and owned-file rollback.
+                    let probe_path = dir.path().join("verify_helper.jsonl");
+                    let probe_locked =
+                        LockedFile::create_new_locked(&probe_path, "create probe").ok()?;
+                    assert!(matches!(
+                        super::super::super::verify_published_locked_file(
+                            probe_locked,
+                            Err(StoreError::Backend("stat failure".to_owned())),
+                            &probe_path,
+                            "create probe",
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "stat failure"
+                    ));
+                    assert_eq!(
+                        super::super::super::remove_owned_locked_file_for_check(
+                            Ok(super::super::super::PathIdentityCheck::Missing),
+                            &probe_path,
+                            &mut super::super::super::remove_path,
+                        ),
+                        Ok(false)
+                    );
+                    assert!(matches!(
+                        super::super::super::remove_owned_locked_file_for_check(
+                            Err(StoreError::Backend("check error".to_owned())),
+                            &probe_path,
+                            &mut super::super::super::remove_path,
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "check error"
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn create_new_locked_rejects_replaced_temp_inode_and_preserves_destination() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("publish-replaced-tmp").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+
+                    // 1. Pass 47 reproduction: before_publish removes tmp_path and recreates a
+                    //    replacement file there. hard_link publishes the replacement inode;
+                    //    create_new_locked MUST fail closed and preserve the replacement untouched!
+                    let target = dir.path().join("replaced_publish.jsonl");
+                    let replacement_bytes = b"{\"kind\":\"replacement\"}\n";
+                    let res = LockedFile::create_new_locked_with_hook(
+                        &target,
+                        "create event log",
+                        |tmp_path| {
+                            drop(fs::remove_file(tmp_path));
+                            drop(fs::write(tmp_path, replacement_bytes));
+                        },
+                    );
+                    assert!(matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("published destination identity does not match")
+                    ));
+                    assert_eq!(fs::read(&target).ok().as_deref(), Some(&replacement_bytes[..]));
+
+                    // A second writer can acquire the exclusive lock on the preserved destination.
+                    let second = File::open(&target).ok()?;
+                    assert!(second.try_lock().is_ok());
+                    drop(second.unlock());
+                    drop(second);
+
+                    // 2. If temp removal also fails after a replaced temp was linked, rollback MUST
+                    //    refuse to unlink the replacement destination!
+                    let target_rb = dir.path().join("replaced_publish_rollback.jsonl");
+                    let res_rb = LockedFile::create_new_locked_with_ops(
+                        &target_rb,
+                        "create event log",
+                        |tmp_path| {
+                            drop(fs::remove_file(tmp_path));
+                            drop(fs::write(tmp_path, replacement_bytes));
+                        },
+                        LockedFile::lock,
+                        |_: &Path| Err(io::Error::other("tmp unlink failed")),
+                    );
+                    assert!(matches!(
+                        res_rb,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("remove temporary log file")
+                                && msg.contains("refused to roll back replaced log")
+                    ));
+                    assert_eq!(fs::read(&target_rb).ok().as_deref(), Some(&replacement_bytes[..]));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -5689,6 +5847,34 @@ mod proptests {
                             }
                         }
                     }
+                }
+
+                #[cfg(unix)]
+                #[test]
+                fn rejects_replaced_temp_publication_and_preserves_any_replacement_bytes(
+                    payload in prop::collection::vec(any::<u8>(), 0..=64),
+                ) {
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    prop_assert!(fs::create_dir_all(dir.path()).is_ok());
+                    let target = dir.path().join(EVENT_LOG_FILE_NAME);
+                    let replacement = payload.clone();
+                    let res = super::super::super::LockedFile::create_new_locked_with_hook(
+                        &target,
+                        "create event log",
+                        move |tmp_path| {
+                            drop(fs::remove_file(tmp_path));
+                            drop(fs::write(tmp_path, &replacement));
+                        },
+                    );
+                    let is_mismatch = matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("published destination identity does not match")
+                    );
+                    prop_assert!(is_mismatch);
+                    prop_assert_eq!(fs::read(&target).ok(), Some(payload));
                 }
             }
         }
