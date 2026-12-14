@@ -166,6 +166,21 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
             ))),
         }
     }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        match self.0.run_with_env_policy(spec, env_policy, timeout, budget_ms, None)? {
+            Some(output) => Ok(ReadyProcessHandle(Some(output))),
+            None => Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                "process completed without captured output".to_owned(),
+            ))),
+        }
+    }
 }
 
 fn execute_command_dyn<S, Clk, P, O>(
@@ -1075,6 +1090,155 @@ mod tests {
                 ));
             }
         }
+
+        #[test]
+        fn sync_runner_spawner_forwards_env_policy_across_all_outcomes() {
+            use core::str::FromStr;
+            use symbiote_adapter_cli::{
+                ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+                ProcessError, ProcessFailure, ProcessSpawner, ProgramName, SpawnedProcess,
+            };
+
+            let call_timeout = CliTimeoutSecs::const_new::<7>();
+            let spec = ProgramName::from_str("echo").ok().map(|program| CommandSpec {
+                program,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: None,
+            });
+            assert!(spec.is_some());
+            let Some(spec) = spec else {
+                return;
+            };
+
+            let mut spy = ForwardingSpyRunner::default();
+            let codex_policy = ChildEnvPolicy::codex_operational();
+            spy.next_stop_mode = 0;
+            {
+                let mut spawner = super::super::SyncRunnerSpawner(&mut spy);
+                let ok_env = spawner.spawn_with_env_policy(
+                    &spec,
+                    &codex_policy,
+                    Some(call_timeout),
+                    Some(666),
+                );
+                assert!(ok_env.is_ok());
+                if let Ok(mut h) = ok_env {
+                    assert_eq!(
+                        h.try_wait().as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                        Ok(Some("stop-ok"))
+                    );
+                }
+            }
+            assert_eq!(spy.last_env_policy, Some(codex_policy.clone()));
+            assert_eq!(spy.last_timeout, Some(call_timeout));
+            assert_eq!(spy.last_budget_ms, Some(666));
+            assert_eq!(spy.last_cancelled, None);
+
+            spy.next_stop_mode = 1;
+            {
+                let mut spawner = super::super::SyncRunnerSpawner(&mut spy);
+                assert!(matches!(
+                    spawner.spawn_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::network_proxy_and_ca(),
+                        Some(call_timeout),
+                        Some(777),
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::IoFailed(_)))
+                ));
+            }
+            assert_eq!(spy.last_env_policy, Some(ChildEnvPolicy::network_proxy_and_ca()));
+
+            spy.next_stop_mode = 2;
+            {
+                let mut spawner = super::super::SyncRunnerSpawner(&mut spy);
+                assert!(matches!(
+                    spawner.spawn_with_env_policy(
+                        &spec,
+                        &codex_policy,
+                        Some(call_timeout),
+                        Some(888),
+                    ),
+                    Err(ProcessFailure::Unconfirmed {
+                        error: ProcessError::UnconfirmedTermination(_),
+                        stop_handle: Some(_)
+                    })
+                ));
+            }
+            assert_eq!(spy.last_env_policy, Some(codex_policy));
+        }
+
+        #[test]
+        fn sync_runner_spawner_forwards_run_plan_provider_env_policies() {
+            use std::fs;
+            use std::path::PathBuf;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use symbiote_adapter_cli::{ChildEnvPolicy, SharedProcessRunner};
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            struct ScopedDir(PathBuf);
+            impl Drop for ScopedDir {
+                fn drop(&mut self) {
+                    drop(fs::remove_dir_all(&self.0));
+                }
+            }
+
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = ScopedDir(
+                std::env::temp_dir()
+                    .join(format!("symbiote-lib-sync-spawner-env-{}-{seq}", std::process::id())),
+            );
+            assert!(fs::create_dir_all(&dir.0).is_ok());
+            let plan_file = dir.0.join("plan.yaml");
+            assert!(
+                fs::write(&plan_file, "tasks:\n- id: T-1\n  title: First\n  status: pending\n")
+                    .is_ok()
+            );
+            let Some(plan_str) = plan_file.to_str() else {
+                return;
+            };
+
+            let mut agy_fake = FakeProcessRunner::new();
+            agy_fake.push_stdout(
+                json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 1, "context_delta": ["t1-agy"] }
+                })
+                .to_string(),
+            );
+            let agy_shared = SharedProcessRunner::new(agy_fake);
+            let agy_cmd = parse_cli_args(["run-plan", plan_str, "--provider", "agy", "--json"]);
+            assert!(agy_cmd.is_ok());
+            if let Ok(cmd) = agy_cmd {
+                assert!(execute_command_with(&cmd, agy_shared.clone(), |_| None).is_ok());
+                let policies =
+                    agy_shared.inspect(|r| r.recorded_env_policies().to_vec()).unwrap_or_default();
+                assert_eq!(policies, vec![ChildEnvPolicy::network_proxy_and_ca()]);
+            }
+
+            let mut codex_fake = FakeProcessRunner::new();
+            codex_fake.push_stdout(
+                json!({
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json!({ "outcome": 1, "context_delta": ["t1-codex"] }).to_string()
+                    }
+                })
+                .to_string(),
+            );
+            let codex_shared = SharedProcessRunner::new(codex_fake);
+            let codex_cmd = parse_cli_args(["run-plan", plan_str, "--provider", "codex", "--json"]);
+            assert!(codex_cmd.is_ok());
+            if let Ok(cmd) = codex_cmd {
+                assert!(execute_command_with(&cmd, codex_shared.clone(), |_| None).is_ok());
+                let policies = codex_shared
+                    .inspect(|r| r.recorded_env_policies().to_vec())
+                    .unwrap_or_default();
+                assert_eq!(policies, vec![ChildEnvPolicy::codex_operational()]);
+            }
+        }
     }
 
     mod run_cli {
@@ -1463,6 +1627,113 @@ mod proptests {
                         .inspect(|r| r.recorded_env_policies().to_vec())
                         .unwrap_or_default();
                     prop_assert_eq!(recorded, vec![expected_policy; 2]);
+                }
+            }
+
+            #[test]
+            fn sync_runner_spawner_forwards_env_policy_and_maps_all_runner_outcomes(
+                use_codex in any::<bool>(),
+                budget_ms in 1u64..=10_000,
+            ) {
+                use std::sync::atomic::AtomicBool;
+                use symbiote_adapter_cli::{
+                    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+                    ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+                    ProcessSpawner, ProgramName, SpawnedProcess,
+                };
+
+                struct PropSyncSpy {
+                    mode: u8,
+                    env_policy: Option<ChildEnvPolicy>,
+                    timeout: Option<CliTimeoutSecs>,
+                    budget_ms: Option<u64>,
+                }
+
+                impl ProcessRunner for PropSyncSpy {
+                    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                        Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()))
+                    }
+
+                    fn run_with_env_policy(
+                        &mut self,
+                        _spec: &CommandSpec,
+                        env_policy: &ChildEnvPolicy,
+                        timeout: Option<CliTimeoutSecs>,
+                        budget_ms: Option<u64>,
+                        _cancelled: Option<&AtomicBool>,
+                    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                        self.env_policy = Some(env_policy.clone());
+                        self.timeout = timeout;
+                        self.budget_ms = budget_ms;
+                        match self.mode {
+                            0 => Ok(Some(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                "env-ok".to_owned(),
+                                String::new(),
+                            ))),
+                            1 => Ok(None),
+                            _ => Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                                timeout: timeout.unwrap_or(CliTimeoutSecs::DEFAULT),
+                            })),
+                        }
+                    }
+                }
+
+                let policy = if use_codex {
+                    ChildEnvPolicy::codex_operational()
+                } else {
+                    ChildEnvPolicy::network_proxy_and_ca()
+                };
+                let limit = CliTimeoutSecs::const_new::<6>();
+                let spec = CommandSpec {
+                    program: ProgramName::AGY,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                for outcome_mode in 0u8..=2u8 {
+                    let mut spy = PropSyncSpy {
+                        mode: outcome_mode,
+                        env_policy: None,
+                        timeout: None,
+                        budget_ms: None,
+                    };
+                    let res = super::super::SyncRunnerSpawner(&mut spy).spawn_with_env_policy(
+                        &spec,
+                        &policy,
+                        Some(limit),
+                        Some(budget_ms),
+                    );
+                    prop_assert_eq!(spy.env_policy, Some(policy.clone()));
+                    prop_assert_eq!(spy.timeout, Some(limit));
+                    prop_assert_eq!(spy.budget_ms, Some(budget_ms));
+                    match outcome_mode {
+                        0 => {
+                            prop_assert!(res.is_ok());
+                            if let Ok(mut handle) = res {
+                                let waited = handle.try_wait();
+                                prop_assert_eq!(
+                                    waited.as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                                    Ok(Some("env-ok"))
+                                );
+                            }
+                        }
+                        1 => {
+                            let is_missing_output = matches!(
+                                res,
+                                Err(ProcessFailure::Terminal(ProcessError::IoFailed(_)))
+                            );
+                            prop_assert!(is_missing_output);
+                        }
+                        _ => {
+                            let is_timeout = matches!(
+                                res,
+                                Err(ProcessFailure::Terminal(ProcessError::TimedOut { timeout }))
+                                    if timeout == limit
+                            );
+                            prop_assert!(is_timeout);
+                        }
+                    }
                 }
             }
         }

@@ -2970,3 +2970,102 @@ fn run_command_forwards_scoped_child_env_policies_through_dyn_process_runner_to_
         assert_eq!(recorded, vec![ChildEnvPolicy::network_proxy_and_ca(); 2]);
     }
 }
+
+#[test]
+fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("env-plan").ok()?;
+        let plan_file = dir.0.join("plan.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n  - id: T-1\n    title: Check env policy\n    status: pending\n    depends_on: []\n",
+        )
+        .ok()?;
+        let plan_str = plan_file.to_str()?;
+        let plan_path = PlanPath::try_new(plan_str.to_owned()).ok()?;
+        let clock = Arc::new(ManualClock::new());
+
+        let agy_payload = json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["plan-agy"] }
+        })
+        .to_string()
+        .into_bytes();
+        let codex_payload = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json!({ "outcome": 1, "context_delta": ["plan-codex"] }).to_string()
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        // 1. `sym run-plan` via `execute_command_with` (`PinnedWorktreeSpawner` -> `SyncRunnerSpawner` -> `StdProcessRunner`).
+        for (provider, payload, expected_policy) in [
+            ("agy", agy_payload.clone(), ChildEnvPolicy::network_proxy_and_ca()),
+            ("codex", codex_payload.clone(), ChildEnvPolicy::codex_operational()),
+        ] {
+            let mut ctrl = SimProcessControlPort::new();
+            ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, payload, Vec::new()));
+            let shared =
+                SharedProcessRunner::new(StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    ctrl,
+                    CliTimeoutSecs::const_new::<30>(),
+                ));
+            let cmd =
+                parse_cli_args(["run-plan", plan_str, "--provider", provider, "--json"]).ok()?;
+            assert!(execute_command_with(&cmd, shared.clone(), |_| None).is_ok());
+            let recorded = shared
+                .inspect(|r| r.control().recorded_env_policies().to_vec())
+                .unwrap_or_default();
+            assert_eq!(recorded, vec![expected_policy]);
+        }
+
+        // 2. `sym run-plan` via `execute_plan_with_spawner` (`PinnedWorktreeSpawner` -> `ThreadedProcessSpawner` -> `StdProcessRunner`).
+        for (provider, payload, expected_policy) in [
+            (CliProviderChoice::Agy, agy_payload, ChildEnvPolicy::network_proxy_and_ca()),
+            (CliProviderChoice::Codex, codex_payload, ChildEnvPolicy::codex_operational()),
+        ] {
+            let mut ctrl = SimProcessControlPort::new();
+            ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, payload, Vec::new()));
+            let shared =
+                SharedProcessRunner::new(StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    ctrl,
+                    CliTimeoutSecs::const_new::<30>(),
+                ));
+            let opts = RunPlanOptions {
+                plan_path: plan_path.clone(),
+                provider,
+                worker_mode: CliExecutionMode::ReadOnly,
+                model: None,
+                capacity: Capacity::const_new::<1>(),
+                filter: PlanFilterMode::Runnable,
+                catalog: CatalogMode::None,
+                state_dir: None,
+                resume: ResumeMode::Fresh,
+                execution_mode: ExecutionMode::Execute,
+                max_ticks: MaxTicks::const_new::<16>(),
+                poll_ms: PollIntervalMs::const_new::<1>(),
+                max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+                format: OutputFormat::Json,
+            };
+            let out = execute_plan_with_spawner(
+                &opts,
+                ThreadedProcessSpawner::new(shared.clone()),
+                std::thread::sleep,
+                |_| {},
+            );
+            assert!(matches!(out, Ok(PlanExecutionOutput::Executed(_))));
+            let recorded = shared
+                .inspect(|r| r.control().recorded_env_policies().to_vec())
+                .unwrap_or_default();
+            assert_eq!(recorded, vec![expected_policy]);
+        }
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
