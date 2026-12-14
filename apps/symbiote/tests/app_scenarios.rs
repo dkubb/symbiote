@@ -2341,3 +2341,99 @@ tasks:
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-21`).
+#[test]
+fn app_21_status_reports_corrupt_for_deleted_truncated_or_torn_referenced_contexts() {
+    const TWO_STEP_YAML: &str = "\
+tasks:
+- id: T-1
+  title: First step
+  status: pending
+- id: T-2
+  title: Second step
+  status: pending
+  depends_on:
+  - T-1
+";
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app21-corrupt-contexts").ok()?;
+        let plan_file = tmp.0.join("two.yaml");
+        fs::write(&plan_file, TWO_STEP_YAML).ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(agy_success_stdout("step-1-ctx"));
+        let opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<1>(),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<4>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        assert_eq!(
+            execute_plan_with_spawner(
+                &opts,
+                ThreadedProcessSpawner::new(runner),
+                std::thread::sleep,
+                |_| {},
+            ),
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<4>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+
+        let ctx_path = PathBuf::from(state_dir.as_str()).join("contexts.jsonl");
+        let original = fs::read_to_string(&ctx_path).ok()?;
+        let lines: Vec<&str> = original.lines().collect();
+        assert!(lines.len() >= 2);
+        let bin = env!("CARGO_BIN_EXE_sym");
+
+        // 1. Truncated contexts.jsonl missing last referenced ContextId -> disposition: corrupt.
+        fs::write(&ctx_path, format!("{}\n", lines[0])).ok()?;
+        let trunc_out =
+            Command::new(bin).args(["status", state_dir.as_str(), "--json"]).output().ok()?;
+        assert_eq!(trunc_out.status.code(), Some(0));
+        let trunc_json: Value = serde_json::from_slice(&trunc_out.stdout).ok()?;
+        assert_eq!(trunc_json["disposition"], "corrupt");
+        assert_eq!(trunc_json["context_status"], "unavailable");
+        assert_eq!(trunc_json["context_log_tail_health"], "clean");
+
+        // 2. Torn trailing line cutting off referenced ContextId -> corrupt + torn_trailing_line.
+        fs::write(&ctx_path, format!("{}\n{}", lines[0], &lines[1][..lines[1].len() / 2])).ok()?;
+        let torn = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(torn.disposition, StatusDisposition::Corrupt);
+        assert_eq!(torn.context_status, ContextRecoveryStatus::Unavailable);
+        assert_eq!(torn.context_log_tail_health, symbiote::ContextLogTailHealth::TornTrailingLine);
+
+        // 3. Deleted contexts.jsonl -> disposition: corrupt + context_log_tail_health: missing.
+        fs::remove_file(&ctx_path).ok()?;
+        let del_out =
+            Command::new(bin).args(["status", state_dir.as_str(), "--json"]).output().ok()?;
+        assert_eq!(del_out.status.code(), Some(0));
+        let del_json: Value = serde_json::from_slice(&del_out.stdout).ok()?;
+        assert_eq!(del_json["disposition"], "corrupt");
+        assert_eq!(del_json["context_status"], "unavailable");
+        assert_eq!(del_json["context_log_tail_health"], "missing");
+
+        // Confirm --resume refuses to run against the deleted contexts.jsonl (rc=1).
+        let resume_out = Command::new(bin)
+            .args(["run-plan", plan_file.to_str()?, "--state-dir", state_dir.as_str(), "--resume"])
+            .output()
+            .ok()?;
+        assert_eq!(resume_out.status.code(), Some(1));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

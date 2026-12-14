@@ -884,11 +884,11 @@ mod tests {
                 let degraded = SessionStatusSummary {
                     state_dir,
                     session_id: None,
-                    disposition: StatusDisposition::InDoubt,
+                    disposition: StatusDisposition::Corrupt,
                     context_status: ContextRecoveryStatus::Unavailable,
                     context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
                     event_log_tail_health: symbiote_runtime::LogTailHealth::TornTrailingLine,
-                    context_log_tail_health: crate::status::ContextLogTailHealth::Unknown,
+                    context_log_tail_health: crate::status::ContextLogTailHealth::Missing,
                     accepted_events: EventCount::const_new::<0>(),
                     rejected_events: EventCount::const_new::<0>(),
                     admission_count: EventCount::const_new::<0>(),
@@ -898,9 +898,9 @@ mod tests {
                 };
                 let deg_text = super::super::format_session_status(&degraded, OutputFormat::Text);
                 assert!(deg_text.contains("session_id: none"));
-                assert!(deg_text.contains("disposition: in_doubt"));
+                assert!(deg_text.contains("disposition: corrupt"));
                 assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
-                assert!(deg_text.contains("context_log_tail_health: unknown"));
+                assert!(deg_text.contains("context_log_tail_health: missing"));
                 assert!(deg_text.contains("context_warning: missing context 1"));
                 assert!(deg_text.contains("final_context: <unavailable>"));
                 Some(())

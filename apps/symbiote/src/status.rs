@@ -23,7 +23,7 @@ use crate::session::{
 /// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`].
 pub const MAX_STATUS_JOBS: usize = DEFAULT_MAX_EVENTS;
 
-/// Closed six-state classification of a replayed `Session`'s status.
+/// Closed seven-state classification of a replayed `Session`'s status.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatusDisposition {
@@ -45,6 +45,9 @@ pub enum StatusDisposition {
     /// Quiescent `Session` halted without reaching root `exit` or holding unmatched guarded `Token`s.
     #[verin(wire = "idle")]
     Idle,
+    /// Durable `Session` state is corrupt or missing referenced `Context` records and cannot resume cleanly.
+    #[verin(wire = "corrupt")]
+    Corrupt,
 }
 
 /// Closed two-state classification indicating whether cooperative cancellation was requested on a `Job`.
@@ -87,7 +90,7 @@ pub enum ContextRecoveryStatus {
     Unavailable,
 }
 
-/// Closed three-state tail-health classification for `contexts.jsonl` in `sym status`.
+/// Closed four-state tail-health classification for `contexts.jsonl` in `sym status`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContextLogTailHealth {
@@ -97,6 +100,9 @@ pub enum ContextLogTailHealth {
     /// One incomplete unacknowledged trailing line without `\n` is present at EOF.
     #[verin(wire = "torn_trailing_line")]
     TornTrailingLine,
+    /// `contexts.jsonl` is absent on disk.
+    #[verin(wire = "missing")]
+    Missing,
     /// Context log could not be read or parsed, so tail health is unknown.
     #[verin(wire = "unknown")]
     Unknown,
@@ -177,7 +183,7 @@ pub struct SessionStatusSummary {
     pub state_dir: StateDirPath,
     /// Replayed `SessionId`, or `None` if no `SessionStarted` `Fact` exists yet.
     pub session_id: Option<SessionId>,
-    /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `InDoubt`, `Completed`, `Stuck`, or `Idle`).
+    /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `InDoubt`, `Completed`, `Stuck`, `Idle`, or `Corrupt`).
     pub disposition: StatusDisposition,
     /// Whether `ContextStore` verification succeeded or fell back to `ExecutionState::replay`.
     pub context_status: ContextRecoveryStatus,
@@ -185,7 +191,7 @@ pub struct SessionStatusSummary {
     pub context_warning: Option<StatusDiagnostic>,
     /// Tail health of `event_log.jsonl` (`Clean` or `TornTrailingLine`).
     pub event_log_tail_health: LogTailHealth,
-    /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, or `Unknown`).
+    /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, `Missing`, or `Unknown`).
     pub context_log_tail_health: ContextLogTailHealth,
     /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
     pub accepted_events: EventCount,
@@ -279,7 +285,11 @@ fn classify_status_disposition(
     jobs: &[JobStatusSummary],
     writer_lock: WriterLockState,
     capacity: Capacity,
+    context_status: ContextRecoveryStatus,
 ) -> StatusDisposition {
+    if context_status == ContextRecoveryStatus::Unavailable {
+        return StatusDisposition::Corrupt;
+    }
     match classify_capacity_progress(view, capacity) {
         CapacityProgressState::NotStarted => StatusDisposition::NotStarted,
         CapacityProgressState::CanProgress => StatusDisposition::Active,
@@ -307,8 +317,13 @@ pub(crate) fn classify_offline_status_disposition(
     capacity: Capacity,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
     let jobs = collect_job_summaries(view.event_log().accepted(), view)?;
-    let disposition =
-        classify_status_disposition(view, jobs.as_slice(), WriterLockState::Inactive, capacity);
+    let disposition = classify_status_disposition(
+        view,
+        jobs.as_slice(),
+        WriterLockState::Inactive,
+        capacity,
+        ContextRecoveryStatus::Verified,
+    );
     Ok((jobs, disposition))
 }
 
@@ -345,12 +360,73 @@ fn collect_job_summaries(
         .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
 }
 
+enum LoadedContextLog {
+    Present(ContextStore<String>, ContextLogTailHealth),
+    Missing,
+    Unreadable(symbiote_runtime::StoreError),
+}
+
+fn load_readonly_context_log(persistence: &SessionPersistence) -> LoadedContextLog {
+    let path = persistence.context_log_path();
+    if !path.exists() {
+        return LoadedContextLog::Missing;
+    }
+    match persistence.load_readonly_contexts_with_health::<String>() {
+        Ok((loaded_contexts, ctx_tail_health)) => {
+            LoadedContextLog::Present(loaded_contexts, ContextLogTailHealth::from(ctx_tail_health))
+        }
+        Err(store_err) => LoadedContextLog::Unreadable(store_err),
+    }
+}
+
+struct ReplayedStatusContexts {
+    state: ExecutionState,
+    contexts: ContextStore<String>,
+    context_status: ContextRecoveryStatus,
+    context_warning: Option<StatusDiagnostic>,
+    context_log_tail_health: ContextLogTailHealth,
+}
+
+fn replay_with_context_fallback(
+    accepted: &[symbiote_event_log::Accepted<Fact>],
+    loaded_contexts: ContextStore<String>,
+    ctx_tail_health: ContextLogTailHealth,
+) -> Result<ReplayedStatusContexts, AppError> {
+    match ExecutionState::replay_with_contexts(accepted, &loaded_contexts) {
+        Ok(state) => Ok(ReplayedStatusContexts {
+            state,
+            contexts: loaded_contexts,
+            context_status: ContextRecoveryStatus::Verified,
+            context_warning: None,
+            context_log_tail_health: ctx_tail_health,
+        }),
+        Err(
+            err @ (symbiote_kernel::KernelError::MissingContext(_)
+            | symbiote_kernel::KernelError::Context(_)
+            | symbiote_kernel::KernelError::JobOutputNotMonotonic { .. }
+            | symbiote_kernel::KernelError::CompositeEntryContextMismatch { .. }
+            | symbiote_kernel::KernelError::CompositeEntryStillAdmissible { .. }),
+        ) => {
+            let state = ExecutionState::replay(accepted).map_err(RuntimeError::Kernel)?;
+            Ok(ReplayedStatusContexts {
+                state,
+                contexts: ContextStore::new(),
+                context_status: ContextRecoveryStatus::Unavailable,
+                context_warning: bound_diagnostic(&format!("context replay mismatch: {err}")),
+                context_log_tail_health: ctx_tail_health,
+            })
+        }
+        Err(err) => Err(AppError::Runtime(RuntimeError::Kernel(err))),
+    }
+}
+
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
 ///
 /// Replays `ExecutionState::replay_with_contexts` against `event_log.jsonl` and
-/// `contexts.jsonl` (or `contexts.json`). When contexts cannot be loaded or lag
-/// behind the event log during a live run, falls back to `ExecutionState::replay`
-/// and reports [`ContextRecoveryStatus::Unavailable`] alongside a diagnostic note.
+/// `contexts.jsonl`. When contexts are missing, truncated, or corrupt relative
+/// to accepted `Fact`s, falls back to `ExecutionState::replay`, reports
+/// [`ContextRecoveryStatus::Unavailable`] alongside a diagnostic note, and
+/// classifies the session as [`StatusDisposition::Corrupt`].
 ///
 /// # Errors
 ///
@@ -363,47 +439,32 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let (snapshot, event_log_tail_health) =
         persistence.load_readonly_event_log_snapshot_with_health().map_err(RuntimeError::Store)?;
 
-    let (mut state, contexts, context_status, context_warning, context_log_tail_health) =
-        match persistence.load_readonly_contexts_with_health::<String>() {
-            Ok((loaded_contexts, ctx_tail_health)) => {
-                let ctx_tail_health = ContextLogTailHealth::from(ctx_tail_health);
-                match ExecutionState::replay_with_contexts(&snapshot.accepted, &loaded_contexts) {
-                    Ok(replayed) => (
-                        replayed,
-                        loaded_contexts,
-                        ContextRecoveryStatus::Verified,
-                        None,
-                        ctx_tail_health,
-                    ),
-                    Err(
-                        err @ (symbiote_kernel::KernelError::MissingContext(_)
-                        | symbiote_kernel::KernelError::Context(_)),
-                    ) => {
-                        let replayed = ExecutionState::replay(&snapshot.accepted)
-                            .map_err(RuntimeError::Kernel)?;
-                        (
-                            replayed,
-                            ContextStore::new(),
-                            ContextRecoveryStatus::Unavailable,
-                            bound_diagnostic(&format!("context replay mismatch: {err}")),
-                            ctx_tail_health,
-                        )
-                    }
-                    Err(err) => return Err(AppError::Runtime(RuntimeError::Kernel(err))),
-                }
+    let ReplayedStatusContexts {
+        mut state,
+        contexts,
+        context_status,
+        context_warning,
+        context_log_tail_health,
+    } = match load_readonly_context_log(&persistence) {
+        LoadedContextLog::Present(loaded_contexts, ctx_tail_health) => {
+            replay_with_context_fallback(&snapshot.accepted, loaded_contexts, ctx_tail_health)?
+        }
+        LoadedContextLog::Missing => replay_with_context_fallback(
+            &snapshot.accepted,
+            ContextStore::new(),
+            ContextLogTailHealth::Missing,
+        )?,
+        LoadedContextLog::Unreadable(store_err) => {
+            let state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+            ReplayedStatusContexts {
+                state,
+                contexts: ContextStore::new(),
+                context_status: ContextRecoveryStatus::Unavailable,
+                context_warning: bound_diagnostic(&format!("failed to load contexts: {store_err}")),
+                context_log_tail_health: ContextLogTailHealth::Unknown,
             }
-            Err(store_err) => {
-                let replayed =
-                    ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-                (
-                    replayed,
-                    ContextStore::new(),
-                    ContextRecoveryStatus::Unavailable,
-                    bound_diagnostic(&format!("failed to load contexts: {store_err}")),
-                    ContextLogTailHealth::Unknown,
-                )
-            }
-        };
+        }
+    };
 
     for &rejected_id in &snapshot.rejected {
         if state.restore_rejected(rejected_id).is_err() {
@@ -415,13 +476,12 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let jobs = collect_job_summaries(&snapshot.accepted, view)?;
     let capacity =
         crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()));
-    let disposition = classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity);
+    let disposition =
+        classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity, context_status);
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
-    let final_context = if disposition == StatusDisposition::Completed
-        && context_status == ContextRecoveryStatus::Verified
-    {
+    let final_context = if disposition == StatusDisposition::Completed {
         Some(derive_final_context(&contexts, &view.root_exit_tokens())?)
     } else {
         None
@@ -813,16 +873,19 @@ mod tests {
                 let stuck_status = inspect_session_status(&stuck_dir).ok()?;
                 assert_eq!(stuck_status.disposition, StatusDisposition::Stuck);
 
-                // Remove contexts.jsonl to verify graceful fallback to ExecutionState::replay.
+                // Remove contexts.jsonl to verify honest Corrupt + Missing reporting.
                 fs::remove_file(p_stuck.context_log_path()).ok()?;
                 let missing_ctx = inspect_session_status(&stuck_dir).ok()?;
+                assert_eq!(missing_ctx.disposition, StatusDisposition::Corrupt);
                 assert_eq!(missing_ctx.context_status, ContextRecoveryStatus::Unavailable);
+                assert_eq!(missing_ctx.context_log_tail_health, ContextLogTailHealth::Missing);
                 assert!(missing_ctx.context_warning.is_some());
 
-                // Corrupt contexts.jsonl followed by a torn trailing line must report Unknown tail health, not Clean.
+                // Corrupt contexts.jsonl followed by a torn trailing line must report Corrupt + Unknown tail health.
                 fs::write(p_stuck.context_log_path(), b"not-json\n{\"kind\":\"entry\",\"torn")
                     .ok()?;
                 let corrupt_ctx = inspect_session_status(&stuck_dir).ok()?;
+                assert_eq!(corrupt_ctx.disposition, StatusDisposition::Corrupt);
                 assert_eq!(corrupt_ctx.context_status, ContextRecoveryStatus::Unavailable);
                 assert_eq!(corrupt_ctx.context_log_tail_health, ContextLogTailHealth::Unknown);
                 assert!(corrupt_ctx.context_warning.is_some());
@@ -1192,6 +1255,102 @@ mod tests {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn reports_corrupt_never_active_on_deleted_truncated_or_torn_referenced_contexts() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("corrupt-contexts").ok()?;
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+                let wf = symbiote_atlas::sequence(vec![
+                    CapabilityId::const_new::<1001>(),
+                    CapabilityId::const_new::<1002>(),
+                ])
+                .ok()?;
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                );
+                let tag = GuardTag::const_new::<1>();
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::try_new(vec!["goal".to_owned()]).ok()?,
+                            tag,
+                        )
+                        .ok()?,
+                );
+                // Finish step 1 (persisting ContextId 2) and leave step 2 ready -> Active.
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: tag,
+                    context_delta: vec!["step-1".to_owned()],
+                    expansion: None,
+                });
+                drop(coord.tick().ok()?);
+                drop(coord);
+
+                let ctx_path = persistence.context_log_path();
+                let original_ctx = fs::read_to_string(&ctx_path).ok()?;
+                let lines: Vec<&str> = original_ctx.lines().collect();
+                assert!(lines.len() >= 2);
+
+                // Baseline healthy session is Active with Verified contexts.
+                let baseline = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(baseline.disposition, StatusDisposition::Active);
+                assert_eq!(baseline.context_status, ContextRecoveryStatus::Verified);
+                assert_eq!(baseline.context_log_tail_health, ContextLogTailHealth::Clean);
+
+                // (a) Truncated contexts.jsonl dropping the last referenced line -> Corrupt (never Active).
+                let truncated = format!("{}\n", lines[0]);
+                fs::write(&ctx_path, &truncated).ok()?;
+                let trunc_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(trunc_status.disposition, StatusDisposition::Corrupt);
+                assert_eq!(trunc_status.context_status, ContextRecoveryStatus::Unavailable);
+                assert_eq!(trunc_status.context_log_tail_health, ContextLogTailHealth::Clean);
+
+                // (b) Torn trailing line cutting off referenced ContextId 2 -> Corrupt + TornTrailingLine.
+                let torn_cut = format!("{}\n{}", lines[0], &lines[1][..lines[1].len() / 2]);
+                fs::write(&ctx_path, &torn_cut).ok()?;
+                let torn_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(torn_status.disposition, StatusDisposition::Corrupt);
+                assert_eq!(torn_status.context_status, ContextRecoveryStatus::Unavailable);
+                assert_eq!(
+                    torn_status.context_log_tail_health,
+                    ContextLogTailHealth::TornTrailingLine
+                );
+
+                // (c) Deleted contexts.jsonl after accepted events exist -> Corrupt + Missing (never Clean/Active).
+                fs::remove_file(&ctx_path).ok()?;
+                let deleted_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(deleted_status.disposition, StatusDisposition::Corrupt);
+                assert_eq!(deleted_status.context_status, ContextRecoveryStatus::Unavailable);
+                assert_eq!(deleted_status.context_log_tail_health, ContextLogTailHealth::Missing);
+
+                // (d) Unreferenced speculative torn trailing line AFTER all referenced contexts stays Active.
+                fs::write(&ctx_path, format!("{original_ctx}{{\"kind\":\"entry\",\"torn")).ok()?;
+                let speculative_torn = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(speculative_torn.disposition, StatusDisposition::Active);
+                assert_eq!(speculative_torn.context_status, ContextRecoveryStatus::Verified);
+                assert_eq!(
+                    speculative_torn.context_log_tail_health,
+                    ContextLogTailHealth::TornTrailingLine
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -1209,10 +1368,10 @@ mod proptests {
         proptest! {
             #[test]
             fn disposition_and_recovery_closed_sets_round_trip(
-                disp_idx in 0usize..6,
+                disp_idx in 0usize..7,
                 cancel_idx in 0usize..2,
                 ctx_idx in 0usize..2,
-                tail_idx in 0usize..3,
+                tail_idx in 0usize..4,
             ) {
                 let disp = StatusDisposition::members()[disp_idx];
                 prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
@@ -1274,7 +1433,7 @@ mod proptests {
                 let j1 = JobId::const_new::<1>();
                 let mut coord = Coordinator::with_context_sink(
                     store,
-                    InMemoryPatternCatalog::new(),
+                    InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
                     super::super::tests::ScriptedStatusWorker::new(),
                     DeterministicEnv::new(),
                     SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
@@ -1385,6 +1544,71 @@ mod proptests {
                     StatusDisposition::InDoubt
                 };
                 prop_assert_eq!(summary.disposition, expected);
+            }
+
+            #[test]
+            fn never_reports_active_when_context_log_is_missing_or_truncated(
+                mode in 0u8..=2,
+            ) {
+                let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-corrupt-ctx") else {
+                    return Err(TestCaseError::fail("failed to create TempStatusDir"));
+                };
+                let Some(state_dir) = tmp.state_dir() else {
+                    return Err(TestCaseError::fail("failed to construct StateDirPath"));
+                };
+                let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                    return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                };
+                let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                    return Err(TestCaseError::fail("failed to open session logs"));
+                };
+                let Some(wf) = super::super::tests::one_step_workflow(None) else {
+                    return Err(TestCaseError::fail("failed to build workflow"));
+                };
+                let Ok(init_ctx) = Context::try_new(vec!["goal".to_owned()]) else {
+                    return Err(TestCaseError::fail("failed to build context"));
+                };
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
+                    super::super::tests::ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                );
+                prop_assert!(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            init_ctx,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .is_ok()
+                );
+                drop(coord);
+
+                let ctx_path = persistence.context_log_path();
+                let Ok(raw) = std::fs::read_to_string(&ctx_path) else {
+                    return Err(TestCaseError::fail("failed to read contexts.jsonl"));
+                };
+                match mode {
+                    0 => prop_assert!(std::fs::remove_file(&ctx_path).is_ok()),
+                    1 => prop_assert!(std::fs::write(&ctx_path, "").is_ok()),
+                    _ => prop_assert!(std::fs::write(&ctx_path, &raw[..raw.len() / 2]).is_ok()),
+                }
+                let Ok(summary) = inspect_session_status(&state_dir) else {
+                    return Err(TestCaseError::fail("inspect_session_status failed"));
+                };
+                prop_assert_eq!(summary.disposition, StatusDisposition::Corrupt);
+                prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Unavailable);
+                let expected_tail = match mode {
+                    0 => ContextLogTailHealth::Missing,
+                    1 => ContextLogTailHealth::Clean,
+                    _ => ContextLogTailHealth::TornTrailingLine,
+                };
+                prop_assert_eq!(summary.context_log_tail_health, expected_tail);
             }
         }
     }

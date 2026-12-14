@@ -177,3 +177,12 @@ Feature: Symbiote thin composition root CLI binary
       When plan_bindings.json persists capacity 3
       Then sym status reports disposition active because plain --resume can still submit the Created Job
       And when plan_bindings.json persists capacity 2 or omits capacity in a legacy file, sym status reports disposition in_doubt
+
+  Rule: sym status reports Corrupt instead of Active when persisted Context records are missing or corrupt
+
+    @APP-21
+    Scenario: Deleted, truncated, or torn contexts.jsonl cutting off referenced ContextIds reports disposition corrupt
+      Given a durable run-plan Session with accepted Facts referencing persisted ContextIds
+      When contexts.jsonl is deleted, truncated past a referenced ContextId, or ends with a torn trailing line cutting off a referenced ContextId
+      Then sym status reports disposition corrupt and context_status unavailable instead of active
+      And deleted contexts.jsonl reports context_log_tail_health missing instead of clean
