@@ -2758,6 +2758,28 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn accepts_exact_u16_max_slice_and_rejects_u16_max_plus_one() {
+                let checked = sample_policy()
+                    .zip(native_action("fmt", NativeOperation::FormatCheck))
+                    .zip(llm_action("plan", CapabilityClass::Plan))
+                    .map(|((policy, native), llm)| {
+                        let mut actions = vec![native; usize::from(u16::MAX) - 1];
+                        actions.push(llm.clone());
+                        assert_eq!(actions.len(), usize::from(u16::MAX));
+                        assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &actions)
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((u16::MAX - 1, 1, u16::MAX, 64_000))
+                        );
+
+                        actions.push(llm);
+                        assert_eq!(actions.len(), usize::from(u16::MAX) + 1);
+                        assert_eq!(WorkflowCostSummary::summarize_actions(&policy, &actions), None);
+                    });
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 }
@@ -3655,18 +3677,33 @@ mod proptests {
                 #![proptest_config(ProptestConfig::with_cases(4))]
 
                 #[test]
-                fn returns_none_when_slice_exceeds_u16_max(
+                fn accepts_exact_u16_max_and_rejects_u16_max_plus_one(
                     budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
                     op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
                 ) {
                     let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
                     prop_assert!(built.is_some());
                     if let Some((policy, label)) = built {
-                        let action =
-                            WorkflowAction::native(label, NativeOperation::members()[op_idx]);
-                        let oversized = vec![action; usize::from(u16::MAX) + 1];
+                        let native =
+                            WorkflowAction::native(label.clone(), NativeOperation::members()[op_idx]);
+                        let cap = CapabilityClass::members()[cap_idx];
+                        let llm = WorkflowAction::llm(label, cap);
+                        let step_budget = u64::from(policy.route_for(cap).token_budget().as_u32());
+
+                        let mut actions = vec![native; usize::from(u16::MAX) - 1];
+                        actions.push(llm.clone());
+                        prop_assert_eq!(actions.len(), usize::from(u16::MAX));
                         prop_assert_eq!(
-                            WorkflowCostSummary::summarize_actions(&policy, &oversized),
+                            WorkflowCostSummary::summarize_actions(&policy, &actions)
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((u16::MAX - 1, 1, u16::MAX, step_budget))
+                        );
+
+                        actions.push(llm);
+                        prop_assert_eq!(actions.len(), usize::from(u16::MAX) + 1);
+                        prop_assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &actions),
                             None
                         );
                     }
