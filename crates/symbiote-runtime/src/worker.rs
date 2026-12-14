@@ -493,10 +493,24 @@ impl<Item> PerJobReportOrderer<Item> {
     /// expected sequence cursor to at least `next_expected`.
     ///
     /// Never rewinds an orderer whose cursor is already ahead of `next_expected`.
-    /// Any out-of-order buffered reports now contiguous with `next_expected` are
-    /// released into the durable ready queue in ascending sequence order.
+    /// Retires any consumed reports (`seq < next_expected`) for `job` across the
+    /// unacknowledged slot, durable ready queue, and out-of-order buffer, then
+    /// releases any out-of-order buffered reports now contiguous with
+    /// `next_expected` into the durable ready queue in ascending sequence order.
     pub fn restore_job(&mut self, job: JobId, next_expected: JobReportSeq) {
+        if self
+            .unacknowledged
+            .as_ref()
+            .is_some_and(|entry| entry.report.job_id() == job && entry.seq < next_expected)
+        {
+            self.unacknowledged = None;
+        }
+        self.ready.retain(|entry| entry.report.job_id() != job || entry.seq >= next_expected);
         let state = self.per_job.entry(job).or_default();
+        if let Ok(prev) = JobReportSeq::try_new(next_expected.as_u64().saturating_sub(1)) {
+            state.last_acknowledged =
+                Some(state.last_acknowledged.map_or(prev, |cur| cur.max(prev)));
+        }
         let Some(current) = state.next_expected else {
             return;
         };
@@ -1211,6 +1225,368 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod register_job {
+            use super::*;
+
+            #[test]
+            fn registers_new_job_at_initial_and_is_idempotent_without_rewinding() {
+                let job = JobId::const_new::<10>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert!(!orderer.is_job_tracked(job));
+                orderer.register_job(job);
+                assert!(orderer.is_job_tracked(job));
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                orderer.register_job(job);
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<2>()));
+            }
+        }
+
+        mod restore_job {
+            use super::*;
+
+            #[test]
+            fn retires_consumed_ready_and_unacknowledged_reports_without_affecting_other_jobs() {
+                let job_a = JobId::const_new::<1>();
+                let job_b = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job_a);
+                orderer.register_job(job_b);
+
+                // Queue job_a seq 1 (unacked), seq 2 (ready), seq 3 (ready), plus job_b seq 1.
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::InDoubt { job: job_a },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: WorkerReport::Reconciled { job: job_a },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job: job_b },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<3>(),
+                        report: WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut },
+                    }),
+                    Ok(())
+                );
+
+                // Poll seq 1 of job_a into unacknowledged slot.
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: job_a }));
+                assert_eq!(
+                    orderer.unacknowledged_report(),
+                    Some(WorkerReport::InDoubt { job: job_a })
+                );
+
+                // Restore job_a to seq 3 (already <= current 4): MUST still retire seq 1 (unacked)
+                // and seq 2 (ready), keeping job_b seq 1 and job_a seq 3 intact!
+                orderer.restore_job(job_a, JobReportSeq::const_new::<3>());
+                assert_eq!(orderer.unacknowledged_report(), None);
+                assert_eq!(orderer.next_expected_seq(job_a), Some(JobReportSeq::const_new::<4>()));
+                assert_eq!(
+                    orderer.last_acknowledged_seq(job_a),
+                    Some(JobReportSeq::const_new::<2>())
+                );
+                // job_b seq 1 is untouched and delivers next.
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_b }));
+                // Restoring job_a to 1 does not clear job_b's unacknowledged report or rewind cursor.
+                orderer.restore_job(job_a, JobReportSeq::INITIAL);
+                assert_eq!(
+                    orderer.unacknowledged_report(),
+                    Some(WorkerReport::Started { job: job_b })
+                );
+                orderer.acknowledge(job_b);
+                // job_a seq 3 delivers next; restoring job_a to 3 keeps seq 3 unacknowledged.
+                assert_eq!(
+                    orderer.poll_durable(),
+                    Some(WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut })
+                );
+                orderer.restore_job(job_a, JobReportSeq::const_new::<3>());
+                assert_eq!(
+                    orderer.unacknowledged_report(),
+                    Some(WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut })
+                );
+                orderer.acknowledge(job_a);
+                assert_eq!(orderer.poll_durable(), None);
+            }
+
+            #[test]
+            fn advances_past_gap_releases_contiguous_buffered_and_handles_exhausted_cursor() {
+                let job = JobId::const_new::<7>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: WorkerReport::InDoubt { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<4>(),
+                        report: WorkerReport::Reconciled { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<5>(),
+                        report: WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<7>(),
+                        report: WorkerReport::LateNotification { job, detail: "tail".to_owned() },
+                    }),
+                    Ok(())
+                );
+
+                // Restoring to 4 drops buffered seq 2, releases contiguous 4 and 5, keeps 7 buffered.
+                orderer.restore_job(job, JobReportSeq::const_new::<4>());
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<6>()));
+                assert_eq!(orderer.buffered_out_of_order_len(job), 1);
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Reconciled { job }));
+                orderer.acknowledge(job);
+                assert_eq!(
+                    orderer.poll_durable(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                orderer.acknowledge(job);
+
+                // Exhaust at JobReportSeq::MAX and verify restore_job handles None cursor cleanly.
+                let job_max = JobId::const_new::<8>();
+                orderer.restore_job(job_max, JobReportSeq::MAX);
+                assert_eq!(orderer.next_expected_seq(job_max), Some(JobReportSeq::MAX));
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::MAX,
+                        report: WorkerReport::Started { job: job_max },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.next_expected_seq(job_max), None);
+                orderer.restore_job(job_max, JobReportSeq::MAX);
+                assert_eq!(orderer.next_expected_seq(job_max), None);
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_max }));
+                orderer.acknowledge(job_max);
+
+                // Releasing a buffered JobReportSeq::MAX via restore_job exhausts the loop cursor.
+                let job_max_buf = JobId::const_new::<9>();
+                orderer.register_job(job_max_buf);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::MAX,
+                        report: WorkerReport::Started { job: job_max_buf },
+                    }),
+                    Ok(())
+                );
+                orderer.restore_job(job_max_buf, JobReportSeq::MAX);
+                assert_eq!(orderer.next_expected_seq(job_max_buf), None);
+                assert_eq!(
+                    orderer.poll_durable(),
+                    Some(WorkerReport::Started { job: job_max_buf })
+                );
+                orderer.acknowledge(job_max_buf);
+            }
+        }
+
+        mod is_job_tracked {
+            use super::*;
+
+            #[test]
+            fn reflects_registration_and_restoration_per_job() {
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert!(!orderer.is_job_tracked(j1));
+                assert!(!orderer.is_job_tracked(j2));
+                orderer.register_job(j1);
+                assert!(orderer.is_job_tracked(j1));
+                assert!(!orderer.is_job_tracked(j2));
+                orderer.restore_job(j2, JobReportSeq::const_new::<2>());
+                assert!(orderer.is_job_tracked(j2));
+            }
+        }
+
+        mod has_tracked_jobs {
+            use super::*;
+
+            #[test]
+            fn transitions_from_false_to_true_on_first_tracked_job() {
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert!(!orderer.has_tracked_jobs());
+                orderer.register_job(JobId::const_new::<1>());
+                assert!(orderer.has_tracked_jobs());
+            }
+        }
+
+        mod last_acknowledged_seq {
+            use super::*;
+
+            #[test]
+            fn tracks_highest_acknowledged_or_restored_sequence() {
+                let job = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert_eq!(orderer.last_acknowledged_seq(job), None);
+                orderer.register_job(job);
+                assert_eq!(orderer.last_acknowledged_seq(job), None);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+                assert_eq!(orderer.last_acknowledged_seq(job), None);
+                orderer.acknowledge(job);
+                assert_eq!(orderer.last_acknowledged_seq(job), Some(JobReportSeq::INITIAL));
+            }
+        }
+
+        mod next_expected_seq {
+            use super::*;
+
+            #[test]
+            fn reports_none_untracked_then_advances_with_enqueue_and_restore() {
+                let job = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert_eq!(orderer.next_expected_seq(job), None);
+                orderer.register_job(job);
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+                orderer.restore_job(job, JobReportSeq::const_new::<4>());
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<4>()));
+            }
+        }
+
+        mod buffered_out_of_order_len {
+            use super::*;
+
+            #[test]
+            fn counts_only_future_buffered_reports_for_target_job() {
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert_eq!(orderer.buffered_out_of_order_len(j1), 0);
+                orderer.register_job(j1);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<3>(),
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.buffered_out_of_order_len(j1), 1);
+                assert_eq!(orderer.buffered_out_of_order_len(j2), 0);
+            }
+        }
+
+        mod unacknowledged_report {
+            use super::*;
+
+            #[test]
+            fn exposes_current_polled_report_until_acknowledged() {
+                let job = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job);
+                assert_eq!(orderer.unacknowledged_report(), None);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.unacknowledged_report(), None);
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+                assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::Started { job }));
+                orderer.acknowledge(job);
+                assert_eq!(orderer.unacknowledged_report(), None);
+            }
+        }
+
+        mod has_pending_for_job {
+            use super::*;
+
+            #[test]
+            fn detects_buffered_ready_and_unacknowledged_reports_for_job() {
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(j1);
+                assert!(!orderer.has_pending_for_job(j1));
+                assert!(!orderer.has_pending_for_job(j2));
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: WorkerReport::InDoubt { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert!(orderer.has_pending_for_job(j1));
+                assert!(!orderer.has_pending_for_job(j2));
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert!(orderer.has_pending_for_job(j1));
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j1 }));
+                assert!(orderer.has_pending_for_job(j1));
+                orderer.acknowledge(j1);
+                assert!(orderer.has_pending_for_job(j1));
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: j1 }));
+                orderer.acknowledge(j1);
+                assert!(!orderer.has_pending_for_job(j1));
+            }
+        }
+
+        mod has_any_pending {
+            use super::*;
+
+            #[test]
+            fn reflects_any_buffered_ready_or_unacknowledged_entry() {
+                let j1 = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                assert!(!orderer.has_any_pending());
+                orderer.register_job(j1);
+                assert!(!orderer.has_any_pending());
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: WorkerReport::InDoubt { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert!(orderer.has_any_pending());
+                orderer.restore_job(j1, JobReportSeq::const_new::<3>());
+                assert!(!orderer.has_any_pending());
+            }
+        }
     }
 
     mod ordered_worker_port {
@@ -1220,7 +1596,7 @@ mod tests {
         use super::*;
         use crate::domain::JobReportSeq;
 
-        #[derive(Default)]
+        #[derive(Default, Clone)]
         struct StubWorker {
             reports: VecDeque<WorkerReport<u8>>,
             cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
@@ -1361,6 +1737,58 @@ mod tests {
                 assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
                 assert_eq!(port.inner().cancels.len(), 0);
                 assert_eq!(port.into_inner().reports.len(), 0);
+            }
+        }
+
+        mod restore_job_seq {
+            use super::*;
+
+            #[test]
+            fn retires_stale_ready_and_unacknowledged_reports_on_wrapper_restore() {
+                let job = JobId::const_new::<1>();
+                let mut port = OrderedWorkerPort::new(StubWorker::default());
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
+                };
+                assert_eq!(port.dispatch(dispatched), Ok(()));
+                assert_eq!(
+                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::InDoubt { job },
+                    }),
+                    Ok(())
+                );
+                let mut saved_ready = port.clone();
+                assert_eq!(port.poll_durable_report(), Some(WorkerReport::InDoubt { job }));
+                let mut saved_unacked = port.clone();
+
+                // Restoring saved wrapper with stale ready InDoubt(1) to cursor 3 retires it.
+                saved_ready.restore_job_seq(job, JobReportSeq::const_new::<3>());
+                assert_eq!(saved_ready.poll_durable_report(), None);
+                assert_eq!(
+                    saved_ready.orderer().next_expected_seq(job),
+                    Some(JobReportSeq::const_new::<3>())
+                );
+
+                // Restoring saved wrapper with stale unacked InDoubt(1) to cursor 3 retires it.
+                saved_unacked.restore_job_seq(job, JobReportSeq::const_new::<3>());
+                assert_eq!(saved_unacked.unacknowledged_report(), None);
+                assert_eq!(saved_unacked.poll_durable_report(), None);
+                assert_eq!(
+                    saved_unacked.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<3>(),
+                        report: WorkerReport::Reconciled { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    saved_unacked.poll_durable_report(),
+                    Some(WorkerReport::Reconciled { job })
+                );
             }
         }
     }
@@ -1569,6 +1997,348 @@ mod proptests {
                 }
             }
         }
+
+        mod register_job {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn registers_any_job_idempotently(raw_job in 1u64..=10_000) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert!(!orderer.is_job_tracked(job));
+                        orderer.register_job(job);
+                        prop_assert!(orderer.is_job_tracked(job));
+                        prop_assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+                        orderer.restore_job(job, JobReportSeq::const_new::<3>());
+                        orderer.register_job(job);
+                        prop_assert_eq!(
+                            orderer.next_expected_seq(job),
+                            Some(JobReportSeq::const_new::<3>())
+                        );
+                    }
+                }
+            }
+        }
+
+        mod restore_job {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn retires_all_sequences_below_restored_cursor_across_all_queues(
+                    raw_a in 1u64..=5_000,
+                    raw_b in 5_001u64..=10_000,
+                    ready_count in 1u64..=5,
+                    restore_at in 1u64..=7,
+                    poll_first in any::<bool>(),
+                    exhaust_max in any::<bool>(),
+                ) {
+                    if let (Ok(job_a), Ok(job_b), Ok(target)) = (
+                        JobId::try_new(raw_a),
+                        JobId::try_new(raw_b),
+                        JobReportSeq::try_new(restore_at),
+                    ) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        orderer.register_job(job_a);
+                        orderer.register_job(job_b);
+                        for s in 1..=ready_count {
+                            if let Ok(seq) = JobReportSeq::try_new(s) {
+                                prop_assert_eq!(
+                                    orderer.enqueue(SequencedWorkerReport {
+                                        seq,
+                                        report: WorkerReport::LateNotification {
+                                            job: job_a,
+                                            detail: s.to_string(),
+                                        },
+                                    }),
+                                    Ok(())
+                                );
+                            }
+                        }
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::Started { job: job_b },
+                            }),
+                            Ok(())
+                        );
+                        // Also add a future buffered report at ready_count + 2.
+                        if let Ok(future_seq) = JobReportSeq::try_new(ready_count + 2) {
+                            prop_assert_eq!(
+                                orderer.enqueue(SequencedWorkerReport {
+                                    seq: future_seq,
+                                    report: WorkerReport::LateNotification {
+                                        job: job_a,
+                                        detail: (ready_count + 2).to_string(),
+                                    },
+                                }),
+                                Ok(())
+                            );
+                        }
+                        if poll_first {
+                            drop(orderer.poll_durable());
+                        }
+                        orderer.restore_job(job_a, target);
+                        if restore_at > 1 {
+                            prop_assert_eq!(
+                                orderer.last_acknowledged_seq(job_a),
+                                JobReportSeq::try_new(restore_at - 1).ok()
+                            );
+                        }
+                        let mut seen_a = Vec::new();
+                        let mut seen_b = false;
+                        while let Some(rep) = orderer.poll_durable() {
+                            let j = rep.job_id();
+                            match rep {
+                                WorkerReport::LateNotification { job, detail } if job == job_a => {
+                                    if let Ok(n) = detail.parse::<u64>() {
+                                        seen_a.push(n);
+                                    }
+                                }
+                                WorkerReport::Started { job } if job == job_b => {
+                                    seen_b = true;
+                                }
+                                _ => {}
+                            }
+                            orderer.acknowledge(j);
+                        }
+                        prop_assert!(seen_b);
+                        prop_assert!(seen_a.iter().all(|&n| n >= restore_at));
+
+                        if exhaust_max {
+                            orderer.restore_job(job_b, JobReportSeq::MAX);
+                            prop_assert_eq!(
+                                orderer.enqueue(SequencedWorkerReport {
+                                    seq: JobReportSeq::MAX,
+                                    report: WorkerReport::InDoubt { job: job_b },
+                                }),
+                                Ok(())
+                            );
+                            orderer.restore_job(job_b, JobReportSeq::MAX);
+                            prop_assert_eq!(orderer.next_expected_seq(job_b), None);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod is_job_tracked {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_true_only_for_registered_or_restored_jobs(
+                    raw_tracked in 1u64..=5_000,
+                    raw_other in 5_001u64..=10_000,
+                ) {
+                    if let (Ok(tracked), Ok(other)) =
+                        (JobId::try_new(raw_tracked), JobId::try_new(raw_other))
+                    {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert!(!orderer.is_job_tracked(tracked));
+                        orderer.register_job(tracked);
+                        prop_assert!(orderer.is_job_tracked(tracked));
+                        prop_assert!(!orderer.is_job_tracked(other));
+                    }
+                }
+            }
+        }
+
+        mod has_tracked_jobs {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_whether_any_job_was_registered(raw_job in 1u64..=10_000) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert!(!orderer.has_tracked_jobs());
+                        orderer.register_job(job);
+                        prop_assert!(orderer.has_tracked_jobs());
+                    }
+                }
+            }
+        }
+
+        mod last_acknowledged_seq {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_last_acknowledged_sequence_number(
+                    raw_job in 1u64..=10_000,
+                    count in 1u64..=5,
+                ) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert_eq!(orderer.last_acknowledged_seq(job), None);
+                        orderer.register_job(job);
+                        for s in 1..=count {
+                            if let Ok(seq) = JobReportSeq::try_new(s) {
+                                prop_assert_eq!(
+                                    orderer.enqueue(SequencedWorkerReport {
+                                        seq,
+                                        report: WorkerReport::Started { job },
+                                    }),
+                                    Ok(())
+                                );
+                                prop_assert!(orderer.poll_durable().is_some());
+                                orderer.acknowledge(job);
+                                prop_assert_eq!(orderer.last_acknowledged_seq(job), Some(seq));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod next_expected_seq {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn tracks_next_expected_cursor_monotonically(
+                    raw_job in 1u64..=10_000,
+                    cursor_raw in 1u64..=100,
+                ) {
+                    if let (Ok(job), Ok(cursor)) =
+                        (JobId::try_new(raw_job), JobReportSeq::try_new(cursor_raw))
+                    {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert_eq!(orderer.next_expected_seq(job), None);
+                        orderer.restore_job(job, cursor);
+                        prop_assert_eq!(orderer.next_expected_seq(job), Some(cursor));
+                    }
+                }
+            }
+        }
+
+        mod buffered_out_of_order_len {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_count_of_distinct_future_sequences(
+                    raw_job in 1u64..=10_000,
+                    seqs in prop::collection::btree_set(2u64..=12, 0..=8),
+                ) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert_eq!(orderer.buffered_out_of_order_len(job), 0);
+                        orderer.register_job(job);
+                        for s in &seqs {
+                            if let Ok(seq) = JobReportSeq::try_new(*s) {
+                                prop_assert_eq!(
+                                    orderer.enqueue(SequencedWorkerReport {
+                                        seq,
+                                        report: WorkerReport::Started { job },
+                                    }),
+                                    Ok(())
+                                );
+                            }
+                        }
+                        prop_assert_eq!(orderer.buffered_out_of_order_len(job), seqs.len());
+                    }
+                }
+            }
+        }
+
+        mod unacknowledged_report {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_polled_report_until_acknowledge(raw_job in 1u64..=10_000) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        orderer.register_job(job);
+                        prop_assert_eq!(orderer.unacknowledged_report(), None);
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::Started { job },
+                            }),
+                            Ok(())
+                        );
+                        let polled = orderer.poll_durable();
+                        prop_assert_eq!(orderer.unacknowledged_report(), polled);
+                        orderer.acknowledge(job);
+                        prop_assert_eq!(orderer.unacknowledged_report(), None);
+                    }
+                }
+            }
+        }
+
+        mod has_pending_for_job {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn reflects_pending_reports_across_all_queues(
+                    raw_a in 1u64..=5_000,
+                    raw_b in 5_001u64..=10_000,
+                ) {
+                    if let (Ok(job_a), Ok(job_b)) = (JobId::try_new(raw_a), JobId::try_new(raw_b)) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        orderer.register_job(job_a);
+                        prop_assert!(!orderer.has_pending_for_job(job_a));
+                        prop_assert!(!orderer.has_pending_for_job(job_b));
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq: JobReportSeq::const_new::<2>(),
+                                report: WorkerReport::InDoubt { job: job_a },
+                            }),
+                            Ok(())
+                        );
+                        prop_assert!(orderer.has_pending_for_job(job_a));
+                        prop_assert!(!orderer.has_pending_for_job(job_b));
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::Started { job: job_a },
+                            }),
+                            Ok(())
+                        );
+                        drop(orderer.poll_durable());
+                        prop_assert!(orderer.has_pending_for_job(job_a));
+                        orderer.acknowledge(job_a);
+                        prop_assert!(orderer.has_pending_for_job(job_a));
+                        drop(orderer.poll_durable());
+                        orderer.acknowledge(job_a);
+                        prop_assert!(!orderer.has_pending_for_job(job_a));
+                    }
+                }
+            }
+        }
+
+        mod has_any_pending {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn is_true_whenever_any_queue_holds_a_report(raw_job in 1u64..=10_000) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        prop_assert!(!orderer.has_any_pending());
+                        orderer.register_job(job);
+                        prop_assert!(!orderer.has_any_pending());
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::Started { job },
+                            }),
+                            Ok(())
+                        );
+                        prop_assert!(orderer.has_any_pending());
+                        drop(orderer.poll_durable());
+                        prop_assert!(orderer.has_any_pending());
+                        orderer.acknowledge(job);
+                        prop_assert!(!orderer.has_any_pending());
+                    }
+                }
+            }
+        }
     }
 
     mod ordered_worker_port {
@@ -1695,6 +2465,7 @@ mod proptests {
                     raw_job in 1u64..=1_000,
                     first_next in 2u64..=6,
                     second_next in 1u64..=8,
+                    poll_before_restore in any::<bool>(),
                 ) {
                     if let (Ok(job), Ok(s1), Ok(s2)) = (
                         JobId::try_new(raw_job),
@@ -1702,8 +2473,21 @@ mod proptests {
                         JobReportSeq::try_new(second_next),
                     ) {
                         let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                        prop_assert_eq!(port.dispatch(make_dispatch(job)), Ok(()));
+                        prop_assert_eq!(
+                            port.enqueue_sequenced_report(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::InDoubt { job },
+                            }),
+                            Ok(())
+                        );
+                        if poll_before_restore {
+                            drop(port.poll_durable_report());
+                        }
                         port.restore_job_seq(job, s1);
                         port.restore_job_seq(job, s2);
+                        prop_assert_eq!(port.unacknowledged_report(), None);
+                        prop_assert_eq!(port.poll_durable_report(), None);
                         let effective_raw = first_next.max(second_next);
                         if let Ok(effective) = JobReportSeq::try_new(effective_raw) {
                             prop_assert_eq!(
