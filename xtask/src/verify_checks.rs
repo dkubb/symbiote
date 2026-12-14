@@ -7612,6 +7612,13 @@ pub(crate) fn check_composition_root_isolation(repo_root: &Path) -> Result<(), S
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssocCallKind {
+    KnownConstructor,
+    KnownNonConstructor,
+    Unresolved,
+}
+
 #[derive(Debug, Clone)]
 struct ConcretePortInfo {
     port: ConcreteRealWorldPort,
@@ -7620,14 +7627,45 @@ struct ConcretePortInfo {
 }
 
 impl ConcretePortInfo {
-    fn is_constructing_assoc(&self, assoc_name: &str) -> bool {
+    fn classify_assoc(&self, assoc_name: &str) -> AssocCallKind {
         if self.constructors.contains(assoc_name) {
-            return true;
+            return AssocCallKind::KnownConstructor;
         }
         if self.non_constructors.contains(assoc_name) {
-            return false;
+            return AssocCallKind::KnownNonConstructor;
         }
-        true
+        AssocCallKind::Unresolved
+    }
+
+    fn classify_qualified_trait_item(
+        &self,
+        trait_last_seg: Option<&str>,
+        item_name: &str,
+    ) -> AssocCallKind {
+        if matches!(trait_last_seg, Some("Default" | "From" | "TryFrom" | "FromStr")) {
+            return AssocCallKind::KnownConstructor;
+        }
+        if matches!(
+            trait_last_seg,
+            Some(
+                "PartialEq"
+                    | "Eq"
+                    | "PartialOrd"
+                    | "Ord"
+                    | "Hash"
+                    | "Debug"
+                    | "Display"
+                    | "Clone"
+                    | "Drop"
+            )
+        ) {
+            return AssocCallKind::KnownNonConstructor;
+        }
+        self.classify_assoc(item_name)
+    }
+
+    fn is_constructing_assoc(&self, assoc_name: &str) -> bool {
+        !matches!(self.classify_assoc(assoc_name), AssocCallKind::KnownNonConstructor)
     }
 
     fn is_constructing_qualified_trait_item(
@@ -7635,10 +7673,10 @@ impl ConcretePortInfo {
         trait_last_seg: Option<&str>,
         item_name: &str,
     ) -> bool {
-        if matches!(trait_last_seg, Some("Default" | "From" | "TryFrom" | "FromStr")) {
-            return true;
-        }
-        self.constructors.contains(item_name)
+        !matches!(
+            self.classify_qualified_trait_item(trait_last_seg, item_name),
+            AssocCallKind::KnownNonConstructor
+        )
     }
 }
 
@@ -7740,18 +7778,108 @@ fn verify_concrete_port_definition_exists(
             entry.defining_file, entry.type_name
         ));
     }
-    let mut constructors: BTreeSet<String> =
-        ["default", "from", "try_from", "from_str"].into_iter().map(str::to_owned).collect();
+    let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
     let empty_aliases = BTreeSet::new();
     collect_type_associated_api(
         &parsed.items,
         entry.type_name,
         &empty_aliases,
+        &CfgExpr::True,
         &mut constructors,
         &mut non_constructors,
     );
+    for std_ctor in ["from", "try_from", "from_str"] {
+        if !non_constructors.contains(std_ctor) {
+            constructors.insert(std_ctor.to_owned());
+        }
+    }
     Ok(ConcretePortInfo { port: entry, constructors, non_constructors })
+}
+
+fn record_derived_trait_methods(
+    trait_name: &str,
+    constructors: &mut BTreeSet<String>,
+    non_constructors: &mut BTreeSet<String>,
+) {
+    match trait_name {
+        "Default" => {
+            constructors.insert("default".to_owned());
+        }
+        "PartialEq" => {
+            for name in ["eq", "ne"] {
+                non_constructors.insert(name.to_owned());
+            }
+        }
+        "PartialOrd" => {
+            for name in ["partial_cmp", "lt", "le", "gt", "ge"] {
+                non_constructors.insert(name.to_owned());
+            }
+        }
+        "Ord" => {
+            for name in ["cmp", "max", "min", "clamp"] {
+                non_constructors.insert(name.to_owned());
+            }
+        }
+        "Hash" => {
+            for name in ["hash", "hash_slice"] {
+                non_constructors.insert(name.to_owned());
+            }
+        }
+        "Debug" => {
+            non_constructors.insert("fmt".to_owned());
+        }
+        "Clone" => {
+            for name in ["clone", "clone_from"] {
+                non_constructors.insert(name.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_derived_trait_api_from_meta(
+    meta: &syn::Meta,
+    inherited_cfg: &CfgExpr,
+    constructors: &mut BTreeSet<String>,
+    non_constructors: &mut BTreeSet<String>,
+) {
+    let segs: Vec<String> =
+        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let syn::Meta::List(list) = meta else {
+        return;
+    };
+    if matches!(seg_refs.as_slice(), ["derive"] | ["core" | "std", "derive"]) {
+        let parser = syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated;
+        if let Ok(paths) = syn::parse::Parser::parse2(parser, list.tokens.clone()) {
+            for path in paths {
+                if let Some(last) = path.segments.last() {
+                    record_derived_trait_methods(
+                        &unraw_ident(&last.ident),
+                        constructors,
+                        non_constructors,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
+    {
+        let combined = CfgExpr::and(inherited_cfg.clone(), pred);
+        if combined.is_satisfiable() {
+            for nested in &metas {
+                collect_derived_trait_api_from_meta(
+                    nested,
+                    &combined,
+                    constructors,
+                    non_constructors,
+                );
+            }
+        }
+    }
 }
 
 struct TypeMentionsSelfOrName<'a> {
@@ -7839,21 +7967,44 @@ fn collect_type_associated_api(
     items: &[syn::Item],
     type_name: &str,
     parent_self_aliases: &BTreeSet<String>,
+    inherited_cfg: &CfgExpr,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
 ) {
     let self_aliases = collect_self_type_aliases(items, type_name, parent_self_aliases);
     for item in items {
-        if item_is_cfg_test(item) {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
-        }
+        };
         match item {
+            syn::Item::Struct(s) if unraw_ident(&s.ident) == type_name => {
+                for attr in &s.attrs {
+                    collect_derived_trait_api_from_meta(
+                        &attr.meta,
+                        &item_cfg,
+                        constructors,
+                        non_constructors,
+                    );
+                }
+            }
+            syn::Item::Enum(e) if unraw_ident(&e.ident) == type_name => {
+                for attr in &e.attrs {
+                    collect_derived_trait_api_from_meta(
+                        &attr.meta,
+                        &item_cfg,
+                        constructors,
+                        non_constructors,
+                    );
+                }
+            }
             syn::Item::Impl(item_impl)
                 if impl_targets_type_name(&item_impl.self_ty, type_name, &self_aliases) =>
             {
                 for impl_item in &item_impl.items {
                     match impl_item {
-                        syn::ImplItem::Fn(method) if !has_cfg_test_attr(&method.attrs) => {
+                        syn::ImplItem::Fn(method)
+                            if conjoin_attrs_cfg(&item_cfg, &method.attrs).is_some() =>
+                        {
                             let name = unraw_ident(&method.sig.ident);
                             let has_receiver = method
                                 .sig
@@ -7872,7 +8023,9 @@ fn collect_type_associated_api(
                                 non_constructors.insert(name);
                             }
                         }
-                        syn::ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                        syn::ImplItem::Const(c)
+                            if conjoin_attrs_cfg(&item_cfg, &c.attrs).is_some() =>
+                        {
                             let name = unraw_ident(&c.ident);
                             if type_mentions_self_or_name(&c.ty, type_name, &self_aliases) {
                                 constructors.insert(name);
@@ -7890,6 +8043,7 @@ fn collect_type_associated_api(
                         mod_items,
                         type_name,
                         &self_aliases,
+                        &item_cfg,
                         constructors,
                         non_constructors,
                     );
@@ -13148,6 +13302,103 @@ runs:
             (
                 "chained Result return alias constructor",
                 "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::try_build(); }\n",
+            ),
+        ] {
+            comp.write("crates/demo-core/src/lib.rs", snippet)?;
+            let err =
+                super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+            assert!(
+                err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn constructor_scan_classifies_derived_non_constructors_and_unresolved_calls()
+    -> Result<(), String> {
+        let comp = setup_composition_root_fixture("ctor-derived-traits")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        comp.write(
+            "crates/demo-rt/src/clock.rs",
+            concat!(
+                "pub trait ClockPort { fn now(&self) -> u64; }\n",
+                "#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
+                "pub struct SystemClock;\n",
+                "impl SystemClock {\n",
+                "    pub fn new() -> Self { SystemClock }\n",
+                "    pub fn read_readonly() -> u64 { 0 }\n",
+                "}\n",
+                "impl ClockPort for SystemClock {\n",
+                "    fn now(&self) -> u64 { 0 }\n",
+                "}\n",
+            ),
+        )?;
+
+        let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+        assert_eq!(info.classify_assoc("new"), super::AssocCallKind::KnownConstructor);
+        assert_eq!(info.classify_assoc("default"), super::AssocCallKind::KnownConstructor);
+        assert_eq!(info.classify_assoc("eq"), super::AssocCallKind::KnownNonConstructor);
+        assert_eq!(info.classify_assoc("clone"), super::AssocCallKind::KnownNonConstructor);
+        assert_eq!(info.classify_assoc("cmp"), super::AssocCallKind::KnownNonConstructor);
+        assert_eq!(info.classify_assoc("hash"), super::AssocCallKind::KnownNonConstructor);
+        assert_eq!(info.classify_assoc("fmt"), super::AssocCallKind::KnownNonConstructor);
+        assert_eq!(info.classify_assoc("unknown_ext_ctor"), super::AssocCallKind::Unresolved);
+
+        // Derived trait non-constructing associated calls must NOT false-positive.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use core::fmt;\n",
+                "use core::hash::Hasher;\n",
+                "use demo_rt::SystemClock;\n",
+                "pub fn inspect(left: &SystemClock, right: &SystemClock, h: &mut impl Hasher, f: &mut fmt::Formatter<'_>) {\n",
+                "    let _ = SystemClock::eq(left, right);\n",
+                "    let _ = SystemClock::ne(left, right);\n",
+                "    let _ = SystemClock::clone(left);\n",
+                "    let _ = SystemClock::cmp(left, right);\n",
+                "    let _ = SystemClock::partial_cmp(left, right);\n",
+                "    let _ = SystemClock::hash(left, h);\n",
+                "    let _ = SystemClock::fmt(left, f);\n",
+                "    let _ = <SystemClock as PartialEq>::eq(left, right);\n",
+                "    let _ = <SystemClock as Clone>::clone(left);\n",
+                "}\n",
+            ),
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        // Derived `Default::default` and unresolved associated calls still fail closed.
+        for (label, snippet) in [
+            (
+                "derived Default::default",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::default(); }\n",
+            ),
+            (
+                "unresolved associated call",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::unknown_ext_ctor(); }\n",
             ),
         ] {
             comp.write("crates/demo-core/src/lib.rs", snippet)?;
