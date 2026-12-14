@@ -70,10 +70,77 @@ pub struct EventLogIdSnapshot {
 }
 
 #[cfg(feature = "serde")]
+fn deserialize_bounded_event_ids<'de, D>(
+    deserializer: D,
+    max: usize,
+    label: &'static str,
+) -> Result<Vec<EventId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedEventIdSeqVisitor {
+        max: usize,
+        label: &'static str,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for BoundedEventIdSeqVisitor {
+        type Value = Vec<EventId>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(formatter, "a sequence of at most {} {} event ids", self.max, self.label)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let initial_cap = seq.size_hint().unwrap_or(0).min(self.max).min(1024);
+            let mut ids = Vec::with_capacity(initial_cap);
+            loop {
+                if ids.len() >= self.max {
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "{} event count exceeds maximum {} in EventLogIdSnapshot",
+                            self.label, self.max
+                        )));
+                    }
+                    break;
+                }
+                let Some(id) = seq.next_element::<EventId>()? else {
+                    break;
+                };
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedEventIdSeqVisitor { max, label })
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_bounded_accepted_ids<'de, D>(deserializer: D) -> Result<Vec<EventId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_event_ids(deserializer, DEFAULT_MAX_EVENTS, "accepted")
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_bounded_rejected_ids<'de, D>(deserializer: D) -> Result<Vec<EventId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_event_ids(deserializer, DEFAULT_MAX_REJECTED, "rejected")
+}
+
+#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEventLogIdSnapshot {
+    #[serde(deserialize_with = "deserialize_bounded_accepted_ids")]
     accepted: Vec<EventId>,
+    #[serde(deserialize_with = "deserialize_bounded_rejected_ids")]
     rejected: Vec<EventId>,
 }
 
@@ -84,18 +151,6 @@ impl<'de> serde::Deserialize<'de> for EventLogIdSnapshot {
         D: serde::Deserializer<'de>,
     {
         let raw = RawEventLogIdSnapshot::deserialize(deserializer)?;
-        if raw.accepted.len() > DEFAULT_MAX_EVENTS {
-            return Err(serde::de::Error::custom(format!(
-                "accepted event count {} exceeds maximum {DEFAULT_MAX_EVENTS} in EventLogIdSnapshot",
-                raw.accepted.len()
-            )));
-        }
-        if raw.rejected.len() > DEFAULT_MAX_REJECTED {
-            return Err(serde::de::Error::custom(format!(
-                "rejected event count {} exceeds maximum {DEFAULT_MAX_REJECTED} in EventLogIdSnapshot",
-                raw.rejected.len()
-            )));
-        }
         let mut rejected = BTreeSet::new();
         for id in raw.rejected {
             if !rejected.insert(id) {
@@ -664,6 +719,45 @@ mod tests {
             assert!(
                 err.as_ref().is_some_and(|e| e.to_string().contains("rejected event count")),
                 "expected rejected capacity error, got {err:?}"
+            );
+        }
+
+        #[test]
+        fn deserialize_stops_at_cap_before_parsing_trailing_malformed_element() {
+            let mut accepted_values: Vec<serde_json::Value> =
+                (1..=u64::try_from(DEFAULT_MAX_EVENTS + 1).unwrap_or(0))
+                    .filter_map(|seq| EventId::try_new(1, seq).ok())
+                    .filter_map(|id| serde_json::to_value(id).ok())
+                    .collect();
+            assert_eq!(accepted_values.len(), DEFAULT_MAX_EVENTS + 1);
+            accepted_values.push(serde_json::json!("malformed-event-id"));
+            let accepted_json = serde_json::json!({
+                "accepted": accepted_values,
+                "rejected": [],
+            })
+            .to_string();
+            let err = serde_json::from_str::<EventLogIdSnapshot>(&accepted_json).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.to_string().contains("accepted event count")),
+                "expected early accepted capacity error before trailing malformed item, got {err:?}"
+            );
+
+            let mut rejected_values: Vec<serde_json::Value> =
+                (1..=u64::try_from(DEFAULT_MAX_REJECTED + 1).unwrap_or(0))
+                    .filter_map(|seq| EventId::try_new(2, seq).ok())
+                    .filter_map(|id| serde_json::to_value(id).ok())
+                    .collect();
+            assert_eq!(rejected_values.len(), DEFAULT_MAX_REJECTED + 1);
+            rejected_values.push(serde_json::json!("malformed-event-id"));
+            let rejected_json = serde_json::json!({
+                "accepted": [],
+                "rejected": rejected_values,
+            })
+            .to_string();
+            let err = serde_json::from_str::<EventLogIdSnapshot>(&rejected_json).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.to_string().contains("rejected event count")),
+                "expected early rejected capacity error before trailing malformed item, got {err:?}"
             );
         }
     }
