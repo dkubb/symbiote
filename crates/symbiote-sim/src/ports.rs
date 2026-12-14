@@ -717,6 +717,8 @@ mod tests {
                         Err(StoreError::Backend(_))
                     ));
                     assert_eq!(sink.persisted_count(), 2);
+                    assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
+                    assert_eq!(sink.ensure_persisted(id_2, &ctx_b), Ok(()));
 
                     // Intermediate fault rate follows exact seeded RNG outcomes.
                     let half =
@@ -1649,10 +1651,14 @@ mod proptests {
                         let mut clean = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
                         prop_assert_eq!(clean.persist_context(id_a, &ctx_a), Ok(()));
                         prop_assert!(clean.persist_context(id_a, &ctx_a).is_err());
+                        // Different value under an existing ID must fail the ID guard independently.
+                        prop_assert!(clean.persist_context(id_a, &ctx_b).is_err());
                         prop_assert!(clean.persist_context(id_b, &ctx_a).is_err());
                         prop_assert_eq!(clean.persist_context(id_b, &ctx_b), Ok(()));
                         prop_assert!(clean.persist_context(id_c, &ctx_b).is_err());
                         prop_assert_eq!(clean.persisted_count(), 2);
+                        prop_assert_eq!(clean.ensure_persisted(id_a, &ctx_a), Ok(()));
+                        prop_assert_eq!(clean.ensure_persisted(id_b, &ctx_b), Ok(()));
 
                         let Ok(pct) = Percent::try_new(pct_raw) else {
                             return Err(TestCaseError::fail("valid intermediate percent"));
