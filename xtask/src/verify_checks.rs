@@ -8499,11 +8499,12 @@ fn verify_concrete_port_definition_exists(
     }
     let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
-    let empty_aliases = BTreeSet::new();
+    let self_aliases = SelfAliasTable::from_items(&parsed.items, entry.type_name, &CfgExpr::True);
     collect_type_associated_api(
         &parsed.items,
+        &[],
         entry.type_name,
-        &empty_aliases,
+        &self_aliases,
         &CfgExpr::True,
         &mut constructors,
         &mut non_constructors,
@@ -8601,9 +8602,153 @@ fn collect_derived_trait_api_from_meta(
     }
 }
 
+#[derive(Debug, Default)]
+struct SelfAliasTable {
+    alias_paths: BTreeSet<Vec<String>>,
+    mod_uses: BTreeMap<Vec<String>, Vec<SynUseBinding>>,
+}
+
+impl SelfAliasTable {
+    fn normalize_rel_path(mod_path: &[String], segs: &[String]) -> Option<Vec<String>> {
+        let first = segs.first().map(String::as_str)?;
+        match first {
+            "self" => {
+                let mut out = mod_path.to_vec();
+                out.extend(segs[1..].iter().cloned());
+                Some(out)
+            }
+            "super" => {
+                let super_count = segs.iter().take_while(|seg| seg.as_str() == "super").count();
+                if super_count > mod_path.len() {
+                    return None;
+                }
+                let mut out = mod_path[..mod_path.len() - super_count].to_vec();
+                out.extend(segs[super_count..].iter().cloned());
+                Some(out)
+            }
+            "crate" => Some(segs[1..].to_vec()),
+            _ => {
+                let mut out = mod_path.to_vec();
+                out.extend(segs.iter().cloned());
+                Some(out)
+            }
+        }
+    }
+
+    fn resolve_path_candidates(&self, mod_path: &[String], path: &syn::Path) -> Vec<Vec<String>> {
+        let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if segs.is_empty() {
+            return Vec::new();
+        }
+        if path.leading_colon.is_some() {
+            return vec![segs];
+        }
+        let mut out = Vec::new();
+        if let Some(direct) = Self::normalize_rel_path(mod_path, &segs) {
+            out.push(direct);
+        }
+        if let Some((first, tail)) = segs.split_first()
+            && let Some(bindings) = self.mod_uses.get(mod_path)
+        {
+            for binding in bindings {
+                if binding.leading_colon || binding.path.is_empty() {
+                    continue;
+                }
+                match &binding.local_name {
+                    Some(local) if local == first => {
+                        let mut expanded = binding.path.clone();
+                        expanded.extend(tail.iter().cloned());
+                        if let Some(norm) = Self::normalize_rel_path(mod_path, &expanded)
+                            && !out.contains(&norm)
+                        {
+                            out.push(norm);
+                        }
+                    }
+                    None => {
+                        let mut expanded = binding.path.clone();
+                        expanded.extend(segs.iter().cloned());
+                        if let Some(norm) = Self::normalize_rel_path(mod_path, &expanded)
+                            && !out.contains(&norm)
+                        {
+                            out.push(norm);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_decl_items<'a>(
+        items: &'a [syn::Item],
+        mod_path: &[String],
+        inherited_cfg: &CfgExpr,
+        mod_uses: &mut BTreeMap<Vec<String>, Vec<SynUseBinding>>,
+        all_types: &mut Vec<(Vec<String>, String, &'a syn::Type)>,
+    ) {
+        for item in items {
+            let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+                continue;
+            };
+            match item {
+                syn::Item::Type(t) => {
+                    all_types.push((mod_path.to_vec(), unraw_ident(&t.ident), t.ty.as_ref()));
+                }
+                syn::Item::Use(_) => {
+                    let bindings = collect_item_use_bindings(std::iter::once(item));
+                    mod_uses.entry(mod_path.to_vec()).or_default().extend(bindings);
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, mod_items)) = &m.content {
+                        let mut child_mod_path = mod_path.to_vec();
+                        child_mod_path.push(unraw_ident(&m.ident));
+                        Self::collect_decl_items(
+                            mod_items,
+                            &child_mod_path,
+                            &item_cfg,
+                            mod_uses,
+                            all_types,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn from_items(items: &[syn::Item], type_name: &str, inherited_cfg: &CfgExpr) -> Self {
+        let mut table = Self::default();
+        let mut all_types = Vec::new();
+        Self::collect_decl_items(items, &[], inherited_cfg, &mut table.mod_uses, &mut all_types);
+        if all_types.is_empty() {
+            return table;
+        }
+        let max_iters = (all_types.len() + 2).max(8);
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for (mod_path, alias_name, rhs_ty) in &all_types {
+                let mut full_alias = mod_path.clone();
+                full_alias.push(alias_name.clone());
+                if !table.alias_paths.contains(&full_alias)
+                    && type_mentions_self_or_name(rhs_ty, mod_path, type_name, &table)
+                {
+                    table.alias_paths.insert(full_alias);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        table
+    }
+}
+
 struct TypeMentionsSelfOrName<'a> {
+    mod_path: &'a [String],
     type_name: &'a str,
-    self_aliases: &'a BTreeSet<String>,
+    self_aliases: &'a SelfAliasTable,
     found: bool,
 }
 
@@ -8614,7 +8759,15 @@ impl<'ast> syn::visit::Visit<'ast> for TypeMentionsSelfOrName<'_> {
         }
         if let Some(last) = path.segments.last() {
             let ident = unraw_ident(&last.ident);
-            if ident == "Self" || ident == self.type_name || self.self_aliases.contains(&ident) {
+            if ident == "Self" || ident == self.type_name {
+                self.found = true;
+                return;
+            }
+        }
+        for candidate in self.self_aliases.resolve_path_candidates(self.mod_path, path) {
+            if self.self_aliases.alias_paths.contains(&candidate)
+                || candidate.last().map(String::as_str) == Some(self.type_name)
+            {
                 self.found = true;
                 return;
             }
@@ -8625,72 +8778,44 @@ impl<'ast> syn::visit::Visit<'ast> for TypeMentionsSelfOrName<'_> {
 
 fn type_mentions_self_or_name(
     ty: &syn::Type,
+    mod_path: &[String],
     type_name: &str,
-    self_aliases: &BTreeSet<String>,
+    self_aliases: &SelfAliasTable,
 ) -> bool {
-    let mut visitor = TypeMentionsSelfOrName { type_name, self_aliases, found: false };
+    let mut visitor = TypeMentionsSelfOrName { mod_path, type_name, self_aliases, found: false };
     syn::visit::Visit::visit_type(&mut visitor, ty);
     visitor.found
 }
 
-fn collect_self_type_aliases(
-    items: &[syn::Item],
-    type_name: &str,
-    parent_aliases: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut self_aliases = parent_aliases.clone();
-    let local_types: Vec<(String, &syn::Type)> = items
-        .iter()
-        .filter(|item| !item_is_cfg_test(item))
-        .filter_map(|item| match item {
-            syn::Item::Type(t) => Some((unraw_ident(&t.ident), t.ty.as_ref())),
-            _ => None,
-        })
-        .collect();
-    if local_types.is_empty() {
-        return self_aliases;
-    }
-    let max_iters = (local_types.len() + 2).max(8);
-    for _ in 0..max_iters {
-        let mut changed = false;
-        for (alias_name, rhs_ty) in &local_types {
-            if !self_aliases.contains(alias_name)
-                && type_mentions_self_or_name(rhs_ty, type_name, &self_aliases)
-            {
-                self_aliases.insert(alias_name.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    self_aliases
-}
-
 fn impl_targets_type_name(
     self_ty: &syn::Type,
+    mod_path: &[String],
     type_name: &str,
-    self_aliases: &BTreeSet<String>,
+    self_aliases: &SelfAliasTable,
 ) -> bool {
     match self_ty {
-        syn::Type::Path(tp) if tp.qself.is_none() => tp.path.segments.last().is_some_and(|seg| {
-            let ident = unraw_ident(&seg.ident);
-            ident == type_name || self_aliases.contains(&ident)
-        }),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            if tp.path.segments.last().is_some_and(|seg| unraw_ident(&seg.ident) == type_name) {
+                return true;
+            }
+            self_aliases
+                .resolve_path_candidates(mod_path, &tp.path)
+                .into_iter()
+                .any(|cand| self_aliases.alias_paths.contains(&cand))
+        }
         _ => false,
     }
 }
 
 fn collect_type_associated_api(
     items: &[syn::Item],
+    mod_path: &[String],
     type_name: &str,
-    parent_self_aliases: &BTreeSet<String>,
+    self_aliases: &SelfAliasTable,
     inherited_cfg: &CfgExpr,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
 ) {
-    let self_aliases = collect_self_type_aliases(items, type_name, parent_self_aliases);
     for item in items {
         let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
@@ -8717,7 +8842,12 @@ fn collect_type_associated_api(
                 }
             }
             syn::Item::Impl(item_impl)
-                if impl_targets_type_name(&item_impl.self_ty, type_name, &self_aliases) =>
+                if impl_targets_type_name(
+                    &item_impl.self_ty,
+                    mod_path,
+                    type_name,
+                    self_aliases,
+                ) =>
             {
                 for impl_item in &item_impl.items {
                     match impl_item {
@@ -8732,9 +8862,12 @@ fn collect_type_associated_api(
                                 .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
                             let returns_self = match &method.sig.output {
                                 syn::ReturnType::Default => false,
-                                syn::ReturnType::Type(_, ret_ty) => {
-                                    type_mentions_self_or_name(ret_ty, type_name, &self_aliases)
-                                }
+                                syn::ReturnType::Type(_, ret_ty) => type_mentions_self_or_name(
+                                    ret_ty,
+                                    mod_path,
+                                    type_name,
+                                    self_aliases,
+                                ),
                             };
                             if !has_receiver && returns_self {
                                 constructors.insert(name);
@@ -8746,7 +8879,8 @@ fn collect_type_associated_api(
                             if conjoin_attrs_cfg(&item_cfg, &c.attrs).is_some() =>
                         {
                             let name = unraw_ident(&c.ident);
-                            if type_mentions_self_or_name(&c.ty, type_name, &self_aliases) {
+                            if type_mentions_self_or_name(&c.ty, mod_path, type_name, self_aliases)
+                            {
                                 constructors.insert(name);
                             } else {
                                 non_constructors.insert(name);
@@ -8758,10 +8892,13 @@ fn collect_type_associated_api(
             }
             syn::Item::Mod(m) => {
                 if let Some((_, mod_items)) = &m.content {
+                    let mut child_mod_path = mod_path.to_vec();
+                    child_mod_path.push(unraw_ident(&m.ident));
                     collect_type_associated_api(
                         mod_items,
+                        &child_mod_path,
                         type_name,
-                        &self_aliases,
+                        self_aliases,
                         &item_cfg,
                         constructors,
                         non_constructors,
@@ -15014,6 +15151,91 @@ runs:
             ),
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn constructor_scan_resolves_namespace_qualified_return_type_aliases() -> Result<(), String> {
+        let comp = setup_composition_root_fixture("ctor-ns-return-alias")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        comp.write(
+            "crates/demo-rt/src/clock.rs",
+            concat!(
+                "pub trait ClockPort { fn now(&self) -> u64; }\n",
+                "#[derive(Clone, Default)]\n",
+                "pub struct SystemClock;\n",
+                "mod aliases {\n",
+                "    pub type Clock = super::SystemClock;\n",
+                "    pub type ClockResult = Result<Clock, ()>;\n",
+                "}\n",
+                "mod other {\n",
+                "    pub type Clock = u64;\n",
+                "}\n",
+                "impl SystemClock {\n",
+                "    pub fn new() -> Self { SystemClock }\n",
+                "    pub fn build() -> aliases::Clock { SystemClock }\n",
+                "    pub fn try_build() -> aliases::ClockResult { Ok(SystemClock) }\n",
+                "    pub fn read_other() -> other::Clock { 0 }\n",
+                "}\n",
+                "impl ClockPort for SystemClock {\n",
+                "    fn now(&self) -> u64 { 0 }\n",
+                "}\n",
+            ),
+        )?;
+
+        let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+        assert_eq!(info.classify_assoc("build"), super::AssocCallKind::KnownConstructor);
+        assert_eq!(info.classify_assoc("try_build"), super::AssocCallKind::KnownConstructor);
+        assert_eq!(info.classify_assoc("read_other"), super::AssocCallKind::KnownNonConstructor);
+
+        // Calling `read_other` (returning `other::Clock = u64`) is NOT a constructor violation.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            "use demo_rt::SystemClock;\npub fn ok() { let _ = SystemClock::read_other(); }\n",
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        // Calling `build` or `try_build` (returning `aliases::Clock` / `aliases::ClockResult`) fails.
+        for (label, snippet) in [
+            (
+                "namespace-qualified return alias",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::build(); }\n",
+            ),
+            (
+                "chained namespace-qualified Result alias",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::try_build(); }\n",
+            ),
+        ] {
+            comp.write("crates/demo-core/src/lib.rs", snippet)?;
+            let err =
+                super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+            assert!(
+                err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
