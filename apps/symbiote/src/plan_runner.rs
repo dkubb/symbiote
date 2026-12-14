@@ -1517,6 +1517,286 @@ fn remove_plan_path(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanPathIdentityCheck {
+    Matches,
+    Missing,
+    Mismatch,
+}
+
+#[cfg(unix)]
+fn plan_path_identity_check(
+    expected: (u64, u64),
+    path_meta: io::Result<fs::Metadata>,
+    path: &Path,
+    operation: &'static str,
+) -> Result<PlanPathIdentityCheck, AppError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match path_meta {
+        Ok(meta) if (meta.dev(), meta.ino()) == expected => Ok(PlanPathIdentityCheck::Matches),
+        Ok(_) => Ok(PlanPathIdentityCheck::Mismatch),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PlanPathIdentityCheck::Missing),
+        Err(err) => Err(AppError::Io { operation, detail: format!("`{}`: {err}", path.display()) }),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct PlanDirAnchor {
+    _handle: File,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl PlanDirAnchor {
+    fn open_with<'a, O, M>(dir: &'a Path, open_fn: O, meta_fn: M) -> Result<Self, AppError>
+    where
+        O: FnOnce(&'a Path) -> io::Result<File>,
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let handle = open_fn(dir).map_err(|err| AppError::Io {
+            operation: "open plan state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+        let meta = meta_fn(&handle).map_err(|err| AppError::Io {
+            operation: "inspect plan state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+        Ok(Self { _handle: handle, dev: meta.dev(), ino: meta.ino() })
+    }
+
+    fn open(dir: &Path) -> Result<Self, AppError> {
+        Self::open_with(dir, File::open, File::metadata)
+    }
+
+    fn check_path(&self, dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        plan_path_identity_check(
+            (self.dev, self.ino),
+            fs::metadata(dir),
+            dir,
+            "verify plan state directory",
+        )
+    }
+
+    fn ensure_matches(&self, dir: &Path) -> Result<(), AppError> {
+        ensure_plan_dir_identity_matches(self.check_path(dir), dir)
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct PlanDirAnchor;
+
+#[cfg(not(unix))]
+impl PlanDirAnchor {
+    const fn open(_dir: &Path) -> Result<Self, AppError> {
+        Ok(Self)
+    }
+
+    const fn check_path(&self, _dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        Ok(PlanPathIdentityCheck::Matches)
+    }
+
+    const fn ensure_matches(&self, _dir: &Path) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanFileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl PlanFileIdentity {
+    fn from_file_with<M>(file: &File, path: &Path, meta_fn: M) -> Result<Self, AppError>
+    where
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = meta_fn(file).map_err(|err| AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!("`{}`: {err}", path.display()),
+        })?;
+        Ok(Self { dev: meta.dev(), ino: meta.ino() })
+    }
+
+    fn check_path(self, path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        plan_path_identity_check(
+            (self.dev, self.ino),
+            fs::metadata(path),
+            path,
+            "verify plan bindings file",
+        )
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanFileIdentity;
+
+#[cfg(not(unix))]
+impl PlanFileIdentity {
+    const fn check_path(self, _path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        Ok(PlanPathIdentityCheck::Matches)
+    }
+}
+
+fn ensure_plan_dir_identity_matches(
+    check: Result<PlanPathIdentityCheck, AppError>,
+    dir: &Path,
+) -> Result<(), AppError> {
+    match check {
+        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => Err(AppError::Io {
+            operation: "verify plan state directory",
+            detail: format!("state directory `{}` was removed or replaced", dir.display()),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_plan_dir_and_file_identity(
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    path: &Path,
+    operation: &'static str,
+) -> Result<(), AppError> {
+    match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => {}
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            return Err(AppError::Io {
+                operation,
+                detail: format!("state directory for `{}` was removed or replaced", path.display()),
+            });
+        }
+        Err(err) => return Err(err),
+    }
+    match file_check {
+        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => Err(AppError::Io {
+            operation,
+            detail: format!("plan bindings file `{}` was unlinked or replaced", path.display()),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_owned_plan_file_for_check<R>(
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    path: &Path,
+    remove_fn: &mut R,
+) -> Result<bool, String>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => {}
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            return Err(format!(
+                "state directory was removed or replaced; refused to unlink `{}`",
+                path.display()
+            ));
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    match file_check {
+        Ok(PlanPathIdentityCheck::Matches) => {
+            remove_plan_file_ignoring_not_found_with(path, remove_fn)
+                .map_err(|err| err.to_string())?;
+            Ok(true)
+        }
+        Ok(PlanPathIdentityCheck::Missing) => Ok(false),
+        Ok(PlanPathIdentityCheck::Mismatch) => {
+            Err(format!("refused to unlink replaced `{}`", path.display()))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn remove_owned_plan_file_with<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    path: &Path,
+    remove_fn: &mut R,
+) -> Result<bool, String>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    remove_owned_plan_file_for_check(
+        dir_anchor.check_path(state_dir),
+        file_identity.check_path(path),
+        path,
+        remove_fn,
+    )
+}
+
+#[cfg(unix)]
+fn create_temp_plan_bindings_file_with<'a, O, M>(
+    tmp_path: &'a Path,
+    open_fn: O,
+    meta_fn: M,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    O: FnOnce(&'a Path) -> io::Result<File>,
+    M: FnOnce(&File) -> io::Result<fs::Metadata>,
+{
+    let tmp_file = open_fn(tmp_path).map_err(|err| AppError::Io {
+        operation: "create temporary plan bindings file",
+        detail: format!("`{}`: {err}", tmp_path.display()),
+    })?;
+    let identity = PlanFileIdentity::from_file_with(&tmp_file, tmp_path, meta_fn)?;
+    Ok((tmp_file, identity))
+}
+
+#[cfg(unix)]
+fn create_temp_plan_bindings_file(tmp_path: &Path) -> Result<(File, PlanFileIdentity), AppError> {
+    create_temp_plan_bindings_file_with(
+        tmp_path,
+        |p| OpenOptions::new().create_new(true).write(true).open(p),
+        File::metadata,
+    )
+}
+
+#[cfg(not(unix))]
+fn create_temp_plan_bindings_file(tmp_path: &Path) -> Result<(File, PlanFileIdentity), AppError> {
+    let tmp_file =
+        OpenOptions::new().create_new(true).write(true).open(tmp_path).map_err(|err| {
+            AppError::Io {
+                operation: "create temporary plan bindings file",
+                detail: format!("`{}`: {err}", tmp_path.display()),
+            }
+        })?;
+    Ok((tmp_file, PlanFileIdentity))
+}
+
+fn open_session_persistence_and_anchor_with<A>(
+    state_dir: &StateDirPath,
+    anchor_fn: A,
+) -> Result<(SessionPersistence, PlanDirAnchor), AppError>
+where
+    A: FnOnce(&Path) -> Result<PlanDirAnchor, AppError>,
+{
+    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
+    Ok((persistence, dir_anchor))
+}
+
+fn open_session_persistence_and_anchor(
+    state_dir: &StateDirPath,
+) -> Result<(SessionPersistence, PlanDirAnchor), AppError> {
+    open_session_persistence_and_anchor_with(state_dir, PlanDirAnchor::open)
+}
+
 fn remove_plan_file_ignoring_not_found_with<R>(path: &Path, mut remove: R) -> io::Result<()>
 where
     R: FnMut(&Path) -> io::Result<()>,
@@ -1538,47 +1818,89 @@ struct PlanBindingsSaveOps<W, S, R> {
     remove: R,
 }
 
-fn save_plan_bindings_bytes_with_ops<W, S, R>(
+fn finish_plan_bindings_write_error<R>(
+    tmp_path: &Path,
+    err: &io::Error,
+    remove_fn: &mut R,
+) -> AppError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    let detail = match remove_plan_file_ignoring_not_found_with(tmp_path, remove_fn) {
+        Ok(()) => format!("`{}`: {err}", tmp_path.display()),
+        Err(cleanup_err) => format!(
+            "`{}`: {err}; failed to remove temporary file: {cleanup_err}",
+            tmp_path.display()
+        ),
+    };
+    AppError::Io { operation: "write temporary plan bindings file", detail }
+}
+
+fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
     state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
+    before_publish: B,
     mut ops: PlanBindingsSaveOps<W, S, R>,
 ) -> Result<(), AppError>
 where
     W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
     S: FnOnce(&Path) -> Result<(), AppError>,
     R: FnMut(&Path) -> io::Result<()>,
+    B: FnOnce(&Path),
 {
+    dir_anchor.ensure_matches(state_dir)?;
     let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path =
         state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
     let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
-    let mut tmp_file =
-        OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
-            AppError::Io {
-                operation: "create temporary plan bindings file",
-                detail: format!("`{}`: {err}", tmp_path.display()),
-            }
-        })?;
+    let (mut tmp_file, tmp_identity) = create_temp_plan_bindings_file(&tmp_path)?;
     let write_res = (ops.write_and_sync)(&mut tmp_file, encoded.as_bytes());
+    #[cfg(not(unix))]
     drop(tmp_file);
     if let Err(err) = write_res {
-        let detail = match remove_plan_file_ignoring_not_found_with(&tmp_path, &mut ops.remove) {
-            Ok(()) => format!("`{}`: {err}", tmp_path.display()),
-            Err(cleanup_err) => format!(
-                "`{}`: {err}; failed to remove temporary file: {cleanup_err}",
-                tmp_path.display()
-            ),
-        };
-        return Err(AppError::Io { operation: "write temporary plan bindings file", detail });
+        #[cfg(unix)]
+        drop(tmp_file);
+        return Err(finish_plan_bindings_write_error(&tmp_path, &err, &mut ops.remove));
+    }
+    before_publish(&tmp_path);
+    if let Err(err) = verify_plan_dir_and_file_identity(
+        dir_anchor.check_path(state_dir),
+        tmp_identity.check_path(&tmp_path),
+        &tmp_path,
+        "atomically publish plan bindings file",
+    ) {
+        drop(remove_owned_plan_file_with(
+            dir_anchor,
+            state_dir,
+            tmp_identity,
+            &tmp_path,
+            &mut ops.remove,
+        ));
+        #[cfg(unix)]
+        drop(tmp_file);
+        return Err(err);
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
     let unlink_res = remove_plan_file_ignoring_not_found_with(&tmp_path, &mut ops.remove);
-    match (link_res, unlink_res) {
-        (Ok(()), Ok(())) => match (ops.sync_dir)(state_dir) {
-            Ok(()) => Ok(()),
-            Err(sync_err) => {
-                match remove_plan_file_ignoring_not_found_with(&target_path, &mut ops.remove) {
-                    Ok(()) => Err(sync_err),
+    let res = match (link_res, unlink_res) {
+        (Ok(()), Ok(())) => {
+            verify_plan_dir_and_file_identity(
+                dir_anchor.check_path(state_dir),
+                tmp_identity.check_path(&target_path),
+                &target_path,
+                "verify published plan bindings file",
+            )?;
+            match (ops.sync_dir)(state_dir) {
+                Ok(()) => Ok(()),
+                Err(sync_err) => match remove_owned_plan_file_with(
+                    dir_anchor,
+                    state_dir,
+                    tmp_identity,
+                    &target_path,
+                    &mut ops.remove,
+                ) {
+                    Ok(_) => Err(sync_err),
                     Err(rollback_err) => Err(AppError::Io {
                         operation: "sync plan bindings directory",
                         detail: format!(
@@ -1586,19 +1908,24 @@ where
                             target_path.display()
                         ),
                     }),
-                }
+                },
             }
-        },
+        }
         (Ok(()), Err(unlink_err)) => {
-            let detail =
-                match remove_plan_file_ignoring_not_found_with(&target_path, &mut ops.remove) {
-                    Ok(()) => format!("`{}`: {unlink_err}", tmp_path.display()),
-                    Err(rollback_err) => format!(
-                        "`{}`: {unlink_err}; failed to roll back `{}`: {rollback_err}",
-                        tmp_path.display(),
-                        target_path.display()
-                    ),
-                };
+            let detail = match remove_owned_plan_file_with(
+                dir_anchor,
+                state_dir,
+                tmp_identity,
+                &target_path,
+                &mut ops.remove,
+            ) {
+                Ok(_) => format!("`{}`: {unlink_err}", tmp_path.display()),
+                Err(rollback_err) => format!(
+                    "`{}`: {unlink_err}; failed to roll back `{}`: {rollback_err}",
+                    tmp_path.display(),
+                    target_path.display()
+                ),
+            };
             Err(AppError::Io { operation: "remove temporary plan bindings file", detail })
         }
         (Err(err), Ok(())) => Err(AppError::Io {
@@ -1613,9 +1940,50 @@ where
                 tmp_path.display()
             ),
         }),
-    }
+    };
+    #[cfg(unix)]
+    drop(tmp_file);
+    res
 }
 
+#[cfg(test)]
+fn save_plan_bindings_bytes_with_ops<W, S, R>(
+    state_dir: &Path,
+    encoded: &SerializedPlanBindings,
+    ops: PlanBindingsSaveOps<W, S, R>,
+) -> Result<(), AppError>
+where
+    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    S: FnOnce(&Path) -> Result<(), AppError>,
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    let dir_anchor = PlanDirAnchor::open(state_dir)?;
+    save_plan_bindings_bytes_with_anchor_and_ops(state_dir, &dir_anchor, encoded, |_| {}, ops)
+}
+
+fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
+    state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
+    encoded: &SerializedPlanBindings,
+    sync_dir_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path) -> Result<(), AppError>,
+{
+    save_plan_bindings_bytes_with_anchor_and_ops(
+        state_dir,
+        dir_anchor,
+        encoded,
+        |_| {},
+        PlanBindingsSaveOps {
+            write_and_sync: write_and_sync_plan_file,
+            sync_dir: sync_dir_fn,
+            remove: remove_plan_path,
+        },
+    )
+}
+
+#[cfg(test)]
 fn save_plan_bindings_bytes_with_dir_sync<F>(
     state_dir: &Path,
     encoded: &SerializedPlanBindings,
@@ -1624,15 +1992,8 @@ fn save_plan_bindings_bytes_with_dir_sync<F>(
 where
     F: FnOnce(&Path) -> Result<(), AppError>,
 {
-    save_plan_bindings_bytes_with_ops(
-        state_dir,
-        encoded,
-        PlanBindingsSaveOps {
-            write_and_sync: write_and_sync_plan_file,
-            sync_dir: sync_dir_fn,
-            remove: remove_plan_path,
-        },
-    )
+    let dir_anchor = PlanDirAnchor::open(state_dir)?;
+    save_plan_bindings_bytes_with_anchor_and_dir_sync(state_dir, &dir_anchor, encoded, sync_dir_fn)
 }
 
 #[cfg(test)]
@@ -2046,7 +2407,7 @@ where
         .check_byte_limit()
         .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
-    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
     persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
             |canonical_dir, snapshot, contexts| {
@@ -2062,8 +2423,9 @@ where
             },
             |canonical_dir| {
                 before_commit(canonical_dir)?;
-                save_plan_bindings_bytes_with_dir_sync(
+                save_plan_bindings_bytes_with_anchor_and_dir_sync(
                     canonical_dir,
+                    &dir_anchor,
                     encoded_bindings,
                     sync_plan_bindings_dir,
                 )?;
@@ -5194,6 +5556,419 @@ tasks:
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[cfg(unix)]
+        #[test]
+        fn directory_replacement_before_commit_never_splits_or_deletes_other_session() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("dir-replace-before-commit").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+                // 1. Pass 47 exact reproduction (populated replacement): rename state -> old,
+                //    move populated session into state, let bindings commit run. Replacement
+                //    session's logs AND bindings MUST stay 100% byte-for-byte intact!
+                let state = tmp.path.join("state");
+                let old = tmp.path.join("old");
+                let other = tmp.path.join("other");
+                fs::create_dir(&state).ok()?;
+                fs::create_dir(&other).ok()?;
+                let other_ev = b"{\"kind\":\"other-event\"}\n";
+                let other_ctx = b"{\"kind\":\"other-context\"}\n";
+                let other_bindings = br#"{"other":true}"#;
+                fs::write(other.join("event_log.jsonl"), other_ev).ok()?;
+                fs::write(other.join("contexts.jsonl"), other_ctx).ok()?;
+                fs::write(other.join("plan_bindings.json"), other_bindings).ok()?;
+
+                let state_dir = tmp.state_dir("state")?;
+                let res_pop = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &state_dir,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |canonical_dir| {
+                        fs::rename(canonical_dir, &old)
+                            .and_then(|()| fs::rename(&other, canonical_dir))
+                            .map_err(|err| AppError::Io {
+                                operation: "swap test session dir",
+                                detail: err.to_string(),
+                            })
+                    },
+                );
+                assert!(matches!(
+                    res_pop,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("removed or replaced")
+                        && msg.contains("refused to unlink logs")
+                ));
+                assert_eq!(
+                    fs::read(state.join("event_log.jsonl")).ok().as_deref(),
+                    Some(&other_ev[..])
+                );
+                assert_eq!(
+                    fs::read(state.join("contexts.jsonl")).ok().as_deref(),
+                    Some(&other_ctx[..])
+                );
+                assert_eq!(
+                    fs::read(state.join("plan_bindings.json")).ok().as_deref(),
+                    Some(&other_bindings[..])
+                );
+                assert!(old.join("event_log.jsonl").is_file());
+
+                // 2. Pass 47 second case (empty replacement): rename state -> old, move empty
+                //    dir into state, let bindings commit run -> fails closed with zero split files!
+                let state2 = tmp.path.join("state2");
+                let old2 = tmp.path.join("old2");
+                let empty2 = tmp.path.join("empty2");
+                fs::create_dir(&state2).ok()?;
+                fs::create_dir(&empty2).ok()?;
+                let state_dir2 = tmp.state_dir("state2")?;
+                let res_empty = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &state_dir2,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |canonical_dir| {
+                        fs::rename(canonical_dir, &old2)
+                            .and_then(|()| fs::rename(&empty2, canonical_dir))
+                            .map_err(|err| AppError::Io {
+                                operation: "swap empty test session dir",
+                                detail: err.to_string(),
+                            })
+                    },
+                );
+                assert!(res_empty.is_err());
+                assert_eq!(snapshot_dir_contents(&state2)?, std::collections::BTreeMap::new());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_plan_bindings_preserves_replaced_target_on_publish_and_rollback() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-identity-rollback").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let replacement = br#"{"owner":"replacement"}"#;
+
+                // 1. Swapping tmp_path in before_publish fails closed without publishing or
+                //    deleting the replacement file.
+                let dir1 = tmp.path.join("swap-tmp");
+                fs::create_dir(&dir1).ok()?;
+                let anchor1 = super::super::PlanDirAnchor::open(&dir1).ok()?;
+                let res1 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir1,
+                    &anchor1,
+                    &encoded,
+                    |tmp_path| {
+                        drop(fs::remove_file(tmp_path));
+                        drop(fs::write(tmp_path, replacement));
+                    },
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::sync_plan_bindings_dir,
+                        remove: super::super::remove_plan_path,
+                    },
+                );
+                assert!(matches!(
+                    res1,
+                    Err(AppError::Io { operation: "atomically publish plan bindings file", ref detail })
+                        if detail.contains("unlinked or replaced")
+                ));
+                assert!(!dir1.join("plan_bindings.json").exists());
+
+                // 2. Post-link replacement during tmp unlink fails closed without unlinking target.
+                let dir2 = tmp.path.join("swap-post-link");
+                fs::create_dir(&dir2).ok()?;
+                let anchor2 = super::super::PlanDirAnchor::open(&dir2).ok()?;
+                let target2 = dir2.join("plan_bindings.json");
+                let res2 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir2,
+                    &anchor2,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::sync_plan_bindings_dir,
+                        remove: |p: &Path| {
+                            fs::remove_file(p)?;
+                            fs::remove_file(&target2)?;
+                            fs::write(&target2, replacement)
+                        },
+                    },
+                );
+                assert!(matches!(
+                    res2,
+                    Err(AppError::Io { operation: "verify published plan bindings file", ref detail })
+                        if detail.contains("unlinked or replaced")
+                ));
+                assert_eq!(fs::read(&target2).ok().as_deref(), Some(&replacement[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_plan_bindings_rollback_refuses_to_unlink_replaced_target() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-rollback-owner").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let replacement = br#"{"owner":"replacement"}"#;
+
+                // 1. Replacing target before sync_dir fails -> rollback refuses to unlink replacement.
+                let dir3 = tmp.path.join("swap-sync-rb");
+                fs::create_dir(&dir3).ok()?;
+                let anchor3 = super::super::PlanDirAnchor::open(&dir3).ok()?;
+                let target3 = dir3.join("plan_bindings.json");
+                let res3 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir3,
+                    &anchor3,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: |_: &Path| {
+                            drop(fs::remove_file(&target3));
+                            drop(fs::write(&target3, replacement));
+                            Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: "sync failed".to_owned(),
+                            })
+                        },
+                        remove: super::super::remove_plan_path,
+                    },
+                );
+                assert!(matches!(
+                    res3,
+                    Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                        if detail.contains("refused to unlink replaced")
+                ));
+                assert_eq!(fs::read(&target3).ok().as_deref(), Some(&replacement[..]));
+
+                // 2. Replacing target when tmp unlink fails -> rollback refuses to unlink replacement.
+                let dir4 = tmp.path.join("swap-unlink-rb");
+                fs::create_dir(&dir4).ok()?;
+                let anchor4 = super::super::PlanDirAnchor::open(&dir4).ok()?;
+                let target4 = dir4.join("plan_bindings.json");
+                let res4 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir4,
+                    &anchor4,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::sync_plan_bindings_dir,
+                        remove: |_: &Path| {
+                            drop(fs::remove_file(&target4));
+                            drop(fs::write(&target4, replacement));
+                            Err(io::Error::other("tmp unlink failed"))
+                        },
+                    },
+                );
+                assert!(matches!(
+                    res4,
+                    Err(AppError::Io { operation: "remove temporary plan bindings file", ref detail })
+                        if detail.contains("refused to unlink replaced")
+                ));
+                assert_eq!(fs::read(&target4).ok().as_deref(), Some(&replacement[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn covers_plan_dir_anchor_and_identity_helper_error_paths() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("plan-anchor-helpers").ok()?;
+                let dir = tmp.path.join("state");
+                fs::create_dir(&dir).ok()?;
+                let meta_ok = fs::metadata(&dir).ok()?;
+                assert_eq!(
+                    super::super::plan_path_identity_check((0, 0), Ok(meta_ok), &dir, "op"),
+                    Ok(super::super::PlanPathIdentityCheck::Mismatch)
+                );
+                assert_eq!(
+                    super::super::plan_path_identity_check(
+                        (0, 0),
+                        Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+                        &dir,
+                        "op",
+                    ),
+                    Ok(super::super::PlanPathIdentityCheck::Missing)
+                );
+                assert!(matches!(
+                    super::super::plan_path_identity_check(
+                        (0, 0),
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+                        &dir,
+                        "op",
+                    ),
+                    Err(AppError::Io { operation: "op", .. })
+                ));
+                assert!(super::super::PlanDirAnchor::open(&tmp.path.join("missing")).is_err());
+                assert!(
+                    super::super::PlanDirAnchor::open_with(&dir, fs::File::open, |_| {
+                        Err(io::Error::other("meta err"))
+                    })
+                    .is_err()
+                );
+                assert!(
+                    super::super::create_temp_plan_bindings_file_with(
+                        &dir.join("missing/f.tmp"),
+                        |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
+                        fs::File::metadata,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::super::create_temp_plan_bindings_file_with(
+                        &dir.join("f.tmp"),
+                        |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
+                        |_| Err(io::Error::other("tmp meta err")),
+                    )
+                    .is_err()
+                );
+                let state_dir = tmp.state_dir("state")?;
+                assert!(
+                    super::super::open_session_persistence_and_anchor_with(&state_dir, |_| {
+                        Err(AppError::Io { operation: "anchor", detail: "fail".to_owned() })
+                    })
+                    .is_err()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn covers_plan_dir_and_file_identity_check_helper_branches() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("plan-identity-helpers").ok()?;
+                let dir = tmp.path.join("state");
+                fs::create_dir(&dir).ok()?;
+                let io_err = AppError::Io { operation: "check", detail: "boom".to_owned() };
+                assert!(
+                    super::super::ensure_plan_dir_identity_matches(Err(io_err.clone()), &dir)
+                        .is_err()
+                );
+                assert!(
+                    super::super::verify_plan_dir_and_file_identity(
+                        Ok(super::super::PlanPathIdentityCheck::Missing),
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        &dir,
+                        "op",
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::super::verify_plan_dir_and_file_identity(
+                        Err(io_err.clone()),
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        &dir,
+                        "op",
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::super::verify_plan_dir_and_file_identity(
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        Err(io_err.clone()),
+                        &dir,
+                        "op",
+                    )
+                    .is_err()
+                );
+                let mut rm = super::super::remove_plan_path;
+                assert!(
+                    super::super::remove_owned_plan_file_for_check(
+                        Ok(super::super::PlanPathIdentityCheck::Mismatch),
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        &dir,
+                        &mut rm,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::super::remove_owned_plan_file_for_check(
+                        Err(io_err.clone()),
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        &dir,
+                        &mut rm,
+                    )
+                    .is_err()
+                );
+                assert_eq!(
+                    super::super::remove_owned_plan_file_for_check(
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        Ok(super::super::PlanPathIdentityCheck::Missing),
+                        &dir,
+                        &mut rm,
+                    ),
+                    Ok(false)
+                );
+                assert!(
+                    super::super::remove_owned_plan_file_for_check(
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        Err(io_err),
+                        &dir,
+                        &mut rm,
+                    )
+                    .is_err()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -5833,6 +6608,113 @@ tasks:
                     let decoded: Result<super::super::PersistedPlanBindings, _> =
                         serde_json::from_str(&valid_json);
                     prop_assert_eq!(decoded.ok().map(|b| b.catalog), Some(mode));
+                }
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn directory_replacement_before_commit_preserves_any_replacement_session(
+                populated in any::<bool>(),
+                sentinel in "[a-z0-9]{4,24}",
+            ) {
+                let Ok(tmp) = PropPlanDir::new() else {
+                    return Err(TestCaseError::fail("failed to create PropPlanDir"));
+                };
+                let file_path = tmp.0.join("plan.yaml");
+                prop_assert!(
+                    fs::write(&file_path, "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n")
+                        .is_ok()
+                );
+                let Some(raw) = file_path.to_str() else {
+                    return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                };
+                let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                    return Err(TestCaseError::fail("invalid PlanPath"));
+                };
+                let state_path = tmp.0.join("state");
+                let old_path = tmp.0.join("old");
+                let other_path = tmp.0.join("other");
+                prop_assert!(fs::create_dir(&state_path).is_ok());
+                prop_assert!(fs::create_dir(&other_path).is_ok());
+                let ev_bytes = format!("{{\"sentinel\":\"{sentinel}-ev\"}}\n").into_bytes();
+                let ctx_bytes = format!("{{\"sentinel\":\"{sentinel}-ctx\"}}\n").into_bytes();
+                let bind_bytes = format!("{{\"sentinel\":\"{sentinel}-bind\"}}").into_bytes();
+                if populated {
+                    prop_assert!(fs::write(other_path.join("event_log.jsonl"), &ev_bytes).is_ok());
+                    prop_assert!(fs::write(other_path.join("contexts.jsonl"), &ctx_bytes).is_ok());
+                    prop_assert!(
+                        fs::write(other_path.join("plan_bindings.json"), &bind_bytes).is_ok()
+                    );
+                }
+                let Some(state_raw) = state_path.to_str() else {
+                    return Err(TestCaseError::fail("non-UTF-8 state path"));
+                };
+                let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
+                    return Err(TestCaseError::fail("invalid StateDirPath"));
+                };
+                let opts = RunPlanOptions {
+                    plan_path: plan_path.clone(),
+                    provider: CliProviderChoice::Agy,
+                    worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                    model: None,
+                    capacity: Capacity::const_new::<1>(),
+                    filter: PlanFilterMode::Runnable,
+                    catalog: crate::cli::CatalogMode::None,
+                    state_dir: Some(state_dir.clone()),
+                    resume: ResumeMode::Fresh,
+                    execution_mode: ExecutionMode::Execute,
+                    max_ticks: MaxTicks::const_new::<256>(),
+                    poll_ms: PollIntervalMs::const_new::<1>(),
+                    max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                    format: OutputFormat::Json,
+                };
+                let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                else {
+                    return Err(TestCaseError::fail("failed to compile plan"));
+                };
+                let Ok((_, steps, base_dir)) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                ) else {
+                    return Err(TestCaseError::fail("failed to build plan router"));
+                };
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let Ok(encoded) = super::super::SerializedPlanBindings::try_encode(&bindings)
+                else {
+                    return Err(TestCaseError::fail("failed to encode bindings"));
+                };
+                let Ok(init_ctx) = super::super::initial_plan_context(&opts) else {
+                    return Err(TestCaseError::fail("failed to build initial context"));
+                };
+                let res = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &state_dir,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |canonical_dir| {
+                        fs::rename(canonical_dir, &old_path)
+                            .and_then(|()| fs::rename(&other_path, canonical_dir))
+                            .map_err(|err| crate::session::AppError::Io {
+                                operation: "swap prop dir",
+                                detail: err.to_string(),
+                            })
+                    },
+                );
+                prop_assert!(res.is_err());
+                if populated {
+                    prop_assert_eq!(fs::read(state_path.join("event_log.jsonl")).ok(), Some(ev_bytes));
+                    prop_assert_eq!(fs::read(state_path.join("contexts.jsonl")).ok(), Some(ctx_bytes));
+                    prop_assert_eq!(
+                        fs::read(state_path.join("plan_bindings.json")).ok(),
+                        Some(bind_bytes)
+                    );
+                } else {
+                    prop_assert!(!state_path.join("event_log.jsonl").exists());
+                    prop_assert!(!state_path.join("contexts.jsonl").exists());
+                    prop_assert!(!state_path.join("plan_bindings.json").exists());
                 }
             }
         }
