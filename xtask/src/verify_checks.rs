@@ -6527,7 +6527,8 @@ impl CrateExportGraph {
             glob_exports.entry(mod_path.clone()).or_default();
         }
 
-        for _ in 0..16 {
+        let max_iters = (self.modules.len() * 2 + 4).max(16);
+        for _ in 0..max_iters {
             let mut changed = false;
             for (mod_path, info) in &self.modules {
                 for (local_name, raw_path, leading_colon) in &info.explicit_pub_uses {
@@ -6542,14 +6543,11 @@ impl CrateExportGraph {
                         exp_map.insert(local_name.clone(), resolved);
                         changed = true;
                     }
-                    if let Some(g_map) = glob_exports.get_mut(mod_path)
-                        && g_map.remove(local_name).is_some()
-                    {
-                        changed = true;
-                    }
                 }
             }
+            let mut next_glob_exports: ModuleExportMap = BTreeMap::new();
             for (mod_path, info) in &self.modules {
+                let g_map = next_glob_exports.entry(mod_path.clone()).or_default();
                 for (raw_path, leading_colon) in &info.glob_pub_uses {
                     let Some(local_path) =
                         Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)
@@ -6577,22 +6575,21 @@ impl CrateExportGraph {
                         {
                             continue;
                         }
-                        let g_map = glob_exports.entry(mod_path.clone()).or_default();
                         match g_map.get(&name) {
                             None => {
                                 g_map.insert(name, binding);
-                                changed = true;
                             }
                             Some(existing) if existing != &binding => {
-                                if *existing != ExportBinding::Opaque {
-                                    g_map.insert(name, ExportBinding::Opaque);
-                                    changed = true;
-                                }
+                                g_map.insert(name, ExportBinding::Opaque);
                             }
                             Some(_) => {}
                         }
                     }
                 }
+            }
+            if next_glob_exports != glob_exports {
+                glob_exports = next_glob_exports;
+                changed = true;
             }
             if !changed {
                 break;
@@ -14461,6 +14458,53 @@ runs:
             target_overflow_err.contains("incomplete import resolution"),
             "unexpected target overflow error: {target_overflow_err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn reexport_fixpoint_resolves_independently_of_module_alphabetical_order() -> Result<(), String>
+    {
+        let dir = TempDir::new("reexport-order-independent")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // `a` precedes `z` alphabetically in `BTreeMap`, yet `a` explicitly reexports from `z`,
+        // which reexports from `inner`, and root globs `a::*`.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "mod inner { pub trait ClockPort {} }\n",
+                "pub mod z { pub use crate::inner::ClockPort; }\n",
+                "pub mod a { pub use crate::z::ClockPort; }\n",
+                "pub use a::*;\n",
+            ),
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Genuine ambiguity between two distinct glob reexports still fails closed.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub mod v2 { pub trait ClockPort {} }\n",
+                "pub mod v3 { pub use std::cmp::Eq as ClockPort; }\n",
+                "pub use v2::*;\n",
+                "pub use v3::*;\n",
+            ),
+        )?;
+        let ambig_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected ambiguous glob reexport at root to fail parity".to_owned())?;
+        assert!(ambig_err.contains("demo-rt::ClockPort"), "unexpected error: {ambig_err}");
 
         Ok(())
     }
