@@ -1260,8 +1260,10 @@ fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
-    let after_comm = stat.rsplit_once(')')?.1;
+fn parse_proc_stat_pgid(stat: &[u8]) -> Option<u32> {
+    let close_paren = stat.iter().rposition(|&byte| byte == b')')?;
+    let (_, after_comm_bytes) = stat.split_at(close_paren + 1);
+    let after_comm = core::str::from_utf8(after_comm_bytes).ok()?;
     let mut fields = after_comm.split_whitespace();
     let _state = fields.next()?;
     let _ppid = fields.next()?;
@@ -1301,7 +1303,7 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
             let Ok(member_pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            let stat = match std::fs::read_to_string(format!("/proc/{member_pid}/stat")) {
+            let stat = match std::fs::read(format!("/proc/{member_pid}/stat")) {
                 Ok(content) => content,
                 Err(err)
                     if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
@@ -1316,7 +1318,7 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
             if member_pgid != pgid {
                 continue;
             }
-            let status = match std::fs::read_to_string(format!("/proc/{member_pid}/status")) {
+            let status_bytes = match std::fs::read(format!("/proc/{member_pid}/status")) {
                 Ok(content) => content,
                 Err(err)
                     if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
@@ -1325,6 +1327,7 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
                 }
                 Err(err) => return Err(err),
             };
+            let status = String::from_utf8_lossy(&status_bytes);
             match parse_proc_status_is_waitable_zombie(&status) {
                 Some(true) => {}
                 Some(false) => return Ok(GroupStopState::LiveMembersRemain),
@@ -1391,7 +1394,8 @@ fn parse_ps_linux_is_waitable_zombie(stdout: &str) -> Option<bool> {
 fn probe_leader_is_zombie(pid: u32) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        if let Ok(status_bytes) = std::fs::read(format!("/proc/{pid}/status")) {
+            let status = String::from_utf8_lossy(&status_bytes);
             return parse_proc_status_is_waitable_zombie(&status)
                 .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
         }
@@ -4136,8 +4140,14 @@ mod tests {
                 );
                 assert_eq!(parse_ps_group_stop_state("", 42), None);
                 assert_eq!(parse_ps_group_stop_state("42 99 Z\n", 42), None);
-                assert_eq!(parse_proc_stat_pgid("42 (my (cmd)) Z 1 42 42"), Some(42));
-                assert_eq!(parse_proc_stat_pgid("malformed"), None);
+                assert_eq!(parse_proc_stat_pgid(b"42 (my (cmd)) Z 1 42 42"), Some(42));
+                assert_eq!(parse_proc_stat_pgid(b"99 (12345678901234\xc3) S 1 77 77"), Some(77));
+                assert_eq!(parse_proc_stat_pgid(b"99 (bad\xff) \xff 1 77"), None);
+                assert_eq!(parse_proc_stat_pgid(b"99 (ok)"), None);
+                assert_eq!(parse_proc_stat_pgid(b"99 (ok) S"), None);
+                assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1"), None);
+                assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1 nope"), None);
+                assert_eq!(parse_proc_stat_pgid(b"malformed"), None);
             }
 
             #[test]
@@ -5713,6 +5723,27 @@ mod proptests {
                     prop_assert_eq!(runner.remaining(), 0);
                     prop_assert_eq!(runner.recorded(), expected_specs.as_slice());
                 }
+            }
+        }
+    }
+
+    mod std_process_runner {
+        use super::super::parse_proc_stat_pgid;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn parse_proc_stat_pgid_handles_arbitrary_raw_comm_bytes(
+                pid in 1u32..100_000,
+                comm in prop::collection::vec(any::<u8>(), 0..=32),
+                ppid in 0u32..100_000,
+                pgid in 1u32..100_000,
+                sid in 1u32..100_000,
+            ) {
+                let mut record = format!("{pid} (").into_bytes();
+                record.extend_from_slice(&comm);
+                record.extend_from_slice(format!(") S {ppid} {pgid} {sid}\n").as_bytes());
+                prop_assert_eq!(parse_proc_stat_pgid(&record), Some(pgid));
             }
         }
     }
