@@ -5242,6 +5242,11 @@ struct PublicTraitManifestEntry {
 const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-cli",
+        trait_name: "CgroupV2Fs",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
         trait_name: "ManagedChildPort",
         kind: PublicTraitKind::Port,
     },
@@ -7972,6 +7977,11 @@ struct CompositionRootAllowance {
 
 /// Closed list of concrete real-world port implementations across the workspace.
 const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorldPort] = &[
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "OsCgroupV2Fs",
+        defining_file: "crates/symbiote-adapter-cli/src/cgroup.rs",
+    },
     ConcreteRealWorldPort {
         crate_name: "symbiote-adapter-cli",
         type_name: "OsManagedChild",

@@ -6,12 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+mod cgroup;
 mod env_policy;
 mod envelope;
 mod provider;
 mod routing;
 mod runner;
 mod worker;
+
+pub use crate::cgroup::{
+    CgroupControlFile, CgroupLeafName, CgroupLeafNameError, CgroupLeafState, CgroupProcsState,
+    CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root, CgroupV2RootError,
+    MAX_CGROUP_LEAF_NAME_BYTES, MAX_CGROUP_V2_ROOT_BYTES, OsCgroupV2Fs,
+    is_delegated_cgroup_v2_root_ready,
+};
 
 pub use crate::env_policy::{
     BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, ChildEnvPolicy,

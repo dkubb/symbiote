@@ -4,6 +4,8 @@
 //! adapter port traits so every declared `Port` has an in-tree simulator
 //! implementation in `crates/symbiote-sim`.
 
+#[cfg(feature = "adapters")]
+use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::BTreeMap;
 #[cfg(feature = "adapters")]
@@ -11,15 +13,18 @@ use std::collections::VecDeque;
 #[cfg(feature = "adapters")]
 use std::io;
 #[cfg(feature = "adapters")]
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "adapters")]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+#[cfg(feature = "adapters")]
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "adapters")]
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CommandSpec, CommandStdin,
-    FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, ManagedChildPort,
-    ProcessControlPort, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    CgroupControlFile, CgroupV2Fs, ChildEnvPolicy, ChildOutputStream, ChildStdinStream,
+    CommandSpec, CommandStdin, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
+    LeaderPollStatus, ManagedChildPort, ProcessControlPort, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner,
 };
 #[cfg(feature = "adapters")]
 use symbiote_adapter_llm::{
@@ -683,6 +688,187 @@ impl ProcessControlPort for SimProcessControlPort {
 
     fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
         start_sim_output(&child.script.stderr_plan)
+    }
+}
+
+#[cfg(feature = "adapters")]
+#[derive(Debug)]
+struct SimCgroupV2FsState {
+    kill_control_supported: bool,
+    leaves: BTreeMap<PathBuf, Vec<NonZeroU32>>,
+    kill_writes: usize,
+}
+
+/// Deterministic in-memory [`CgroupV2Fs`] simulator modeling Linux delegated
+/// cgroup v2 leaf directories, `cgroup.procs` membership (including `setsid()`
+/// descendants), atomic `cgroup.kill` subtree teardown, and `EBUSY` cleanup
+/// rejection while members remain alive.
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone)]
+pub struct SimCgroupV2Fs {
+    state: Arc<Mutex<SimCgroupV2FsState>>,
+}
+
+#[cfg(feature = "adapters")]
+impl Default for SimCgroupV2Fs {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "adapters")]
+impl SimCgroupV2Fs {
+    /// Construct a [`SimCgroupV2Fs`] whose delegated root and leaves expose
+    /// both `cgroup.procs` and `cgroup.kill`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SimCgroupV2FsState {
+                kill_control_supported: true,
+                leaves: BTreeMap::new(),
+                kill_writes: 0,
+            })),
+        }
+    }
+
+    /// Construct a [`SimCgroupV2Fs`] simulating a host kernel without
+    /// `cgroup.kill` support.
+    #[must_use]
+    pub fn without_kill_control() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SimCgroupV2FsState {
+                kill_control_supported: false,
+                leaves: BTreeMap::new(),
+                kill_writes: 0,
+            })),
+        }
+    }
+
+    /// Record an additional descendant PID (such as a `setsid()` grandchild)
+    /// inside an existing simulated leaf cgroup directory.
+    ///
+    /// Returns `true` when `leaf_dir` existed and `pid` was added.
+    #[must_use]
+    pub fn add_descendant_pid(&self, leaf_dir: &Path, pid: NonZeroU32) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
+            return false;
+        };
+        entries.push(pid);
+        true
+    }
+
+    /// Return the total number of atomic `cgroup.kill` writes executed.
+    #[must_use]
+    pub fn kill_writes(&self) -> usize {
+        self.state.lock().map_or(0, |guard| guard.kill_writes)
+    }
+
+    /// Return the number of active leaf cgroup directories still present.
+    #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        self.state.lock().map_or(0, |guard| guard.leaves.len())
+    }
+
+    /// Return the total number of live PIDs across all simulated leaf cgroups.
+    #[must_use]
+    pub fn total_live_pids(&self) -> usize {
+        self.state.lock().map_or(0, |guard| guard.leaves.values().map(Vec::len).sum())
+    }
+}
+
+#[cfg(feature = "adapters")]
+impl CgroupV2Fs for SimCgroupV2Fs {
+    fn create_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        if guard.leaves.contains_key(leaf_dir) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "leaf dir already exists"));
+        }
+        drop(guard.leaves.insert(leaf_dir.to_path_buf(), Vec::new()));
+        Ok(())
+    }
+
+    fn remove_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let Some(entries) = guard.leaves.get(leaf_dir) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "leaf dir absent"));
+        };
+        if !entries.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "cannot remove populated cgroup leaf directory",
+            ));
+        }
+        drop(guard.leaves.remove(leaf_dir));
+        Ok(())
+    }
+
+    fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        match file {
+            CgroupControlFile::Procs => true,
+            CgroupControlFile::Kill => guard.kill_control_supported,
+        }
+    }
+
+    fn write_control_file(
+        &self,
+        leaf_dir: &Path,
+        file: CgroupControlFile,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let kill_supported = guard.kill_control_supported;
+        let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "leaf dir absent"));
+        };
+        match file {
+            CgroupControlFile::Procs => {
+                let text = core::str::from_utf8(bytes)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let pid = text
+                    .trim()
+                    .parse::<NonZeroU32>()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                entries.push(pid);
+                Ok(())
+            }
+            CgroupControlFile::Kill => {
+                if !kill_supported {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "cgroup.kill unsupported",
+                    ));
+                }
+                entries.clear();
+                guard.kill_writes += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_control_file(&self, leaf_dir: &Path, file: CgroupControlFile) -> io::Result<String> {
+        let guard =
+            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        match file {
+            CgroupControlFile::Procs => {
+                let Some(entries) = guard.leaves.get(leaf_dir) else {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "leaf dir absent"));
+                };
+                Ok(entries.iter().map(|pid| pid.get().to_string()).collect::<Vec<_>>().join("\n"))
+            }
+            CgroupControlFile::Kill => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "cgroup.kill is write-only"))
+            }
+        }
     }
 }
 
@@ -1789,6 +1975,89 @@ mod tests {
             Ok(())
         }
     }
+
+    #[cfg(feature = "adapters")]
+    mod sim_cgroup_v2_fs {
+        use core::num::NonZeroU32;
+        use std::io;
+        use std::path::Path;
+
+        use symbiote_adapter_cli::{
+            CgroupControlFile, CgroupLeafName, CgroupProcsState, CgroupV2Error, CgroupV2Fs as _,
+            CgroupV2Leaf, CgroupV2Root, is_delegated_cgroup_v2_root_ready,
+        };
+
+        use super::super::SimCgroupV2Fs;
+
+        #[test]
+        fn models_delegated_leaf_kill_descendant_cleanup_and_unsupported_kill_control() {
+            let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                return;
+            };
+            let Ok(name) = CgroupLeafName::try_new("sim-leaf-1") else {
+                return;
+            };
+            let Some(leader_pid) = NonZeroU32::new(100) else {
+                return;
+            };
+            let Some(setsid_pid) = NonZeroU32::new(200) else {
+                return;
+            };
+
+            let unsupported = SimCgroupV2Fs::without_kill_control();
+            assert!(!is_delegated_cgroup_v2_root_ready(&root, &unsupported));
+            assert!(matches!(
+                CgroupV2Leaf::prepare(&root, &name, unsupported.clone()),
+                Err(CgroupV2Error::KillControlUnsupported { .. })
+            ));
+            assert_eq!(unsupported.leaf_count(), 0);
+            let manual_dir = Path::new("/sys/fs/cgroup/symbiote/manual");
+            assert!(unsupported.create_leaf_dir(manual_dir).is_ok());
+            assert!(matches!(
+                unsupported.write_control_file(manual_dir, CgroupControlFile::Kill, b"1\n"),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported
+            ));
+
+            let fs = SimCgroupV2Fs::default();
+            assert!(is_delegated_cgroup_v2_root_ready(&root, &fs));
+            assert!(!fs.add_descendant_pid(Path::new("/sys/fs/cgroup/missing"), setsid_pid));
+            assert!(
+                fs.read_control_file(Path::new("/sys/fs/cgroup/missing"), CgroupControlFile::Procs)
+                    .is_err()
+            );
+            assert!(
+                fs.read_control_file(Path::new("/sys/fs/cgroup/missing"), CgroupControlFile::Kill)
+                    .is_err()
+            );
+            assert!(
+                fs.write_control_file(
+                    Path::new("/sys/fs/cgroup/missing"),
+                    CgroupControlFile::Procs,
+                    b"1\n"
+                )
+                .is_err()
+            );
+            assert!(fs.remove_leaf_dir(Path::new("/sys/fs/cgroup/missing")).is_err());
+
+            let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
+                return;
+            };
+            assert!(fs.create_leaf_dir(leaf.leaf_dir()).is_err());
+            assert_eq!(fs.leaf_count(), 1);
+            assert_eq!(leaf.attach_pid(leader_pid), Ok(()));
+            assert!(fs.add_descendant_pid(leaf.leaf_dir(), setsid_pid));
+            assert_eq!(fs.total_live_pids(), 2);
+            assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+            assert!(matches!(leaf.cleanup_leaf(), Err(CgroupV2Error::CleanupFailed { .. })));
+
+            assert_eq!(leaf.kill_cgroup(), Ok(()));
+            assert_eq!(fs.kill_writes(), 1);
+            assert_eq!(fs.total_live_pids(), 0);
+            assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+            assert_eq!(leaf.cleanup_leaf(), Ok(()));
+            assert_eq!(fs.leaf_count(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2884,6 +3153,47 @@ mod proptests {
                     }
                     prop_assert_eq!(runner.control().spawn_count(), payloads.len());
                     prop_assert_eq!(runner.control().recorded_specs().len(), payloads.len());
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_cgroup_v2_fs {
+        use core::num::NonZeroU32;
+
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{CgroupLeafName, CgroupProcsState, CgroupV2Leaf, CgroupV2Root};
+
+        use super::super::SimCgroupV2Fs;
+
+        proptest! {
+            #[test]
+            fn atomic_cgroup_kill_clears_leader_and_all_escaped_descendants(
+                leader_raw in 1u32..50_000,
+                descendants in prop::collection::vec(1u32..50_000, 1..=5),
+            ) {
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(leader) = NonZeroU32::new(leader_raw) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(leader, 0);
+                let fs = SimCgroupV2Fs::new();
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) {
+                    prop_assert_eq!(leaf.attach_pid(leader), Ok(()));
+                    for raw in &descendants {
+                        if let Some(pid) = NonZeroU32::new(*raw) {
+                            prop_assert!(fs.add_descendant_pid(leaf.leaf_dir(), pid));
+                        }
+                    }
+                    prop_assert_eq!(fs.total_live_pids(), 1 + descendants.len());
+                    prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
+                    prop_assert_eq!(fs.total_live_pids(), 0);
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+                    prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    prop_assert_eq!(fs.leaf_count(), 0);
                 }
             }
         }
