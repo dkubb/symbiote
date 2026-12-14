@@ -2147,6 +2147,44 @@ mod tests {
                 }
             }
         }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use proptest::prelude::Arbitrary;
+                use proptest::strategy::{Strategy, ValueTree};
+                use proptest::test_runner::TestRunner;
+
+                use super::super::*;
+
+                #[test]
+                fn generates_both_native_and_llm_plans_deterministically() {
+                    let strategy = <ActionExecutionPlan as Arbitrary>::arbitrary_with(());
+                    let mut runner = TestRunner::deterministic();
+                    let mut saw_native = false;
+                    let mut saw_llm = false;
+                    for _ in 0..32 {
+                        let generated = strategy.new_tree(&mut runner).map(|tree| {
+                            let plan = tree.current();
+                            match plan {
+                                ActionExecutionPlan::Native { .. } => {
+                                    assert_eq!(plan.token_cost_bound(), 0);
+                                    saw_native = true;
+                                }
+                                ActionExecutionPlan::Llm { .. } => {
+                                    assert!(plan.token_cost_bound() >= 1);
+                                    assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                                    saw_llm = true;
+                                }
+                            }
+                        });
+                        assert_eq!(generated, Ok(()));
+                    }
+                    assert!(saw_native);
+                    assert!(saw_llm);
+                }
+            }
+        }
     }
 
     mod routing_policy {
@@ -3460,6 +3498,35 @@ mod proptests {
                             )
                             .is_err()
                         );
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use super::super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig {
+                        max_local_rejects: 0,
+                        ..ProptestConfig::default()
+                    })]
+
+                    #[test]
+                    fn generates_valid_native_and_llm_plans_without_rejections(
+                        plan in <ActionExecutionPlan as Arbitrary>::arbitrary_with(()),
+                    ) {
+                        match plan {
+                            ActionExecutionPlan::Native { .. } => {
+                                prop_assert_eq!(plan.token_cost_bound(), 0);
+                            }
+                            ActionExecutionPlan::Llm { .. } => {
+                                prop_assert!(plan.token_cost_bound() >= 1);
+                                prop_assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                            }
+                        }
                     }
                 }
             }
