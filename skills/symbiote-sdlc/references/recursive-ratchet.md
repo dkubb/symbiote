@@ -123,7 +123,10 @@ background (`daas`: seek perspectives that challenge shared assumptions):
 - **Review focus**: center the review on the diff against `daas`,
   `data-modelling`, Gherkin/Verus contracts, `spec/GLOSSARY.md`, and
   `spec/PREFERENCES.md`, widening to surrounding invariants when a seam could
-  be affected.
+  be affected. For every bug fix, explicitly audit the representation-and-twins
+  gate: *"Could a tighter type, closed set, typestate, or Verus invariant make
+  this bug unrepresentable instead of a point runtime check, and were all twin
+  stores, readers, or callers updated together?"*
 - **Advisory output, immediate plan capture, and pre-publication barrier**:
   reviewers return prioritized, evidence-backed findings, counterexamples, and
   questions rather than silently changing code or taking control of `plan.yaml`.

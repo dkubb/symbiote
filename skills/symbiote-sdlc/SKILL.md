@@ -201,6 +201,12 @@ and apply the triad according to task maturity and boundary criticality:
 - **Rust implementation + STE docstrings**: encode invariants in types per
   `data-modelling`, document public types and functions in clear STE using
   glossary words, and bind every `@TAG` Gherkin scenario to executable tests.
+- **Bug-fix representation and twins gate**: before implementing any bug fix,
+  answer two explicit questions: *"What tighter type, closed set, typestate, or
+  Verus invariant makes this bug unrepresentable?"* and *"What twin stores,
+  readers, or callers share the same invariant?"* Prefer fixing the
+  representation (landing the tighter type and fix atomically) over layering a
+  point runtime check onto a loose type, and update every twin together.
 - **Verify every artifact class**: whenever adding or modifying any artifact
   (code, spec, glossary, skill, doc, or config), ask *"How do we verify this
   deterministically?"* Encode mechanical invariants (such as skill `symbiote-*`
@@ -278,5 +284,8 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Every new or changed artifact class (code, specs, skills, docs, configs)
   asked *"How do we verify this deterministically?"* and placed each invariant
   into either a mechanical check or a documented pre-/post-context review rule.
+- Every bug fix answered the representation-and-twins gate (preferring a
+  tighter type, closed set, typestate, or Verus invariant over a point runtime
+  check and auditing twin stores, readers, and callers).
 - Product changes and SDLC/SOP changes stayed separate. No worker self-approved
   a policy or gate relaxation.
