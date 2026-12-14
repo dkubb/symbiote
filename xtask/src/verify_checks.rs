@@ -2438,6 +2438,23 @@ fn module_search_dirs(file: &Path, is_root_or_path_attr: bool) -> (PathBuf, Path
     (parent.clone(), parent)
 }
 
+fn module_search_dirs_for_known_root(
+    file: &Path,
+    is_root_or_path_attr: bool,
+) -> (PathBuf, PathBuf) {
+    let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if is_root_or_path_attr || file_name == "mod.rs" {
+        return (parent.clone(), parent);
+    }
+    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
+        && !stem.is_empty()
+    {
+        return (parent.clone(), parent.join(stem));
+    }
+    (parent.clone(), parent)
+}
+
 fn resolve_out_of_line_mod_file(
     item_mod: &syn::ItemMod,
     path_attr_dir: &Path,
@@ -6677,7 +6694,8 @@ fn collect_pub_traits_in_file(
             return Ok(());
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
+        let (path_attr_dir, submod_dir) =
+            module_search_dirs_for_known_root(file, is_root_or_path_attr);
         collect_pub_traits_in_items(
             pkg_dir,
             file,
@@ -7297,7 +7315,8 @@ fn collect_sim_impls_in_file(
             return Ok(());
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
+        let (path_attr_dir, submod_dir) =
+            module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let mut scope =
             ImportScope::from_items("symbiote_sim", parent_scope, false, &file_cfg, &parsed.items);
         let mut include_cycle = BTreeSet::from([canonical.clone()]);
@@ -8227,7 +8246,8 @@ fn scan_file_for_concrete_ports(
             return Ok(());
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
+        let (path_attr_dir, submod_dir) =
+            module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let mut scope =
             ImportScope::from_items(crate_ident, parent_scope, false, &file_cfg, &parsed.items);
         let mut extra_aliases = Vec::new();
@@ -13576,6 +13596,109 @@ runs:
             "struct Sim;\n#[cfg(all(feature = \"a\", not(feature = \"b\")))]\nimpl demo_rt::ClockPort for Sim {}\n",
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn custom_bin_root_resolves_nested_submodules_without_bin_dir_heuristic() -> Result<(), String>
+    {
+        let dir = TempDir::new("custom-bin-nested-mod")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write(
+            "crates/symbiote-sim/Cargo.toml",
+            concat!(
+                "[package]\n",
+                "name = \"symbiote-sim\"\n",
+                "autolib = false\n",
+                "autobins = false\n",
+                "[[bin]]\n",
+                "name = \"tool\"\n",
+                "path = \"src/bin/tool.rs\"\n",
+            ),
+        )?;
+        dir.write("crates/symbiote-sim/src/bin/tool.rs", "mod child;\nfn main() {}\n")?;
+        dir.write("crates/symbiote-sim/src/bin/child.rs", "mod nested;\n")?;
+        // Disconnected `src/bin/nested.rs` must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/bin/nested.rs",
+            "struct Disconnected;\nimpl demo_rt::ClockPort for Disconnected {}\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/bin/child/nested.rs", "pub struct Empty;\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected disconnected src/bin/nested.rs not to satisfy parity".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Actual `src/bin/child/nested.rs` implementation satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/bin/child/nested.rs",
+            "struct RealSim;\nimpl demo_rt::ClockPort for RealSim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Same nested module resolution applies to composition-root isolation.
+        let comp = setup_composition_root_fixture("custom-bin-nested-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+        comp.write(
+            "crates/demo-core/Cargo.toml",
+            concat!(
+                "[package]\n",
+                "name = \"demo-core\"\n",
+                "autolib = false\n",
+                "autobins = false\n",
+                "[[bin]]\n",
+                "name = \"tool\"\n",
+                "path = \"src/bin/tool.rs\"\n",
+            ),
+        )?;
+        comp.write("crates/demo-core/src/bin/tool.rs", "mod child;\nfn main() {}\n")?;
+        comp.write("crates/demo-core/src/bin/child.rs", "mod nested;\n")?;
+        comp.write(
+            "crates/demo-core/src/bin/nested.rs",
+            "pub fn disconnected() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        comp.write("crates/demo-core/src/bin/child/nested.rs", "pub fn clean() {}\n")?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+        comp.write(
+            "crates/demo-core/src/bin/child/nested.rs",
+            "pub fn bad() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        let comp_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| {
+                "expected nested src/bin/child/nested.rs construction to fail".to_owned()
+            })?;
+        assert!(
+            comp_err.contains("crates/demo-core/src/bin/child/nested.rs")
+                && comp_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {comp_err}"
+        );
 
         Ok(())
     }
