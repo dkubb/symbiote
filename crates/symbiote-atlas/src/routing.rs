@@ -3586,6 +3586,8 @@ mod proptests {
                 }
             }
             mod deserialize {
+                use alloc::string::ToString;
+
                 use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
@@ -3694,6 +3696,231 @@ mod proptests {
                                 vec![BinToken::U32(0)],
                                 true,
                             )
+                            .is_err()
+                        );
+                    }
+
+                    #[test]
+                    fn rejects_malformed_json_and_compact_payloads(
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        op2_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        cap2_idx in 0usize..CapabilityClass::members().len(),
+                        prov_idx in 0usize..ProviderFamily::members().len(),
+                        raw_model in "[a-zA-Z0-9._:/-]{1,128}",
+                        raw_budget in 1u32..=MAX_TOKEN_BUDGET,
+                        extra_suffix in "[a-z0-9_]{0,60}",
+                        oversized_len in 65usize..=128usize,
+                    ) {
+                        let op = NativeOperation::members()[op_idx].as_str();
+                        let op2 = NativeOperation::members()[op2_idx].as_str();
+                        let cap = CapabilityClass::members()[cap_idx].as_str();
+                        let cap2 = CapabilityClass::members()[cap2_idx].as_str();
+                        let prov = ProviderFamily::members()[prov_idx].as_str();
+                        let route_json = alloc::format!(
+                            r#"{{"provider":"{prov}","model":"{raw_model}","token_budget":{raw_budget}}}"#
+                        );
+                        let short_unknown = alloc::format!("x_{extra_suffix}");
+                        let exact_boundary = alloc::format!("x_{}", "a".repeat(62));
+                        let oversized_unknown = "z".repeat(oversized_len);
+
+                        // Duplicate JSON fields.
+                        let dup_kind = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","kind":"llm","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_kind.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_kind.as_deref().is_some_and(|m| m.contains("kind")));
+
+                        let dup_op = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","operation":"{op2}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_op.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        let dup_cap = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"llm","capability":"{cap}","capability":"{cap2}","route":{route_json}}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_cap.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        let dup_route = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"llm","capability":"{cap}","route":{route_json},"route":{route_json}}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_route.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_route.as_deref().is_some_and(|m| m.contains("route")));
+
+                        // Missing required JSON fields.
+                        let missing_kind = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_kind.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_kind.as_deref().is_some_and(|m| m.contains("kind")));
+
+                        let missing_op = serde_json::from_str::<ActionExecutionPlan>(r#"{"kind":"native"}"#)
+                            .err()
+                            .map(|e| e.to_string());
+                        prop_assert!(missing_op.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        let missing_cap = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"llm","route":{route_json}}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_cap.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        let missing_route = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"llm","capability":"{cap}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_route.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_route.as_deref().is_some_and(|m| m.contains("route")));
+
+                        // Unknown and cross-variant JSON fields.
+                        let unknown_short = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","{short_unknown}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_short.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(unknown_short.as_deref().is_some_and(|m| m.contains(&short_unknown)));
+
+                        let unknown_boundary = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","{exact_boundary}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_boundary.as_deref().is_some_and(|m| m.contains(&exact_boundary)));
+                        prop_assert!(unknown_boundary.as_deref().is_some_and(|m| !m.contains("<oversized>")));
+
+                        let unknown_oversized = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","{oversized_unknown}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_oversized.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(unknown_oversized.as_deref().is_some_and(|m| m.contains("<oversized>")));
+
+                        let native_with_cap = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","capability":"{cap}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(native_with_cap.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(native_with_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        let native_with_route = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}","route":{route_json}}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(native_with_route.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(native_with_route.as_deref().is_some_and(|m| m.contains("route")));
+
+                        let llm_with_op = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"llm","capability":"{cap}","route":{route_json},"operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(llm_with_op.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(llm_with_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        // Unknown kinds, invalid inner values, non-map JSON, and non-string keys.
+                        let bad_kind_short = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"{short_unknown}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(bad_kind_short.as_deref().is_some_and(|m| m.contains(&short_unknown)));
+
+                        let bad_kind_oversized = serde_json::from_str::<ActionExecutionPlan>(&alloc::format!(
+                            r#"{{"kind":"{oversized_unknown}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(bad_kind_oversized.as_deref().is_some_and(|m| m.contains("<oversized>")));
+
+                        let bad_op_json = r#"{"kind":"native","operation":"bogus"}"#;
+                        prop_assert!(
+                            serde_json::from_str::<ActionExecutionPlan>(bad_op_json).is_err()
+                        );
+                        let bad_cap_json = alloc::format!(
+                            r#"{{"kind":"llm","capability":"bogus","route":{route_json}}}"#
+                        );
+                        prop_assert!(
+                            serde_json::from_str::<ActionExecutionPlan>(&bad_cap_json).is_err()
+                        );
+                        let bad_route_json = alloc::format!(
+                            r#"{{"kind":"llm","capability":"{cap}","route":123}}"#
+                        );
+                        prop_assert!(
+                            serde_json::from_str::<ActionExecutionPlan>(&bad_route_json).is_err()
+                        );
+                        prop_assert!(serde_json::from_str::<ActionExecutionPlan>("123").is_err());
+
+                        let non_string_key =
+                            ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
+                                core::iter::once((1u32, 2u32)),
+                            );
+                        let key_err =
+                            <ActionExecutionPlan as ::serde::Deserialize>::deserialize(non_string_key)
+                                .err()
+                                .map(|e| e.to_string());
+                        prop_assert!(
+                            key_err.as_deref().is_some_and(|m| m.contains("ActionExecutionPlan field"))
+                        );
+
+                        // Compact-mode malformed variant and payload rejection branches.
+                        prop_assert!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::U16(0),
+                                BinToken::Str(op.to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        prop_assert!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::Str(short_unknown),
+                                BinToken::Str(op.to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        let compact_oversized = decode_tokens::<ActionExecutionPlan>(vec![
+                            BinToken::Str(oversized_unknown),
+                            BinToken::Str(op.to_owned()),
+                        ])
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(
+                            compact_oversized.as_deref().is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        prop_assert!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::U32(0),
+                                BinToken::Str("bogus".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        prop_assert!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::U32(1),
+                                BinToken::Str("bogus".to_owned()),
+                                BinToken::Str(prov.to_owned()),
+                                BinToken::Str(raw_model),
+                                BinToken::U32(raw_budget),
+                            ])
                             .is_err()
                         );
                     }
