@@ -9,6 +9,9 @@ use core::ops::Deref;
 
 use serde_json::Value;
 
+use crate::env_policy::{
+    ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
+};
 use crate::envelope::{
     ResponseSchemaProfile, parse_strict_json_value, provider_response_json_schema,
     serde_json_error_summary,
@@ -187,6 +190,17 @@ impl CliProviderKind {
             Self::Codex => ResponseSchemaProfile::OpenAiStrict,
         }
     }
+
+    /// Return the default non-secret [`ChildEnvPolicy`] for this local CLI
+    /// provider (`0` secrets forwarded by default).
+    #[inline]
+    #[must_use]
+    pub fn default_env_policy(self) -> ChildEnvPolicy {
+        match self {
+            Self::Agy => ChildEnvPolicy::network_proxy_and_ca(),
+            Self::Codex => ChildEnvPolicy::codex_operational(),
+        }
+    }
 }
 
 /// Closed set selecting the sandbox execution mode for local CLI workers.
@@ -211,36 +225,73 @@ impl Default for CliExecutionMode {
 /// Configuration for invoking a local agent CLI binary as a provider.
 ///
 /// Defaults resolve `agy` or `codex` from `PATH` in [`CliExecutionMode::ReadOnly`]
-/// with zero hardcoded machine paths.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// with zero hardcoded machine paths and a non-secret operational
+/// [`ChildEnvPolicy`] (`0` secrets forwarded unless explicitly opted in).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CliProviderConfig {
     /// Target local CLI provider kind.
     pub provider: CliProviderKind,
     /// Validated executable binary name resolved via `PATH` or explicit override.
     pub program: ProgramName,
     /// Sandbox execution mode (`read-only` by default; `workspace-write` opt-in).
-    #[serde(default)]
     pub execution_mode: CliExecutionMode,
     /// Bounded provider-specific CLI arguments appended before instruction delivery.
-    #[serde(default)]
     pub extra_args: ExtraCliArgs,
     /// Optional validated model identifier passed via `--model`.
-    #[serde(default)]
     pub model: Option<ModelName>,
     /// Optional validated working directory for child process execution.
-    #[serde(default)]
     pub working_dir: Option<WorkingDir>,
     /// Bounded per-job wall-clock timeout in seconds (`1..=3_600`, default `300`).
-    #[serde(default)]
     pub timeout_secs: CliTimeoutSecs,
+    /// Scoped child-process environment passthrough policy (`0` secrets by default).
+    pub env_policy: ChildEnvPolicy,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliProviderConfigWire {
+    provider: CliProviderKind,
+    program: ProgramName,
+    #[serde(default)]
+    execution_mode: CliExecutionMode,
+    #[serde(default)]
+    extra_args: ExtraCliArgs,
+    #[serde(default)]
+    model: Option<ModelName>,
+    #[serde(default)]
+    working_dir: Option<WorkingDir>,
+    #[serde(default)]
+    timeout_secs: CliTimeoutSecs,
+    #[serde(default)]
+    env_policy: Option<ChildEnvPolicy>,
+}
+
+impl<'de> serde::Deserialize<'de> for CliProviderConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = CliProviderConfigWire::deserialize(deserializer)?;
+        let env_policy = wire.env_policy.unwrap_or_else(|| wire.provider.default_env_policy());
+        Ok(Self {
+            provider: wire.provider,
+            program: wire.program,
+            execution_mode: wire.execution_mode,
+            extra_args: wire.extra_args,
+            model: wire.model,
+            working_dir: wire.working_dir,
+            timeout_secs: wire.timeout_secs,
+            env_policy,
+        })
+    }
 }
 
 impl CliProviderConfig {
     /// Construct a default [`CliProviderConfig`] resolving the binary from `PATH`
-    /// in [`CliExecutionMode::ReadOnly`].
+    /// in [`CliExecutionMode::ReadOnly`] with a zero-secret operational
+    /// [`ChildEnvPolicy`].
     #[must_use]
-    pub const fn new(provider: CliProviderKind) -> Self {
+    pub fn new(provider: CliProviderKind) -> Self {
         Self {
             provider,
             program: provider.default_program(),
@@ -249,25 +300,26 @@ impl CliProviderConfig {
             model: None,
             working_dir: None,
             timeout_secs: CliTimeoutSecs::DEFAULT,
+            env_policy: provider.default_env_policy(),
         }
     }
 
-    /// Construct a default configuration for the `agy` CLI.
+    /// Construct a default configuration for the `agy` CLI (`0` secrets).
     #[must_use]
-    pub const fn agy() -> Self {
+    pub fn agy() -> Self {
         Self::new(CliProviderKind::Agy)
     }
 
-    /// Construct a default configuration for the `codex` CLI.
+    /// Construct a default configuration for the `codex` CLI (`0` secrets).
     #[must_use]
-    pub const fn codex() -> Self {
+    pub fn codex() -> Self {
         Self::new(CliProviderKind::Codex)
     }
 
     /// Override the sandbox [`CliExecutionMode`] for this provider configuration.
     #[inline]
     #[must_use]
-    pub const fn with_execution_mode(mut self, execution_mode: CliExecutionMode) -> Self {
+    pub fn with_execution_mode(mut self, execution_mode: CliExecutionMode) -> Self {
         self.execution_mode = execution_mode;
         self
     }
@@ -275,9 +327,48 @@ impl CliProviderConfig {
     /// Override the bounded per-job wall-clock timeout for this provider configuration.
     #[inline]
     #[must_use]
-    pub const fn with_timeout_secs(mut self, timeout_secs: CliTimeoutSecs) -> Self {
+    pub fn with_timeout_secs(mut self, timeout_secs: CliTimeoutSecs) -> Self {
         self.timeout_secs = timeout_secs;
         self
+    }
+
+    /// Override the scoped [`ChildEnvPolicy`] enforced for this provider's
+    /// child invocations.
+    #[inline]
+    #[must_use]
+    pub fn with_env_policy(mut self, env_policy: ChildEnvPolicy) -> Self {
+        self.env_policy = env_policy;
+        self
+    }
+
+    /// Add one validated non-secret [`OperationalEnvVarName`] to this
+    /// provider's scoped [`ChildEnvPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildEnvPolicyError::TooManyOperationalVars`] when adding a
+    /// distinct entry exceeds [`crate::MAX_OPERATIONAL_ENV_VARS`].
+    pub fn try_with_operational_env_var(
+        mut self,
+        var: OperationalEnvVarName,
+    ) -> Result<Self, ChildEnvPolicyError> {
+        self.env_policy = self.env_policy.try_with_operational_var(var)?;
+        Ok(self)
+    }
+
+    /// Opt in one explicit [`SecretEnvVarName`] strictly for this provider's
+    /// child invocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildEnvPolicyError::TooManySecretVars`] when adding a
+    /// distinct entry exceeds [`crate::MAX_SECRET_ENV_VARS`].
+    pub fn try_with_secret_env_var(
+        mut self,
+        var: SecretEnvVarName,
+    ) -> Result<Self, ChildEnvPolicyError> {
+        self.env_policy = self.env_policy.try_with_secret_var(var)?;
+        Ok(self)
     }
 }
 
@@ -615,6 +706,9 @@ mod tests {
         ExtraCliArgs, MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
         build_command_spec_with_output_schema, extract_cli_assistant_text,
     };
+    use crate::env_policy::{
+        ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
+    };
     use crate::runner::{ProgramName, WorkingDir};
 
     mod model_name {
@@ -748,6 +842,21 @@ mod tests {
             assert!(CliProviderKind::from_str("unknown").is_err());
             assert!(schemars::schema_for!(CliProviderKind).as_object().is_some());
         }
+
+        mod default_env_policy {
+            use super::*;
+
+            #[test]
+            fn selects_zero_secret_operational_policy_per_provider() {
+                let agy = CliProviderKind::Agy.default_env_policy();
+                assert_eq!(agy, ChildEnvPolicy::network_proxy_and_ca());
+                assert!(!agy.allows_any_secret());
+
+                let codex = CliProviderKind::Codex.default_env_policy();
+                assert_eq!(codex, ChildEnvPolicy::codex_operational());
+                assert!(!codex.allows_any_secret());
+            }
+        }
     }
 
     mod cli_execution_mode {
@@ -854,6 +963,100 @@ mod tests {
                 )
                 .is_err()
             );
+            assert!(
+                serde_json::from_str::<CliProviderConfig>(
+                    r#"{"provider":"codex","program":"codex","env_policy":{"operational_vars":["OPENAI_API_KEY"]}}"#
+                )
+                .is_err()
+            );
+            assert_eq!(
+                serde_json::from_str::<CliProviderConfig>(
+                    r#"{"provider":"codex","program":"codex"}"#
+                )
+                .ok(),
+                Some(CliProviderConfig::codex())
+            );
+        }
+
+        mod with_env_policy {
+            use super::*;
+
+            #[test]
+            fn overrides_scoped_env_policy() {
+                let cfg = CliProviderConfig::agy().with_env_policy(ChildEnvPolicy::minimal());
+                assert_eq!(cfg.env_policy, ChildEnvPolicy::minimal());
+            }
+        }
+
+        mod try_with_operational_env_var {
+            use super::*;
+
+            #[test]
+            fn adds_non_secret_operational_var_and_propagates_capacity_error() {
+                let added = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS")
+                    .ok()
+                    .and_then(|v| CliProviderConfig::codex().try_with_operational_env_var(v).ok());
+                assert_eq!(
+                    added.as_ref().map(|c| {
+                        c.env_policy
+                            .operational_vars()
+                            .iter()
+                            .map(OperationalEnvVarName::as_str)
+                            .collect::<Vec<_>>()
+                    }),
+                    Some(vec!["NODE_EXTRA_CA_CERTS"])
+                );
+
+                let full = (0..crate::MAX_OPERATIONAL_ENV_VARS).try_fold(
+                    CliProviderConfig::agy(),
+                    |cfg, idx| {
+                        OperationalEnvVarName::try_new(format!("CUSTOM_OP_{idx:02}"))
+                            .ok()
+                            .and_then(|v| cfg.try_with_operational_env_var(v).ok())
+                    },
+                );
+                let overflow = full
+                    .zip(OperationalEnvVarName::try_new("OVERFLOW_OP").ok())
+                    .map(|(cfg, v)| cfg.try_with_operational_env_var(v));
+                assert_eq!(
+                    overflow,
+                    Some(Err(ChildEnvPolicyError::TooManyOperationalVars {
+                        actual: crate::MAX_OPERATIONAL_ENV_VARS + 1
+                    }))
+                );
+            }
+        }
+
+        mod try_with_secret_env_var {
+            use super::*;
+
+            #[test]
+            fn scopes_opt_in_secret_to_declaring_provider_and_propagates_capacity_error() {
+                let codex = SecretEnvVarName::try_new("OPENAI_API_KEY")
+                    .ok()
+                    .and_then(|v| CliProviderConfig::codex().try_with_secret_env_var(v).ok());
+                assert_eq!(codex.as_ref().map(|c| c.env_policy.allows_any_secret()), Some(true));
+                let agy = CliProviderConfig::agy();
+                assert!(!agy.env_policy.allows_any_secret());
+
+                let full = (0..crate::MAX_SECRET_ENV_VARS).try_fold(
+                    CliProviderConfig::codex(),
+                    |cfg, idx| {
+                        SecretEnvVarName::try_new(format!("SECRET_KEY_{idx:02}"))
+                            .ok()
+                            .and_then(|v| cfg.try_with_secret_env_var(v).ok())
+                    },
+                );
+                let overflow = full
+                    .zip(SecretEnvVarName::try_new("OVERFLOW_API_KEY").ok())
+                    .map(|(cfg, v)| cfg.try_with_secret_env_var(v));
+                assert_eq!(
+                    overflow,
+                    Some(Err(ChildEnvPolicyError::TooManySecretVars {
+                        actual: crate::MAX_SECRET_ENV_VARS + 1
+                    }))
+                );
+            }
         }
     }
 
@@ -1526,6 +1729,43 @@ mod proptests {
                 );
                 let codex_out = extract_cli_assistant_text(CliProviderKind::Codex, &codex_stream);
                 prop_assert_eq!(codex_out, Ok(body));
+            }
+        }
+    }
+
+    mod cli_provider_config {
+        use super::*;
+        use crate::env_policy::{ChildEnvPolicy, SecretEnvVarName};
+
+        proptest! {
+            #[test]
+            fn default_configs_forbid_secrets_and_round_trip_explicit_opt_in_json(
+                provider_idx in 0usize..2,
+                secret_idx in 0u8..8,
+                canary in "[a-zA-Z0-9]{16,32}",
+            ) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let base = CliProviderConfig::new(kind);
+                prop_assert!(!base.env_policy.allows_any_secret());
+                prop_assert_eq!(base.env_policy.clone(), kind.default_env_policy());
+
+                let secret_key = format!("PROVIDER_{secret_idx:02}_API_KEY");
+                if let Ok(sec) = SecretEnvVarName::try_new(secret_key)
+                    && let Ok(cfg) = base.try_with_secret_env_var(sec)
+                {
+                    let dbg = format!("{cfg:?}");
+                    let json = serde_json::to_string(&cfg).ok();
+                    prop_assert!(!dbg.contains(&canary));
+                    if let Some(ref encoded) = json {
+                        prop_assert!(!encoded.contains(&canary));
+                        prop_assert_eq!(
+                            serde_json::from_str::<CliProviderConfig>(encoded).ok(),
+                            Some(cfg.clone())
+                        );
+                    }
+                    let minimal = cfg.with_env_policy(ChildEnvPolicy::minimal());
+                    prop_assert!(!minimal.env_policy.allows_any_secret());
+                }
             }
         }
     }

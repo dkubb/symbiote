@@ -1167,6 +1167,21 @@ impl<R, C> CliWorkerPort<R, C> {
 }
 
 impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
+    fn run_spec_with_policy(
+        &mut self,
+        spec: &CommandSpec,
+        run_timeout: CliTimeoutSecs,
+        budget_ms: Option<u64>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.runner.run_with_env_policy(
+            spec,
+            &self.config.env_policy,
+            Some(run_timeout),
+            budget_ms,
+            None,
+        )
+    }
+
     fn execute_job(
         &mut self,
         job: &DispatchedJob<String>,
@@ -1216,8 +1231,7 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
             ),
         };
 
-        let run_result =
-            self.runner.run_with_stop_handle(&spec, Some(run_timeout), budget_ms, None);
+        let run_result = self.run_spec_with_policy(&spec, run_timeout, budget_ms);
         let output = match run_result {
             Ok(Some(output)) => output,
             Ok(None) => {
@@ -1899,8 +1913,12 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                         ),
                     };
 
-                    let spawn_result =
-                        self.spawner.spawn_with_stop_handle(&spec, Some(spawn_timeout), budget_ms);
+                    let spawn_result = self.spawner.spawn_with_env_policy(
+                        &spec,
+                        &self.config.env_policy,
+                        Some(spawn_timeout),
+                        budget_ms,
+                    );
                     match spawn_result {
                         Ok(mut handle) => {
                             let retained_schema =

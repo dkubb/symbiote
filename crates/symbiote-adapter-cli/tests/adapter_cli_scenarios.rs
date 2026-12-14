@@ -13,10 +13,10 @@ use symbiote_adapter_cli::{
     CliProviderConfig, CliProviderKind, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs,
     CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
     ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText,
-    ResponseSchemaProfile, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, SyntheticOutcome,
-    TaskRoute, TaskRouteKey, WorkingDir, build_command_spec, provider_response_json_schema,
-    provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
-    render_routed_job_prompt_for_profile,
+    ResponseSchemaProfile, SecretEnvVarName, SharedProcessRunner, SpawnedProcess, StdProcessRunner,
+    StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir, build_command_spec,
+    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
+    render_job_prompt_for_profile, render_routed_job_prompt_for_profile,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -2380,6 +2380,228 @@ fn acli_17_operational_policy_forwards_proxy_and_ca_while_stripping_secrets() {
             .env("OPENAI_API_KEY", SECRET_CANARY)
             .env("ANTHROPIC_API_KEY", SECRET_CANARY)
             .env("AWS_SECRET_ACCESS_KEY", SECRET_CANARY)
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+    }
+}
+
+#[cfg(unix)]
+fn assert_acli_18_failure_diagnostics_clean(
+    fail_bin: &std::path::Path,
+    shared_runner: SharedProcessRunner<StdProcessRunner>,
+    job: DispatchedJob<String>,
+    openai_canary: &str,
+    proxy_cred_canary: &str,
+) {
+    use symbiote_runtime::WorkerPort as _;
+
+    if let (Some(sec), Some(fail_prog)) = (
+        SecretEnvVarName::try_new("OPENAI_API_KEY").ok(),
+        ProgramName::from_str(&fail_bin.to_string_lossy()).ok(),
+    ) && let Ok(mut fail_cfg) = CliProviderConfig::codex().try_with_secret_env_var(sec)
+    {
+        fail_cfg.program = fail_prog;
+        let mut fail_port = CliWorkerPort::new(fail_cfg, shared_runner, Vec::new());
+        let job_3 = DispatchedJob { job_id: JobId::const_new::<3>(), ..job };
+        assert_eq!(fail_port.dispatch(job_3), Ok(()));
+        drop(fail_port.poll_report());
+        let failed = fail_port.poll_report();
+        let diag = fail_port.failure_diagnostic(JobId::const_new::<3>());
+        assert!(matches!(failed, Some(symbiote_runtime::WorkerReport::Failed { .. })));
+        assert!(diag.is_some());
+        let report_dbg = format!("{failed:?}");
+        let diag_dbg = format!("{diag:?}");
+        let diag_detail =
+            diag.and_then(CliFailureDiagnostic::detail).map_or_default(ToString::to_string);
+        for surface in [&report_dbg, &diag_dbg, &diag_detail] {
+            assert!(!surface.contains(openai_canary));
+            assert!(!surface.contains(proxy_cred_canary));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_acli_18_captured_envs(
+    codex_env_path: &std::path::Path,
+    agy_env_path: &std::path::Path,
+    proxy_cred_canary: &str,
+    openai_canary: &str,
+    gemini_canary: &str,
+    aws_canary: &str,
+) {
+    let codex_env = std::fs::read_to_string(codex_env_path).unwrap_or_default();
+    assert!(codex_env.contains(&format!("HTTPS_PROXY={proxy_cred_canary}")));
+    assert!(codex_env.contains("SSL_CERT_FILE=/etc/ssl/corp-acli18.pem"));
+    assert!(codex_env.contains("CODEX_HOME=/tmp/codex-acli18-home"));
+    assert!(codex_env.contains(&format!("OPENAI_API_KEY={openai_canary}")));
+    assert!(!codex_env.contains("GEMINI_API_KEY="));
+    assert!(!codex_env.contains("AWS_SECRET_ACCESS_KEY="));
+    assert!(!codex_env.contains(gemini_canary));
+    assert!(!codex_env.contains(aws_canary));
+
+    let agy_env = std::fs::read_to_string(agy_env_path).unwrap_or_default();
+    assert!(agy_env.contains(&format!("HTTPS_PROXY={proxy_cred_canary}")));
+    assert!(agy_env.contains("SSL_CERT_FILE=/etc/ssl/corp-acli18.pem"));
+    assert!(!agy_env.contains("CODEX_HOME="));
+    assert!(!agy_env.contains("OPENAI_API_KEY="));
+    assert!(!agy_env.contains("GEMINI_API_KEY="));
+    assert!(!agy_env.contains("AWS_SECRET_ACCESS_KEY="));
+    assert!(!agy_env.contains(openai_canary));
+    assert!(!agy_env.contains(gemini_canary));
+    assert!(!agy_env.contains(aws_canary));
+}
+
+#[cfg(unix)]
+struct Acli18TempDirGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Acli18TempDirGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+#[cfg(unix)]
+fn run_acli_18_child(
+    proxy_cred_canary: &str,
+    openai_canary: &str,
+    gemini_canary: &str,
+    aws_canary: &str,
+) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use symbiote_runtime::WorkerPort as _;
+
+    let dir = std::env::temp_dir().join(format!("symbiote-acli18-{}", std::process::id()));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    let _guard = Acli18TempDirGuard(dir.clone());
+
+    let codex_env_path = dir.join("codex.env");
+    let agy_env_path = dir.join("agy.env");
+    let codex_bin = dir.join("codex-probe.sh");
+    let agy_bin = dir.join("agy-probe.sh");
+    let fail_bin = dir.join("fail-probe.sh");
+
+    let codex_script = format!(
+        "#!/bin/sh\ncat >/dev/null\nprintenv > '{}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"codex-ok\\\"]}}\"}}}}'\n",
+        codex_env_path.display()
+    );
+    let agy_script = format!(
+        "#!/bin/sh\nprintenv > '{}'\nprintf '%s\\n' '{{\"status\":\"SUCCESS\",\"conversation_id\":\"c1\",\"response\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"agy-ok\\\"]}}\"}}'\n",
+        agy_env_path.display()
+    );
+    let fail_script = "#!/bin/sh\ncat >/dev/null\nprintf 'leaked %s %s\\n' \"$OPENAI_API_KEY\" \"$HTTPS_PROXY\" >&2\nexit 1\n";
+
+    for (path, body) in [
+        (&codex_bin, codex_script.as_str()),
+        (&agy_bin, agy_script.as_str()),
+        (&fail_bin, fail_script),
+    ] {
+        assert!(fs::write(path, body).is_ok());
+        assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+    }
+
+    let shared_runner = SharedProcessRunner::new(StdProcessRunner::new());
+    let job = DispatchedJob {
+        job_id: JobId::const_new::<1>(),
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
+    };
+
+    let codex_cfg = SecretEnvVarName::try_new("OPENAI_API_KEY")
+        .ok()
+        .zip(ProgramName::from_str(&codex_bin.to_string_lossy()).ok())
+        .and_then(|(sec, prog)| {
+            let mut cfg = CliProviderConfig::codex().try_with_secret_env_var(sec).ok()?;
+            cfg.program = prog;
+            Some(cfg)
+        });
+    let agy_cfg = ProgramName::from_str(&agy_bin.to_string_lossy()).ok().map(|prog| {
+        let mut cfg = CliProviderConfig::agy();
+        cfg.program = prog;
+        cfg
+    });
+    assert!(codex_cfg.is_some());
+    assert!(agy_cfg.is_some());
+
+    if let (Some(codex_cfg), Some(agy_cfg)) = (codex_cfg, agy_cfg) {
+        let mut codex_port = CliWorkerPort::new(codex_cfg, shared_runner.clone(), Vec::new());
+        assert_eq!(codex_port.dispatch(job.clone()), Ok(()));
+        assert_eq!(
+            codex_port.poll_report(),
+            Some(symbiote_runtime::WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert!(matches!(
+            codex_port.poll_report(),
+            Some(symbiote_runtime::WorkerReport::Succeeded { .. })
+        ));
+
+        let mut agy_port =
+            ConcurrentCliWorkerPort::from_runner(agy_cfg, shared_runner.clone(), Vec::new());
+        let job_2 = DispatchedJob { job_id: JobId::const_new::<2>(), ..job.clone() };
+        assert_eq!(agy_port.dispatch(job_2), Ok(()));
+        assert_eq!(
+            agy_port.poll_report(),
+            Some(symbiote_runtime::WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        let agy_terminal = loop {
+            if let Some(report) = agy_port.poll_report() {
+                break report;
+            }
+            thread::yield_now();
+        };
+        assert!(matches!(agy_terminal, symbiote_runtime::WorkerReport::Succeeded { .. }));
+
+        assert_acli_18_captured_envs(
+            &codex_env_path,
+            &agy_env_path,
+            proxy_cred_canary,
+            openai_canary,
+            gemini_canary,
+            aws_canary,
+        );
+    }
+
+    assert_acli_18_failure_diagnostics_clean(
+        &fail_bin,
+        shared_runner,
+        job,
+        openai_canary,
+        proxy_cred_canary,
+    );
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-18`).
+#[cfg(unix)]
+#[test]
+fn acli_18_provider_secret_isolation_and_zero_diagnostic_leakage() {
+    use std::process::Command;
+
+    const PROXY_CRED_CANARY: &str = "http://corp:acli18-pxy-canary-5150@proxy.local:8443";
+    const OPENAI_CANARY: &str = "sk-acli18-openai-canary-8282";
+    const GEMINI_CANARY: &str = "gm-acli18-gemini-canary-9393";
+    const AWS_CANARY: &str = "aws-acli18-secret-canary-4747";
+
+    if std::env::var_os("SYMBIOTE_ACLI18_CHILD").is_some() {
+        run_acli_18_child(PROXY_CRED_CANARY, OPENAI_CANARY, GEMINI_CANARY, AWS_CANARY);
+        return;
+    }
+
+    let exe = std::env::current_exe();
+    assert!(exe.is_ok());
+    if let Ok(exe_path) = exe {
+        let status = Command::new(exe_path)
+            .args(["--exact", "acli_18_provider_secret_isolation_and_zero_diagnostic_leakage"])
+            .env("SYMBIOTE_ACLI18_CHILD", "1")
+            .env("HTTPS_PROXY", PROXY_CRED_CANARY)
+            .env("SSL_CERT_FILE", "/etc/ssl/corp-acli18.pem")
+            .env("CODEX_HOME", "/tmp/codex-acli18-home")
+            .env("OPENAI_API_KEY", OPENAI_CANARY)
+            .env("GEMINI_API_KEY", GEMINI_CANARY)
+            .env("AWS_SECRET_ACCESS_KEY", AWS_CANARY)
             .status();
         assert!(status.is_ok_and(|s| s.success()));
     }

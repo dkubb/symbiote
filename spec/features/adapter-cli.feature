@@ -162,3 +162,11 @@ Feature: Local CLI provider adapter for agy and codex
       Then the child receives proxy and CA bundle environment variables
       And the child does not receive undeclared secret variables
       And no forwarded value appears in Debug, Display, or errors
+
+    @ACLI-18
+    Scenario: Declared provider secrets stay isolated across providers
+      Given a shared StdProcessRunner with proxy, CA, and provider secrets
+      When codex declares OPENAI_API_KEY and agy declares zero secrets
+      Then codex receives proxy, CA, CODEX_HOME, and OPENAI_API_KEY only
+      And agy receives proxy and CA without CODEX_HOME or OPENAI_API_KEY
+      And failure diagnostics never leak secret or proxy values
