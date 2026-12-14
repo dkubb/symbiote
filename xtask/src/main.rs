@@ -531,7 +531,14 @@ fn forbidden_dst_coverage_target_selector(arg: &str) -> Option<&'static str> {
             "cargo-metadata" => Some("--cargo-metadata"),
             "archive-file" => Some("--archive-file"),
             "nextest-archive-file" => Some("--nextest-archive-file"),
+            "archive-format" => Some("--archive-format"),
+            "extract-to" => Some("--extract-to"),
+            "extract-overwrite" => Some("--extract-overwrite"),
+            "persist-extract-tempdir" => Some("--persist-extract-tempdir"),
             "binaries-metadata" => Some("--binaries-metadata"),
+            "workspace-remap" => Some("--workspace-remap"),
+            "target-dir-remap" => Some("--target-dir-remap"),
+            "build-dir-remap" => Some("--build-dir-remap"),
             _ => None,
         };
     }
@@ -564,16 +571,13 @@ fn reject_dst_coverage_target_selector(arg: &str) -> Result<(), String> {
 fn is_nextest_value_long_option(flag: &str) -> bool {
     matches!(
         flag,
-        "--archive-format"
-            | "--build-dir-remap"
-            | "--build-jobs"
+        "--build-jobs"
             | "--cargo-message-format"
             | "--cargo-profile"
             | "--color"
             | "--config"
             | "--config-file"
             | "--debugger"
-            | "--extract-to"
             | "--fail-uncovered-functions"
             | "--fail-uncovered-lines"
             | "--fail-uncovered-regions"
@@ -611,12 +615,10 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
             | "--success-output"
             | "--target"
             | "--target-dir"
-            | "--target-dir-remap"
             | "--test-threads"
             | "--tool-config-file"
             | "--tracer"
             | "--user-config-file"
-            | "--workspace-remap"
     )
 }
 
@@ -3111,40 +3113,44 @@ TOTAL                                         600                70    88.33%   
     }
 
     #[test]
-    fn preserves_build_dir_remap_option_in_dst_coverage() {
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&[
-                "--build-dir-remap",
-                "custom-build",
-                "--test-threads",
-                "1",
-            ])),
-            Ok(dst_cov_base(&["--build-dir-remap", "custom-build", "--test-threads", "1"]))
-        );
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&[
-                "--build-dir-remap",
-                "custom-build",
-                "--exact",
-            ])),
-            Ok(dst_cov_base(&["--build-dir-remap", "custom-build", "--", "--exact"]))
-        );
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap"])),
-            Err("option `--build-dir-remap` requires a value".to_owned())
-        );
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap="])),
-            Err("option `--build-dir-remap` requires a non-empty value".to_owned())
-        );
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap", ""])),
-            Err("option `--build-dir-remap` requires a non-empty value".to_owned())
-        );
-        assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap", "--test-threads", "1",])),
-            Err("option `--build-dir-remap` requires a value, got `--test-threads`".to_owned())
-        );
+    fn rejects_reuse_build_options_in_dst_coverage() {
+        let reuse_build_cases: &[(&[&str], &str)] = &[
+            (&["--build-dir-remap"], "--build-dir-remap"),
+            (&["--build-dir-remap", "custom-build", "--test-threads", "1"], "--build-dir-remap"),
+            (&["--build-dir-remap=custom-build"], "--build-dir-remap"),
+            (&["--build-dir-remap="], "--build-dir-remap"),
+            (&["--test-threads", "--build-dir-remap"], "--build-dir-remap"),
+            (&["--test-threads", "--build-dir-remap=custom-build"], "--build-dir-remap"),
+            (&["--target-dir-remap", "custom-target"], "--target-dir-remap"),
+            (&["--target-dir-remap=custom-target"], "--target-dir-remap"),
+            (&["--test-threads", "--target-dir-remap"], "--target-dir-remap"),
+            (&["--workspace-remap", "custom-workspace"], "--workspace-remap"),
+            (&["--workspace-remap=custom-workspace"], "--workspace-remap"),
+            (&["--test-threads", "--workspace-remap"], "--workspace-remap"),
+            (&["--archive-format", "tar-zst"], "--archive-format"),
+            (&["--archive-format=tar-zst"], "--archive-format"),
+            (&["--test-threads", "--archive-format"], "--archive-format"),
+            (&["--extract-to", "extract-dir"], "--extract-to"),
+            (&["--extract-to=extract-dir"], "--extract-to"),
+            (&["--test-threads", "--extract-to"], "--extract-to"),
+            (&["--extract-overwrite"], "--extract-overwrite"),
+            (&["--extract-overwrite=true"], "--extract-overwrite"),
+            (&["--test-threads", "--extract-overwrite"], "--extract-overwrite"),
+            (&["--persist-extract-tempdir"], "--persist-extract-tempdir"),
+            (&["--persist-extract-tempdir=true"], "--persist-extract-tempdir"),
+            (&["--test-threads", "--persist-extract-tempdir"], "--persist-extract-tempdir"),
+        ];
+
+        for (args, expected_selector) in reuse_build_cases {
+            let expected_err = format!(
+                "`dst-cov` is fixed to `-p symbiote-sim --test sim_scenarios`; target selector `{expected_selector}` is not allowed"
+            );
+            assert_eq!(
+                plan_dst_coverage_run_args(&owned_args(args)),
+                Err(expected_err),
+                "expected reuse-build rejection for {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -3592,7 +3598,8 @@ TOTAL                                         600                70    88.33%   
             (&["-j", "-p", "symbiote-kernel"], "-p"),
             (&["--jobs", "--lib"], "--lib"),
             (&["--build-jobs", "--workspace"], "--workspace"),
-            (&["--build-dir-remap", "--lib"], "--lib"),
+            (&["--cargo-profile", "--lib"], "--lib"),
+            (&["--build-dir-remap", "--lib"], "--build-dir-remap"),
             (&["-vj", "-1p"], "-p"),
         ];
 
