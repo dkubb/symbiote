@@ -2171,6 +2171,15 @@ where
     P: FnMut(Duration),
     O: FnMut(&str),
 {
+    if options.catalog == CatalogMode::Starter
+        && options.worker_mode == CliExecutionMode::WorkspaceWrite
+    {
+        return Err(AppError::InvalidConfig {
+            field: "catalog",
+            detail: "starter pattern catalog cannot be combined with workspace-write worker mode"
+                .to_owned(),
+        });
+    }
     let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
     let (mut router, steps, base_dir) =
         build_plan_router_with_base(&options.plan_path, &compiled, options.execution_mode)?;
@@ -2198,15 +2207,6 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
-    if options.catalog == CatalogMode::Starter
-        && options.worker_mode == CliExecutionMode::WorkspaceWrite
-    {
-        return Err(AppError::InvalidConfig {
-            field: "catalog",
-            detail: "starter pattern catalog cannot be combined with workspace-write worker mode"
-                .to_owned(),
-        });
-    }
     let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options, &base_dir);
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
@@ -3949,6 +3949,43 @@ tasks:
         }
 
         #[test]
+        fn programmatic_dry_run_rejects_starter_catalog_with_workspace_write() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("dry-run-catalog-conflict").ok()?;
+                let plan_path = tmp.write_plan(
+                    "one.yaml",
+                    "tasks:\n- id: T-A\n  title: One\n  status: pending\n",
+                )?;
+                let mut opts = base_options(plan_path);
+                opts.execution_mode = ExecutionMode::DryRun;
+                opts.catalog = CatalogMode::Starter;
+                opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "catalog", .. })
+                ));
+
+                opts.worker_mode = CliExecutionMode::ReadOnly;
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Ok(PlanExecutionOutput::DryRun(_))
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn temp_plan_dir_preserves_preexisting_marker_on_collision_and_early_error() {
             let checked = (|| -> Option<()> {
                 let sandbox = TempPlanDir::new("collision-sandbox").ok()?;
@@ -5612,7 +5649,7 @@ tasks:
                         && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
                     {
                         let opts = RunPlanOptions {
-                            plan_path,
+                            plan_path: plan_path.clone(),
                             provider: CliProviderChoice::Agy,
                             worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                             model: None,
@@ -5627,6 +5664,23 @@ tasks:
                             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                             format: OutputFormat::Json,
                         };
+                        let conflict = RunPlanOptions {
+                            plan_path,
+                            worker_mode: symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
+                            catalog: crate::cli::CatalogMode::Starter,
+                            ..opts.clone()
+                        };
+                        let conflict_out = execute_plan_with_spawner(
+                            &conflict,
+                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                            |_| {},
+                            |_| {},
+                        );
+                        let is_catalog_err = matches!(
+                            conflict_out,
+                            Err(crate::AppError::InvalidConfig { field: "catalog", .. })
+                        );
+                        prop_assert!(is_catalog_err);
                         let out = execute_plan_with_spawner(
                             &opts,
                             ThreadedProcessSpawner::new(FakeProcessRunner::new()),
