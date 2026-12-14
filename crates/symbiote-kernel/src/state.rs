@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use symbiote_context::{
-    Context, ContextError, ContextId, ContextStore, ContextStoreWitness, EffectiveInput,
+    Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreWitness,
+    EffectiveInput, MAX_CONTEXT_ITEMS, check_slices_byte_limit, common_prefix_len,
 };
 use symbiote_event_log::{
     Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
@@ -639,7 +640,7 @@ impl ExecutionState {
     /// Returns [`Refusal`] when `proposal.id` is repeated, causal admission
     /// fails, capacity is exhausted, kernel domain validation rejects the
     /// command, or `contexts` validation fails.
-    pub fn apply_with_contexts<Item: Clone + Eq + Hash, Diag>(
+    pub fn apply_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes, Diag>(
         &mut self,
         proposal: Proposal<Command, Diag>,
         contexts: &ContextStore<Item>,
@@ -666,7 +667,11 @@ impl ExecutionState {
     /// Returns `Ok(Err(refusal))` when causal admission, kernel validation, or
     /// `contexts` verification rejects the proposal and `persist` succeeds (or
     /// is skipped for a repeat refusal).
-    pub fn apply_with_contexts_and_persist<Item: Clone + Eq + Hash, Diag, PErr>(
+    pub fn apply_with_contexts_and_persist<
+        Item: Clone + Eq + Hash + ContextItemBytes,
+        Diag,
+        PErr,
+    >(
         &mut self,
         proposal: Proposal<Command, Diag>,
         contexts: &ContextStore<Item>,
@@ -767,7 +772,7 @@ impl ExecutionState {
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// `contexts` verification (including 0-port and multi-port composite
     /// entries), causal `EventLog` admission, or recorded `CausalDepth`.
-    pub fn replay_with_contexts<Item: Clone + Eq + Hash>(
+    pub fn replay_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
     ) -> Result<Self, KernelError> {
@@ -783,7 +788,7 @@ impl ExecutionState {
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// `contexts` verification, causal `EventLog` admission, `max_events`
     /// capacity, or recorded `CausalDepth`.
-    pub fn replay_with_contexts_and_max_events<Item: Clone + Eq + Hash>(
+    pub fn replay_with_contexts_and_max_events<Item: Clone + Eq + Hash + ContextItemBytes>(
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
         max_events: usize,
@@ -847,7 +852,7 @@ impl ExecutionState {
     ///
     /// Returns [`KernelError::UnknownJob`], [`KernelError::MissingContext`], or
     /// [`KernelError::Context`] when context resolution or join bounds fail.
-    pub fn derive_effective_input<Item: Clone + Eq>(
+    pub fn derive_effective_input<Item: Clone + Eq + ContextItemBytes>(
         &self,
         job: JobId,
         store: &ContextStore<Item>,
@@ -2371,7 +2376,7 @@ impl ExecutionState {
         });
     }
 
-    fn verify_witnessed_contexts<Item: Clone + Eq + Hash>(
+    fn verify_witnessed_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
         &self,
         witnessed: &WitnessedTransition,
         contexts: &ContextStore<Item>,
@@ -2420,18 +2425,25 @@ impl ExecutionState {
                 ..
             } => match reason {
                 CompositeEntryRejectionReason::ContextLimitExceeded => {
-                    match self.join_dependency_contexts(consumed_pairs, contexts) {
+                    match self.check_dependency_join_bounds(consumed_pairs, contexts) {
                         Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(None),
                         Err(err) => Err(err),
-                        Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
+                        Ok(()) => Err(KernelError::CompositeEntryStillAdmissible {
                             scope: *parent_scope,
                             transition: *transition,
                         }),
                     }
                 }
-                CompositeEntryRejectionReason::RecordTooLarge
-                | CompositeEntryRejectionReason::InvalidRecord => {
-                    self.join_dependency_contexts(consumed_pairs, contexts).map(|_| None)
+                CompositeEntryRejectionReason::RecordTooLarge => {
+                    match self.check_dependency_join_bounds(consumed_pairs, contexts) {
+                        Ok(()) | Err(KernelError::Context(ContextError::ByteLimitExceeded)) => {
+                            Ok(None)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                CompositeEntryRejectionReason::InvalidRecord => {
+                    self.check_dependency_join_bounds(consumed_pairs, contexts).map(|()| None)
                 }
             },
             TransitionEffect::ExitComposite(eff) => Ok(self
@@ -2454,7 +2466,7 @@ impl ExecutionState {
         }
     }
 
-    fn verify_succeed_job_contexts<Item: Clone + Eq>(
+    fn verify_succeed_job_contexts<Item: Clone + Eq + ContextItemBytes>(
         &self,
         event_id: EventId,
         eff: &SucceedJobEffect,
@@ -2837,7 +2849,7 @@ impl<'a> ExecutionView<'a> {
     /// [`KernelError::Petri`], [`KernelError::MissingContext`], or [`KernelError::Context`]
     /// when scope lookup, composite transition validation, token selection, or context
     /// resolution/join fails.
-    pub fn derive_composite_entry_input<Item: Clone + Eq>(
+    pub fn derive_composite_entry_input<Item: Clone + Eq + ContextItemBytes>(
         &self,
         ready: &ReadyTransition,
         contexts: &ContextStore<Item>,
@@ -3003,8 +3015,20 @@ fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) 
     dep_tokens.any(|(origin, id)| origin != first_origin || id != first_id)
 }
 
+type BorrowedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize);
+type VerifiedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize, VerifiedContributions);
+type BorrowedJoinPlan<'a, Item> = (Vec<&'a [Item]>, usize, Option<VerifiedContributions>);
+
 impl ExecutionState {
-    fn join_dependency_contexts<Item: Clone + Eq>(
+    fn check_dependency_join_bounds<Item: Eq + ContextItemBytes>(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+        store: &ContextStore<Item>,
+    ) -> Result<(), KernelError> {
+        self.collect_dependency_join_slices(tokens, store).map(|_| ())
+    }
+
+    fn join_dependency_contexts<Item: Clone + Eq + ContextItemBytes>(
         &self,
         tokens: &[(PortKind, KernelToken)],
         store: &ContextStore<Item>,
@@ -3012,11 +3036,11 @@ impl ExecutionState {
         self.join_dependency_contexts_with_contributions(tokens, store).map(|(ctx, _)| ctx)
     }
 
-    fn join_dependency_contexts_with_contributions<Item: Clone + Eq>(
+    fn collect_dependency_join_slices<'a, Item: Eq + ContextItemBytes>(
         &self,
         tokens: &[(PortKind, KernelToken)],
-        store: &ContextStore<Item>,
-    ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
+        store: &'a ContextStore<Item>,
+    ) -> Result<BorrowedJoinPlan<'a, Item>, KernelError> {
         let mut dep_origins = Vec::new();
         let mut dep_contexts = Vec::new();
         for (kind, token) in tokens {
@@ -3031,7 +3055,8 @@ impl ExecutionState {
         }
         if dep_contexts.is_empty() {
             return Ok((
-                Context::empty(),
+                Vec::new(),
+                0,
                 Some(VerifiedContributionSet {
                     witness: store.provenance_witness(),
                     entries: Arc::from([]),
@@ -3045,25 +3070,55 @@ impl ExecutionState {
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
                 .filter(|contribs| contribs.is_valid_for(store))
                 .cloned();
-            return Ok((dep_contexts[0].clone(), contribs));
+            return Ok((vec![dep_contexts[0].items()], dep_contexts[0].len(), contribs));
         }
-        if let Some((joined, contribs)) =
-            join_with_verified_contributions(&dep_origins, &self.token_lineage, store)?
+        if let Some((slices, total_len, contribs)) =
+            join_slices_with_verified_contributions(&dep_origins, &self.token_lineage, store)?
         {
-            return Ok((joined, Some(contribs)));
+            return Ok((slices, total_len, Some(contribs)));
         }
-        if let Some(joined) = try_provenance_join(&dep_origins, &self.token_lineage, store)? {
-            return Ok((joined, None));
+        if let Some((slices, total_len)) =
+            try_provenance_join_slices(&dep_origins, &self.token_lineage, store)?
+        {
+            return Ok((slices, total_len, None));
         }
-        Context::join(&dep_contexts).map(|ctx| (ctx, None)).map_err(KernelError::Context)
+        let slices: Vec<&'a [Item]> = dep_contexts.iter().map(|ctx| ctx.items()).collect();
+        let prefix_len = common_prefix_len(&slices);
+        let mut total_len = prefix_len;
+        let mut parts: Vec<&'a [Item]> = Vec::with_capacity(slices.len() + 1);
+        parts.push(&slices[0][..prefix_len]);
+        for slice in &slices {
+            let suffix = &slice[prefix_len..];
+            if suffix.len() > MAX_CONTEXT_ITEMS - total_len {
+                return Err(KernelError::Context(ContextError::LimitExceeded));
+            }
+            total_len += suffix.len();
+            parts.push(suffix);
+        }
+        let _ = check_slices_byte_limit(&parts).map_err(KernelError::Context)?;
+        Ok((parts, total_len, None))
+    }
+
+    fn join_dependency_contexts_with_contributions<Item: Clone + Eq + ContextItemBytes>(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+        store: &ContextStore<Item>,
+    ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
+        let (slices, total_len, contribs) = self.collect_dependency_join_slices(tokens, store)?;
+        let mut joined = Vec::with_capacity(total_len);
+        for slice in slices {
+            joined.extend_from_slice(slice);
+        }
+        let context = Context::try_new(joined).map_err(KernelError::Context)?;
+        Ok((context, contribs))
     }
 }
 
-fn join_with_verified_contributions<Item: Clone + Eq>(
+fn join_slices_with_verified_contributions<'a, Item: Eq + ContextItemBytes>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
-    store: &ContextStore<Item>,
-) -> Result<Option<(Context<Item>, VerifiedContributions)>, KernelError> {
+    store: &'a ContextStore<Item>,
+) -> Result<Option<VerifiedSliceJoin<'a, Item>>, KernelError> {
     let mut root_contribs: Vec<&[VerifiedContribution]> = Vec::with_capacity(roots.len());
     for root in roots {
         let Some(contribs) = lineage
@@ -3091,17 +3146,18 @@ fn join_with_verified_contributions<Item: Clone + Eq>(
     let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
         return Err(KernelError::Context(ContextError::LimitExceeded));
     };
-    let mut joined = Vec::with_capacity(total_len);
-    for slice in merged.iter().filter_map(|contrib| {
-        store
-            .get(contrib.context_id)
-            .and_then(|ctx| ctx.items().get(contrib.delta_start..contrib.delta_end))
-    }) {
-        joined.extend_from_slice(slice);
-    }
-    let context = Context::try_new(joined).map_err(KernelError::Context)?;
+    let slices: Vec<&'a [Item]> = merged
+        .iter()
+        .filter_map(|contrib| {
+            store
+                .get(contrib.context_id)
+                .and_then(|ctx| ctx.items().get(contrib.delta_start..contrib.delta_end))
+        })
+        .collect();
+    let _ = check_slices_byte_limit(&slices).map_err(KernelError::Context)?;
     Ok(Some((
-        context,
+        slices,
+        total_len,
         VerifiedContributionSet { witness: store.provenance_witness(), entries: Arc::from(merged) },
     )))
 }
@@ -3155,15 +3211,15 @@ fn collect_indexed_lineage(
     Some(nodes)
 }
 
-fn try_provenance_join<Item: Clone + Eq>(
+fn try_provenance_join_slices<'a, Item: Eq + ContextItemBytes>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
-    store: &ContextStore<Item>,
-) -> Result<Option<Context<Item>>, KernelError> {
+    store: &'a ContextStore<Item>,
+) -> Result<Option<BorrowedSliceJoin<'a, Item>>, KernelError> {
     let Some(nodes) = collect_indexed_lineage(roots, lineage) else {
         return Ok(None);
     };
-    let mut deltas: Vec<&[Item]> = Vec::with_capacity(nodes.len());
+    let mut deltas: Vec<&'a [Item]> = Vec::with_capacity(nodes.len());
     let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut node_contribs: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
     let mut seen_stamp: Vec<usize> = vec![0; nodes.len()];
@@ -3213,11 +3269,8 @@ fn try_provenance_join<Item: Clone + Eq>(
     let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
         return Err(KernelError::Context(ContextError::LimitExceeded));
     };
-    let mut joined = Vec::with_capacity(total_len);
-    for delta in deltas {
-        joined.extend_from_slice(delta);
-    }
-    Context::try_new(joined).map(Some).map_err(KernelError::Context)
+    let _ = check_slices_byte_limit(&deltas).map_err(KernelError::Context)?;
+    Ok(Some((deltas, total_len)))
 }
 
 fn dedup_causes(ids: &[EventId]) -> Vec<EventId> {
@@ -3637,7 +3690,7 @@ mod tests {
         assert_eq!(checked, Some(()));
     }
 
-    mod execution_state {
+    pub(super) mod execution_state {
         use super::*;
         use crate::protocol::KernelError;
 
@@ -3995,10 +4048,12 @@ mod tests {
             }
         }
 
-        mod apply_with_contexts {
+        pub(in crate::state) mod apply_with_contexts {
             use std::hash::Hash;
 
-            use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
+            use symbiote_context::{
+                Context, ContextError, ContextItemBytes, ContextStore, MAX_CONTEXT_ITEMS,
+            };
             use symbiote_petri::PortKind;
 
             use super::*;
@@ -4075,7 +4130,7 @@ mod tests {
                     .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
             }
 
-            fn run_atomic_with_contexts<Item: Clone + Eq + Hash>(
+            fn run_atomic_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
                 state: &mut ExecutionState,
                 contexts: &ContextStore<Item>,
                 seq: &mut u64,
@@ -4108,7 +4163,7 @@ mod tests {
                 Some(())
             }
 
-            fn setup_two_branch_ready<Item: Clone + Eq + Hash>(
+            fn setup_two_branch_ready<Item: Clone + Eq + Hash + ContextItemBytes>(
                 wf: WorkflowNet<CapabilityId, GuardTag>,
                 store: &ContextStore<Item>,
                 seed: ContextId,
@@ -4715,7 +4770,9 @@ mod tests {
                 .ok()
             }
 
-            fn build_two_branch_join_state<Item: Clone + Eq + Hash>(
+            pub(in crate::state) fn build_two_branch_join_state<
+                Item: Clone + Eq + Hash + ContextItemBytes,
+            >(
                 store: &ContextStore<Item>,
                 c1: ContextId,
                 c2: ContextId,
@@ -5936,11 +5993,19 @@ mod tests {
                 );
             }
 
+            fn flatten_slice_join(
+                res: Result<Option<crate::state::BorrowedSliceJoin<'_, u8>>, KernelError>,
+            ) -> Result<Option<Vec<u8>>, KernelError> {
+                res.map(|opt| {
+                    opt.map(|(slices, _)| slices.into_iter().flatten().copied().collect())
+                })
+            }
+
             #[test]
             fn provenance_join_handles_duplicate_roots_and_falls_back_on_inconsistent_lineage() {
                 use std::collections::BTreeMap;
 
-                use crate::state::{TokenLineage, try_provenance_join};
+                use crate::state::{TokenLineage, try_provenance_join_slices};
 
                 let checked = (|| -> Option<()> {
                     let e1 = EventId::try_new(1, 1).ok()?;
@@ -5965,8 +6030,8 @@ mod tests {
                         },
                     ));
                     assert_eq!(
-                        try_provenance_join(&[e1, e1], &lin, &store).ok().flatten(),
-                        Context::try_new(vec![1, 2]).ok()
+                        flatten_slice_join(try_provenance_join_slices(&[e1, e1], &lin, &store)),
+                        Ok(Some(vec![1, 2]))
                     );
 
                     // Shared ancestor diamond with repeated parent references in sub_order.
@@ -5989,8 +6054,8 @@ mod tests {
                         },
                     ));
                     assert_eq!(
-                        try_provenance_join(&[e3], &lin, &store).ok().flatten(),
-                        Context::try_new(vec![1, 2, 3]).ok()
+                        flatten_slice_join(try_provenance_join_slices(&[e3], &lin, &store)),
+                        Ok(Some(vec![1, 2, 3]))
                     );
 
                     // Non-empty passthrough returns Ok(None) (falls back to Context::join).
@@ -6004,7 +6069,7 @@ mod tests {
                             verified_contributions: None,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &bad_pass, &store), Ok(None));
+                    assert_eq!(try_provenance_join_slices(&[e4], &bad_pass, &store), Ok(None));
 
                     // Shorter-than-prefix child and mismatched-prefix child return Ok(None).
                     let mut short_lin = lin.clone();
@@ -6017,7 +6082,7 @@ mod tests {
                             verified_contributions: None,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &short_lin, &store), Ok(None));
+                    assert_eq!(try_provenance_join_slices(&[e4], &short_lin, &store), Ok(None));
 
                     let mut diff_lin = lin.clone();
                     drop(diff_lin.insert(
@@ -6029,7 +6094,7 @@ mod tests {
                             verified_contributions: None,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &diff_lin, &store), Ok(None));
+                    assert_eq!(try_provenance_join_slices(&[e4], &diff_lin, &store), Ok(None));
 
                     // Missing ancestor ContextId in store fails closed with MissingContext.
                     let missing_id = ContextId::const_new::<999>();
@@ -6044,9 +6109,253 @@ mod tests {
                         },
                     ));
                     assert_eq!(
-                        try_provenance_join(&[e4], &missing_lin, &store),
+                        try_provenance_join_slices(&[e4], &missing_lin, &store),
                         Err(KernelError::MissingContext(missing_id))
                     );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            fn build_n_branch_composite_fan_in_workflow(
+                branches: usize,
+            ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p_entry = PlaceId::const_new::<1>();
+                let p_exit = PlaceId::const_new::<200>();
+                let mut places = vec![p_entry, p_exit];
+                let mut fork_outs = Vec::with_capacity(branches);
+                let mut join_ins = Vec::with_capacity(branches);
+                let mut transitions = Vec::new();
+                for i in 0..branches {
+                    let p_in = PlaceId::try_new(u16::try_from(10 + i).ok()?).ok()?;
+                    let p_out = PlaceId::try_new(u16::try_from(100 + i).ok()?).ok()?;
+                    places.push(p_in);
+                    places.push(p_out);
+                    fork_outs.push(p_in);
+                    join_ins.push(InputPort::dependency(p_out, None));
+                    transitions.push(
+                        Transition::try_atomic(
+                            TransitionId::try_new(u16::try_from(10 + i).ok()?).ok()?,
+                            vec![InputPort::dependency(p_in, None)],
+                            vec![p_out],
+                            CapabilityId::try_new(u16::try_from(10 + i).ok()?).ok()?,
+                        )
+                        .ok()?,
+                    );
+                }
+                transitions.push(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p_entry, None)],
+                        fork_outs,
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?,
+                );
+                let child_p1 = PlaceId::const_new::<1>();
+                let child_p2 = PlaceId::const_new::<2>();
+                let child_wf = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![child_p1, child_p2],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(child_p1, None)],
+                                vec![child_p2],
+                                CapabilityId::const_new::<200>(),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    child_p1,
+                    child_p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                transitions.push(
+                    Transition::try_composite(
+                        TransitionId::const_new::<200>(),
+                        join_ins,
+                        vec![p_exit],
+                        child_wf,
+                    )
+                    .ok()?,
+                );
+                WorkflowNet::try_new(
+                    PetriNet::try_new(places, transitions).ok()?,
+                    p_entry,
+                    p_exit,
+                    Vec::new(),
+                )
+                .ok()
+            }
+
+            #[derive(Debug)]
+            struct CloneCountedPayload {
+                bytes: usize,
+                clones: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+            }
+
+            impl Clone for CloneCountedPayload {
+                fn clone(&self) -> Self {
+                    let _ = self.clones.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    Self { bytes: self.bytes, clones: std::sync::Arc::clone(&self.clones) }
+                }
+            }
+
+            impl PartialEq for CloneCountedPayload {
+                fn eq(&self, other: &Self) -> bool {
+                    self.bytes == other.bytes
+                }
+            }
+
+            impl Eq for CloneCountedPayload {}
+
+            impl core::hash::Hash for CloneCountedPayload {
+                fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                    self.bytes.hash(state);
+                }
+            }
+
+            impl symbiote_context::ContextItemBytes for CloneCountedPayload {
+                fn context_item_bytes(&self) -> usize {
+                    self.bytes
+                }
+            }
+
+            fn complete_n_branch_composite_fan_in_jobs(
+                branches: usize,
+                seed_id: ContextId,
+                branch_output_id: ContextId,
+                store: &ContextStore<CloneCountedPayload>,
+            ) -> Option<(ExecutionState, u64)> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = build_n_branch_composite_fan_in_workflow(branches)?;
+                let mut state = ExecutionState::new();
+                let mut seq = 1u64;
+                let mut apply = |st: &mut ExecutionState, cmd: Command| -> Option<()> {
+                    let eid = EventId::try_new(1, seq).ok()?;
+                    seq += 1;
+                    drop(st.apply_with_contexts(Proposal::new(eid, cmd), store).ok()?);
+                    Some(())
+                };
+                for cmd in [
+                    Command::StartSession {
+                        session: SessionId::const_new::<64>(),
+                        workflow: wf,
+                        initial_context_id: seed_id,
+                        entry_outcome: tag,
+                        run_salt: None,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<1>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<1>(),
+                        outcome: tag,
+                        output_context_id: seed_id,
+                        proposed_expansion: None,
+                    },
+                ] {
+                    apply(&mut state, cmd)?;
+                }
+                for i in 0..branches {
+                    let job = JobId::try_new(u64::try_from(10 + i).ok()?).ok()?;
+                    let tr = TransitionId::try_new(u16::try_from(10 + i).ok()?).ok()?;
+                    for cmd in [
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: tr,
+                            selected_indices: vec![0],
+                        },
+                        Command::SubmitJob { job, deadline_epoch_ms: None },
+                        Command::MarkRunning { job },
+                        Command::ReportSuccess {
+                            job,
+                            outcome: tag,
+                            output_context_id: branch_output_id,
+                            proposed_expansion: None,
+                        },
+                    ] {
+                        apply(&mut state, cmd)?;
+                    }
+                }
+                Some((state, seq))
+            }
+
+            #[test]
+            fn oversized_sixty_four_branch_fan_in_fails_byte_cap_with_zero_item_clones() {
+                use core::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::Arc;
+
+                use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+                let checked = (|| -> Option<()> {
+                    const BRANCHES: usize = 64;
+                    let clones = Arc::new(AtomicUsize::new(0));
+                    let mut store = ContextStore::<CloneCountedPayload>::new();
+                    let seed_id = store.intern(Context::empty()).ok()?;
+                    let big_id = store
+                        .intern(
+                            Context::try_new(vec![CloneCountedPayload {
+                                bytes: MAX_CONTEXT_TOTAL_BYTES,
+                                clones: Arc::clone(&clones),
+                            }])
+                            .ok()?,
+                        )
+                        .ok()?;
+                    let (mut state, seq) =
+                        complete_n_branch_composite_fan_in_jobs(BRANCHES, seed_id, big_id, &store)?;
+
+                    // Reset clone counter before 64-branch x 2 MiB = 128 MiB fan-in derivation & rejection.
+                    clones.store(0, Ordering::Relaxed);
+                    let ready = state.view().ready_composite_entries().into_iter().next()?;
+                    assert_eq!(
+                        state.view().derive_composite_entry_input(&ready, &store),
+                        Err(KernelError::Context(ContextError::ByteLimitExceeded))
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+                    // Unchecked replayed state also enforces borrowed byte cap with 0 clones.
+                    let unchecked = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                    assert_eq!(
+                        unchecked.view().derive_composite_entry_input(&ready, &store),
+                        Err(KernelError::Context(ContextError::ByteLimitExceeded))
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+                    // RejectCompositeEntry { RecordTooLarge } validates & replays with 0 clones!
+                    let reject_eid = EventId::try_new(1, seq).ok()?;
+                    drop(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    reject_eid,
+                                    Command::RejectCompositeEntry {
+                                        parent_scope: ready.scope,
+                                        transition: ready.transition,
+                                        selected_indices: ready.selected_indices,
+                                        reason:
+                                            crate::CompositeEntryRejectionReason::RecordTooLarge,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
+                    drop(
+                        ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)
+                            .ok()?,
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -7675,7 +7984,7 @@ mod proptests {
         }
     }
 
-    mod execution_state {
+    pub(super) mod execution_state {
         use super::*;
 
         mod apply_with_persist {
@@ -8400,6 +8709,87 @@ mod proptests {
                                         .derive_effective_input(JobId::const_new::<4>(), &alt_store)
                                 );
                             }
+                        }
+                    }
+                }
+
+                #[test]
+                fn oversized_fan_in_byte_limit_fails_with_zero_clones_across_branch_sizes(
+                    branch_bytes in prop_oneof![
+                        0usize..=1024,
+                        (symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 - 2)
+                            ..=(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 2),
+                    ],
+                ) {
+                    use core::hash::{Hash, Hasher};
+                    use core::sync::atomic::{AtomicUsize, Ordering};
+                    use std::sync::Arc;
+
+                    use symbiote_context::{ContextItemBytes, MAX_CONTEXT_TOTAL_BYTES};
+
+                    #[derive(Debug)]
+                    struct PropCounted {
+                        bytes: usize,
+                        clones: Arc<AtomicUsize>,
+                    }
+
+                    impl Clone for PropCounted {
+                        fn clone(&self) -> Self {
+                            let _ = self.clones.fetch_add(1, Ordering::Relaxed);
+                            Self { bytes: self.bytes, clones: Arc::clone(&self.clones) }
+                        }
+                    }
+
+                    impl PartialEq for PropCounted {
+                        fn eq(&self, other: &Self) -> bool {
+                            self.bytes == other.bytes
+                        }
+                    }
+
+                    impl Eq for PropCounted {}
+
+                    impl Hash for PropCounted {
+                        fn hash<H: Hasher>(&self, state: &mut H) {
+                            self.bytes.hash(state);
+                        }
+                    }
+
+                    impl ContextItemBytes for PropCounted {
+                        fn context_item_bytes(&self) -> usize {
+                            self.bytes
+                        }
+                    }
+
+                    let clones = Arc::new(AtomicUsize::new(0));
+                    let mut store = ContextStore::<PropCounted>::new();
+                    if let (Ok(c1), Ok(c2)) = (
+                        store.intern(Context::empty()),
+                        store.intern(
+                            Context::try_new(vec![PropCounted {
+                                bytes: branch_bytes,
+                                clones: Arc::clone(&clones),
+                            }])
+                            .ok()
+                            .unwrap_or_else(Context::empty),
+                        ),
+                    ) && let Some(state) =
+                        crate::state::tests::execution_state::apply_with_contexts::build_two_branch_join_state(
+                            &store, c1, c2,
+                        )
+                    {
+                        clones.store(0, Ordering::Relaxed);
+                        let res = state.derive_effective_input(JobId::const_new::<4>(), &store);
+                        if branch_bytes * 2 > MAX_CONTEXT_TOTAL_BYTES {
+                            prop_assert_eq!(
+                                res,
+                                Err(KernelError::Context(
+                                    symbiote_context::ContextError::ByteLimitExceeded
+                                ))
+                            );
+                            prop_assert_eq!(clones.load(Ordering::Relaxed), 0);
+                        } else {
+                            prop_assert!(res.is_ok());
+                            prop_assert_eq!(res.ok().map(|e| e.context().len()), Some(2));
                         }
                     }
                 }

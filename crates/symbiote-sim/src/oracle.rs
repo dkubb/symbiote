@@ -325,7 +325,7 @@ impl InvariantOracle {
     ///
     /// Returns [`OracleError`] if the snapshot has overlapping accepted/rejected IDs,
     /// fails context-verified replay, or produces a differing [`StateFingerprint`].
-    pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash>(
+    pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
         snapshot: &EventLogSnapshot,
         contexts: &ContextStore<Item>,
         seed: u64,
@@ -635,7 +635,7 @@ pub fn verify_replay_confluence(
 ///
 /// Returns [`OracleError`] when `snapshot` lists an overlapping accepted/rejected
 /// `EventId`, fails context-verified baseline or trial replay, or violates replay confluence.
-pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash>(
+pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
     snapshot: &EventLogSnapshot,
     contexts: &ContextStore<Item>,
     seed: u64,
@@ -732,7 +732,7 @@ mod tests {
     use core::hash::Hash;
 
     use symbiote_atlas::{composite_step, fan_out_join, sequence};
-    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
     use symbiote_event_log::{EventId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, FailureKind, INITIAL_REVISION_ID, JobId,
@@ -749,7 +749,7 @@ mod tests {
         verify_replay_confluence,
     };
 
-    fn apply_seq_with_contexts<Item: Clone + Eq + Hash>(
+    fn apply_seq_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
         cmds: Vec<(u16, u64, Command)>,
         contexts: &ContextStore<Item>,
     ) -> Option<ExecutionState> {

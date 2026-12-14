@@ -3793,7 +3793,9 @@ fn two_branch_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, Guard
     )?)
 }
 
-fn prepare_two_branch_state<Item: Clone + Eq + core::hash::Hash>(
+fn prepare_two_branch_state<
+    Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
+>(
     store: &ContextStore<Item>,
     seed_ctx: ContextId,
     left_ctx: ContextId,

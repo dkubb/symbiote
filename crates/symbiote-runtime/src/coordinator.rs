@@ -31,7 +31,7 @@ use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, W
 mod persisted {
     use core::hash::Hash;
 
-    use symbiote_context::{ContextStore, EffectiveInput};
+    use symbiote_context::{ContextItemBytes, ContextStore, EffectiveInput};
     use symbiote_event_log::{Accepted, EventId, Proposal, Refusal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, ExecutionView, Fact, JobId, KernelError,
@@ -100,7 +100,7 @@ mod persisted {
             &mut self.store
         }
 
-        pub(super) fn derive_effective_input<Item: Clone + Eq>(
+        pub(super) fn derive_effective_input<Item: Clone + Eq + ContextItemBytes>(
             &self,
             job: JobId,
             contexts: &ContextStore<Item>,
@@ -146,7 +146,7 @@ mod persisted {
             Ok(())
         }
 
-        pub(super) fn replay_store<Item: Clone + Eq + Hash>(
+        pub(super) fn replay_store<Item: Clone + Eq + Hash + ContextItemBytes>(
             store: &S,
             contexts: &ContextStore<Item>,
         ) -> Result<ExecutionState, RuntimeError> {
@@ -177,7 +177,7 @@ mod persisted {
             })
         }
 
-        pub(super) fn recover<Item: Clone + Eq + Hash>(
+        pub(super) fn recover<Item: Clone + Eq + Hash + ContextItemBytes>(
             store: S,
             contexts: &ContextStore<Item>,
         ) -> Result<Self, RuntimeError> {
@@ -185,7 +185,7 @@ mod persisted {
             Ok(Self { state, store, fresh_store_check: FreshStoreCheck::VerifiedEmptyOrRecovered })
         }
 
-        pub(super) fn apply_and_persist<Item: Clone + Eq + Hash, Diag>(
+        pub(super) fn apply_and_persist<Item: Clone + Eq + Hash + ContextItemBytes, Diag>(
             &mut self,
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
@@ -193,7 +193,10 @@ mod persisted {
             self.apply_and_persist_with_origin(proposal, contexts).map_err(|(err, _)| err)
         }
 
-        pub(super) fn apply_and_persist_with_origin<Item: Clone + Eq + Hash, Diag>(
+        pub(super) fn apply_and_persist_with_origin<
+            Item: Clone + Eq + Hash + ContextItemBytes,
+            Diag,
+        >(
             &mut self,
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
@@ -1518,14 +1521,6 @@ where
                     })
                     .map(TickOutcome::Progressed)
                 }
-                Err(RuntimeError::Context(ContextError::ByteLimitExceeded)) => self
-                    .apply_coordinator_command(Command::RejectCompositeEntry {
-                        parent_scope: ready.scope,
-                        transition: ready.transition,
-                        selected_indices: ready.selected_indices,
-                        reason: CompositeEntryRejectionReason::RecordTooLarge,
-                    })
-                    .map(TickOutcome::Progressed),
                 Err(err) => Err(err),
             },
             Err(KernelError::Context(ContextError::LimitExceeded)) => self
@@ -1534,6 +1529,14 @@ where
                     transition: ready.transition,
                     selected_indices: ready.selected_indices,
                     reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                })
+                .map(TickOutcome::Progressed),
+            Err(KernelError::Context(ContextError::ByteLimitExceeded)) => self
+                .apply_coordinator_command(Command::RejectCompositeEntry {
+                    parent_scope: ready.scope,
+                    transition: ready.transition,
+                    selected_indices: ready.selected_indices,
+                    reason: CompositeEntryRejectionReason::RecordTooLarge,
                 })
                 .map(TickOutcome::Progressed),
             Err(err) => Err(RuntimeError::Kernel(err)),
@@ -1602,9 +1605,11 @@ where
                     })
                     .map(TickOutcome::Progressed);
             }
+            Err(KernelError::Context(ContextError::ByteLimitExceeded)) => {
+                return Err(RuntimeError::Context(ContextError::ByteLimitExceeded));
+            }
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
-        let _ = input.context().check_byte_limit().map_err(RuntimeError::Context)?;
 
         let deadline_epoch_ms = self.worker.next_job_deadline(crate::JobDeadlineTarget {
             scope,
@@ -1817,7 +1822,7 @@ fn has_retry_evidence_in_current_in_doubt(
     reason = "internal recovery helper matching persisted JobSucceeded/ValidationRejected facts"
 )]
 fn is_succeeded_report_already_persisted<
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
 >(
@@ -1890,7 +1895,7 @@ fn is_succeeded_report_already_persisted<
 }
 
 fn is_unacknowledged_report_already_persisted<
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
 >(
@@ -1993,7 +1998,7 @@ fn is_capped_droppable_report<Item>(view: ExecutionView<'_>, report: &WorkerRepo
 }
 
 fn reconcile_persisted_unacknowledged_report<
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,
