@@ -1270,6 +1270,16 @@ struct ThreadedHttpOutcome {
     unconfirmed_stop: Option<Box<dyn SpawnedHttpRequest>>,
 }
 
+fn reap_joined_http_worker(
+    handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
+    exited_tx: &mpsc::SyncSender<()>,
+) {
+    if let Ok(worker) = handle_rx.recv() {
+        drop(worker.join());
+        let _ = exited_tx.send(());
+    }
+}
+
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a background thread executing an [`HttpTransport`].
 ///
 /// [`SpawnedHttpRequest::cancel`] marks the handle cancelled so work that has
@@ -1282,7 +1292,7 @@ struct ThreadedHttpOutcome {
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<ThreadedHttpOutcome>>,
     unconfirmed_stop: Option<Box<dyn SpawnedHttpRequest>>,
-    join_handle: Option<thread::JoinHandle<()>>,
+    exited_rx: Option<mpsc::Receiver<()>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
 }
@@ -1306,13 +1316,15 @@ impl ThreadedHttpHandle {
     }
 
     fn check_thread_exited(&mut self) -> bool {
-        if self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return false;
+        let Some(exited_rx) = self.exited_rx.as_ref() else {
+            return true;
+        };
+        if exited_rx.try_recv().is_ok() {
+            self.exited_rx = None;
+            true
+        } else {
+            false
         }
-        if let Some(finished) = self.join_handle.take() {
-            drop(finished.join());
-        }
-        true
     }
 
     fn absorb_unconfirmed_stop_from_receiver(&mut self) {
@@ -1478,8 +1490,14 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<ThreadedHttpOutcome>(1);
+        let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
+        let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
-        let join_handle = thread::Builder::new()
+        let _reaper = thread::Builder::new()
+            .spawn(move || reap_joined_http_worker(&handle_rx, &exited_tx))
+            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+
+        let worker_handle = thread::Builder::new()
             .spawn(move || {
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
@@ -1517,11 +1535,12 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                 }
             })
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        drop(handle_tx.send(worker_handle));
 
         Ok(ThreadedHttpHandle {
             receiver: Some(rx),
             unconfirmed_stop: None,
-            join_handle: Some(join_handle),
+            exited_rx: Some(exited_rx),
             cancelled,
             completed: false,
         })
@@ -2810,6 +2829,76 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        #[test]
+        fn threaded_http_handle_poll_stays_nonblocking_during_tls_teardown() {
+            use std::cell::RefCell;
+            use std::sync::mpsc;
+
+            thread_local! {
+                static TLS_HTTP_DROP_GATE: RefCell<Option<HttpDropGate>> = const { RefCell::new(None) };
+            }
+
+            #[derive(Clone)]
+            struct TlsDropBlockingTransport {
+                pending_gate: Arc<Mutex<Option<HttpDropGate>>>,
+                response: HttpResponse,
+            }
+
+            impl HttpTransport for TlsDropBlockingTransport {
+                fn post_json(
+                    &mut self,
+                    _request: &HttpRequest,
+                ) -> Result<HttpResponse, TransportError> {
+                    if let Some(gate) = self.pending_gate.lock().ok().and_then(|mut s| s.take()) {
+                        TLS_HTTP_DROP_GATE.with(|slot| {
+                            *slot.borrow_mut() = Some(gate);
+                        });
+                    }
+                    Ok(self.response.clone())
+                }
+            }
+
+            // Also cover reaper early-exit path when the worker-handle channel closes unsent.
+            let (dropped_tx, closed_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
+            let (unused_exited_tx, unused_exited_rx) = mpsc::sync_channel::<()>(1);
+            drop(dropped_tx);
+            super::super::reap_joined_http_worker(&closed_rx, &unused_exited_tx);
+            assert!(unused_exited_rx.try_recv().is_err());
+
+            let checked = sample_request(Vec::new(), r#"{"req":"tls-drop"}"#).map(|req| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: r#"{"after":"tls-drop"}"#.to_owned(),
+                };
+                let transport = TlsDropBlockingTransport {
+                    pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                    response: expected.clone(),
+                };
+                let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+                let handle = spawner.spawn_post_json(&req);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
+                    assert_eq!(h.try_poll(), Ok(None));
+                    assert!(h.cancel().is_err());
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != super::super::HttpStopStatus::ConfirmedStopped {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(h.cancel(), Ok(()));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
         #[derive(Clone)]
         struct HttpBudgetSpyTransport {
             prepare_delay_ms: u64,
@@ -3111,7 +3200,7 @@ mod tests {
                             if status.is_err()
                                 && h.poll_stop_status()
                                     == super::super::HttpStopStatus::StillRunning
-                                && h.join_handle.is_none()
+                                && h.exited_rx.is_none()
                             {
                                 break;
                             }
