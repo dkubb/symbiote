@@ -6569,6 +6569,17 @@ impl ImportScope {
                 globs: Vec::new(),
             }
         };
+        scope.collect_items(parent, inherited_cfg, items);
+        scope.resolve_chained_aliases();
+        scope
+    }
+
+    fn collect_items(
+        &mut self,
+        parent: Option<&Self>,
+        inherited_cfg: &CfgExpr,
+        items: &[syn::Item],
+    ) {
         for item in items {
             if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
                 continue;
@@ -6585,7 +6596,7 @@ impl ImportScope {
             };
             if let Some(ident) = local_ident {
                 let name = unraw_ident(ident);
-                scope.local_defs.insert(name.clone(), vec![crate_ident.to_owned(), name]);
+                self.local_defs.insert(name.clone(), vec![self.crate_ident.clone(), name]);
             }
         }
         let bindings = collect_item_use_bindings(
@@ -6595,11 +6606,11 @@ impl ImportScope {
         );
 
         for binding in &bindings {
-            let expanded = Self::expand_binding_prefix(crate_ident, parent, binding);
+            let expanded = Self::expand_binding_prefix(&self.crate_ident, parent, binding);
             match &binding.local_name {
                 Some(local) => {
                     if let Some(path) = expanded {
-                        scope.aliases.insert(local.clone(), path);
+                        self.aliases.insert(local.clone(), path);
                     }
                 }
                 None => {
@@ -6609,31 +6620,94 @@ impl ImportScope {
                         && let Some(parent_scope) = parent
                     {
                         for (k, v) in &parent_scope.aliases {
-                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for (k, v) in &parent_scope.local_defs {
-                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for (k, v) in &parent_scope.super_glob_aliases {
-                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for g in &parent_scope.globs {
-                            if !scope.globs.contains(g) {
-                                scope.globs.push(g.clone());
+                            if !self.globs.contains(g) {
+                                self.globs.push(g.clone());
                             }
                         }
                     } else if let Some(prefix) = expanded
                         && !prefix.is_empty()
-                        && !scope.globs.contains(&prefix)
+                        && !self.globs.contains(&prefix)
                     {
-                        scope.globs.push(prefix);
+                        self.globs.push(prefix);
                     }
                 }
             }
         }
+    }
 
-        scope.resolve_chained_aliases();
-        scope
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive include absorption threads package, source paths, parent scope, cfg, cycle guard, and alias collector"
+    )]
+    fn absorb_included_items(
+        &mut self,
+        pkg_dir: &Path,
+        source_file: &Path,
+        file_dir: &Path,
+        parent: Option<&Self>,
+        inherited_cfg: &CfgExpr,
+        items: &[syn::Item],
+        active_includes: &mut BTreeSet<PathBuf>,
+        mut extra_type_aliases: Option<&mut Vec<(String, syn::Path)>>,
+    ) -> Result<(), String> {
+        let mut absorbed_any = false;
+        for item in items {
+            let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+                continue;
+            };
+            let syn::Item::Macro(item_macro) = item else {
+                continue;
+            };
+            let Some(inc_file) =
+                resolve_include_macro_file_strict(&item_macro.mac, file_dir, pkg_dir, source_file)?
+            else {
+                continue;
+            };
+            let canonical = fs::canonicalize(&inc_file).unwrap_or_else(|_| inc_file.clone());
+            if !active_includes.insert(canonical.clone()) {
+                continue;
+            }
+            let step_result = (|| {
+                let content = fs::read_to_string(&inc_file)
+                    .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
+                let parsed = syn::parse_file(&content)
+                    .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+                let Some(inc_cfg) = conjoin_attrs_cfg(&item_cfg, &parsed.attrs) else {
+                    return Ok(());
+                };
+                self.collect_items(parent, &inc_cfg, &parsed.items);
+                if let Some(aliases_out) = extra_type_aliases.as_deref_mut() {
+                    collect_type_alias_paths(&parsed.items, &inc_cfg, aliases_out);
+                }
+                absorbed_any = true;
+                let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
+                self.absorb_included_items(
+                    pkg_dir,
+                    &inc_file,
+                    inc_dir,
+                    parent,
+                    &inc_cfg,
+                    &parsed.items,
+                    active_includes,
+                    extra_type_aliases.as_deref_mut(),
+                )
+            })();
+            active_includes.remove(&canonical);
+            step_result?;
+        }
+        if absorbed_any {
+            self.resolve_chained_aliases();
+        }
+        Ok(())
     }
 
     fn resolve_chained_aliases(&mut self) {
@@ -6796,7 +6870,6 @@ fn collect_sim_implemented_ports(
             &entry,
             true,
             None,
-            false,
             &CfgExpr::True,
             expected_port_paths,
             &mut active_stack,
@@ -6815,7 +6888,6 @@ fn collect_sim_impls_in_file(
     file: &Path,
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
-    inherit_all_from_parent: bool,
     inherited_cfg: &CfgExpr,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -6835,13 +6907,19 @@ fn collect_sim_impls_in_file(
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
-        let scope = ImportScope::from_items(
-            "symbiote_sim",
+        let mut scope =
+            ImportScope::from_items("symbiote_sim", parent_scope, false, &file_cfg, &parsed.items);
+        let mut include_cycle = BTreeSet::from([canonical.clone()]);
+        scope.absorb_included_items(
+            sim_dir,
+            file,
+            file_dir,
             parent_scope,
-            inherit_all_from_parent,
             &file_cfg,
             &parsed.items,
-        );
+            &mut include_cycle,
+            None,
+        )?;
         collect_sim_impls_in_items(
             sim_dir,
             file,
@@ -6900,13 +6978,24 @@ fn collect_sim_impls_in_items(
                         source_file,
                         &item_cfg,
                     )? {
-                        let child_scope = ImportScope::from_items(
+                        let mut child_scope = ImportScope::from_items(
                             "symbiote_sim",
                             Some(scope),
                             false,
                             &branch_cfg,
                             mod_items,
                         );
+                        let mut include_cycle = BTreeSet::new();
+                        child_scope.absorb_included_items(
+                            sim_dir,
+                            source_file,
+                            file_dir,
+                            Some(scope),
+                            &branch_cfg,
+                            mod_items,
+                            &mut include_cycle,
+                            None,
+                        )?;
                         collect_sim_impls_in_items(
                             sim_dir,
                             source_file,
@@ -6934,7 +7023,6 @@ fn collect_sim_impls_in_items(
                             &mod_file,
                             is_path_attr,
                             Some(scope),
-                            false,
                             &branch_cfg,
                             expected_port_paths,
                             active_stack,
@@ -6950,13 +7038,13 @@ fn collect_sim_impls_in_items(
                     sim_dir,
                     source_file,
                 )? {
-                    collect_sim_impls_in_file(
+                    collect_sim_impls_in_included_file(
                         sim_dir,
                         &inc_file,
-                        false,
-                        Some(scope),
-                        true,
+                        path_attr_dir,
+                        submod_dir,
                         &item_cfg,
+                        scope,
                         expected_port_paths,
                         active_stack,
                         implemented,
@@ -6967,6 +7055,52 @@ fn collect_sim_impls_in_items(
         }
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "included-file traversal threads module dirs, cfg, shared scope, and cycle-guard state"
+)]
+fn collect_sim_impls_in_included_file(
+    sim_dir: &Path,
+    inc_file: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    inherited_cfg: &CfgExpr,
+    scope: &ImportScope,
+    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    implemented: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(inc_file).unwrap_or_else(|_| inc_file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let inc_result = (|| {
+        let content = fs::read_to_string(inc_file)
+            .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+        let Some(inc_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+            return Ok(());
+        };
+        let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
+        collect_sim_impls_in_items(
+            sim_dir,
+            inc_file,
+            inc_dir,
+            path_attr_dir,
+            submod_dir,
+            &inc_cfg,
+            &parsed.items,
+            scope,
+            expected_port_paths,
+            active_stack,
+            implemented,
+        )
+    })();
+    active_stack.remove(&canonical);
+    inc_result
 }
 
 /// Closed-manifest entry naming one concrete real-world port implementation
@@ -7208,7 +7342,6 @@ fn check_composition_root_isolation_with(
                     &rel_file,
                     true,
                     None,
-                    false,
                     &CfgExpr::True,
                     &port_by_key,
                     &allowed_pairs,
@@ -7382,25 +7515,33 @@ fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
     false
 }
 
+fn collect_type_alias_paths(
+    items: &[syn::Item],
+    inherited_cfg: &CfgExpr,
+    out: &mut Vec<(String, syn::Path)>,
+) {
+    for item in items {
+        if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
+            continue;
+        }
+        if let syn::Item::Type(item_type) = item
+            && let syn::Type::Path(type_path) = item_type.ty.as_ref()
+            && type_path.qself.is_none()
+        {
+            out.push((unraw_ident(&item_type.ident), type_path.path.clone()));
+        }
+    }
+}
+
 fn extend_scope_with_type_aliases(
     scope: &mut ImportScope,
     items: &[syn::Item],
+    extra_aliases: &[(String, syn::Path)],
     inherited_cfg: &CfgExpr,
 ) {
-    let type_aliases: Vec<(String, &syn::Path)> = items
-        .iter()
-        .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some())
-        .filter_map(|item| {
-            if let syn::Item::Type(item_type) = item
-                && let syn::Type::Path(type_path) = item_type.ty.as_ref()
-                && type_path.qself.is_none()
-            {
-                Some((unraw_ident(&item_type.ident), &type_path.path))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut type_aliases: Vec<(String, syn::Path)> = Vec::new();
+    collect_type_alias_paths(items, inherited_cfg, &mut type_aliases);
+    type_aliases.extend(extra_aliases.iter().cloned());
     if type_aliases.is_empty() {
         return;
     }
@@ -7436,7 +7577,6 @@ fn scan_file_for_concrete_ports(
     rel_file: &str,
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
-    inherit_all_from_parent: bool,
     inherited_cfg: &CfgExpr,
     port_by_key: &BTreeMap<(String, String), ConcretePortInfo>,
     allowed_pairs: &BTreeSet<(&str, &str)>,
@@ -7457,14 +7597,21 @@ fn scan_file_for_concrete_ports(
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
-        let mut scope = ImportScope::from_items(
-            crate_ident,
+        let mut scope =
+            ImportScope::from_items(crate_ident, parent_scope, false, &file_cfg, &parsed.items);
+        let mut extra_aliases = Vec::new();
+        let mut include_cycle = BTreeSet::from([canonical.clone()]);
+        scope.absorb_included_items(
+            pkg_dir,
+            file,
+            file_dir,
             parent_scope,
-            inherit_all_from_parent,
             &file_cfg,
             &parsed.items,
-        );
-        extend_scope_with_type_aliases(&mut scope, &parsed.items, &file_cfg);
+            &mut include_cycle,
+            Some(&mut extra_aliases),
+        )?;
+        extend_scope_with_type_aliases(&mut scope, &parsed.items, &extra_aliases, &file_cfg);
         let mut ctx = ConcretePortScanCtx {
             repo_root,
             pkg_dir,
@@ -7745,7 +7892,24 @@ fn scan_mod_for_concrete_ports(
                 &branch_cfg,
                 mod_items,
             );
-            extend_scope_with_type_aliases(&mut child_scope, mod_items, &branch_cfg);
+            let mut extra_aliases = Vec::new();
+            let mut include_cycle = BTreeSet::new();
+            child_scope.absorb_included_items(
+                ctx.pkg_dir,
+                ctx.source_file,
+                ctx.file_dir,
+                Some(scope),
+                &branch_cfg,
+                mod_items,
+                &mut include_cycle,
+                Some(&mut extra_aliases),
+            )?;
+            extend_scope_with_type_aliases(
+                &mut child_scope,
+                mod_items,
+                &extra_aliases,
+                &branch_cfg,
+            );
             let mut child_ctx = ConcretePortScanCtx {
                 repo_root: ctx.repo_root,
                 pkg_dir: ctx.pkg_dir,
@@ -7791,7 +7955,6 @@ fn scan_mod_for_concrete_ports(
             &mod_rel,
             is_path_attr,
             Some(scope),
-            false,
             &branch_cfg,
             ctx.port_by_key,
             ctx.allowed_pairs,
@@ -7831,7 +7994,19 @@ fn scan_block_for_concrete_ports(
             inherited_cfg,
             &local_items,
         );
-        extend_scope_with_type_aliases(&mut s, &local_items, inherited_cfg);
+        let mut extra_aliases = Vec::new();
+        let mut include_cycle = BTreeSet::new();
+        s.absorb_included_items(
+            ctx.pkg_dir,
+            ctx.source_file,
+            ctx.file_dir,
+            Some(enclosing),
+            inherited_cfg,
+            &local_items,
+            &mut include_cycle,
+            Some(&mut extra_aliases),
+        )?;
+        extend_scope_with_type_aliases(&mut s, &local_items, &extra_aliases, inherited_cfg);
         Some(s)
     };
     let scope = local_scope.as_ref().unwrap_or(enclosing);
@@ -8132,7 +8307,7 @@ fn scan_macro_tokens_for_concrete_ports(
     if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
         let mut child =
             ImportScope::from_items(ctx.crate_ident, Some(scope), true, inherited_cfg, &file.items);
-        extend_scope_with_type_aliases(&mut child, &file.items, inherited_cfg);
+        extend_scope_with_type_aliases(&mut child, &file.items, &[], inherited_cfg);
         return scan_items_for_concrete_ports(&file.items, &child, self_port, inherited_cfg, ctx);
     }
 
@@ -8212,22 +8387,43 @@ fn scan_macro_for_concrete_ports(
     if let Some(inc_file) =
         resolve_include_macro_file_strict(mac, ctx.file_dir, ctx.pkg_dir, ctx.source_file)?
     {
-        let inc_rel = normalize_repo_rel_path(ctx.repo_root, &inc_file);
-        return scan_file_for_concrete_ports(
-            ctx.repo_root,
-            ctx.pkg_dir,
-            ctx.crate_ident,
-            &inc_file,
-            &inc_rel,
-            false,
-            Some(scope),
-            true,
-            inherited_cfg,
-            ctx.port_by_key,
-            ctx.allowed_pairs,
-            ctx.active_stack,
-            ctx.observed_allowances,
-        );
+        let canonical = fs::canonicalize(&inc_file).unwrap_or_else(|_| inc_file.clone());
+        if !ctx.active_stack.insert(canonical.clone()) {
+            return Ok(());
+        }
+        let inc_result = (|| {
+            let content = fs::read_to_string(&inc_file)
+                .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
+            let parsed = syn::parse_file(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+            let Some(inc_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+                return Ok(());
+            };
+            let inc_rel = normalize_repo_rel_path(ctx.repo_root, &inc_file);
+            let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
+            let mut inc_ctx = ConcretePortScanCtx {
+                repo_root: ctx.repo_root,
+                pkg_dir: ctx.pkg_dir,
+                source_file: &inc_file,
+                file_dir: inc_dir,
+                path_attr_dir: ctx.path_attr_dir,
+                submod_dir: ctx.submod_dir,
+                crate_ident: ctx.crate_ident,
+                rel_file: &inc_rel,
+                port_by_key: ctx.port_by_key,
+                allowed_pairs: ctx.allowed_pairs,
+                active_stack: ctx.active_stack,
+                observed_allowances: ctx.observed_allowances,
+                violation: None,
+            };
+            scan_items_for_concrete_ports(&parsed.items, scope, self_port, &inc_cfg, &mut inc_ctx)?;
+            if let Some(err) = inc_ctx.violation {
+                ctx.violation = Some(err);
+            }
+            Ok(())
+        })();
+        ctx.active_stack.remove(&canonical);
+        return inc_result;
     }
     scan_macro_tokens_for_concrete_ports(mac.tokens.clone(), scope, self_port, inherited_cfg, ctx)
 }
@@ -12040,6 +12236,118 @@ runs:
         assert_eq!(
             super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
             Ok(())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn included_local_declarations_and_imports_update_containing_module_scope() -> Result<(), String>
+    {
+        let dir = TempDir::new("included-scope-shadowing")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // `include!("local.inc")` declaring `trait ClockPort {}` MUST shadow `use demo_rt::*;`
+        // in the containing module.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "use demo_rt::*;\n",
+                "include!(\"local.inc\");\n",
+                "struct Sim;\n",
+                "impl ClockPort for Sim {}\n",
+            ),
+        )?;
+        dir.write("crates/symbiote-sim/src/local.inc", "trait ClockPort {}\n")?;
+        let shadow_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected included local trait ClockPort to shadow demo_rt::*".to_owned()
+            })?;
+        assert!(shadow_err.contains("demo-rt::ClockPort"), "unexpected error: {shadow_err}");
+
+        // Nested include shadowing (`a.inc` -> `b.inc`) also shadows `demo_rt::*`.
+        dir.write("crates/symbiote-sim/src/local.inc", "include!(\"nested.inc\");\n")?;
+        dir.write("crates/symbiote-sim/src/nested.inc", "trait ClockPort {}\n")?;
+        let nested_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected nested included trait ClockPort to shadow demo_rt::*".to_owned()
+            })?;
+        assert!(nested_err.contains("demo-rt::ClockPort"), "unexpected error: {nested_err}");
+
+        // Included `use` import makes alias visible to enclosing module impls.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "include!(\"imports.inc\");\n",
+                "struct Sim;\n",
+                "impl RealClock for Sim {}\n",
+            ),
+        )?;
+        dir.write("crates/symbiote-sim/src/imports.inc", "use demo_rt::ClockPort as RealClock;\n")?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Composition-root isolation: included local struct shadows glob, and included type
+        // alias resolves in the containing module.
+        let comp = setup_composition_root_fixture("included-scope-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_rt::*;\n",
+                "include!(\"shadow.inc\");\n",
+                "pub fn ok() { let _ = SystemClock::new(); }\n",
+            ),
+        )?;
+        comp.write(
+            "crates/demo-core/src/shadow.inc",
+            "struct SystemClock;\nimpl SystemClock { fn new() -> Self { Self } }\n",
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "include!(\"alias.inc\");\n",
+                "pub fn bad() { let _ = IncludedAlias::new(); }\n",
+            ),
+        )?;
+        comp.write(
+            "crates/demo-core/src/alias.inc",
+            "type IncludedAlias = demo_rt::SystemClock;\n",
+        )?;
+        let alias_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected included type alias violation to fail".to_owned())?;
+        assert!(
+            alias_err.contains("crates/demo-core/src/lib.rs")
+                && alias_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {alias_err}"
         );
 
         Ok(())
