@@ -2468,6 +2468,18 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            fn count_projected_atomic(nodes: &[crate::routing::ActionTreeNode]) -> usize {
+                nodes
+                    .iter()
+                    .map(|node| match node {
+                        crate::routing::ActionTreeNode::Atomic(_) => 1,
+                        crate::routing::ActionTreeNode::Composite(children) => {
+                            count_projected_atomic(children)
+                        }
+                    })
+                    .sum()
+            }
+
             #[test]
             fn bounds_projection_at_u16_max_plus_one_for_million_action_workflow() {
                 let checked = sample_policy()
@@ -2480,11 +2492,11 @@ mod tests {
                         assert_eq!(
                             huge.as_ref().map(|wf| {
                                 let mut observed = 0usize;
-                                let _nodes =
+                                let nodes =
                                     crate::routing::project_action_nodes_bounded(wf, &mut observed);
-                                observed
+                                (observed, count_projected_atomic(&nodes))
                             }),
-                            Some(crate::routing::MAX_PROJECTED_ATOMIC_NODES)
+                            Some((65_536usize, 65_536usize))
                         );
                         assert_eq!(
                             huge.as_ref().map(|wf| policy.summarize_workflow(wf)),
@@ -2527,11 +2539,20 @@ mod tests {
                                 .and_then(|net| WorkflowNet::try_new(net, p1, p4, Vec::new()).ok())
                         });
                         assert_eq!(
+                            exact_max.as_ref().map(|wf| {
+                                let mut observed = 0usize;
+                                let nodes =
+                                    crate::routing::project_action_nodes_bounded(wf, &mut observed);
+                                (observed, count_projected_atomic(&nodes))
+                            }),
+                            Some((65_535usize, 65_535usize))
+                        );
+                        assert_eq!(
                             exact_max
                                 .as_ref()
                                 .and_then(|wf| policy.summarize_workflow(wf).ok())
                                 .map(WorkflowCostSummary::into_parts),
-                            Some((u16::MAX, 0, u16::MAX, 0))
+                            Some((65_535, 0, 65_535, 0))
                         );
                     });
                 assert_eq!(checked, Some(()));
@@ -3301,6 +3322,18 @@ mod proptests {
                     op_idx in 0usize..NativeOperation::members().len(),
                     outer_count in 2u16..=16u16,
                 ) {
+                    fn count_projected_atomic(nodes: &[crate::routing::ActionTreeNode]) -> usize {
+                        nodes
+                            .iter()
+                            .map(|node| match node {
+                                crate::routing::ActionTreeNode::Atomic(_) => 1,
+                                crate::routing::ActionTreeNode::Composite(children) => {
+                                    count_projected_atomic(children)
+                                }
+                            })
+                            .sum()
+                    }
+
                     let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
                     prop_assert!(built.is_some());
                     if let Some((policy, label)) = built {
@@ -3312,15 +3345,67 @@ mod proptests {
                         prop_assert_eq!(
                             huge.as_ref().map(|wf| {
                                 let mut observed = 0usize;
-                                let _nodes =
+                                let nodes =
                                     crate::routing::project_action_nodes_bounded(wf, &mut observed);
-                                observed
+                                (observed, count_projected_atomic(&nodes))
                             }),
-                            Some(crate::routing::MAX_PROJECTED_ATOMIC_NODES)
+                            Some((65_536usize, 65_536usize))
                         );
                         prop_assert_eq!(
                             huge.as_ref().map(|wf| policy.summarize_workflow(wf)),
                             Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+
+                        // Exact 65_535 atomic actions (255 * 255 + 255 + 255) projects and summarizes cleanly.
+                        let exact_max = mid_255.zip(leaf_255).and_then(|(b65025, b255)| {
+                            let p1 = PlaceId::const_new::<1>();
+                            let p2 = PlaceId::const_new::<2>();
+                            let p3 = PlaceId::const_new::<3>();
+                            let p4 = PlaceId::const_new::<4>();
+                            let t1 = Transition::try_composite(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                b65025,
+                            )
+                            .ok();
+                            let t2 = Transition::try_composite(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                b255.clone(),
+                            )
+                            .ok();
+                            let t3 = Transition::try_composite(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p4],
+                                b255,
+                            )
+                            .ok();
+                            t1.zip(t2)
+                                .zip(t3)
+                                .and_then(|((tr1, tr2), tr3)| {
+                                    PetriNet::try_new(vec![p1, p2, p3, p4], vec![tr1, tr2, tr3])
+                                        .ok()
+                                })
+                                .and_then(|net| WorkflowNet::try_new(net, p1, p4, Vec::new()).ok())
+                        });
+                        prop_assert_eq!(
+                            exact_max.as_ref().map(|wf| {
+                                let mut observed = 0usize;
+                                let nodes =
+                                    crate::routing::project_action_nodes_bounded(wf, &mut observed);
+                                (observed, count_projected_atomic(&nodes))
+                            }),
+                            Some((65_535usize, 65_535usize))
+                        );
+                        prop_assert_eq!(
+                            exact_max
+                                .as_ref()
+                                .and_then(|wf| policy.summarize_workflow(wf).ok())
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((65_535, 0, 65_535, 0))
                         );
                     }
                 }
