@@ -1316,10 +1316,8 @@ impl ThreadedHttpHandle {
     }
 
     fn absorb_unconfirmed_stop_from_receiver(&mut self) {
-        if let Some(outcome) = self.receiver.take().and_then(|rx| rx.try_recv().ok())
-            && let Some(stop) = outcome.unconfirmed_stop
-        {
-            self.unconfirmed_stop = Some(stop);
+        if let Some(outcome) = self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
+            self.unconfirmed_stop = self.unconfirmed_stop.take().or(outcome.unconfirmed_stop);
         }
     }
 }
