@@ -180,6 +180,19 @@ pub enum HaltKind {
     Idle,
 }
 
+/// Closed two-state classification of whether a budget-stopped `Session` has
+/// durable `--state-dir` persistence that can be resumed after process exit.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BudgetStopResumability {
+    /// Transient in-memory `Session` with no durable `--state-dir` (`exit 1`).
+    #[verin(wire = "transient")]
+    Transient,
+    /// Persisted `--state-dir` `Session` that can be resumed via `--resume` (`exit 3`).
+    #[verin(wire = "resumable")]
+    Resumable,
+}
+
 /// Typed application error returned across CLI parsing, configuration, simulation, and execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppError {
@@ -206,11 +219,15 @@ pub enum AppError {
     TickBudgetExceeded {
         /// Configured tick limit.
         limit: MaxTicks,
+        /// Whether durable `--state-dir` persistence allows resuming this stop.
+        resumability: BudgetStopResumability,
     },
     /// `Session` exceeded its consecutive [`MaxBlockedPolls`] wait budget without progress.
     BlockedPollBudgetExceeded {
         /// Configured blocked-poll limit.
         limit: MaxBlockedPolls,
+        /// Whether durable `--state-dir` persistence allows resuming this stop.
+        resumability: BudgetStopResumability,
     },
     /// Parsing a `dag-chart` `plan.yaml` file into a `TaskGraph` failed.
     PlanParse(PlanParseError),
@@ -244,19 +261,30 @@ impl AppError {
     /// Return the stable POSIX process exit code for this [`AppError`].
     ///
     /// - `2`: CLI usage / parse error (`AppError::Parse`)
-    /// - `3`: resumable budget stop (`TickBudgetExceeded`, `BlockedPollBudgetExceeded`)
+    /// - `3`: resumable persisted `--state-dir` budget stop
     /// - `4`: stranded in-doubt session requiring `sym reconcile` (`JobsInDoubt`)
-    /// - `1`: permanent failure (all other variants)
+    /// - `1`: permanent failure (including transient in-memory budget stops)
     #[inline]
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Parse(_) => EXIT_CODE_USAGE,
-            Self::TickBudgetExceeded { .. } | Self::BlockedPollBudgetExceeded { .. } => {
-                EXIT_CODE_RESUMABLE_STOP
+            Self::TickBudgetExceeded {
+                resumability: BudgetStopResumability::Resumable, ..
             }
+            | Self::BlockedPollBudgetExceeded {
+                resumability: BudgetStopResumability::Resumable,
+                ..
+            } => EXIT_CODE_RESUMABLE_STOP,
             Self::JobsInDoubt(_) => EXIT_CODE_IN_DOUBT,
-            Self::Sim(_)
+            Self::TickBudgetExceeded {
+                resumability: BudgetStopResumability::Transient, ..
+            }
+            | Self::BlockedPollBudgetExceeded {
+                resumability: BudgetStopResumability::Transient,
+                ..
+            }
+            | Self::Sim(_)
             | Self::Runtime(_)
             | Self::MissingConfig(_)
             | Self::InvalidConfig { .. }
@@ -315,10 +343,10 @@ impl fmt::Display for AppError {
                 }
                 Ok(())
             }
-            Self::TickBudgetExceeded { limit } => {
+            Self::TickBudgetExceeded { limit, .. } => {
                 write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
             }
-            Self::BlockedPollBudgetExceeded { limit } => {
+            Self::BlockedPollBudgetExceeded { limit, .. } => {
                 write!(
                     f,
                     "session exceeded blocked poll budget of {} consecutive polls without progress",
@@ -555,7 +583,10 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
         }
     }
 
-    Err(AppError::TickBudgetExceeded { limit: max_ticks })
+    Err(AppError::TickBudgetExceeded {
+        limit: max_ticks,
+        resumability: BudgetStopResumability::Transient,
+    })
 }
 
 pub(crate) fn checked_context(items: Vec<String>) -> Result<Context<String>, AppError> {
@@ -655,7 +686,8 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
+        AppError, BudgetStopResumability, CAP_PLAN, CAP_REMEDIATE, EXIT_CODE_FAILURE,
+        EXIT_CODE_RESUMABLE_STOP, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
         PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, build_cli_provider_config,
         build_starter_catalog, build_starter_workflow, checked_context, checked_event_count,
         checked_tick_count, execute_session_with_worker, resolve_openresponses_config,
@@ -778,9 +810,21 @@ mod tests {
                     ])
                     .unwrap_or_default(),
                 ),
-                AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
+                AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<10>(),
+                    resumability: BudgetStopResumability::Resumable,
+                },
+                AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<10>(),
+                    resumability: BudgetStopResumability::Transient,
+                },
                 AppError::BlockedPollBudgetExceeded {
                     limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
+                    resumability: BudgetStopResumability::Resumable,
+                },
+                AppError::BlockedPollBudgetExceeded {
+                    limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
+                    resumability: BudgetStopResumability::Transient,
                 },
                 AppError::from(symbiote_plan::CompileError::EmptySubgraph {
                     filter: symbiote_plan::PlanFilter::Runnable,
@@ -1320,14 +1364,27 @@ mod tests {
                     fast_runner,
                     starter_catalog_ids(),
                 );
+                let budget_res = execute_session_with_worker(
+                    ProviderChoice::Agy,
+                    &g,
+                    MaxTicks::const_new::<2>(),
+                    worker_budget,
+                );
                 assert_eq!(
-                    execute_session_with_worker(
-                        ProviderChoice::Agy,
-                        &g,
-                        MaxTicks::const_new::<2>(),
-                        worker_budget,
-                    ),
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
+                    budget_res,
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<2>(),
+                        resumability: BudgetStopResumability::Transient,
+                    })
+                );
+                assert_eq!(budget_res.err().map(|e| e.exit_code()), Some(EXIT_CODE_FAILURE));
+                assert_eq!(
+                    AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<2>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    }
+                    .exit_code(),
+                    EXIT_CODE_RESUMABLE_STOP
                 );
 
                 // Non-zero exit fails the Plan job so Session halts in Idle.
@@ -1419,7 +1476,13 @@ mod tests {
                             budget,
                             DelayedWorker::new(empty_polls, true),
                         );
-                        assert_eq!(exceeded, Err(AppError::TickBudgetExceeded { limit: budget }));
+                        assert_eq!(
+                            exceeded,
+                            Err(AppError::TickBudgetExceeded {
+                                limit: budget,
+                                resumability: BudgetStopResumability::Transient,
+                            })
+                        );
                     }
                 }
 
@@ -1432,7 +1495,10 @@ mod tests {
                 );
                 assert_eq!(
                     stalled,
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<8>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<8>(),
+                        resumability: BudgetStopResumability::Transient,
+                    })
                 );
             });
             assert_eq!(checked, Some(()));
@@ -1905,7 +1971,10 @@ mod proptests {
                         );
                         prop_assert_eq!(
                             exceeded,
-                            Err(AppError::TickBudgetExceeded { limit: short_budget })
+                            Err(AppError::TickBudgetExceeded {
+                                limit: short_budget,
+                                resumability: crate::session::BudgetStopResumability::Transient,
+                            })
                         );
                     }
 
@@ -1918,7 +1987,10 @@ mod proptests {
                     );
                     prop_assert_eq!(
                         stalled,
-                        Err(AppError::TickBudgetExceeded { limit: stalled_budget })
+                        Err(AppError::TickBudgetExceeded {
+                            limit: stalled_budget,
+                            resumability: crate::session::BudgetStopResumability::Transient,
+                        })
                     );
                 }
             }

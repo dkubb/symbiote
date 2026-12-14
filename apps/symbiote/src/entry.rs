@@ -65,8 +65,8 @@ mod tests {
 
     use super::emit_cli_result;
     use crate::{
-        AppError, CliParseError, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_USAGE,
-        InDoubtJobList, MaxBlockedPolls, MaxTicks,
+        AppError, BudgetStopResumability, CliParseError, EXIT_CODE_IN_DOUBT,
+        EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_USAGE, InDoubtJobList, MaxBlockedPolls, MaxTicks,
     };
 
     struct FailingWriter {
@@ -156,8 +156,15 @@ mod tests {
                 ),
                 ExitCode::FAILURE
             );
+        }
 
-            // Distinct POSIX exit codes: 2 = usage/parse, 3 = resumable budget stop, 4 = in-doubt.
+        #[test]
+        fn maps_exit_codes_for_parse_resumable_transient_and_in_doubt_errors() {
+            let mut normal_out = Vec::new();
+            let mut normal_err = Vec::new();
+
+            // Distinct POSIX exit codes: 2 = usage/parse, 3 = resumable budget stop,
+            // 1 = transient in-memory budget stop, 4 = in-doubt.
             assert_eq!(
                 emit_cli_result(
                     Err(AppError::Parse(CliParseError::MissingSubcommand)),
@@ -168,7 +175,32 @@ mod tests {
             );
             assert_eq!(
                 emit_cli_result(
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() }),
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<10>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    }),
+                    &mut normal_out,
+                    &mut normal_err,
+                ),
+                ExitCode::from(EXIT_CODE_RESUMABLE_STOP)
+            );
+            assert_eq!(
+                emit_cli_result(
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<10>(),
+                        resumability: BudgetStopResumability::Transient,
+                    }),
+                    &mut normal_out,
+                    &mut normal_err,
+                ),
+                ExitCode::FAILURE
+            );
+            assert_eq!(
+                emit_cli_result(
+                    Err(AppError::BlockedPollBudgetExceeded {
+                        limit: MaxBlockedPolls::const_new::<10>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    }),
                     &mut normal_out,
                     &mut normal_err,
                 ),
@@ -178,11 +210,12 @@ mod tests {
                 emit_cli_result(
                     Err(AppError::BlockedPollBudgetExceeded {
                         limit: MaxBlockedPolls::const_new::<10>(),
+                        resumability: BudgetStopResumability::Transient,
                     }),
                     &mut normal_out,
                     &mut normal_err,
                 ),
-                ExitCode::from(EXIT_CODE_RESUMABLE_STOP)
+                ExitCode::FAILURE
             );
             let in_doubt = InDoubtJobList::try_new(Vec::new());
             if let Ok(list) = in_doubt {

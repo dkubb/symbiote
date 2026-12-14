@@ -663,16 +663,21 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
             }
         }
 
-        // 2. Remaining Blocked past MaxTicks returns AppError::TickBudgetExceeded.
-        assert_eq!(
-            execute_session_with_worker(
-                ProviderChoice::Codex,
-                &g,
-                MaxTicks::const_new::<10>(),
-                AsyncScenarioWorker::new(AsyncWorkerMode::StayBlocked),
-            ),
-            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() })
+        // 2. Remaining Blocked past MaxTicks returns AppError::TickBudgetExceeded (transient -> exit 1).
+        let blocked_err = execute_session_with_worker(
+            ProviderChoice::Codex,
+            &g,
+            MaxTicks::const_new::<10>(),
+            AsyncScenarioWorker::new(AsyncWorkerMode::StayBlocked),
         );
+        assert_eq!(
+            blocked_err,
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<10>(),
+                resumability: symbiote::BudgetStopResumability::Transient,
+            })
+        );
+        assert_eq!(blocked_err.err().map(|e| e.exit_code()), Some(symbiote::EXIT_CODE_FAILURE));
 
         // 3. Terminal Stuck and Idle still halt immediately with narrow HaltKind.
         let stuck_err = execute_session_with_worker(
@@ -1103,7 +1108,10 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
         );
         assert_eq!(
             part1_res,
-            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<13>() })
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<13>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
         );
         assert_eq!(calls_part1.lock().ok().map(|c| c.len()), Some(2));
         assert!(part1_events.iter().all(|l| serde_json::from_str::<Value>(l).is_ok()));
@@ -1189,7 +1197,10 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
         );
         assert_eq!(
             part1_res,
-            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<2>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
         );
 
         let mid = inspect_session_status(&state_dir).ok()?;
@@ -1306,7 +1317,13 @@ tasks:
                 std::thread::sleep,
                 |_| {},
             );
-            assert_eq!(part1_res, Err(AppError::TickBudgetExceeded { limit: interrupt_ticks }));
+            assert_eq!(
+                part1_res,
+                Err(AppError::TickBudgetExceeded {
+                    limit: interrupt_ticks,
+                    resumability: symbiote::BudgetStopResumability::Resumable,
+                })
+            );
 
             let mid = inspect_session_status(&state_dir).ok()?;
             assert_eq!(mid.jobs.len(), 1);
@@ -1460,7 +1477,13 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
         std::thread::sleep,
         |line| part1_events.push(line.to_owned()),
     );
-    assert_eq!(part1_res, Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<16>() }));
+    assert_eq!(
+        part1_res,
+        Err(AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<16>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        })
+    );
 
     let mid = inspect_session_status(&state_dir).ok()?;
     let child_job = mid.jobs.iter().find(|j| j.scope != ROOT_SCOPE_ID)?;
@@ -1610,7 +1633,10 @@ tasks:
                 std::thread::sleep,
                 |_| {},
             ),
-            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<4>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
         );
         let recorded = part1_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
         assert_eq!(recorded.len(), 1);
@@ -1855,7 +1881,10 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
         };
         assert_eq!(
             execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {}),
-            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<2>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
         );
 
         // 2. Resuming before reconcile marks the orphaned job InDoubt and halts with JobsInDoubt (exit code 4).
@@ -1956,7 +1985,10 @@ fn assert_durable_starter_catalog_resume(
             std::thread::sleep,
             |_| {},
         ),
-        Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<6>() })
+        Err(AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<6>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        })
     );
 
     let mismatched_resume = RunPlanOptions {

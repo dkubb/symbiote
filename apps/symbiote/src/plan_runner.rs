@@ -42,9 +42,9 @@ use crate::cli::{
     PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
 };
 use crate::session::{
-    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config,
-    build_starter_catalog, checked_context, checked_event_count, derive_final_context,
-    starter_catalog_ids,
+    AppError, BudgetStopResumability, EventCount, HaltKind, ScopeRollupList,
+    build_cli_provider_config, build_starter_catalog, checked_context, checked_event_count,
+    derive_final_context, starter_catalog_ids,
 };
 
 /// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
@@ -1153,6 +1153,64 @@ where
     Ok(Some(accepted))
 }
 
+const fn budget_resumability(options: &RunPlanOptions) -> BudgetStopResumability {
+    if options.state_dir.is_some() {
+        BudgetStopResumability::Resumable
+    } else {
+        BudgetStopResumability::Transient
+    }
+}
+
+fn handle_tick_budget_exhausted<S, C, SP, O>(
+    coord: &Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        ConcurrentCliWorkerPort<SP>,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    params: &PlanLoopParams<'_>,
+    progress_ticks: usize,
+    total_blocked_polls: u64,
+    resumability: BudgetStopResumability,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    SP: ProcessSpawner,
+    O: FnMut(&str),
+{
+    let view = coord.view();
+    match classify_terminal_view(view) {
+        Some(TerminalViewOutcome::Completed) => {
+            let exit_tokens = view.root_exit_tokens();
+            finalize_plan_summary(
+                params,
+                coord,
+                progress_ticks,
+                total_blocked_polls,
+                &exit_tokens,
+                progress,
+            )
+        }
+        Some(TerminalViewOutcome::Halted(kind)) => {
+            progress(&format_halted_ndjson(kind));
+            Err(AppError::SessionHalted(kind))
+        }
+        None => {
+            if let Some(in_doubt) =
+                unrecoverable_in_doubt_at_budget(view, params.compiled, *coord.policy())?
+            {
+                progress(&format_in_doubt_halted_ndjson(&in_doubt));
+                return Err(AppError::JobsInDoubt(in_doubt));
+            }
+            Err(AppError::TickBudgetExceeded { limit: params.max_ticks, resumability })
+        }
+    }
+}
+
 fn drive_plan_coordinator<S, C, SP, P, O>(
     coord: &mut Coordinator<
         String,
@@ -1177,39 +1235,21 @@ where
     let tick_limit = params.max_ticks.into_inner();
     let blocked_limit = params.max_blocked_polls.into_inner();
     let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
+    let resumability = budget_resumability(params.options);
     let mut progress_ticks: usize = 0;
     let mut consecutive_blocked: usize = 0;
     let mut total_blocked_polls: u64 = 0;
 
     loop {
         if progress_ticks >= tick_limit {
-            let view = coord.view();
-            match classify_terminal_view(view) {
-                Some(TerminalViewOutcome::Completed) => {
-                    let exit_tokens = view.root_exit_tokens();
-                    return finalize_plan_summary(
-                        params,
-                        coord,
-                        progress_ticks,
-                        total_blocked_polls,
-                        &exit_tokens,
-                        progress,
-                    );
-                }
-                Some(TerminalViewOutcome::Halted(kind)) => {
-                    progress(&format_halted_ndjson(kind));
-                    return Err(AppError::SessionHalted(kind));
-                }
-                None => {
-                    if let Some(in_doubt) =
-                        unrecoverable_in_doubt_at_budget(view, params.compiled, *coord.policy())?
-                    {
-                        progress(&format_in_doubt_halted_ndjson(&in_doubt));
-                        return Err(AppError::JobsInDoubt(in_doubt));
-                    }
-                    return Err(AppError::TickBudgetExceeded { limit: params.max_ticks });
-                }
-            }
+            return handle_tick_budget_exhausted(
+                coord,
+                params,
+                progress_ticks,
+                total_blocked_polls,
+                resumability,
+                progress,
+            );
         }
 
         if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
@@ -1253,6 +1293,7 @@ where
                 if consecutive_blocked >= blocked_limit {
                     return Err(AppError::BlockedPollBudgetExceeded {
                         limit: params.max_blocked_polls,
+                        resumability,
                     });
                 }
                 sleep(poll_duration);
@@ -1962,7 +2003,9 @@ mod tests {
         CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat,
         PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
     };
-    use crate::session::{AppError, HaltKind};
+    use crate::session::{
+        AppError, BudgetStopResumability, EXIT_CODE_FAILURE, EXIT_CODE_RESUMABLE_STOP, HaltKind,
+    };
 
     static PLAN_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
     const MAX_PLAN_DIR_ATTEMPTS: usize = 64;
@@ -2689,8 +2732,12 @@ tasks:
                 );
                 assert_eq!(
                     first_res,
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<5>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<5>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
                 );
+                assert_eq!(first_res.err().map(|e| e.exit_code()), Some(EXIT_CODE_RESUMABLE_STOP));
 
                 // Starting fresh again on the non-empty state_dir fails closed.
                 assert!(matches!(
@@ -2767,7 +2814,10 @@ tasks:
                         std::thread::sleep,
                         |_| {},
                     ),
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<5>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<5>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
                 );
 
                 // 1. Replacing T-TWO at the same positional CapabilityId fails closed on bindings.
@@ -2879,8 +2929,10 @@ tasks:
                     hang_res,
                     Err(AppError::BlockedPollBudgetExceeded {
                         limit: MaxBlockedPolls::const_new::<3>(),
+                        resumability: BudgetStopResumability::Transient,
                     })
                 );
+                assert_eq!(hang_res.err().map(|e| e.exit_code()), Some(EXIT_CODE_FAILURE));
                 assert_eq!(sleep_calls, 2);
 
                 // Resume without state_dir, missing state_dir, or empty state_dir fails closed.
@@ -3265,7 +3317,10 @@ tasks:
                 );
                 assert_eq!(
                     interrupted,
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<4>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
                 );
                 let agy_recorded = agy_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
                 assert_eq!(agy_recorded.len(), 1);
@@ -3453,7 +3508,10 @@ tasks:
                         std::thread::sleep,
                         |_| {},
                     ),
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<4>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
                 );
 
                 // Strip `worker_mode` from plan_bindings.json to simulate pre-worker-mode state.
@@ -3656,7 +3714,10 @@ tasks:
                         std::thread::sleep,
                         |_| {},
                     ),
-                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<4>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
                 );
 
                 // 1. Resuming with a different provider fails closed.

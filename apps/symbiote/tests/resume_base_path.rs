@@ -184,7 +184,13 @@ fn resuming_relative_plan_from_different_directory_fails_closed_while_same_dir_s
             |_| {},
             |_| {},
         );
-        assert_eq!(first, Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<5>() }));
+        assert_eq!(
+            first,
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<5>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
         assert_eq!(dirs, vec![Some(canon_a.clone())]);
 
         let bindings_path = state_dir.join("plan_bindings.json");
