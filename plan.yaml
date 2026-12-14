@@ -1000,8 +1000,10 @@ tasks:
 - id: T-VERIFY-PORT-PARITY
   title: Add port-parity and composition-root isolation checks to cargo xtask verify
   description: 'Maturity: publishable. Tier: fast dev loop (cargo xtask verify). Add a fast syn-based port-parity and composition-root ratchet in xtask/src/verify_checks.rs: (1) maintain a canonical closed manifest classifying every pub trait in runtime, scheduler, and adapter crates as either an injectable Port (RuntimeEnv, ClockPort, WorkerPort, ProcessRunner, ProcessSpawner, SpawnedProcess, HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, EventLogStore, ContextStoreSink, ArtifactStore, Ranker, plus any future ports) or a non-port DomainTrait (PatternCatalog, ContextItemBytes, CausalRecord, GuardedToken), failing if any new pub trait is unclassified; (2) fail if any listed Port trait lacks an impl inside crates/symbiote-sim/; (3) fail if non-composition-root library or app code directly constructs concrete real-world port implementations (SystemClock, StdProcessRunner, CurlHttpTransport, FileEventLogStore, FileContextLog, etc.) outside an explicit composition-root allowlist, refactoring any non-root site (such as apps/symbiote/src/lib.rs or plan_runner.rs) to accept injected ports. Acceptance: unit tests in xtask prove all three failure classes reject regressions, and cargo xtask ci + cargo xtask verify pass.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
+  git_branch: dkubb/add/verify-port-parity
+  git_base_revision: 63e364f7662f6cef655baa8ed3ba66a1de88f42e
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
@@ -1283,9 +1285,10 @@ tasks:
 - id: T-BUG-DST-COV-ARGS
   title: Fix dst-cov mixed libtest/nextest argument routing and reject target-scope selectors
   description: 'Follow-up from Codex Pass 45 on T-XTASK-NEXTEST (0 P1, 2 P2): (1) partition dst-cov extra_args cleanly in xtask/src/main.rs so native nextest options precede -- while supported libtest flags (--ignored, --include-ignored, --skip/--skip=..., --exact) follow -- without breaking mixed combinations like --test-threads=1 --ignored or --run-ignored all --skip sim_01; (2) reject Cargo target-selection flags (--lib, --bins, --bin, --examples, --example, --benches, --bench, --tests, --test, --all-targets, --workspace, -p/--package) before -- so dst-cov cannot silently broaden coverage beyond symbiote-sim --test sim_scenarios.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-XTASK-NEXTEST
   git_branch: dkubb/fix/dst-cov-args
-  git_base_revision: 8b811ec685f1dde7e566cab052994f0dcb974fe2
+  git_base_revision: 834aba28ddcfc559721a3063765de927faef571f
+  git_head_revision: 63e364f7662f6cef655baa8ed3ba66a1de88f42e
