@@ -4507,7 +4507,9 @@ mod durable_persistence_scenarios {
             );
 
             // Second recovery at expiry from rec_before's store stays InDoubt with capacity held
-            // until explicit resolve_in_doubt_cancelled confirms physical stop.
+            // until the caller explicitly resolves cancellation via resolve_in_doubt_cancelled;
+            // the coordinator checks job state and cancellation intent rather than observing
+            // physical process termination directly.
             let mut rec_after = Coordinator::recover(
                 rec_before.store().clone(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
