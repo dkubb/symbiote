@@ -404,6 +404,7 @@ mod tests {
                     CapabilityId::const_new::<7>(),
                     Context::<String>::empty(),
                 ),
+                deadline_epoch_ms: None,
             };
             assert_eq!(TaskRouteKey::for_job(&job), child);
         }
@@ -512,6 +513,7 @@ mod tests {
                     CapabilityId::const_new::<1>(),
                     Context::<String>::empty(),
                 ),
+                deadline_epoch_ms: None,
             };
             let child_scope_job =
                 DispatchedJob { scope: ScopeInstanceId::const_new::<2>(), ..matching_job.clone() };
@@ -596,6 +598,7 @@ mod tests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<2>(),
                         input: EffectiveInput::new(CapabilityId::const_new::<5>(), ctx),
+                        deadline_epoch_ms: None,
                     };
                     let base = render_job_prompt(&job, std::slice::from_ref(&pid));
                     assert_eq!(
@@ -648,6 +651,7 @@ mod tests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<2>(),
                         input: EffectiveInput::new(CapabilityId::const_new::<5>(), ctx),
+                        deadline_epoch_ms: None,
                     };
                     let routed = render_routed_job_prompt(&job, &[], Some(&custom));
                     assert_eq!(
@@ -705,6 +709,7 @@ mod proptests {
                         scope,
                         transition,
                         input: EffectiveInput::new(capability, Context::<String>::empty()),
+                        deadline_epoch_ms: None,
                     };
                     prop_assert_eq!(TaskRouteKey::for_job(&job), key);
                     if scope == ROOT_SCOPE_ID {
@@ -743,6 +748,7 @@ mod proptests {
                         scope: j_scope,
                         transition: j_tr,
                         input: EffectiveInput::new(j_cap, Context::<String>::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let should_match =
                         j_scope == ROOT_SCOPE_ID && j_tr == r_tr && j_cap == r_cap;
@@ -769,6 +775,7 @@ mod proptests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(cap_id, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let base = render_job_prompt(&job, &[]);
                     let routed = render_routed_job_prompt(&job, &[], Some(&custom));
@@ -799,6 +806,7 @@ mod proptests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(cap_id, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let base = render_job_prompt_for_profile(&job, &[], profile);
                     let routed =

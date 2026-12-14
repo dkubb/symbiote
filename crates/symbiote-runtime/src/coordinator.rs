@@ -1487,7 +1487,13 @@ where
         });
         let accepted =
             self.apply_coordinator_command(Command::SubmitJob { job: job_id, deadline_epoch_ms })?;
-        match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {
+        match self.worker.dispatch(DispatchedJob {
+            job_id,
+            scope,
+            transition,
+            input,
+            deadline_epoch_ms,
+        }) {
             Ok(()) => Ok(TickOutcome::Progressed(accepted)),
             Err(worker_err) => {
                 self.pending_dispatch_failure = Some(job_id);

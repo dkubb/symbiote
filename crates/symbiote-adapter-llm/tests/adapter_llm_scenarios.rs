@@ -1256,6 +1256,7 @@ fn allm_11_workers_embed_openai_strict_schema_matching_text_format() {
             scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+            deadline_epoch_ms: None,
         };
         assert_eq!(sync_port.dispatch(job_1.clone()), Ok(()));
         assert_eq!(

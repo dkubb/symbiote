@@ -860,6 +860,7 @@ mod tests {
             scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             input: EffectiveInput::new(capability, ctx),
+            deadline_epoch_ms: None,
         }
     }
 
@@ -2682,6 +2683,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     prop_assert_eq!(port.dispatch(job), Ok(()));
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
@@ -2741,6 +2743,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     prop_assert_eq!(port.dispatch(job), Ok(()));
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
@@ -2785,6 +2788,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     let cfg = OpenResponsesConfig::new(url, model);
                     if use_concurrent {

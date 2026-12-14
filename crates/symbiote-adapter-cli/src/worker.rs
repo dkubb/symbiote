@@ -2063,6 +2063,7 @@ mod tests {
             scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             input: EffectiveInput::new(capability, ctx),
+            deadline_epoch_ms: None,
         }
     }
 
@@ -2740,6 +2741,7 @@ mod tests {
                             CapabilityId::const_new::<20>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     assert_eq!(port.dispatch(child_syn_collide), Ok(()));
                     assert_eq!(
@@ -2765,6 +2767,7 @@ mod tests {
                             CapabilityId::const_new::<10>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     assert_eq!(port.dispatch(spliced_cli_collide), Ok(()));
                     assert_eq!(
@@ -5373,6 +5376,7 @@ mod proptests {
                     scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<1>(),
                     input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
                 };
                 prop_assert_eq!(port.dispatch(job), Ok(()));
                 prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
@@ -5412,6 +5416,7 @@ mod proptests {
                     scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<1>(),
                     input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
                 };
                 prop_assert_eq!(port.dispatch(job), Ok(()));
                 prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
@@ -5456,6 +5461,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     if use_concurrent {
                         let mut port = ConcurrentCliWorkerPort::from_runner(
@@ -5534,12 +5540,14 @@ mod proptests {
                         scope,
                         transition,
                         input: EffectiveInput::new(cap_syn, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let cli_job = DispatchedJob {
                         job_id: JobId::const_new::<2>(),
                         scope,
                         transition,
                         input: EffectiveInput::new(cap_cli, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let matches_syn = scope == ROOT_SCOPE_ID && transition == TransitionId::const_new::<1>();
                     let matches_cli = scope == ROOT_SCOPE_ID && transition == TransitionId::const_new::<2>();

@@ -542,6 +542,7 @@ fn acli_07_schema_and_prompt_export_closed_definitions_deterministically() {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<2>(),
                 input: EffectiveInput::new(CapabilityId::const_new::<8>(), ctx),
+                deadline_epoch_ms: None,
             };
             let first = render_job_prompt(&job, std::slice::from_ref(&pid));
             let second = render_job_prompt(&job, std::slice::from_ref(&pid));
@@ -1360,6 +1361,7 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
             scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+            deadline_epoch_ms: None,
         };
         assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
         drop(sync_port.poll_report());
@@ -1411,6 +1413,7 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
         scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<1>(),
         input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
     };
     assert_eq!(sync_port.dispatch(cancel_job), Ok(()));
     sync_port.send_cancel(JobId::const_new::<8>());
@@ -1634,6 +1637,7 @@ fn both_cli_worker_modes_require_delivered_stdin_and_bounded_output() {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<1>(),
                 input,
+                deadline_epoch_ms: None,
             })
             .ok()?;
         assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
@@ -1840,6 +1844,7 @@ fn acli_14_cli_workers_enforce_bounded_wall_clock_timeouts() {
         scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<1>(),
         input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
     };
 
     // Synchronous CliWorkerPort enforces CliTimeoutSecs on hung subprocesses.
@@ -2171,6 +2176,7 @@ fn acli_15_workers_embed_exact_response_schema_profile() {
         scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<1>(),
         input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
     };
 
     let rendered_std = render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::Standard);

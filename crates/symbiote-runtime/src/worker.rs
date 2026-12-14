@@ -96,6 +96,9 @@ pub struct DispatchedJob<Item> {
     pub transition: TransitionId,
     /// Content-addressed [`EffectiveInput`] derived strictly from `Dependency` input tokens.
     pub input: EffectiveInput<CapabilityId, Item>,
+    /// Optional durable wall-clock deadline established when `Coordinator` submitted this `Job`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deadline_epoch_ms: Option<EpochMillis>,
 }
 
 /// Non-blocking lifecycle report polled from [`WorkerPort::poll_report`].
@@ -794,6 +797,8 @@ mod tests {
     }
 
     mod worker_messages {
+        use symbiote_kernel::EpochMillis;
+
         use super::*;
 
         #[test]
@@ -804,8 +809,10 @@ mod tests {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<1>(),
                 input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::<u8>::empty()),
+                deadline_epoch_ms: Some(EpochMillis::from_millis(5_000)),
             };
             assert_eq!(dispatched.job_id, job);
+            assert_eq!(dispatched.deadline_epoch_ms, Some(EpochMillis::from_millis(5_000)));
 
             let reports = [
                 WorkerReport::<u8>::Started { job },
@@ -849,6 +856,15 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn dispatched_job_defaults_missing_deadline_epoch_ms_to_none() {
+            let decoded: Result<DispatchedJob<u8>, _> = serde_json::from_str(
+                r#"{"job_id":1,"scope":1,"transition":1,"input":{"capability":1,"context":[]}}"#,
+            );
+            assert!(matches!(decoded, Ok(job) if job.deadline_epoch_ms.is_none()));
         }
     }
 

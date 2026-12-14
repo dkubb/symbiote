@@ -795,6 +795,7 @@ mod tests {
                 CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
                 Context::empty(),
             ),
+            deadline_epoch_ms: None,
         }
     }
 
@@ -1075,6 +1076,7 @@ mod tests {
                         CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
                         ctx,
                     ),
+                    deadline_epoch_ms: None,
                 }
             }
 
@@ -1143,6 +1145,7 @@ mod tests {
                         scope,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(cap, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
 
                     assert_eq!(
@@ -1234,6 +1237,7 @@ mod tests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     assert_eq!(worker.dispatch(job), Ok(()));
                 }
@@ -1600,6 +1604,7 @@ mod tests {
                     scope: symbiote_kernel::ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<1>(),
                     input: EffectiveInput::new(cap, Context::empty()),
+                    deadline_epoch_ms: None,
                 };
                 assert_eq!(worker.dispatch(dispatched), Ok(()));
                 worker.in_flight[0].phase = crate::worker::InFlightPhase::AwaitingRetry;
@@ -1705,6 +1710,7 @@ mod proptests {
                             scope: ROOT_SCOPE_ID,
                             transition: TransitionId::const_new::<1>(),
                             input: EffectiveInput::new(cap, ctx),
+                            deadline_epoch_ms: None,
                         };
                         prop_assert_eq!(worker.dispatch(job), Ok(()));
                         let _ = worker.step_delivery();
@@ -1759,12 +1765,14 @@ mod proptests {
                             scope: scope_a,
                             transition: TransitionId::const_new::<1>(),
                             input: EffectiveInput::new(cap, Context::empty()),
+                            deadline_epoch_ms: None,
                         };
                         let second = DispatchedJob {
                             job_id: JobId::const_new::<2>(),
                             scope: scope_b,
                             transition: TransitionId::const_new::<1>(),
                             input: EffectiveInput::new(cap, Context::empty()),
+                            deadline_epoch_ms: None,
                         };
                         prop_assert_eq!(worker.dispatch(first), Ok(()));
                         prop_assert_eq!(worker.dispatch(second), Ok(()));
@@ -1811,6 +1819,7 @@ mod proptests {
                                 CapabilityId::const_new::<1>(),
                                 Context::empty(),
                             ),
+                            deadline_epoch_ms: None,
                         };
                         drop(worker.dispatch(job));
                     }
@@ -1838,6 +1847,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
                     prop_assert_eq!(worker.dispatch(job), Ok(()));
@@ -1875,6 +1885,7 @@ mod proptests {
                             CapabilityId::const_new::<1>(),
                             Context::empty(),
                         ),
+                        deadline_epoch_ms: None,
                     };
                     prop_assert_eq!(worker.dispatch(job), Ok(()));
                     worker.send_cancel(job_id);

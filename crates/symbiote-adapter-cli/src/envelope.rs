@@ -1846,6 +1846,7 @@ mod tests {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<2>(),
                 input: EffectiveInput::new(CapabilityId::const_new::<3>(), Context::empty()),
+                deadline_epoch_ms: None,
             };
             let empty_rendered = render_job_prompt(&empty_job, &[]);
             assert_eq!(empty_rendered, render_job_prompt(&empty_job, &[]));
@@ -1869,6 +1870,7 @@ mod tests {
                     scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<4>(),
                     input: EffectiveInput::new(CapabilityId::const_new::<12>(), ctx),
+                    deadline_epoch_ms: None,
                 };
                 render_job_prompt(&job, &[pid])
             });
@@ -1938,6 +1940,7 @@ mod tests {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<2>(),
                 input: EffectiveInput::new(CapabilityId::const_new::<3>(), Context::empty()),
+                deadline_epoch_ms: None,
             };
             let standard_prompt =
                 render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::Standard);
@@ -2257,6 +2260,7 @@ mod proptests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(cap_id, ctx),
+                        deadline_epoch_ms: None,
                     };
                     let rendered = render_job_prompt(&job, &catalog_ids);
                     prop_assert_eq!(&rendered, &render_job_prompt(&job, &catalog_ids));
@@ -2310,6 +2314,7 @@ mod proptests {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(cap_id, Context::empty()),
+                        deadline_epoch_ms: None,
                     };
                     let rendered = render_job_prompt_for_profile(&job, &[], profile);
                     let marker = "Return only one JSON object matching this schema:\n";

@@ -4178,6 +4178,17 @@ mod durable_persistence_scenarios {
         clock: std::sync::Arc<symbiote_runtime::ManualClock>,
         timeout_ms: u64,
         owned: Option<JobId>,
+        dispatched_deadline: Option<symbiote_runtime::EpochMillis>,
+    }
+
+    impl ClockedWorker {
+        fn new(
+            clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+            timeout_ms: u64,
+            owned: Option<JobId>,
+        ) -> Self {
+            Self { clock, timeout_ms, owned, dispatched_deadline: None }
+        }
     }
 
     impl symbiote_runtime::WorkerPort<String> for ClockedWorker {
@@ -4186,6 +4197,7 @@ mod durable_persistence_scenarios {
             job: symbiote_runtime::DispatchedJob<String>,
         ) -> Result<(), symbiote_runtime::WorkerError> {
             self.owned = Some(job.job_id);
+            self.dispatched_deadline = job.deadline_epoch_ms;
             Ok(())
         }
 
@@ -4235,7 +4247,7 @@ mod durable_persistence_scenarios {
             let mut coord = Coordinator::new(
                 InMemoryEventLogStore::new(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker { clock: Arc::clone(&clock), timeout_ms: 5_000, owned: None },
+                ClockedWorker::new(Arc::clone(&clock), 5_000, None),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 ContextStore::new(),
@@ -4251,6 +4263,7 @@ mod durable_persistence_scenarios {
                 coord.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
                 Some(expected_deadline)
             );
+            assert_eq!(coord.worker().dispatched_deadline, Some(expected_deadline));
             let persisted_store = coord.store().clone();
             let persisted_contexts = coord.contexts().clone();
 
@@ -4262,7 +4275,7 @@ mod durable_persistence_scenarios {
             let mut rec_before = Coordinator::recover(
                 persisted_store.clone(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker { clock: before_clock, timeout_ms: 5_000, owned: None },
+                ClockedWorker::new(before_clock, 5_000, None),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 persisted_contexts.clone(),
@@ -4285,7 +4298,7 @@ mod durable_persistence_scenarios {
             let mut rec_after = Coordinator::recover(
                 persisted_store.clone(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker { clock: after_clock, timeout_ms: 5_000, owned: None },
+                ClockedWorker::new(after_clock, 5_000, None),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 persisted_contexts.clone(),
@@ -4312,7 +4325,7 @@ mod durable_persistence_scenarios {
             let mut rec_owned = Coordinator::recover(
                 persisted_store,
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker { clock: owned_clock, timeout_ms: 5_000, owned: Some(job) },
+                ClockedWorker::new(owned_clock, 5_000, Some(job)),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 persisted_contexts,
@@ -4341,7 +4354,7 @@ mod durable_persistence_scenarios {
             let mut coord = Coordinator::new(
                 InMemoryEventLogStore::new(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker { clock, timeout_ms: 5_000, owned: None },
+                ClockedWorker::new(clock, 5_000, None),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 ContextStore::new(),
@@ -4357,14 +4370,14 @@ mod durable_persistence_scenarios {
             let mut rec_before = Coordinator::recover(
                 cancel_store,
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker {
-                    clock: Arc::new(ManualClock::at_epoch(
+                ClockedWorker::new(
+                    Arc::new(ManualClock::at_epoch(
                         MonotonicInstant::ZERO,
                         origin.saturating_add_millis(4_999),
                     )),
-                    timeout_ms: 5_000,
-                    owned: None,
-                },
+                    5_000,
+                    None,
+                ),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 cancel_contexts.clone(),
@@ -4381,14 +4394,14 @@ mod durable_persistence_scenarios {
             let mut rec_after = Coordinator::recover(
                 rec_before.store().clone(),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ClockedWorker {
-                    clock: Arc::new(ManualClock::at_epoch(
+                ClockedWorker::new(
+                    Arc::new(ManualClock::at_epoch(
                         MonotonicInstant::ZERO,
                         origin.saturating_add_millis(5_000),
                     )),
-                    timeout_ms: 5_000,
-                    owned: None,
-                },
+                    5_000,
+                    None,
+                ),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 cancel_contexts,
