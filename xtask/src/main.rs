@@ -504,6 +504,62 @@ fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, CovCounts)> {
     per_crate.into_iter().collect()
 }
 
+fn forbidden_dst_coverage_target_selector(arg: &str) -> Option<&'static str> {
+    if let Some(long_flag) = arg.strip_prefix("--") {
+        let flag_name = long_flag.split_once('=').map_or(long_flag, |(name, _)| name);
+        return match flag_name {
+            "lib" => Some("--lib"),
+            "bins" => Some("--bins"),
+            "bin" => Some("--bin"),
+            "examples" => Some("--examples"),
+            "example" => Some("--example"),
+            "benches" => Some("--benches"),
+            "bench" => Some("--bench"),
+            "tests" => Some("--tests"),
+            "test" => Some("--test"),
+            "all-targets" => Some("--all-targets"),
+            "workspace" => Some("--workspace"),
+            "all" => Some("--all"),
+            "package" => Some("--package"),
+            "manifest-path" => Some("--manifest-path"),
+            "exclude" => Some("--exclude"),
+            "exclude-from-test" => Some("--exclude-from-test"),
+            "exclude-from-report" => Some("--exclude-from-report"),
+            "doc" => Some("--doc"),
+            "doctests" => Some("--doctests"),
+            "dep-coverage" => Some("--dep-coverage"),
+            "cargo-metadata" => Some("--cargo-metadata"),
+            "archive-file" => Some("--archive-file"),
+            "binaries-metadata" => Some("--binaries-metadata"),
+            _ => None,
+        };
+    }
+
+    if let Some(short_cluster) = arg.strip_prefix('-')
+        && !short_cluster.is_empty()
+    {
+        for ch in short_cluster.chars() {
+            if ch == 'p' {
+                return Some("-p");
+            }
+            if matches!(ch, 'E' | 'F' | 'P' | 'Z' | 'j') {
+                break;
+            }
+        }
+    }
+
+    None
+}
+
+fn reject_dst_coverage_target_selector(arg: &str) -> Result<(), String> {
+    if let Some(selector) = forbidden_dst_coverage_target_selector(arg) {
+        return Err(format!(
+            "`dst-cov` is fixed to `-p symbiote-sim --test sim_scenarios`; target selector `{selector}` is not allowed"
+        ));
+    }
+    Ok(())
+}
+
 fn is_nextest_value_long_option(flag: &str) -> bool {
     matches!(
         flag,
@@ -649,6 +705,7 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
         }
 
         if arg.starts_with('-') {
+            reject_dst_coverage_target_selector(arg)?;
             native_args.push(arg.clone());
             let takes_value = if arg.starts_with("--") {
                 !arg.contains('=') && is_nextest_value_long_option(arg)
@@ -660,6 +717,7 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
                     return Err(format!("option `{arg}` requires a value"));
                 };
                 if value.starts_with('-') {
+                    reject_dst_coverage_target_selector(value)?;
                     return Err(format!("option `{arg}` requires a value, got `{value}`"));
                 }
                 native_args.push(value.clone());
@@ -2928,6 +2986,69 @@ TOTAL                                         600                70    88.33%   
                 "expected error for invalid args: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_cargo_target_selection_flags_in_dst_coverage() {
+        let forbidden_cases: &[(&[&str], &str)] = &[
+            (&["--lib"], "--lib"),
+            (&["--lib", "max_places_race_rejects_overflow"], "--lib"),
+            (&["--bins"], "--bins"),
+            (&["--bin", "symbiote"], "--bin"),
+            (&["--bin=symbiote"], "--bin"),
+            (&["--examples"], "--examples"),
+            (&["--example", "demo"], "--example"),
+            (&["--example=demo"], "--example"),
+            (&["--benches"], "--benches"),
+            (&["--bench", "perf"], "--bench"),
+            (&["--bench=perf"], "--bench"),
+            (&["--tests"], "--tests"),
+            (&["--test", "other_suite"], "--test"),
+            (&["--test=other_suite"], "--test"),
+            (&["--all-targets"], "--all-targets"),
+            (&["--workspace"], "--workspace"),
+            (&["--all"], "--all"),
+            (&["-p", "symbiote-kernel"], "-p"),
+            (&["-psymbiote-kernel"], "-p"),
+            (&["-vp", "symbiote-kernel"], "-p"),
+            (&["--package", "symbiote-kernel"], "--package"),
+            (&["--package=symbiote-kernel"], "--package"),
+            (&["--manifest-path", "xtask/Cargo.toml"], "--manifest-path"),
+            (&["--manifest-path=xtask/Cargo.toml"], "--manifest-path"),
+            (&["--exclude", "symbiote-sim"], "--exclude"),
+            (&["--exclude=symbiote-sim"], "--exclude"),
+            (&["--exclude-from-test", "symbiote-sim"], "--exclude-from-test"),
+            (&["--exclude-from-test=symbiote-sim"], "--exclude-from-test"),
+            (&["--exclude-from-report", "symbiote-sim"], "--exclude-from-report"),
+            (&["--exclude-from-report=symbiote-sim"], "--exclude-from-report"),
+            (&["--doc"], "--doc"),
+            (&["--doctests"], "--doctests"),
+            (&["--dep-coverage", "serde"], "--dep-coverage"),
+            (&["--dep-coverage=serde"], "--dep-coverage"),
+            (&["--cargo-metadata", "meta.json"], "--cargo-metadata"),
+            (&["--archive-file", "suite.tar.zst"], "--archive-file"),
+            (&["--binaries-metadata", "bins.json"], "--binaries-metadata"),
+            (&["--test-threads=1", "--lib", "--", "sim_01"], "--lib"),
+            (&["--test-threads", "--lib", "1"], "--lib"),
+            (&["--test-threads", "-p", "symbiote-kernel", "1"], "-p"),
+            (&["--test-threads", "-psymbiote-kernel", "1"], "-p"),
+            (&["-E", "--workspace", "test(sim_01)"], "--workspace"),
+            (&["-P", "--manifest-path=xtask/Cargo.toml", "default"], "--manifest-path"),
+        ];
+
+        for (args, expected_selector) in forbidden_cases {
+            let err = plan_dst_coverage_run_args(&owned_args(args));
+            assert!(
+                err.as_ref().is_err_and(|msg| msg.contains(expected_selector)),
+                "expected rejection naming `{expected_selector}` for {args:?}, got {err:?}"
+            );
+        }
+
+        // Attached short values containing `p` must not be confused with `-p`.
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-Epackage(symbiote-sim)", "-Pspecial"])),
+            Ok(dst_cov_base(&["-Epackage(symbiote-sim)", "-Pspecial"]))
+        );
     }
 
     #[test]
