@@ -436,12 +436,12 @@ mod tests {
     static STATUS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
     const MAX_STATUS_DIR_ATTEMPTS: usize = 64;
 
-    struct TempStatusDir {
+    pub(super) struct TempStatusDir {
         path: PathBuf,
     }
 
     impl TempStatusDir {
-        fn new(label: &str) -> io::Result<Self> {
+        pub(super) fn new(label: &str) -> io::Result<Self> {
             Self::create_in(
                 &std::env::temp_dir(),
                 label,
@@ -475,7 +475,7 @@ mod tests {
             ))
         }
 
-        fn state_dir(&self) -> Option<StateDirPath> {
+        pub(super) fn state_dir(&self) -> Option<StateDirPath> {
             StateDirPath::try_new(self.path.to_str()?.to_owned()).ok()
         }
     }
@@ -486,7 +486,9 @@ mod tests {
         }
     }
 
-    fn one_step_workflow(guard: Option<GuardTag>) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    pub(super) fn one_step_workflow(
+        guard: Option<GuardTag>,
+    ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
         let p1 = PlaceId::const_new::<1>();
         let p2 = PlaceId::const_new::<2>();
         let tr = Transition::try_atomic(
@@ -524,12 +526,12 @@ mod tests {
         WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
     }
 
-    struct ScriptedStatusWorker {
-        reports: std::collections::VecDeque<WorkerReport<String>>,
+    pub(super) struct ScriptedStatusWorker {
+        pub(super) reports: std::collections::VecDeque<WorkerReport<String>>,
     }
 
     impl ScriptedStatusWorker {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self { reports: std::collections::VecDeque::new() }
         }
     }
@@ -1056,6 +1058,119 @@ mod proptests {
                 prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
                 let tail = ContextLogTailHealth::members()[tail_idx];
                 prop_assert_eq!(ContextLogTailHealth::parse(tail.as_str()), Ok(tail));
+            }
+        }
+    }
+
+    mod inspect_session_status {
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::Context;
+        use symbiote_kernel::{FailureKind, JobId, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::{Coordinator, DeterministicEnv, SessionPersistence, WorkerReport};
+        use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+        use super::super::inspect_session_status;
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            #[test]
+            fn classifies_live_crashed_and_terminal_sessions_accurately(
+                session_raw in 1u64..=16,
+                scenario in 0u8..=5,
+                drop_writer in any::<bool>(),
+                goal_item in "[a-z]{1,8}",
+            ) {
+                if let Ok(session_id) = SessionId::try_new(session_raw)
+                    && let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status")
+                    && let Some(state_dir) = tmp.state_dir()
+                    && let Ok(persistence) = SessionPersistence::open(state_dir.as_str())
+                    && let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>()
+                    && let Ok(init_ctx) = Context::try_new(vec![goal_item.clone()])
+                {
+                    let guard = if scenario == 5 { Some(GuardTag::const_new::<2>()) } else { None };
+                    if let Some(wf) = super::super::tests::one_step_workflow(guard) {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::with_context_sink(
+                            store,
+                            InMemoryPatternCatalog::new(),
+                            super::super::tests::ScriptedStatusWorker::new(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ctxs,
+                            ctx_log,
+                        );
+                        prop_assert!(coord.start_session(session_id, wf, init_ctx, tag).is_ok());
+
+                        if scenario != 5 {
+                            prop_assert!(coord.tick().is_ok());
+                            prop_assert!(coord.tick().is_ok());
+                            prop_assert!(coord.tick().is_ok());
+                        }
+                        match scenario {
+                            1 => prop_assert!(coord.mark_in_doubt(j1).is_ok()),
+                            2 => {
+                                prop_assert!(coord.request_cancel(j1).is_ok());
+                                coord
+                                    .worker_mut()
+                                    .reports
+                                    .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                                prop_assert!(coord.tick().is_ok());
+                            }
+                            3 => {
+                                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                    job: j1,
+                                    outcome: tag,
+                                    context_delta: vec!["done".to_owned()],
+                                    expansion: None,
+                                });
+                                prop_assert!(coord.tick().is_ok());
+                            }
+                            4 => {
+                                coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                                    job: j1,
+                                    reason: FailureKind::CapabilityError,
+                                });
+                                prop_assert!(coord.tick().is_ok());
+                            }
+                            _ => {}
+                        }
+                        let holder = if drop_writer {
+                            drop(coord);
+                            None
+                        } else {
+                            Some(coord)
+                        };
+
+                        let status = inspect_session_status(&state_dir);
+                        prop_assert!(status.is_ok());
+                        if let Ok(summary) = status {
+                            let expected = match scenario {
+                                0 if drop_writer => StatusDisposition::InDoubt,
+                                0 | 2 => StatusDisposition::Active,
+                                1 => StatusDisposition::InDoubt,
+                                3 => StatusDisposition::Completed,
+                                4 => StatusDisposition::Idle,
+                                _ => StatusDisposition::Stuck,
+                            };
+                            prop_assert_eq!(summary.session_id, Some(session_id));
+                            prop_assert_eq!(summary.disposition, expected);
+                            prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Verified);
+                            if scenario == 3 {
+                                prop_assert_eq!(
+                                    summary.final_context.as_ref().map(Context::items),
+                                    Some(&[goal_item, "done".to_owned()][..])
+                                );
+                            } else {
+                                prop_assert_eq!(summary.final_context, None);
+                            }
+                        }
+                        drop(holder);
+                    }
+                }
             }
         }
     }
