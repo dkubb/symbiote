@@ -598,24 +598,84 @@ fn hash_context<Item: Hash>(context: &Context<Item>) -> u64 {
     hasher.finish()
 }
 
+#[derive(Debug, Clone)]
+struct StoredContext<Item> {
+    id: ContextId,
+    hash: u64,
+    context: Context<Item>,
+}
+
+#[derive(Debug, Clone)]
+struct HashBucketTable {
+    buckets: Vec<Vec<usize>>,
+    len: usize,
+}
+
+impl HashBucketTable {
+    const INITIAL_BUCKETS: usize = 16;
+
+    const fn new() -> Self {
+        Self { buckets: Vec::new(), len: 0 }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "low bits of 64-bit hash are immediately masked by power-of-two table capacity"
+    )]
+    const fn bucket_index(hash: u64, bucket_count: usize) -> usize {
+        (hash as usize) & (bucket_count - 1)
+    }
+
+    fn bucket(&self, hash: u64) -> &[usize] {
+        if self.buckets.is_empty() {
+            return &[];
+        }
+        &self.buckets[Self::bucket_index(hash, self.buckets.len())]
+    }
+
+    fn insert<Item>(&mut self, hash: u64, slot: usize, existing: &[StoredContext<Item>]) {
+        if self.buckets.is_empty() {
+            self.buckets = alloc::vec![Vec::new(); Self::INITIAL_BUCKETS];
+        } else if (self.len + 1) * 4 > self.buckets.len() * 3 {
+            let new_cap = self.buckets.len() * 2;
+            let mut next = alloc::vec![Vec::new(); new_cap];
+            for (existing_slot, entry) in existing.iter().enumerate() {
+                next[Self::bucket_index(entry.hash, new_cap)].push(existing_slot);
+            }
+            self.buckets = next;
+        }
+        let idx = Self::bucket_index(hash, self.buckets.len());
+        self.buckets[idx].push(slot);
+        self.len += 1;
+    }
+}
+
 /// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
 ///
 /// Identifiers allocate deterministically in ascending order, identical
-/// [`Context`] values reuse their first assigned [`ContextId`] via a
-/// hash-indexed reverse lookup, and distinct entries are bounded by
+/// [`Context`] values reuse their first assigned [`ContextId`] via an expected
+/// `O(1)` hash-bucket reverse index, and distinct entries are bounded by
 /// [`MAX_CONTEXT_STORE_ENTRIES`].
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone)]
 pub struct ContextStore<Item> {
-    entries: BTreeMap<ContextId, Context<Item>>,
-    by_hash: BTreeMap<u64, Vec<ContextId>>,
+    entries: BTreeMap<ContextId, usize>,
+    storage: Vec<StoredContext<Item>>,
+    by_hash: HashBucketTable,
     next_id: Option<ContextId>,
 }
 
 impl<Item: PartialEq> PartialEq for ContextStore<Item> {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries && self.next_id == other.next_id
+        self.next_id == other.next_id
+            && self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .all(|(&id, &slot)| other.get(id) == Some(&self.storage[slot].context))
     }
 }
+
+impl<Item: Eq> Eq for ContextStore<Item> {}
 
 impl<Item> ContextStore<Item> {
     /// Creates an empty [`ContextStore`] that starts allocating at `ContextId(1)`.
@@ -629,7 +689,12 @@ impl<Item> ContextStore<Item> {
     #[inline]
     #[must_use]
     pub fn with_start_id(start_id: ContextId) -> Self {
-        Self { entries: BTreeMap::new(), by_hash: BTreeMap::new(), next_id: Some(start_id) }
+        Self {
+            entries: BTreeMap::new(),
+            storage: Vec::new(),
+            by_hash: HashBucketTable::new(),
+            next_id: Some(start_id),
+        }
     }
 
     /// Returns the number of stored [`Context`] values.
@@ -657,22 +722,22 @@ impl<Item> ContextStore<Item> {
     #[inline]
     #[must_use]
     pub fn get(&self, id: ContextId) -> Option<&Context<Item>> {
-        self.entries.get(&id)
+        self.entries.get(&id).map(|&slot| &self.storage[slot].context)
     }
 
     /// Finds the deterministic [`ContextId`] assigned to a stored [`Context`]
-    /// equal to `context` via hash-indexed lookup and exact equality verification.
+    /// equal to `context` via expected `O(1)` hash-bucket lookup and exact
+    /// equality verification.
     #[must_use]
     pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId>
     where
         Item: Eq + Hash,
     {
         let hash = hash_context(context);
-        let bucket = self.by_hash.get(&hash)?;
-        bucket
-            .iter()
-            .copied()
-            .find(|id| self.entries.get(id).is_some_and(|stored| stored == context))
+        self.by_hash.bucket(hash).iter().copied().find_map(|slot| {
+            let entry = &self.storage[slot];
+            (entry.context == *context).then_some(entry.id)
+        })
     }
 
     /// Returns the existing [`ContextId`] for `context` or stores `context`
@@ -735,11 +800,9 @@ impl<Item> ContextStore<Item> {
             return Ok(Err(err));
         }
         let hash = hash_context(&context);
-        if let Some(existing) = self.by_hash.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .copied()
-                .find(|id| self.entries.get(id).is_some_and(|stored| stored == &context))
+        if let Some(existing) = self.by_hash.bucket(hash).iter().copied().find_map(|slot| {
+            let entry = &self.storage[slot];
+            (entry.context == context).then_some(entry.id)
         }) {
             return Ok(Ok(existing));
         }
@@ -751,8 +814,10 @@ impl<Item> ContextStore<Item> {
         };
         persist(id, &context)?;
         self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
-        drop(self.entries.insert(id, context));
-        self.by_hash.entry(hash).or_default().push(id);
+        let slot = self.storage.len();
+        self.by_hash.insert(hash, slot, &self.storage);
+        self.storage.push(StoredContext { id, hash, context });
+        let _ = self.entries.insert(id, slot);
         Ok(Ok(id))
     }
 
@@ -762,7 +827,7 @@ impl<Item> ContextStore<Item> {
     where
         Item: Clone,
     {
-        self.entries.iter().map(|(&id, ctx)| (id, ctx.clone())).collect()
+        self.entries.iter().map(|(&id, &slot)| (id, self.storage[slot].context.clone())).collect()
     }
 
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs.
@@ -800,12 +865,12 @@ impl<Item> ContextStore<Item> {
     where
         Item: Eq + Hash + ContextItemBytes,
     {
-        let (map, by_hash) = collect_unique_entries(entries)?;
+        let (map, storage, by_hash) = collect_unique_entries(entries)?;
         let next_id =
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
                 ContextId::try_new(max_id.into_inner() + 1).ok()
             });
-        Ok(Self { entries: map, by_hash, next_id })
+        Ok(Self { entries: map, storage, by_hash, next_id })
     }
 
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs
@@ -832,23 +897,25 @@ impl<Item> ContextStore<Item> {
     where
         Item: Eq + Hash + ContextItemBytes,
     {
-        let (map, by_hash) = collect_unique_entries(entries)?;
+        let (map, storage, by_hash) = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
             && candidate <= max_id
         {
             return Err(ContextStoreError::NextIdNotPastMax { max_id, next_id: candidate });
         }
-        Ok(Self { entries: map, by_hash, next_id })
+        Ok(Self { entries: map, storage, by_hash, next_id })
     }
 }
 
-type CollectedEntries<Item> = (BTreeMap<ContextId, Context<Item>>, BTreeMap<u64, Vec<ContextId>>);
+type CollectedEntries<Item> =
+    (BTreeMap<ContextId, usize>, Vec<StoredContext<Item>>, HashBucketTable);
 
 fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
 ) -> Result<CollectedEntries<Item>, ContextStoreError> {
-    let mut map: BTreeMap<ContextId, Context<Item>> = BTreeMap::new();
-    let mut by_hash: BTreeMap<u64, Vec<ContextId>> = BTreeMap::new();
+    let mut map: BTreeMap<ContextId, usize> = BTreeMap::new();
+    let mut storage: Vec<StoredContext<Item>> = Vec::new();
+    let mut by_hash = HashBucketTable::new();
     for (id, ctx) in entries {
         if map.contains_key(&id) {
             return Err(ContextStoreError::DuplicateId(id));
@@ -861,11 +928,9 @@ fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
             });
         }
         let hash = hash_context(&ctx);
-        if let Some(existing) = by_hash.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .copied()
-                .find(|existing_id| map.get(existing_id).is_some_and(|stored| stored == &ctx))
+        if let Some(existing) = by_hash.bucket(hash).iter().copied().find_map(|slot| {
+            let entry = &storage[slot];
+            (entry.context == ctx).then_some(entry.id)
         }) {
             return Err(ContextStoreError::DuplicateContext { existing, duplicate: id });
         }
@@ -875,10 +940,12 @@ fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
                 max: MAX_CONTEXT_STORE_ENTRIES,
             });
         }
-        drop(map.insert(id, ctx));
-        by_hash.entry(hash).or_default().push(id);
+        let slot = storage.len();
+        by_hash.insert(hash, slot, &storage);
+        storage.push(StoredContext { id, hash, context: ctx });
+        let _ = map.insert(id, slot);
     }
-    Ok((map, by_hash))
+    Ok((map, storage, by_hash))
 }
 
 impl<Item> Default for ContextStore<Item> {
@@ -1437,6 +1504,48 @@ mod tests {
             Some(())
         })();
         assert_eq!(cap_checked, Some(()));
+    }
+
+    #[test]
+    fn context_store_hash_buckets_rehash_and_compare_by_value() {
+        let checked = (|| -> Option<()> {
+            let mut a: ContextStore<usize> = ContextStore::new();
+            let c0 = Context::try_new(vec![0]).ok()?;
+            assert_eq!(a.find_id(&c0), None);
+            for i in 0..40 {
+                let ctx = Context::try_new(vec![i]).ok()?;
+                let id = a.intern(ctx.clone()).ok()?;
+                assert_eq!(a.find_id(&ctx), Some(id));
+            }
+            // Equal after rebuilding from reversed entry order (different insertion order, same bijection).
+            let mut rev_entries = a.entries();
+            rev_entries.reverse();
+            let b = ContextStore::from_entries(rev_entries).ok()?;
+            assert_eq!(a, b);
+
+            // Different next_id, length, key set, or value makes stores unequal.
+            let c_diff_next = ContextStore::with_start_id(ContextId::const_new::<2>());
+            assert_ne!(ContextStore::<usize>::new(), c_diff_next);
+            let mut shorter = ContextStore::<usize>::new();
+            let _ = shorter.intern(c0.clone()).ok()?;
+            assert_ne!(a, shorter);
+            let mut diff_val = ContextStore::<usize>::new();
+            let _ = diff_val.intern(Context::try_new(vec![999]).ok()?).ok()?;
+            assert_ne!(shorter, diff_val);
+            let diff_key = ContextStore::from_entries_with_next_id(
+                [(ContextId::const_new::<2>(), c0)],
+                Some(ContextId::const_new::<3>()),
+            )
+            .ok()?;
+            let same_next = ContextStore::from_entries_with_next_id(
+                [(ContextId::const_new::<1>(), Context::try_new(vec![0]).ok()?)],
+                Some(ContextId::const_new::<3>()),
+            )
+            .ok()?;
+            assert_ne!(diff_key, same_next);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     /// Bound to `spec/features/context.feature` (`@CTX-019`).
