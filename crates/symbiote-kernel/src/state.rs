@@ -37,7 +37,6 @@ use crate::protocol::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompositeParent {
     parent_scope: ScopeInstanceId,
-    parent_revision: RevisionId,
     parent_continuation: Option<RevisionId>,
     parent_transition: TransitionId,
     enter_event: EventId,
@@ -70,7 +69,6 @@ struct ScopeState {
     parent: Option<CompositeParent>,
     active_revision: RevisionId,
     active_workflow: WorkflowNet<CapabilityId, GuardTag>,
-    prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
     marking: Marking<KernelToken>,
     spliced_targets: BTreeSet<TransitionId>,
     declared_outputs: BTreeMap<TransitionId, Vec<PlaceId>>,
@@ -96,7 +94,6 @@ impl ScopeState {
             parent,
             active_revision: INITIAL_REVISION_ID,
             active_workflow: workflow,
-            prior_workflows: BTreeMap::new(),
             marking,
             spliced_targets: BTreeSet::new(),
             declared_outputs,
@@ -365,7 +362,6 @@ struct EnterCompositeEffect {
     parent_scope: ScopeInstanceId,
     parent_continuation: Option<RevisionId>,
     child_scope: ScopeInstanceId,
-    parent_revision: RevisionId,
     transition: TransitionId,
     next_parent_marking: Marking<KernelToken>,
     child_workflow: WorkflowNet<CapabilityId, GuardTag>,
@@ -1080,7 +1076,6 @@ impl ExecutionState {
                 parent_scope,
                 parent_continuation,
                 child_scope,
-                parent_revision: parent_state.active_revision,
                 transition: transition_id,
                 next_parent_marking,
                 child_workflow: (**child_wf).clone(),
@@ -2139,7 +2134,6 @@ impl ExecutionState {
             ScopeState::new(
                 Some(CompositeParent {
                     parent_scope: eff.parent_scope,
-                    parent_revision: eff.parent_revision,
                     parent_continuation: eff.parent_continuation,
                     parent_transition: eff.transition,
                     enter_event: event_id,
@@ -2233,7 +2227,6 @@ impl ExecutionState {
         self.highest_revision = eff.new_revision;
         self.latest_revision_event = Some(event_id);
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
-            let prev_rev = scope_state.active_revision;
             match eff.plan {
                 SplicePlan::Structural { owner: None, target, spliced } => {
                     let spliced_entry = spliced.spliced_entry();
@@ -2245,9 +2238,7 @@ impl ExecutionState {
                             );
                         }
                     }
-                    let prev_wf =
-                        core::mem::replace(&mut scope_state.active_workflow, next_workflow);
-                    drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
+                    scope_state.active_workflow = next_workflow;
                     let _ = scope_state.spliced_targets.insert(target);
                     scope_state.marking.push(spliced_entry, eff.forwarded_token);
                 }
@@ -2262,11 +2253,6 @@ impl ExecutionState {
                         }
                         let _ = scope_state.continuation_transitions.insert(new_tr, cont_rev);
                     }
-                    drop(
-                        scope_state
-                            .prior_workflows
-                            .insert(prev_rev, scope_state.active_workflow.clone()),
-                    );
                     if let Some(cont) = scope_state.continuations.get_mut(&cont_rev) {
                         cont.workflow = next_workflow;
                         let _ = cont.spliced_targets.insert(target);
@@ -2280,11 +2266,6 @@ impl ExecutionState {
                         let _ =
                             scope_state.continuation_transitions.insert(tr.id(), eff.new_revision);
                     }
-                    drop(
-                        scope_state
-                            .prior_workflows
-                            .insert(prev_rev, scope_state.active_workflow.clone()),
-                    );
                     let marking = cont_wf.initial_marking(eff.forwarded_token);
                     drop(scope_state.continuations.insert(
                         eff.new_revision,
