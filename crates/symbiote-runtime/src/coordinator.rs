@@ -1558,6 +1558,14 @@ where
             || !view.ready_atomic_transitions().is_empty()
     }
 
+    fn waiting_tick_outcome(view: ExecutionView<'_>) -> TickOutcome {
+        if view.is_root_exited() && view.is_all_scopes_drained() {
+            TickOutcome::Completed(view.root_exit_tokens())
+        } else {
+            TickOutcome::Idle
+        }
+    }
+
     fn diagnose_without_mutation(&self) -> TickOutcome {
         let view = self.persisted.view();
         match plan_submissions(&view, &self.policy) {
@@ -1571,7 +1579,7 @@ where
                     .map_or(TickOutcome::Idle, TickOutcome::Blocked)
             }
             SessionDisposition::Stuck(tokens) => TickOutcome::Stuck(tokens.into_vec()),
-            SessionDisposition::Waiting => TickOutcome::Idle,
+            SessionDisposition::Waiting => Self::waiting_tick_outcome(view),
         }
     }
 
@@ -1583,14 +1591,7 @@ where
                 .map_or(Ok(TickOutcome::Idle), |job_id| self.submit_and_dispatch(job_id)),
             SessionDisposition::Blocked(counts) => Ok(TickOutcome::Blocked(counts)),
             SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens.into_vec())),
-            SessionDisposition::Waiting => {
-                let view = self.persisted.view();
-                if view.is_root_exited() && view.is_all_scopes_drained() {
-                    Ok(TickOutcome::Completed(view.root_exit_tokens()))
-                } else {
-                    Ok(TickOutcome::Idle)
-                }
-            }
+            SessionDisposition::Waiting => Ok(Self::waiting_tick_outcome(self.persisted.view())),
         }
     }
 
@@ -9561,7 +9562,8 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
-            fn make_flood_split_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            pub(in crate::coordinator) fn make_flood_split_wf()
+            -> Option<WorkflowNet<CapabilityId, GuardTag>> {
                 let (p_in, p_a, p_b, p_out, p_term) = (
                     PlaceId::const_new::<1>(),
                     PlaceId::const_new::<2>(),
@@ -9596,6 +9598,85 @@ mod tests {
                 )
                 .ok()?;
                 WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok()
+            }
+
+            #[test]
+            fn drop_budget_exhaustion_reports_completed_when_session_already_completed() {
+                use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+                use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+                let checked = (|| -> Option<()> {
+                    let tag = GuardTag::const_new::<1>();
+                    let (j1, j2, j3) =
+                        (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+                    let mut coord = make_coordinator(4);
+                    drop(
+                        coord
+                            .start_session(
+                                SessionId::const_new::<91>(),
+                                make_flood_split_wf()?,
+                                Context::empty(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    // Create + submit + finish split job j1.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["split".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // Create + submit main (j2) and side (j3).
+                    for _ in 0..4 {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    // Fail side job j3 and saturate its late-notification cap.
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Failed { job: j3, reason: FailureKind::TimedOut });
+                    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("cap-{idx}"),
+                        });
+                    }
+                    // Complete main job j2 so root exits and all scopes drain.
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j2,
+                        outcome: tag,
+                        context_delta: vec!["main-ok".to_owned()],
+                        expansion: None,
+                    });
+                    for _ in 0..(4 + MAX_LATE_NOTIFICATIONS_PER_JOB) {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    assert!(coord.view().is_root_exited());
+                    assert!(coord.view().is_all_scopes_drained());
+
+                    // Flood exactly MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK excess notifications.
+                    for idx in 0..MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("flood-{idx}"),
+                        });
+                    }
+                    let outcome = coord.tick().ok()?;
+                    assert_eq!(outcome.kind(), TickKind::Completed);
+                    assert_eq!(outcome, TickOutcome::Completed(coord.view().root_exit_tokens()));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
             }
 
             #[test]
@@ -12290,6 +12371,71 @@ mod proptests {
                                 .all(|d| d.input.capability().as_u16() != 4)
                         );
                     }
+                }
+
+                #[test]
+                fn drop_budget_exhaustion_reports_completed_for_any_completed_split_session(
+                    raw_sid in 1u64..=1_000,
+                    extra_flood in 0usize..=8,
+                ) {
+                    use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+                    use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+                    use crate::coordinator::tests::coordinator::tick::make_flood_split_wf;
+
+                    let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                        return Err(TestCaseError::fail("invalid SessionId"));
+                    };
+                    let Some(wf) = make_flood_split_wf() else {
+                        return Err(TestCaseError::fail("invalid split workflow"));
+                    };
+                    let tag = GuardTag::const_new::<1>();
+                    let j3 = JobId::const_new::<3>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(coord.start_session(session_id, wf, Context::empty(), tag).is_ok());
+                    // j1: create, submit (auto-enqueues Started+Succeeded), Started, Succeeded.
+                    for _ in 0..4 {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    // Create j2 & j3, submit j2 (auto-enqueues Started+Succeeded), Started+Succeeded j2, submit j3.
+                    for _ in 0..6 {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    // Replace j3's auto-queued Succeeded with Failed(TimedOut) + capped late notifications.
+                    coord.worker_mut().reports.clear();
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j3,
+                        reason: FailureKind::TimedOut,
+                    });
+                    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("cap-{idx}"),
+                        });
+                    }
+                    for _ in 0..(2 + MAX_LATE_NOTIFICATIONS_PER_JOB) {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    prop_assert!(coord.view().is_root_exited());
+                    prop_assert!(coord.view().is_all_scopes_drained());
+                    for idx in 0..(MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + extra_flood) {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("flood-{idx}"),
+                        });
+                    }
+                    prop_assert_eq!(
+                        coord.tick(),
+                        Ok(TickOutcome::Completed(coord.view().root_exit_tokens()))
+                    );
                 }
             }
         }
