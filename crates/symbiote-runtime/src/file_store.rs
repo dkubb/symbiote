@@ -2434,6 +2434,17 @@ fn parse_context_log_reader_with_policy<
                         path.display()
                     )));
                 }
+                if context.check_byte_limit().is_err() {
+                    let err = symbiote_context::ContextStoreError::ByteLimitExceeded {
+                        id,
+                        actual: context.total_payload_bytes(),
+                        max: MAX_CONTEXT_TOTAL_BYTES,
+                    };
+                    return Err(StoreError::Backend(format!(
+                        "invalid context log `{}` line {line_num}: {err}",
+                        path.display()
+                    )));
+                }
                 entries.push((id, context));
             }
             ContextLogLine::Watermark { next_id } => {
@@ -6576,6 +6587,34 @@ mod tests {
                 let (_reopened_log, reopened_store) =
                     FileContextLog::<String>::open(dir.path()).ok()?;
                 assert_eq!(reopened_store.get(ContextId::const_new::<1>()), Some(&worst_case_nul));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_oversized_raw_entry_before_parsing_later_lines() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-early-byte-reject").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let five_mib = "a".repeat(5 * 1024 * 1024);
+                let line1 = format!(r#"{{"kind":"entry","id":1,"context":["{five_mib}"]}}"#);
+                let payload = format!("{line1}\n{{malformed-line-2\n");
+                fs::write(&path, payload).ok()?;
+
+                let open_err = FileContextLog::<String>::open(dir.path());
+                assert!(matches!(
+                    open_err,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
+                let readonly_err = FileContextLog::<String>::load_readonly(dir.path());
+                assert!(matches!(
+                    readonly_err,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
