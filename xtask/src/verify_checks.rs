@@ -6865,7 +6865,7 @@ fn collect_pub_traits_in_item_macro(
         return collect_pub_traits_in_file(
             pkg_dir,
             &inc_file,
-            false,
+            true,
             mod_path,
             inherited_cfg,
             macro_safety,
@@ -7404,8 +7404,6 @@ fn collect_sim_impls_in_items(
                     collect_sim_impls_in_included_file(
                         sim_dir,
                         &inc_file,
-                        path_attr_dir,
-                        submod_dir,
                         &item_cfg,
                         scope,
                         expected_port_paths,
@@ -7497,15 +7495,9 @@ fn collect_sim_impls_in_mod(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "included-file traversal threads module dirs, cfg, shared scope, and cycle-guard state"
-)]
 fn collect_sim_impls_in_included_file(
     sim_dir: &Path,
     inc_file: &Path,
-    path_attr_dir: &Path,
-    submod_dir: &Path,
     inherited_cfg: &CfgExpr,
     scope: &ImportScope,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
@@ -7529,8 +7521,8 @@ fn collect_sim_impls_in_included_file(
             sim_dir,
             inc_file,
             inc_dir,
-            path_attr_dir,
-            submod_dir,
+            inc_dir,
+            inc_dir,
             &inc_cfg,
             &parsed.items,
             scope,
@@ -9057,8 +9049,8 @@ fn scan_macro_for_concrete_ports(
                 pkg_dir: ctx.pkg_dir,
                 source_file: &inc_file,
                 file_dir: inc_dir,
-                path_attr_dir: ctx.path_attr_dir,
-                submod_dir: ctx.submod_dir,
+                path_attr_dir: inc_dir,
+                submod_dir: inc_dir,
                 crate_ident: ctx.crate_ident,
                 rel_file: &inc_rel,
                 port_by_key: ctx.port_by_key,
@@ -13698,6 +13690,116 @@ runs:
             comp_err.contains("crates/demo-core/src/bin/child/nested.rs")
                 && comp_err.contains("demo-rt::SystemClock"),
             "unexpected error: {comp_err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn included_files_resolve_child_modules_relative_to_included_directory() -> Result<(), String> {
+        let dir = TempDir::new("included-mod-base-dir")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "use demo_rt::ClockPort as RealClock;\ninclude!(\"generated/items.inc\");\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/generated/items.inc",
+            "#[path = \"leaf.rs\"]\nmod child;\n",
+        )?;
+        // Wrong `src/leaf.rs` must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/leaf.rs",
+            "struct Wrong;\nimpl super::RealClock for Wrong {}\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/generated/leaf.rs", "pub struct Empty;\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected src/leaf.rs not to satisfy parity for included #[path] mod".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Actual `src/generated/leaf.rs` shares enclosing lexical scope (`super::RealClock`)
+        // and satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/generated/leaf.rs",
+            "struct Right;\nimpl super::RealClock for Right {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Same rule applies to composition-root isolation for included `#[path]` and plain `mod`.
+        let comp = setup_composition_root_fixture("included-mod-base-dir-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            "use demo_rt::SystemClock as Real;\ninclude!(\"generated/items.inc\");\n",
+        )?;
+        comp.write(
+            "crates/demo-core/src/generated/items.inc",
+            "#[path = \"leaf.rs\"]\nmod child;\n",
+        )?;
+        comp.write(
+            "crates/demo-core/src/leaf.rs",
+            "pub fn wrong() { let _ = super::Real::new(); }\n",
+        )?;
+        comp.write("crates/demo-core/src/generated/leaf.rs", "pub fn clean() {}\n")?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+        comp.write(
+            "crates/demo-core/src/generated/leaf.rs",
+            "pub fn bad() { let _ = super::Real::new(); }\n",
+        )?;
+        let comp_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| {
+                "expected src/generated/leaf.rs construction to fail isolation".to_owned()
+            })?;
+        assert!(
+            comp_err.contains("crates/demo-core/src/generated/leaf.rs")
+                && comp_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {comp_err}"
+        );
+
+        // Plain `mod plain;` inside an included file also resolves relative to `src/generated/`.
+        comp.write("crates/demo-core/src/generated/items.inc", "mod plain;\n")?;
+        comp.write(
+            "crates/demo-core/src/generated/plain.rs",
+            "pub fn bad() { let _ = super::Real::new(); }\n",
+        )?;
+        let plain_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| {
+                "expected src/generated/plain.rs construction to fail isolation".to_owned()
+            })?;
+        assert!(
+            plain_err.contains("crates/demo-core/src/generated/plain.rs")
+                && plain_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {plain_err}"
         );
 
         Ok(())
