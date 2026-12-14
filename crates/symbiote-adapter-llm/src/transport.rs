@@ -1268,13 +1268,18 @@ fn map_process_error(err: &ProcessError) -> TransportError {
 }
 
 fn map_process_failure(failure: ProcessFailure) -> TransportFailure {
-    let error = map_process_error(&failure.error);
-    match failure.unconfirmed_stop {
-        Some(handle) => TransportFailure::with_unconfirmed_stop(
-            error,
-            BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })),
-        ),
-        None => TransportFailure::from_error(error),
+    match failure {
+        ProcessFailure::Terminal(err) => TransportFailure::from_error(map_process_error(&err)),
+        ProcessFailure::Unconfirmed { error, stop_handle } => {
+            let mapped = map_process_error(&error);
+            match stop_handle {
+                Some(handle) => TransportFailure::with_unconfirmed_stop(
+                    mapped,
+                    BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })),
+                ),
+                None => TransportFailure::from_error(mapped),
+            }
+        }
     }
 }
 

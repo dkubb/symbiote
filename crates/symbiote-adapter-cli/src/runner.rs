@@ -794,30 +794,51 @@ impl fmt::Display for ProcessError {
 
 impl core::error::Error for ProcessError {}
 
-/// Execution failure carrying an optional retained child handle when
-/// termination could not be confirmed synchronously.
+/// Execution failure separating confirmed terminal errors from unconfirmed
+/// terminations that may carry a still-live child handle.
 #[derive(Debug)]
-pub struct ProcessFailure {
-    /// Structured process execution error.
-    pub error: ProcessError,
-    /// Still-live child handle retained atomically alongside `error` when
-    /// termination remains unconfirmed.
-    pub unconfirmed_stop: Option<BoxedSpawnedProcess>,
+pub enum ProcessFailure {
+    /// Execution failed with confirmed termination and no live child handle.
+    Terminal(ProcessError),
+    /// Termination remains unconfirmed; callers must retain capacity until any
+    /// attached stop handle confirms termination.
+    Unconfirmed {
+        /// Structured process execution error.
+        error: ProcessError,
+        /// Still-live child handle retained atomically alongside `error` when
+        /// termination remains unconfirmed.
+        stop_handle: Option<BoxedSpawnedProcess>,
+    },
 }
 
 impl ProcessFailure {
     /// Wrap a [`ProcessError`] with no retained unconfirmed stop handle.
+    ///
+    /// [`ProcessError::UnconfirmedTermination`] maps to [`Self::Unconfirmed`]
+    /// with `stop_handle: None`; all other errors map to [`Self::Terminal`].
     #[inline]
     #[must_use]
-    pub const fn from_error(error: ProcessError) -> Self {
-        Self { error, unconfirmed_stop: None }
+    pub fn from_error(error: ProcessError) -> Self {
+        match error {
+            ProcessError::UnconfirmedTermination(detail) => Self::Unconfirmed {
+                error: ProcessError::UnconfirmedTermination(detail),
+                stop_handle: None,
+            },
+            other => Self::Terminal(other),
+        }
     }
 
     /// Wrap a [`ProcessError`] together with its still-live child handle.
     #[inline]
     #[must_use]
     pub const fn with_unconfirmed_stop(error: ProcessError, handle: BoxedSpawnedProcess) -> Self {
-        Self { error, unconfirmed_stop: Some(handle) }
+        Self::Unconfirmed { error, stop_handle: Some(handle) }
+    }
+}
+
+fn process_failure_error(failure: ProcessFailure) -> ProcessError {
+    match failure {
+        ProcessFailure::Terminal(error) | ProcessFailure::Unconfirmed { error, .. } => error,
     }
 }
 
@@ -2608,7 +2629,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         budget_ms: u64,
     ) -> Result<ProcessOutput, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), None)
-            .map_err(|failure| failure.error)?
+            .map_err(process_failure_error)?
             .ok_or_else(|| {
                 ProcessError::IoFailed("process completed without captured output".to_owned())
             })
@@ -2640,7 +2661,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
-            .map_err(|failure| failure.error)
+            .map_err(process_failure_error)
     }
 
     fn run_with_stop_handle(
@@ -2807,7 +2828,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_with_stop_handle(spec, Some(timeout), None).map_err(|failure| failure.error)
+        self.spawn_with_stop_handle(spec, Some(timeout), None).map_err(process_failure_error)
     }
 
     fn spawn_with_budget(
@@ -2817,7 +2838,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
         self.spawn_with_stop_handle(spec, Some(timeout), Some(budget_ms))
-            .map_err(|failure| failure.error)
+            .map_err(process_failure_error)
     }
 
     fn spawn_with_stop_handle(
@@ -3189,8 +3210,9 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 let (outcome, unconfirmed_stop) = match call_result {
                     Ok(Some(output)) => (Ok(output), None),
                     Ok(None) => return,
-                    Err(ProcessFailure { error, unconfirmed_stop }) => {
-                        (Err(error), unconfirmed_stop)
+                    Err(ProcessFailure::Terminal(error)) => (Err(error), None),
+                    Err(ProcessFailure::Unconfirmed { error, stop_handle }) => {
+                        (Err(error), stop_handle)
                     }
                 };
                 let must_deliver = unconfirmed_stop.is_some()
@@ -3445,8 +3467,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         spec: &CommandSpec,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        self.run_with_stop_handle(spec, None, None, Some(cancelled))
-            .map_err(|failure| failure.error)
+        self.run_with_stop_handle(spec, None, None, Some(cancelled)).map_err(process_failure_error)
     }
 
     fn run_cancellable_with_timeout(
@@ -3456,7 +3477,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), None, Some(cancelled))
-            .map_err(|failure| failure.error)
+            .map_err(process_failure_error)
     }
 
     fn run_cancellable_with_budget(
@@ -3467,7 +3488,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
-            .map_err(|failure| failure.error)
+            .map_err(process_failure_error)
     }
 
     fn run_with_stop_handle(
@@ -7837,9 +7858,21 @@ mod tests {
 
             #[test]
             fn wraps_error_without_unconfirmed_stop_handle() {
-                let failure = ProcessFailure::from_error(ProcessError::NoScriptedResponse);
-                assert_eq!(failure.error, ProcessError::NoScriptedResponse);
-                assert!(failure.unconfirmed_stop.is_none());
+                let terminal = ProcessFailure::from_error(ProcessError::NoScriptedResponse);
+                assert!(matches!(
+                    terminal,
+                    ProcessFailure::Terminal(ProcessError::NoScriptedResponse)
+                ));
+                let unconfirmed = ProcessFailure::from_error(ProcessError::UnconfirmedTermination(
+                    "still alive".to_owned(),
+                ));
+                assert!(matches!(
+                    unconfirmed,
+                    ProcessFailure::Unconfirmed {
+                        error: ProcessError::UnconfirmedTermination(ref detail),
+                        stop_handle: None,
+                    } if detail == "still alive"
+                ));
             }
         }
 
@@ -7848,13 +7881,15 @@ mod tests {
 
             #[test]
             fn pairs_error_with_retained_stop_handle() {
-                let err = ProcessError::UnconfirmedTermination("stuck".to_owned());
+                let err = ProcessError::IoFailed("pipe".to_owned());
                 let failure = ProcessFailure::with_unconfirmed_stop(
                     err.clone(),
                     BoxedSpawnedProcess::new(Box::new(NoopHandle)),
                 );
-                assert_eq!(failure.error, err);
-                assert!(failure.unconfirmed_stop.is_some());
+                assert!(matches!(
+                    failure,
+                    ProcessFailure::Unconfirmed { error, stop_handle: Some(_) } if error == err
+                ));
             }
         }
     }
@@ -8263,11 +8298,27 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn preserves_error_and_omits_stop_handle(detail in "[a-z0-9 ]{0,24}") {
-                    let err = ProcessError::IoFailed(detail);
-                    let failure = ProcessFailure::from_error(err.clone());
-                    prop_assert_eq!(failure.error, err);
-                    prop_assert!(failure.unconfirmed_stop.is_none());
+                fn preserves_error_and_omits_stop_handle(
+                    detail in "[a-z0-9 ]{0,24}",
+                    is_unconfirmed in any::<bool>(),
+                ) {
+                    if is_unconfirmed {
+                        let err = ProcessError::UnconfirmedTermination(detail);
+                        let failure = ProcessFailure::from_error(err.clone());
+                        let is_unconfirmed_failure = matches!(
+                            failure,
+                            ProcessFailure::Unconfirmed { error, stop_handle: None } if error == err
+                        );
+                        prop_assert!(is_unconfirmed_failure);
+                    } else {
+                        let err = ProcessError::IoFailed(detail);
+                        let failure = ProcessFailure::from_error(err.clone());
+                        let is_terminal = matches!(
+                            failure,
+                            ProcessFailure::Terminal(error) if error == err
+                        );
+                        prop_assert!(is_terminal);
+                    }
                 }
             }
         }
@@ -8277,14 +8328,24 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn preserves_error_and_retains_stop_handle(detail in "[a-z0-9 ]{0,24}") {
-                    let err = ProcessError::UnconfirmedTermination(detail);
+                fn preserves_error_and_retains_stop_handle(
+                    detail in "[a-z0-9 ]{0,24}",
+                    is_io in any::<bool>(),
+                ) {
+                    let err = if is_io {
+                        ProcessError::IoFailed(detail)
+                    } else {
+                        ProcessError::UnconfirmedTermination(detail)
+                    };
                     let failure = ProcessFailure::with_unconfirmed_stop(
                         err.clone(),
                         BoxedSpawnedProcess::new(Box::new(NoopPropHandle)),
                     );
-                    prop_assert_eq!(failure.error, err);
-                    prop_assert!(failure.unconfirmed_stop.is_some());
+                    let retains_handle = matches!(
+                        failure,
+                        ProcessFailure::Unconfirmed { error, stop_handle: Some(_) } if error == err
+                    );
+                    prop_assert!(retains_handle);
                 }
             }
         }

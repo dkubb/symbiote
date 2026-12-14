@@ -995,6 +995,16 @@ impl core::fmt::Debug for UnconfirmedProcessSlot {
     }
 }
 
+fn split_process_failure(
+    failure: ProcessFailure,
+) -> Result<ProcessError, (ProcessError, Option<BoxedSpawnedProcess>)> {
+    match failure {
+        ProcessFailure::Unconfirmed { error, stop_handle } => Err((error, stop_handle)),
+        ProcessFailure::Terminal(err @ ProcessError::UnconfirmedTermination(_)) => Err((err, None)),
+        ProcessFailure::Terminal(err) => Ok(err),
+    }
+}
+
 #[derive(Debug)]
 struct UnconfirmedCliStop {
     handle: UnconfirmedProcessSlot,
@@ -1218,35 +1228,34 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                 self.failure_diagnostics.record(job.job_id, diag);
                 return Some(WorkerReport::Failed { job: job.job_id, reason });
             }
-            Err(ProcessFailure {
-                error: err @ ProcessError::UnconfirmedTermination(_),
-                unconfirmed_stop,
-            }) => {
-                let expired = self.clock.now().has_reached(live_deadline)
-                    || job.deadline_epoch_ms.is_some_and(|deadline| {
-                        self.clock.now_epoch_millis().has_reached(deadline)
-                    });
-                let diagnostic = if expired {
-                    CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
-                } else {
-                    diagnostic_from_process_error(&err)
-                };
-                drop(self.unconfirmed_stops.insert(
-                    job.job_id,
-                    UnconfirmedCliStop {
-                        handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                        diagnostic,
-                        _schema_file: schema_file,
-                    },
-                ));
-                return None;
-            }
-            Err(ProcessFailure { error: err, .. }) => {
-                let diag = diagnostic_from_process_error(&err);
-                let reason = diag.reason();
-                self.failure_diagnostics.record(job.job_id, diag);
-                return Some(WorkerReport::Failed { job: job.job_id, reason });
-            }
+            Err(failure) => match split_process_failure(failure) {
+                Err((err, unconfirmed_stop)) => {
+                    let expired = self.clock.now().has_reached(live_deadline)
+                        || job.deadline_epoch_ms.is_some_and(|deadline| {
+                            self.clock.now_epoch_millis().has_reached(deadline)
+                        });
+                    let diagnostic = if expired {
+                        CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
+                    } else {
+                        diagnostic_from_process_error(&err)
+                    };
+                    drop(self.unconfirmed_stops.insert(
+                        job.job_id,
+                        UnconfirmedCliStop {
+                            handle: UnconfirmedProcessSlot(unconfirmed_stop),
+                            diagnostic,
+                            _schema_file: schema_file,
+                        },
+                    ));
+                    return None;
+                }
+                Ok(err) => {
+                    let diag = diagnostic_from_process_error(&err);
+                    let reason = diag.reason();
+                    self.failure_diagnostics.record(job.job_id, diag);
+                    return Some(WorkerReport::Failed { job: job.job_id, reason });
+                }
+            },
         };
 
         let expired_after_run = self.clock.now().has_reached(live_deadline)
@@ -1904,25 +1913,24 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                                 _schema_file: retained_schema,
                             })
                         }
-                        Err(ProcessFailure {
-                            error: err @ ProcessError::UnconfirmedTermination(_),
-                            unconfirmed_stop,
-                        }) => {
-                            let diagnostic = diagnostic_from_process_error(&err);
-                            InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
-                                handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                                diagnostic,
-                                _schema_file: schema_file,
-                            })
-                        }
-                        Err(ProcessFailure { error: err, .. }) => {
-                            let diag = diagnostic_from_process_error(&err);
-                            let reason = diag.reason();
-                            self.failure_diagnostics.record(job.job_id, diag);
-                            self.reports
-                                .push_back(WorkerReport::Failed { job: job.job_id, reason });
-                            return Ok(());
-                        }
+                        Err(failure) => match split_process_failure(failure) {
+                            Err((err, unconfirmed_stop)) => {
+                                let diagnostic = diagnostic_from_process_error(&err);
+                                InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
+                                    handle: UnconfirmedProcessSlot(unconfirmed_stop),
+                                    diagnostic,
+                                    _schema_file: schema_file,
+                                })
+                            }
+                            Ok(err) => {
+                                let diag = diagnostic_from_process_error(&err);
+                                let reason = diag.reason();
+                                self.failure_diagnostics.record(job.job_id, diag);
+                                self.reports
+                                    .push_back(WorkerReport::Failed { job: job.job_id, reason });
+                                return Ok(());
+                            }
+                        },
                     }
                 }
                 Err(diag) => {
@@ -6154,6 +6162,153 @@ mod tests {
         }
 
         #[test]
+        fn sync_cli_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct IoPipeWithHandleRunner {
+                state: Arc<AtomicU8>,
+                terminal_unconfirmed: bool,
+            }
+
+            impl ProcessRunner for IoPipeWithHandleRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    Err(ProcessError::IoFailed("pipe".to_owned()))
+                }
+
+                fn run_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                    _cancelled: Option<&std::sync::atomic::AtomicBool>,
+                ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+                    if self.terminal_unconfirmed {
+                        Err(crate::runner::ProcessFailure::Terminal(
+                            ProcessError::UnconfirmedTermination("direct terminal".to_owned()),
+                        ))
+                    } else {
+                        Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                            ProcessError::IoFailed("pipe".to_owned()),
+                            crate::runner::BoxedSpawnedProcess::new(Box::new(
+                                GatedUnconfirmedHandle(Arc::clone(&self.state)),
+                            )),
+                        ))
+                    }
+                }
+            }
+
+            let sync_state = Arc::new(AtomicU8::new(0));
+            let mut sync_port = CliWorkerPort::new(
+                CliProviderConfig::agy(),
+                IoPipeWithHandleRunner {
+                    state: Arc::clone(&sync_state),
+                    terminal_unconfirmed: false,
+                },
+                Vec::new(),
+            );
+            let sync_job = JobId::const_new::<10>();
+            assert_eq!(
+                sync_port.dispatch(make_job(sync_job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: sync_job }));
+            assert_eq!(sync_port.poll_report(), None);
+            assert_eq!(sync_port.job_ownership(sync_job), WorkerJobOwnership::Owned);
+            assert_eq!(sync_port.retention_state(), WorkerRetentionState::RetainingWork);
+            sync_state.store(2, Ordering::Release);
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed { job: sync_job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(sync_port.job_ownership(sync_job), WorkerJobOwnership::Unknown);
+            assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+
+            let mut conservative_sync = CliWorkerPort::new(
+                CliProviderConfig::agy(),
+                IoPipeWithHandleRunner {
+                    state: Arc::new(AtomicU8::new(0)),
+                    terminal_unconfirmed: true,
+                },
+                Vec::new(),
+            );
+            let direct_job = JobId::const_new::<11>();
+            assert_eq!(
+                conservative_sync.dispatch(make_job(
+                    direct_job,
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                conservative_sync.poll_report(),
+                Some(WorkerReport::Started { job: direct_job })
+            );
+            assert_eq!(conservative_sync.poll_report(), None);
+            assert_eq!(conservative_sync.job_ownership(direct_job), WorkerJobOwnership::Owned);
+            assert_eq!(conservative_sync.retention_state(), WorkerRetentionState::RetainingWork);
+        }
+
+        #[test]
+        fn concurrent_cli_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct IoPipeWithHandleSpawner {
+                state: Arc<AtomicU8>,
+            }
+
+            impl ProcessSpawner for IoPipeWithHandleSpawner {
+                type Handle = GatedUnconfirmedHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    Err(ProcessError::IoFailed("pipe".to_owned()))
+                }
+
+                fn spawn_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+                    Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::IoFailed("pipe".to_owned()),
+                        crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
+                }
+            }
+
+            let conc_state = Arc::new(AtomicU8::new(0));
+            let mut conc_port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                IoPipeWithHandleSpawner { state: Arc::clone(&conc_state) },
+                Vec::new(),
+            );
+            let conc_job = JobId::const_new::<12>();
+            assert_eq!(
+                conc_port.dispatch(make_job(conc_job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: conc_job }));
+            assert_eq!(conc_port.in_flight_count(), 1);
+            assert_eq!(conc_port.job_ownership(conc_job), WorkerJobOwnership::Owned);
+            assert_eq!(conc_port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(conc_port.poll_report(), None);
+            conc_state.store(2, Ordering::Release);
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Failed { job: conc_job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(conc_port.in_flight_count(), 0);
+            assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
+        }
+
+        #[test]
         fn concurrent_cli_worker_retains_capacity_on_threaded_unconfirmed_without_handle() {
             use symbiote_runtime::WorkerRetentionState;
 
@@ -7190,6 +7345,173 @@ mod proptests {
                         );
                         prop_assert_eq!(port.session_binding(), Some(b_a));
                     }
+                }
+            }
+        }
+    }
+
+    mod concurrent_cli_worker_port {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_context::{Context, EffectiveInput};
+        use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+        use symbiote_petri::TransitionId;
+        use symbiote_runtime::{
+            DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+        };
+
+        use super::*;
+        use crate::runner::{
+            BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, ProcessError, ProcessFailure,
+            ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, SpawnedProcess,
+        };
+
+        struct PropGatedHandle(Arc<AtomicU8>);
+
+        impl SpawnedProcess for PropGatedHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                match self.0.load(Ordering::Acquire) {
+                    0 => ProcessStopStatus::StillRunning,
+                    1 => ProcessStopStatus::Inconclusive,
+                    _ => ProcessStopStatus::ConfirmedStopped,
+                }
+            }
+        }
+
+        fn prop_process_error(kind: u8) -> (ProcessError, FailureKind) {
+            match kind % 5 {
+                0 => (ProcessError::IoFailed("pipe".to_owned()), FailureKind::CapabilityError),
+                1 => (
+                    ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() },
+                    FailureKind::TimedOut,
+                ),
+                2 => (
+                    ProcessError::SpawnFailed {
+                        program: "agy".to_owned(),
+                        detail: "fork failed".to_owned(),
+                    },
+                    FailureKind::CapabilityError,
+                ),
+                3 => (ProcessError::NoScriptedResponse, FailureKind::CapabilityError),
+                _ => (
+                    ProcessError::UnconfirmedTermination("eperm".to_owned()),
+                    FailureKind::CapabilityError,
+                ),
+            }
+        }
+
+        struct PropStopHandleRunner {
+            err: ProcessError,
+            state: Arc<AtomicU8>,
+        }
+
+        impl ProcessRunner for PropStopHandleRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(self.err.clone())
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                Err(ProcessFailure::with_unconfirmed_stop(
+                    self.err.clone(),
+                    BoxedSpawnedProcess::new(Box::new(PropGatedHandle(Arc::clone(&self.state)))),
+                ))
+            }
+        }
+
+        struct PropStopHandleSpawner {
+            err: ProcessError,
+            state: Arc<AtomicU8>,
+        }
+
+        impl ProcessSpawner for PropStopHandleSpawner {
+            type Handle = PropGatedHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                Err(self.err.clone())
+            }
+
+            fn spawn_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, ProcessFailure> {
+                Err(ProcessFailure::with_unconfirmed_stop(
+                    self.err.clone(),
+                    BoxedSpawnedProcess::new(Box::new(PropGatedHandle(Arc::clone(&self.state)))),
+                ))
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn sync_and_concurrent_ports_always_retain_live_stop_handles_across_error_variants(
+                err_kind in 0u8..10,
+                use_concurrent in any::<bool>(),
+            ) {
+                let (err, expected_reason) = prop_process_error(err_kind);
+                let state = Arc::new(AtomicU8::new(0));
+                let job_id = JobId::const_new::<77>();
+                let job = DispatchedJob {
+                    job_id,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::default()),
+                    deadline_epoch_ms: None,
+                };
+                if use_concurrent {
+                    let mut port = ConcurrentCliWorkerPort::new(
+                        CliProviderConfig::agy(),
+                        PropStopHandleSpawner { err, state: Arc::clone(&state) },
+                        Vec::new(),
+                    );
+                    prop_assert_eq!(port.dispatch(job), Ok(()));
+                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(port.poll_report(), None);
+                    prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                    state.store(1, Ordering::Release);
+                    prop_assert_eq!(port.poll_report(), None);
+                    state.store(2, Ordering::Release);
+                    prop_assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
+                    );
+                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                } else {
+                    let mut port = CliWorkerPort::new(
+                        CliProviderConfig::agy(),
+                        PropStopHandleRunner { err, state: Arc::clone(&state) },
+                        Vec::new(),
+                    );
+                    prop_assert_eq!(port.dispatch(job), Ok(()));
+                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(port.poll_report(), None);
+                    prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                    state.store(1, Ordering::Release);
+                    prop_assert_eq!(port.poll_report(), None);
+                    state.store(2, Ordering::Release);
+                    prop_assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
+                    );
+                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
                 }
             }
         }

@@ -1024,9 +1024,9 @@ mod tests {
                 );
                 assert!(matches!(
                     err,
-                    Err(ProcessFailure {
+                    Err(ProcessFailure::Unconfirmed {
                         error: ProcessError::UnconfirmedTermination(_),
-                        unconfirmed_stop: Some(_)
+                        stop_handle: Some(_)
                     })
                 ));
             }
@@ -1060,10 +1060,7 @@ mod tests {
                 let mut spawner = SyncRunnerSpawner(&mut spy);
                 assert!(matches!(
                     spawner.spawn_with_stop_handle(&spec, Some(call_timeout), Some(777)),
-                    Err(ProcessFailure {
-                        error: ProcessError::IoFailed(_),
-                        unconfirmed_stop: None
-                    })
+                    Err(ProcessFailure::Terminal(ProcessError::IoFailed(_)))
                 ));
             }
 
@@ -1072,9 +1069,9 @@ mod tests {
                 let mut spawner = SyncRunnerSpawner(&mut spy);
                 assert!(matches!(
                     spawner.spawn_with_stop_handle(&spec, Some(call_timeout), Some(888)),
-                    Err(ProcessFailure {
+                    Err(ProcessFailure::Unconfirmed {
                         error: ProcessError::UnconfirmedTermination(_),
-                        unconfirmed_stop: Some(_)
+                        stop_handle: Some(_)
                     })
                 ));
             }

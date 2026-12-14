@@ -4904,9 +4904,9 @@ tasks:
                 pinned.inner.fail_with_stop_handle = true;
                 assert!(matches!(
                     pinned.spawn_with_stop_handle(&valid_spec, Some(limit), Some(321)),
-                    Err(symbiote_adapter_cli::ProcessFailure {
+                    Err(symbiote_adapter_cli::ProcessFailure::Unconfirmed {
                         error: ProcessError::UnconfirmedTermination(_),
-                        unconfirmed_stop: Some(_)
+                        stop_handle: Some(_)
                     })
                 ));
 
@@ -4927,10 +4927,9 @@ tasks:
                 assert!(pinned.spawn_with_budget(&bad_spec, limit, 100).is_err());
                 assert!(matches!(
                     pinned.spawn_with_stop_handle(&bad_spec, Some(limit), Some(100)),
-                    Err(symbiote_adapter_cli::ProcessFailure {
-                        error: ProcessError::SpawnFailed { .. },
-                        unconfirmed_stop: None
-                    })
+                    Err(symbiote_adapter_cli::ProcessFailure::Terminal(
+                        ProcessError::SpawnFailed { .. }
+                    ))
                 ));
                 Some(())
             })();
