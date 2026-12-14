@@ -5237,9 +5237,28 @@ mod proptests {
     }
 
     mod curl_http_transport {
-        use symbiote_adapter_cli::ChildEnvPolicy;
+        use symbiote_adapter_cli::{ChildEnvPolicy, ProgramName};
 
         use super::*;
+
+        mod env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_network_proxy_and_ca_without_secrets_for_any_program(
+                    suffix in "[a-z0-9_-]{1,12}",
+                ) {
+                    let raw = format!("curl-{suffix}");
+                    if let Ok(program) = ProgramName::from_str(&raw) {
+                        let transport = CurlHttpTransport::with_program(program, FakeProcessRunner::new());
+                        let policy = transport.env_policy();
+                        prop_assert_eq!(policy.clone(), ChildEnvPolicy::network_proxy_and_ca());
+                        prop_assert!(!policy.allows_any_secret());
+                    }
+                }
+            }
+        }
 
         proptest! {
             #[test]

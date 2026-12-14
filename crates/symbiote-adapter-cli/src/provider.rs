@@ -1733,6 +1733,29 @@ mod proptests {
         }
     }
 
+    mod cli_provider_kind {
+        use super::*;
+        use crate::env_policy::ChildEnvPolicy;
+
+        mod default_env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_zero_secret_operational_policy_for_every_provider(idx in 0usize..2) {
+                    let kind = CliProviderKind::members()[idx];
+                    let expected = match kind {
+                        CliProviderKind::Agy => ChildEnvPolicy::network_proxy_and_ca(),
+                        CliProviderKind::Codex => ChildEnvPolicy::codex_operational(),
+                    };
+                    let policy = kind.default_env_policy();
+                    prop_assert_eq!(policy.clone(), expected);
+                    prop_assert!(!policy.allows_any_secret());
+                }
+            }
+        }
+    }
+
     mod cli_provider_config {
         use super::*;
         use crate::env_policy::{ChildEnvPolicy, SecretEnvVarName};
