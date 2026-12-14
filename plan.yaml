@@ -928,13 +928,14 @@ tasks:
 - id: T-BUG-ADAPTER-TERM-AND-DEADLINE
   title: Harden adapter termination confirmation, deadline propagation, and crash-recovery capacity safety
   description: 'Follow-up from Codex Pass 35 on T-BUG-ADAPTER-CLOCK-CODEX (8 P1, 5 P2, 3 P3): (1) separate termination confirmation from output interpretation so UnconfirmedStop recognizes confirmed timeout/nonzero reaps without issuing extra kills on poll (CLI and LLM); (2) retain completion channels on thread-backed CLI/LLM workers so cancel waits for actual thread stop before releasing capacity; (3) preserve ManagedProcess ownership across synchronous run_with_timeout errors until cleanup confirms; (4) replace Linux /proc/<pid>/stat Z-state zombie probe with a waitability-based safe probe so pthread_exit leaders do not kill live threads; (5) verify no live process-group members remain even when group kill returns Ok; (6) recheck deadlines after polling/reaping before accepting success; (7) propagate a single submission deadline / remaining budget through DispatchedJob so durable and live deadlines match; (8) separate deadline expiry from physical termination confirmation on crash recovery so unowned expired jobs stay InDoubt (recording deadline evidence) instead of releasing physical capacity without stop proof, and make next_job_deadline job-aware so synthetic plan steps get None; (9) fix Codex schema sweep 4096-entry wrap starvation, restore CliFailureSummary FromStr/TryFrom/as_inner/into_inner APIs, forward deadline queries in symbiote-sim wrappers, tighten descendant cleanup test PID checks, update Coordinator docs, and isolate EpochMillis/ClockPort tests.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-CLOCK-CODEX
   - T-BUG-COORD-RECOVERY-HARDENING
   git_branch: dkubb/fix/adapter-term-and-deadline
-  git_base_revision: 2cfbe236e89e59cae59c97c04aa39827e24507b1
+  git_base_revision: ad501fe198d8ff81e85a9b8a4c50747f390d55a4
+  git_head_revision: bf062055f63277045f916f23b68861705b7a8726
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
