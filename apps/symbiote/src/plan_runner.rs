@@ -1676,7 +1676,9 @@ fn remove_plan_path(path: &Path) -> io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlanPathIdentityCheck {
     Matches,
+    #[cfg(unix)]
     Missing,
+    #[cfg(unix)]
     Mismatch,
 }
 
@@ -1805,6 +1807,7 @@ impl PlanFileIdentity {
     }
 }
 
+#[cfg(unix)]
 fn ensure_plan_dir_identity_matches(
     check: Result<PlanPathIdentityCheck, AppError>,
     dir: &Path,
@@ -1819,6 +1822,7 @@ fn ensure_plan_dir_identity_matches(
     }
 }
 
+#[cfg(unix)]
 fn verify_plan_dir_and_file_identity(
     dir_check: Result<PlanPathIdentityCheck, AppError>,
     file_check: Result<PlanPathIdentityCheck, AppError>,
@@ -1845,6 +1849,23 @@ fn verify_plan_dir_and_file_identity(
     }
 }
 
+#[cfg(not(unix))]
+fn verify_plan_dir_and_file_identity(
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    _path: &Path,
+    _operation: &'static str,
+) -> Result<(), AppError> {
+    match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => {}
+        Err(err) => return Err(err),
+    }
+    match file_check {
+        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn remove_owned_plan_file_for_check<R>(
     dir_check: Result<PlanPathIdentityCheck, AppError>,
     file_check: Result<PlanPathIdentityCheck, AppError>,
@@ -1856,6 +1877,7 @@ where
 {
     match dir_check {
         Ok(PlanPathIdentityCheck::Matches) => {}
+        #[cfg(unix)]
         Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
             return Err(format!(
                 "state directory was removed or replaced; refused to unlink `{}`",
@@ -1870,7 +1892,9 @@ where
                 .map_err(|err| err.to_string())?;
             Ok(true)
         }
+        #[cfg(unix)]
         Ok(PlanPathIdentityCheck::Missing) => Ok(false),
+        #[cfg(unix)]
         Ok(PlanPathIdentityCheck::Mismatch) => {
             Err(format!("refused to unlink replaced `{}`", path.display()))
         }
