@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use crate::{
-    Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
-    MAX_CONTEXT_TOTAL_BYTES,
+    Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES,
+    checked_add_payload_bytes,
 };
 
 verin::verus! {
@@ -704,26 +704,6 @@ verin::verus! {
         Context::try_new(joined)
     }
 
-    /// Proves that store entry admission enforces [`MAX_CONTEXT_STORE_ENTRIES`]
-    /// with zero overflow on `current_len + 1`.
-    pub fn exec_check_store_capacity(current_len: usize) -> (out: Result<usize, ContextError>)
-        ensures
-            out matches Ok(next_len) ==> (
-                current_len < MAX_CONTEXT_STORE_ENTRIES
-                && next_len == current_len + 1
-                && next_len <= MAX_CONTEXT_STORE_ENTRIES
-            ),
-            out matches Err(err) ==> (
-                err == ContextError::StoreCapacityExceeded
-                && current_len >= MAX_CONTEXT_STORE_ENTRIES
-            ),
-    {
-        if current_len >= MAX_CONTEXT_STORE_ENTRIES {
-            return Err(ContextError::StoreCapacityExceeded);
-        }
-        Ok(current_len + 1)
-    }
-
     /// Spec sum of item payload byte sizes over `sizes[0..n]`.
     pub open spec fn spec_sum_bytes(sizes: Seq<usize>, n: nat) -> nat
         decreases n,
@@ -749,8 +729,9 @@ verin::verus! {
         }
     }
 
-    /// Proves that checked payload byte accumulation never overflows `usize`
-    /// and accepts iff the exact sum does not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    /// Proves that repeated calls to the production [`checked_add_payload_bytes`]
+    /// step never overflow `usize` and accept iff the exact slice sum does not
+    /// exceed [`MAX_CONTEXT_TOTAL_BYTES`].
     pub fn exec_checked_total_payload_bytes(
         sizes: &[usize],
     ) -> (out: Result<usize, ContextError>)
@@ -774,14 +755,18 @@ verin::verus! {
             decreases sizes@.len() - i,
         {
             let item_bytes = sizes[i];
-            if item_bytes > MAX_CONTEXT_TOTAL_BYTES - total {
-                proof {
-                    assert(spec_sum_bytes(sizes@, (i + 1) as nat) == total as nat + item_bytes as nat);
-                    lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
+            match checked_add_payload_bytes(total, item_bytes) {
+                Ok(next) => {
+                    total = next;
                 }
-                return Err(ContextError::ByteLimitExceeded);
+                Err(err) => {
+                    proof {
+                        assert(spec_sum_bytes(sizes@, (i + 1) as nat) == total as nat + item_bytes as nat);
+                        lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
+                    }
+                    return Err(err);
+                }
             }
-            total = total + item_bytes;
             i = i + 1;
         }
         Ok(total)

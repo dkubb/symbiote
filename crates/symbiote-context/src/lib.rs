@@ -319,6 +319,52 @@ impl_fixed_size_context_item_bytes!(
     ()
 );
 
+verin::verus! {
+    /// Checks store entry capacity before admitting one new distinct entry,
+    /// proving zero overflow on `current_len + 1`.
+    pub(crate) fn check_store_capacity(current_len: usize) -> (out: Result<usize, ContextError>)
+        ensures
+            out matches Ok(next_len) ==> (
+                current_len < MAX_CONTEXT_STORE_ENTRIES
+                && next_len == current_len + 1
+                && next_len <= MAX_CONTEXT_STORE_ENTRIES
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::StoreCapacityExceeded
+                && current_len >= MAX_CONTEXT_STORE_ENTRIES
+            ),
+    {
+        if current_len >= MAX_CONTEXT_STORE_ENTRIES {
+            return Err(ContextError::StoreCapacityExceeded);
+        }
+        Ok(current_len + 1)
+    }
+
+    /// Accumulates one item's payload byte size against [`MAX_CONTEXT_TOTAL_BYTES`]
+    /// without overflowing `usize`.
+    pub(crate) fn checked_add_payload_bytes(
+        total: usize,
+        item_bytes: usize,
+    ) -> (out: Result<usize, ContextError>)
+        requires
+            total <= MAX_CONTEXT_TOTAL_BYTES,
+        ensures
+            out matches Ok(next) ==> (
+                next as nat == total as nat + item_bytes as nat
+                && next <= MAX_CONTEXT_TOTAL_BYTES
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::ByteLimitExceeded
+                && total as nat + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES
+            ),
+    {
+        if item_bytes > MAX_CONTEXT_TOTAL_BYTES - total {
+            return Err(ContextError::ByteLimitExceeded);
+        }
+        Ok(total + item_bytes)
+    }
+}
+
 impl<Item: ContextItemBytes> Context<Item> {
     /// Return the saturating sum of raw payload bytes across all items in this [`Context`].
     #[must_use]
@@ -335,11 +381,7 @@ impl<Item: ContextItemBytes> Context<Item> {
     pub fn check_byte_limit(&self) -> Result<usize, ContextError> {
         let mut total = 0usize;
         for item in &self.items {
-            let item_bytes = item.context_item_bytes();
-            if item_bytes > MAX_CONTEXT_TOTAL_BYTES - total {
-                return Err(ContextError::ByteLimitExceeded);
-            }
-            total += item_bytes;
+            total = checked_add_payload_bytes(total, item.context_item_bytes())?;
         }
         Ok(total)
     }
@@ -701,8 +743,8 @@ impl<Item> ContextStore<Item> {
         }) {
             return Ok(Ok(existing));
         }
-        if self.entries.len() >= MAX_CONTEXT_STORE_ENTRIES {
-            return Ok(Err(ContextError::StoreCapacityExceeded));
+        if let Err(err) = check_store_capacity(self.entries.len()) {
+            return Ok(Err(err));
         }
         let Some(id) = self.next_id else {
             return Ok(Err(ContextError::LimitExceeded));
@@ -827,7 +869,7 @@ fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
         }) {
             return Err(ContextStoreError::DuplicateContext { existing, duplicate: id });
         }
-        if map.len() >= MAX_CONTEXT_STORE_ENTRIES {
+        if check_store_capacity(map.len()).is_err() {
             return Err(ContextStoreError::CapacityExceeded {
                 count: map.len() + 1,
                 max: MAX_CONTEXT_STORE_ENTRIES,
