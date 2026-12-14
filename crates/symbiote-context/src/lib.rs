@@ -31,7 +31,7 @@ pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
 
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 /// Maximum total raw item payload bytes permitted inside one [`Context`]
-/// (2 MiB, sized safely beneath the 4 MiB durable JSONL record limit).
+/// (`2 MiB`, bounded so worst-case `6x` JSON escaping stays under `16 MiB`).
 pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]

@@ -33,8 +33,23 @@ pub const CONTEXT_LOG_FILE_NAME: &str = "contexts.jsonl";
 /// Maximum permitted serialized line length (in bytes, including `\n`) in `event_log.jsonl`.
 pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Worst-case JSON string escape expansion per raw UTF-8 byte (`\u00XX` = 6 bytes).
+const MAX_JSON_ESCAPE_EXPANSION: usize = 6;
+
+/// Worst-case JSON wrapper and item delimiter overhead for one `contexts.jsonl` entry line.
+const MAX_CONTEXT_LOG_OVERHEAD_BYTES: usize = 128 + symbiote_context::MAX_CONTEXT_ITEMS * 3;
+
 /// Maximum permitted serialized line length (in bytes, including `\n`) in `contexts.jsonl`.
-pub const MAX_CONTEXT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
+///
+/// Sized to `16 MiB` so every [`Context<String>`] admitted under
+/// [`MAX_CONTEXT_TOTAL_BYTES`] (`2 MiB`) fits even under worst-case `6x` JSON
+/// control-character escaping (`\u0000`).
+pub const MAX_CONTEXT_LOG_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+const _: () = assert!(
+    MAX_CONTEXT_LOG_LINE_BYTES
+        >= MAX_CONTEXT_TOTAL_BYTES * MAX_JSON_ESCAPE_EXPANSION + MAX_CONTEXT_LOG_OVERHEAD_BYTES
+);
 
 /// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`.
 pub const MAX_CONTEXT_LOG_ENTRIES: usize = MAX_CONTEXT_STORE_ENTRIES;
@@ -5089,6 +5104,29 @@ mod tests {
                 );
                 assert_eq!(log.len(), 1);
                 assert_eq!(fs::metadata(log.path()).ok()?.len(), size_after_exact);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persists_worst_case_escaped_max_context_total_bytes_payload_across_reopen() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-escaped-parity").ok()?;
+                let mut durable = DurableContextStore::<String>::open(dir.path()).ok()?;
+                let worst_case_nul = Context::try_new(vec![
+                    "\u{0000}".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES),
+                ])
+                .ok()?;
+                assert_eq!(
+                    durable.intern(worst_case_nul.clone()),
+                    Ok(Ok(ContextId::const_new::<1>()))
+                );
+                drop(durable);
+
+                let (_reopened_log, reopened_store) =
+                    FileContextLog::<String>::open(dir.path()).ok()?;
+                assert_eq!(reopened_store.get(ContextId::const_new::<1>()), Some(&worst_case_nul));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

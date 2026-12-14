@@ -4084,7 +4084,7 @@ mod durable_persistence_scenarios {
             let init = Context::try_new(vec!["root-goal".to_owned()]).ok()?;
             drop(coord.start_session(SessionId::const_new::<1>(), root_wf, init, tag).ok()?);
 
-            let mut saw_record_too_large_rejection = false;
+            let mut record_too_large_rejections = 0usize;
             let mut completed = false;
             for _ in 0..64 {
                 match coord.tick().ok()? {
@@ -4092,10 +4092,14 @@ mod durable_persistence_scenarios {
                         Fact::JobSubmitted { job, .. } => {
                             let cap = coord.view().job(*job)?.capability.as_u16();
                             let delta = match cap {
-                                // Each 450 KiB NUL string stays under MAX_CONTEXT_TOTAL_BYTES (2 MiB)
-                                // and JSON-escapes to 2.7 MiB (< 4 MiB); joining both stays at 900 KiB
-                                // raw while JSON-escaping to 5.4 MiB (> 4 MiB JSONL record cap).
-                                2 | 3 => vec!["\u{0000}".repeat(450_000)],
+                                // Each branch stays under MAX_CONTEXT_TOTAL_BYTES (2 MiB);
+                                // joining both exceeds MAX_CONTEXT_TOTAL_BYTES on disk and in memory.
+                                2 => vec![
+                                    "A".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 1),
+                                ],
+                                3 => vec![
+                                    "B".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 1),
+                                ],
                                 _ => vec![format!("cap-{cap}")],
                             };
                             coord
@@ -4113,7 +4117,7 @@ mod durable_persistence_scenarios {
                             reason: CompositeEntryRejectionReason::RecordTooLarge,
                             ..
                         } => {
-                            saw_record_too_large_rejection = true;
+                            record_too_large_rejections += 1;
                         }
                         _ => {}
                     },
@@ -4124,8 +4128,94 @@ mod durable_persistence_scenarios {
                     _ => {}
                 }
             }
-            assert!(saw_record_too_large_rejection);
+            assert_eq!(record_too_large_rejections, 1);
             assert!(completed);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn escaped_nul_payload_under_max_context_total_bytes_completes_identically_in_memory_and_on_disk()
+     {
+        let checked = (|| -> Option<()> {
+            let tag = GuardTag::const_new::<1>();
+            let wf = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+                .ok()?;
+            let init = Context::try_new(vec!["seed".to_owned()]).ok()?;
+            let delta_a = vec!["a".repeat(1_024)];
+            let delta_b = vec!["\u{0000}".repeat(699_000)];
+
+            let dir = TempSessionDir::new("escaped-nul-parity").ok()?;
+            let mut mem = make_rt25_mem_coord(Capacity::const_new::<2>());
+            let mut file = make_rt25_file_coord(&dir, Capacity::const_new::<2>())?;
+            drop(
+                mem.start_session(SessionId::const_new::<90>(), wf.clone(), init.clone(), tag)
+                    .ok()?,
+            );
+            drop(file.start_session(SessionId::const_new::<90>(), wf, init, tag).ok()?);
+
+            let mut mem_done = None;
+            let mut file_done = None;
+            for _ in 0..32 {
+                if mem_done.is_none() {
+                    match mem.tick().ok()? {
+                        TickOutcome::Progressed(acc) => {
+                            if let Fact::JobSubmitted { job, .. } = acc.payload() {
+                                let delta = if mem.view().job(*job)?.capability.as_u16() == 1 {
+                                    delta_a.clone()
+                                } else {
+                                    delta_b.clone()
+                                };
+                                mem.worker_mut()
+                                    .reports
+                                    .push_back(WorkerReport::Started { job: *job });
+                                mem.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                    job: *job,
+                                    outcome: tag,
+                                    context_delta: delta,
+                                    expansion: None,
+                                });
+                            }
+                        }
+                        TickOutcome::Completed(tokens) => mem_done = Some(tokens),
+                        _ => {}
+                    }
+                }
+                if file_done.is_none() {
+                    match file.tick().ok()? {
+                        TickOutcome::Progressed(acc) => {
+                            if let Fact::JobSubmitted { job, .. } = acc.payload() {
+                                let delta = if file.view().job(*job)?.capability.as_u16() == 1 {
+                                    delta_a.clone()
+                                } else {
+                                    delta_b.clone()
+                                };
+                                file.worker_mut()
+                                    .reports
+                                    .push_back(WorkerReport::Started { job: *job });
+                                file.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                    job: *job,
+                                    outcome: tag,
+                                    context_delta: delta,
+                                    expansion: None,
+                                });
+                            }
+                        }
+                        TickOutcome::Completed(tokens) => file_done = Some(tokens),
+                        _ => {}
+                    }
+                }
+                if mem_done.is_some() && file_done.is_some() {
+                    break;
+                }
+            }
+
+            let mem_ctx_id = *mem_done?.first()?.data();
+            let file_ctx_id = *file_done?.first()?.data();
+            assert_eq!(mem_ctx_id, file_ctx_id);
+            assert_eq!(mem.contexts().get(mem_ctx_id), file.contexts().get(file_ctx_id));
+            assert_eq!(mem.contexts().get(mem_ctx_id)?.len(), 3);
             Some(())
         })();
         assert_eq!(checked, Some(()));
