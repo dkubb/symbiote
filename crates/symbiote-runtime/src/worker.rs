@@ -1510,4 +1510,223 @@ mod proptests {
             }
         }
     }
+
+    mod ordered_worker_port {
+        use std::collections::BTreeMap;
+
+        use symbiote_context::{Context, EffectiveInput};
+        use symbiote_kernel::{EpochMillis, ROOT_SCOPE_ID, SessionId};
+        use symbiote_petri::TransitionId;
+
+        use super::super::{
+            JobDeadlineTarget, OrderedWorkerPort, ReportOrderError, SequencedWorkerReport,
+        };
+        use super::*;
+        use crate::domain::{
+            JobReportSeq, SessionOriginDigest, WorkerSessionError, WorkerSessionSlot,
+        };
+
+        #[derive(Default)]
+        struct PropInnerWorker {
+            session: WorkerSessionSlot,
+            deadlines: BTreeMap<CapabilityId, EpochMillis>,
+            now_ms: Option<EpochMillis>,
+        }
+
+        impl WorkerPort<u8> for PropInnerWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.session.binding()
+            }
+
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
+            }
+
+            fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
+                self.deadlines.get(&target.capability).copied()
+            }
+
+            fn current_epoch_millis(&self) -> Option<EpochMillis> {
+                self.now_ms
+            }
+        }
+
+        fn make_dispatch(job: JobId) -> DispatchedJob<u8> {
+            DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            }
+        }
+
+        mod enqueue_sequenced_report {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn rejects_undispatched_and_orders_any_dispatched_permutation(
+                    raw_dispatched in 1u64..=1_000,
+                    raw_undispatched in 1_001u64..=2_000,
+                    perm in Just((1u64..=6).collect::<Vec<u64>>()).prop_shuffle(),
+                ) {
+                    if let (Ok(dispatched), Ok(undispatched)) = (
+                        JobId::try_new(raw_dispatched),
+                        JobId::try_new(raw_undispatched),
+                    ) {
+                        let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                        prop_assert_eq!(
+                            port.enqueue_sequenced_report(SequencedWorkerReport {
+                                seq: JobReportSeq::INITIAL,
+                                report: WorkerReport::Started { job: undispatched },
+                            }),
+                            Err(ReportOrderError::UndispatchedJob { job: undispatched })
+                        );
+                        prop_assert_eq!(port.dispatch(make_dispatch(dispatched)), Ok(()));
+                        for seq_raw in perm {
+                            if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
+                                prop_assert_eq!(
+                                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                                        seq,
+                                        report: WorkerReport::LateNotification {
+                                            job: dispatched,
+                                            detail: seq_raw.to_string(),
+                                        },
+                                    }),
+                                    Ok(())
+                                );
+                            }
+                        }
+                        let mut delivered = Vec::new();
+                        while let Some(report) = port.poll_durable_report() {
+                            if let WorkerReport::LateNotification { detail, .. } = report {
+                                delivered.push(detail);
+                            }
+                            port.acknowledge_report(dispatched);
+                        }
+                        let expected: Vec<String> = (1u64..=6).map(|n| n.to_string()).collect();
+                        prop_assert_eq!(delivered, expected);
+                    }
+                }
+            }
+        }
+
+        mod restore_job_seq {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn advances_cursor_monotonically_and_releases_subsequent_reports(
+                    raw_job in 1u64..=1_000,
+                    first_next in 2u64..=6,
+                    second_next in 1u64..=8,
+                ) {
+                    if let (Ok(job), Ok(s1), Ok(s2)) = (
+                        JobId::try_new(raw_job),
+                        JobReportSeq::try_new(first_next),
+                        JobReportSeq::try_new(second_next),
+                    ) {
+                        let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                        port.restore_job_seq(job, s1);
+                        port.restore_job_seq(job, s2);
+                        let effective_raw = first_next.max(second_next);
+                        if let Ok(effective) = JobReportSeq::try_new(effective_raw) {
+                            prop_assert_eq!(
+                                port.orderer().next_expected_seq(job),
+                                Some(effective)
+                            );
+                            if effective_raw > 1
+                                && let Ok(stale) = JobReportSeq::try_new(effective_raw - 1)
+                            {
+                                prop_assert_eq!(
+                                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                                        seq: stale,
+                                        report: WorkerReport::Started { job },
+                                    }),
+                                    Err(ReportOrderError::StaleReportSeq {
+                                        job,
+                                        expected: effective,
+                                        received: stale,
+                                    })
+                                );
+                            }
+                            prop_assert_eq!(
+                                port.enqueue_sequenced_report(SequencedWorkerReport {
+                                    seq: effective,
+                                    report: WorkerReport::Started { job },
+                                }),
+                                Ok(())
+                            );
+                            prop_assert_eq!(
+                                port.poll_durable_report(),
+                                Some(WorkerReport::Started { job })
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod verify_session_binding {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn rejects_cross_session_inner_swaps_and_forwards_deadlines(
+                    raw_cap in 1u16..=1_000,
+                    deadline_raw in 1u64..=1_000_000,
+                    now_raw in 1u64..=1_000_000,
+                    salt_a in 1u8..=120,
+                    salt_b in 121u8..=250,
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(raw_cap) {
+                        let deadline = EpochMillis::from_millis(deadline_raw);
+                        let now = EpochMillis::from_millis(now_raw);
+                        let sid = SessionId::const_new::<1>();
+                        let binding_a =
+                            SessionBinding::new(sid, SessionOriginDigest::from_bytes(&[salt_a]));
+                        let binding_b =
+                            SessionBinding::new(sid, SessionOriginDigest::from_bytes(&[salt_b]));
+                        let mut inner_a = PropInnerWorker { now_ms: Some(now), ..Default::default() };
+                        let _ = inner_a.deadlines.insert(cap, deadline);
+                        let mut port = OrderedWorkerPort::new(inner_a);
+                        let target = JobDeadlineTarget {
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            capability: cap,
+                        };
+                        prop_assert_eq!(port.bind_session(binding_a), Ok(()));
+                        prop_assert_eq!(port.verify_session_binding(binding_a), Ok(()));
+                        prop_assert_eq!(port.next_job_deadline(target), Some(deadline));
+                        prop_assert_eq!(port.current_epoch_millis(), Some(now));
+
+                        let mut foreign = PropInnerWorker::default();
+                        prop_assert_eq!(foreign.bind_session(binding_b), Ok(()));
+                        *port.inner_mut() = foreign;
+                        prop_assert_eq!(
+                            port.verify_session_binding(binding_a),
+                            Err(WorkerSessionError::AlreadyBound(binding_b))
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
