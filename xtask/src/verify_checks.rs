@@ -13369,8 +13369,8 @@ runs:
         comp.write(
             "crates/demo-core/src/lib.rs",
             concat!(
-                "use core::fmt;\n",
-                "use core::hash::Hasher;\n",
+                "use core::fmt::{self, Debug};\n",
+                "use core::hash::{Hash, Hasher};\n",
                 "use demo_rt::SystemClock;\n",
                 "pub fn inspect(left: &SystemClock, right: &SystemClock, h: &mut impl Hasher, f: &mut fmt::Formatter<'_>) {\n",
                 "    let _ = SystemClock::eq(left, right);\n",
