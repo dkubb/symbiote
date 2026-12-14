@@ -207,6 +207,54 @@ impl CliFailureSummary {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    /// Borrow the underlying validated [`String`].
+    #[inline]
+    #[must_use]
+    pub fn as_inner(&self) -> &String {
+        self.0.as_inner()
+    }
+
+    /// Consume this summary and return the underlying validated [`String`].
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0.into_inner()
+    }
+}
+
+impl AsRef<str> for CliFailureSummary {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl core::str::FromStr for CliFailureSummary {
+    type Err = CliFailureSummaryError;
+
+    #[inline]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::try_new(raw.to_owned())
+    }
+}
+
+impl TryFrom<&str> for CliFailureSummary {
+    type Error = CliFailureSummaryError;
+
+    #[inline]
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::try_new(raw.to_owned())
+    }
+}
+
+impl TryFrom<String> for CliFailureSummary {
+    type Error = CliFailureSummaryError;
+
+    #[inline]
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
 }
 
 impl core::fmt::Display for CliFailureSummary {
@@ -1908,6 +1956,34 @@ mod tests {
                     Some(crate::runner::FailedProcessExit::Signaled)
                 );
             }
+        }
+    }
+
+    mod cli_failure_summary {
+        use super::*;
+
+        #[test]
+        fn preserves_from_str_try_from_as_inner_and_into_inner_surface() {
+            let parsed = "  ok summary  ".parse::<CliFailureSummary>();
+            assert!(parsed.is_ok());
+            if let Ok(summary) = parsed {
+                assert_eq!(summary.as_str(), "ok summary");
+                assert_eq!(summary.as_ref(), "ok summary");
+                assert_eq!(summary.as_inner().as_str(), "ok summary");
+                assert_eq!(summary.to_string(), "ok summary");
+                assert_eq!(summary.into_inner(), "ok summary");
+            }
+
+            let from_ref = CliFailureSummary::try_from("  from str  ");
+            assert_eq!(from_ref.as_ref().map(CliFailureSummary::as_str), Ok("from str"));
+
+            let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
+            assert_eq!(from_owned.as_ref().map(CliFailureSummary::as_str), Ok("from string"));
+
+            assert!(CliFailureSummary::from_str("").is_err());
+            assert!(CliFailureSummary::from_str("bad\nline").is_err());
+            assert!(CliFailureSummary::try_from("").is_err());
+            assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
         }
     }
 
