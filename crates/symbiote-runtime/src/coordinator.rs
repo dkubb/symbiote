@@ -1604,16 +1604,15 @@ where
 
         let input = match self.persisted.derive_effective_input(job_id, &self.contexts) {
             Ok(input) => input,
-            Err(KernelError::Context(ContextError::LimitExceeded)) => {
+            Err(KernelError::Context(
+                ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
+            )) => {
                 return self
                     .apply_coordinator_command(Command::ReportFailure {
                         job: job_id,
                         reason: FailureKind::ValidationRejected,
                     })
                     .map(TickOutcome::Progressed);
-            }
-            Err(KernelError::Context(ContextError::ByteLimitExceeded)) => {
-                return Err(RuntimeError::Context(ContextError::ByteLimitExceeded));
             }
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
@@ -2442,7 +2441,7 @@ where
 
             let input =
                 persisted.derive_effective_input(*job, contexts).map_err(RuntimeError::Kernel)?;
-            let Ok(extended) = input.context().extend(context_delta) else {
+            let Ok(extended) = input.context().extend_checked_bytes(context_delta) else {
                 return Ok(Command::ReportFailure {
                     job: *job,
                     reason: FailureKind::ValidationRejected,
@@ -8776,7 +8775,7 @@ mod tests {
             }
         }
 
-        mod tick {
+        pub(in crate::coordinator) mod tick {
             use super::*;
 
             #[test]
@@ -9859,6 +9858,339 @@ mod tests {
                     assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
                     assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+            pub(in crate::coordinator) struct SizedBytesItem {
+                pub(in crate::coordinator) tag: u32,
+                pub(in crate::coordinator) bytes: usize,
+            }
+
+            impl symbiote_context::ContextItemBytes for SizedBytesItem {
+                fn context_item_bytes(&self) -> usize {
+                    self.bytes
+                }
+            }
+
+            #[derive(Debug, Default)]
+            pub(in crate::coordinator) struct SizedBytesWorker {
+                pub(in crate::coordinator) dispatched: Vec<DispatchedJob<SizedBytesItem>>,
+                pub(in crate::coordinator) cancelled: Vec<JobId>,
+                pub(in crate::coordinator) acked: Vec<JobId>,
+                pub(in crate::coordinator) reports: VecDeque<WorkerReport<SizedBytesItem>>,
+            }
+
+            impl WorkerPort<SizedBytesItem> for SizedBytesWorker {
+                fn dispatch(
+                    &mut self,
+                    job: DispatchedJob<SizedBytesItem>,
+                ) -> Result<(), WorkerError> {
+                    self.dispatched.push(job);
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, job: JobId) {
+                    self.cancelled.push(job);
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<SizedBytesItem>> {
+                    self.reports.pop_front()
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    self.acked.push(job);
+                }
+            }
+
+            pub(in crate::coordinator) fn build_side_sibling_workflow()
+            -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let (p_in, p_side, p_main, p_term, p_exit) = (
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                    PlaceId::const_new::<3>(),
+                    PlaceId::const_new::<4>(),
+                    PlaceId::const_new::<5>(),
+                );
+                let t_split = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p_in, None)],
+                    vec![p_side, p_main],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t_side = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p_side, None)],
+                    vec![p_term],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t_main = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p_main, None)],
+                    vec![p_exit],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(
+                    vec![p_in, p_side, p_main, p_term, p_exit],
+                    vec![t_split, t_side, t_main],
+                )
+                .ok()?;
+                WorkflowNet::try_new(net, p_in, p_exit, vec![p_term]).ok()
+            }
+
+            pub(in crate::coordinator) fn build_side_atomic_fan_in_with_main_workflow()
+            -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let (p_in, p_left, p_right, p_left_done, p_right_done, p_main, p_term, p_exit) = (
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                    PlaceId::const_new::<3>(),
+                    PlaceId::const_new::<4>(),
+                    PlaceId::const_new::<5>(),
+                    PlaceId::const_new::<6>(),
+                    PlaceId::const_new::<7>(),
+                    PlaceId::const_new::<8>(),
+                );
+                let t_split = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p_in, None)],
+                    vec![p_left, p_right, p_main],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t_left = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p_left, None)],
+                    vec![p_left_done],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t_right = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p_right, None)],
+                    vec![p_right_done],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let t_join = Transition::try_atomic(
+                    TransitionId::const_new::<4>(),
+                    vec![
+                        InputPort::dependency(p_left_done, None),
+                        InputPort::dependency(p_right_done, None),
+                    ],
+                    vec![p_term],
+                    CapabilityId::const_new::<4>(),
+                )
+                .ok()?;
+                let t_main = Transition::try_atomic(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p_main, None)],
+                    vec![p_exit],
+                    CapabilityId::const_new::<5>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(
+                    vec![p_in, p_left, p_right, p_left_done, p_right_done, p_main, p_term, p_exit],
+                    vec![t_split, t_left, t_right, t_join, t_main],
+                )
+                .ok()?;
+                WorkflowNet::try_new(net, p_in, p_exit, vec![p_term]).ok()
+            }
+
+            #[test]
+            fn retires_oversized_worker_report_without_wedging_siblings_or_cancellation() {
+                use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+                let checked = (|| -> Option<()> {
+                    let wf = build_side_sibling_workflow()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        SizedBytesWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        ContextStore::<SizedBytesItem>::new(),
+                    );
+                    let seed = Context::try_new(vec![SizedBytesItem {
+                        tag: 1,
+                        bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1,
+                    }])
+                    .ok()?;
+                    drop(coord.start_session(SessionId::const_new::<125>(), wf, seed, tag).ok()?);
+
+                    // Run split (j1), then start both side (cap 2) and main (cap 3).
+                    let j1 = JobId::const_new::<1>();
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: None,
+                    });
+                    for _ in 0..6 {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    let side_job = coord
+                        .worker()
+                        .dispatched
+                        .iter()
+                        .find(|d| d.input.capability().as_u16() == 2)?
+                        .job_id;
+                    let main_job = coord
+                        .worker()
+                        .dispatched
+                        .iter()
+                        .find(|d| d.input.capability().as_u16() == 3)?
+                        .job_id;
+
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: side_job });
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: main_job });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: side_job,
+                        outcome: tag,
+                        context_delta: vec![SizedBytesItem {
+                            tag: 2,
+                            bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1,
+                        }],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let ctx_len_before = coord.contexts().len();
+                    let retired = coord.tick().ok()?;
+                    assert!(matches!(
+                        retired,
+                        TickOutcome::Progressed(ref acc)
+                            if matches!(
+                                acc.payload(),
+                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                    if *job == side_job
+                            )
+                    ));
+                    assert!(coord.pending_report.is_none());
+                    assert_eq!(coord.contexts().len(), ctx_len_before);
+                    assert!(coord.worker().acked.contains(&side_job));
+
+                    // Sibling cancellation is NOT blocked by PendingWorkerReport!
+                    let mut cancel_branch = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        SizedBytesWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(cancel_branch.request_cancel(main_job).is_ok());
+
+                    // Healthy sibling completes and the session finishes cleanly.
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: main_job,
+                        outcome: tag,
+                        context_delta: vec![SizedBytesItem { tag: 3, bytes: 16 }],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn retires_oversized_atomic_fan_in_without_wedging_healthy_sibling_or_recovery() {
+                use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+                let checked = (|| -> Option<()> {
+                    let wf = build_side_atomic_fan_in_with_main_workflow()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        SizedBytesWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        ContextStore::<SizedBytesItem>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<126>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+
+                    let mut join_rejected = false;
+                    let mut completed = false;
+                    for _ in 0..48 {
+                        match coord.tick().ok()? {
+                            TickOutcome::Progressed(acc) => match acc.payload() {
+                                Fact::JobSubmitted { job, .. } => {
+                                    let cap = coord.view().job(*job)?.capability.as_u16();
+                                    let delta = match cap {
+                                        2 => vec![SizedBytesItem {
+                                            tag: 2,
+                                            bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1,
+                                        }],
+                                        3 => vec![SizedBytesItem {
+                                            tag: 3,
+                                            bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1,
+                                        }],
+                                        _ => vec![SizedBytesItem { tag: u32::from(cap), bytes: 8 }],
+                                    };
+                                    coord
+                                        .worker_mut()
+                                        .reports
+                                        .push_back(WorkerReport::Started { job: *job });
+                                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                        job: *job,
+                                        outcome: tag,
+                                        context_delta: delta,
+                                        expansion: None,
+                                    });
+                                }
+                                Fact::JobFailed {
+                                    job,
+                                    reason: FailureKind::ValidationRejected,
+                                    ..
+                                } if coord.view().job(*job)?.capability.as_u16() == 4 => {
+                                    join_rejected = true;
+                                }
+                                _ => {}
+                            },
+                            TickOutcome::Completed(_) => {
+                                completed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(join_rejected);
+                    assert!(completed);
+                    assert!(
+                        coord
+                            .worker()
+                            .dispatched
+                            .iter()
+                            .all(|d| d.input.capability().as_u16() != 4)
+                    );
+                    let recovered = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        SizedBytesWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(recovered.view().is_root_exited());
+                    assert!(recovered.view().is_all_scopes_drained());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -11672,6 +12004,219 @@ mod proptests {
                     prop_assert!(is_val_rejected);
                     prop_assert_eq!(coord.view().admission_count(), 0);
                     prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                }
+
+                #[test]
+                fn retires_any_oversized_worker_report_bytes_without_stranding_pending_report(
+                    extra_bytes in 1usize..=65_536,
+                ) {
+                    use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+                    use crate::coordinator::tests::coordinator::tick::{
+                        SizedBytesItem, SizedBytesWorker, build_side_sibling_workflow,
+                    };
+
+                    let wf = build_side_sibling_workflow();
+                    let seed = Context::try_new(vec![SizedBytesItem {
+                        tag: 1,
+                        bytes: MAX_CONTEXT_TOTAL_BYTES / 2,
+                    }])
+                    .ok();
+                    prop_assert!(wf.is_some() && seed.is_some());
+                    if let (Some(wf), Some(seed)) = (wf, seed) {
+                        let tag = GuardTag::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            SizedBytesWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                            ContextStore::<SizedBytesItem>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(SessionId::const_new::<130>(), wf, seed, tag)
+                                .is_ok()
+                        );
+                        let j1 = JobId::const_new::<1>();
+                        for _ in 0..2 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: Vec::new(),
+                            expansion: None,
+                        });
+                        for _ in 0..6 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        let side_job = coord
+                            .worker()
+                            .dispatched
+                            .iter()
+                            .find(|d| d.input.capability().as_u16() == 2)
+                            .map(|d| d.job_id);
+                        let main_job = coord
+                            .worker()
+                            .dispatched
+                            .iter()
+                            .find(|d| d.input.capability().as_u16() == 3)
+                            .map(|d| d.job_id);
+                        if let (Some(side_job), Some(main_job)) = (side_job, main_job) {
+                            coord
+                                .worker_mut()
+                                .reports
+                                .push_back(WorkerReport::Started { job: side_job });
+                            coord
+                                .worker_mut()
+                                .reports
+                                .push_back(WorkerReport::Started { job: main_job });
+                            coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                job: side_job,
+                                outcome: tag,
+                                context_delta: vec![SizedBytesItem {
+                                    tag: 2,
+                                    bytes: (MAX_CONTEXT_TOTAL_BYTES / 2) + extra_bytes,
+                                }],
+                                expansion: None,
+                            });
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                            let retired = coord.tick();
+                            let is_validation_rejected = matches!(
+                                retired,
+                                Ok(TickOutcome::Progressed(ref acc))
+                                    if matches!(
+                                        acc.payload(),
+                                        Fact::JobFailed {
+                                            job,
+                                            reason: FailureKind::ValidationRejected,
+                                            ..
+                                        } if *job == side_job
+                                    )
+                            );
+                            prop_assert!(is_validation_rejected);
+                            prop_assert!(coord.pending_report.is_none());
+                            prop_assert!(coord.request_cancel(main_job).is_ok());
+                        }
+                    }
+                }
+
+                #[test]
+                fn retires_any_oversized_atomic_fan_in_bytes_before_dispatch(
+                    extra_bytes in 1usize..=65_536,
+                ) {
+                    use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+                    use crate::coordinator::tests::coordinator::tick::{
+                        SizedBytesItem, SizedBytesWorker,
+                        build_side_atomic_fan_in_with_main_workflow,
+                    };
+
+                    let wf = build_side_atomic_fan_in_with_main_workflow();
+                    prop_assert!(wf.is_some());
+                    if let Some(wf) = wf {
+                        let tag = GuardTag::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            SizedBytesWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                            ContextStore::<SizedBytesItem>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(
+                                    SessionId::const_new::<131>(),
+                                    wf,
+                                    Context::empty(),
+                                    tag,
+                                )
+                                .is_ok()
+                        );
+                        let mut join_rejected = false;
+                        let mut completed = false;
+                        for _ in 0..48 {
+                            match coord.tick() {
+                                Ok(TickOutcome::Progressed(acc)) => match acc.payload() {
+                                    Fact::JobSubmitted { job, .. } => {
+                                        let cap = coord
+                                            .view()
+                                            .job(*job)
+                                            .map_or(0, |r| r.capability.as_u16());
+                                        let delta = match cap {
+                                            2 => vec![SizedBytesItem {
+                                                tag: 2,
+                                                bytes: MAX_CONTEXT_TOTAL_BYTES / 2,
+                                            }],
+                                            3 => vec![SizedBytesItem {
+                                                tag: 3,
+                                                bytes: (MAX_CONTEXT_TOTAL_BYTES / 2) + extra_bytes,
+                                            }],
+                                            _ => vec![SizedBytesItem {
+                                                tag: u32::from(cap),
+                                                bytes: 8,
+                                            }],
+                                        };
+                                        coord
+                                            .worker_mut()
+                                            .reports
+                                            .push_back(WorkerReport::Started { job: *job });
+                                        coord.worker_mut().reports.push_back(
+                                            WorkerReport::Succeeded {
+                                                job: *job,
+                                                outcome: tag,
+                                                context_delta: delta,
+                                                expansion: None,
+                                            },
+                                        );
+                                    }
+                                    Fact::JobFailed {
+                                        job,
+                                        reason: FailureKind::ValidationRejected,
+                                        ..
+                                    } if coord
+                                        .view()
+                                        .job(*job)
+                                        .is_some_and(|r| r.capability.as_u16() == 4) =>
+                                    {
+                                        join_rejected = true;
+                                    }
+                                    _ => {}
+                                },
+                                Ok(TickOutcome::Completed(_)) => {
+                                    completed = true;
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(err) => prop_assert!(false, "unexpected tick error: {err:?}"),
+                            }
+                        }
+                        prop_assert!(join_rejected);
+                        prop_assert!(completed);
+                        prop_assert!(
+                            coord
+                                .worker()
+                                .dispatched
+                                .iter()
+                                .all(|d| d.input.capability().as_u16() != 4)
+                        );
+                    }
                 }
             }
         }

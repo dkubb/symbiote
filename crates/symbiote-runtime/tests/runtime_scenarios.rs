@@ -4734,7 +4734,7 @@ mod durable_persistence_scenarios {
         ))
     }
 
-    fn drive_rt25_fanin_to_error<
+    fn drive_rt25_fanin_to_validation_rejection<
         S: EventLogStore,
         C: symbiote_runtime::ContextStoreSink<String>,
     >(
@@ -4749,14 +4749,16 @@ mod durable_persistence_scenarios {
         >,
         wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
         tag: GuardTag,
-    ) -> Option<RuntimeError> {
+    ) -> Option<JobId> {
         use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_kernel::FailureKind;
 
         drop(coord.start_session(SessionId::const_new::<3>(), wf, Context::empty(), tag).ok()?);
+        let mut rejected_job = None;
         for _ in 0..32 {
-            match coord.tick() {
-                Ok(TickOutcome::Progressed(acc)) => {
-                    if let Fact::JobSubmitted { job, .. } = acc.payload() {
+            match coord.tick().ok()? {
+                TickOutcome::Progressed(acc) => match acc.payload() {
+                    Fact::JobSubmitted { job, .. } => {
                         let cap = coord.view().job(*job)?.capability.as_u16();
                         let delta = match cap {
                             2 => vec!["A".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)],
@@ -4771,8 +4773,12 @@ mod durable_persistence_scenarios {
                             expansion: None,
                         });
                     }
-                }
-                Err(err) => return Some(err),
+                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. } => {
+                        rejected_job = Some(*job);
+                    }
+                    _ => {}
+                },
+                TickOutcome::Idle | TickOutcome::Blocked(_) => return rejected_job,
                 _ => return None,
             }
         }
@@ -4791,12 +4797,12 @@ mod durable_persistence_scenarios {
         >,
         wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
         tag: GuardTag,
-    ) -> Option<bool> {
+    ) -> Option<usize> {
         use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
         use symbiote_kernel::CompositeEntryRejectionReason;
 
         drop(coord.start_session(SessionId::const_new::<4>(), wf, Context::empty(), tag).ok()?);
-        let mut rejected = false;
+        let mut rejections = 0usize;
         for _ in 0..64 {
             match coord.tick().ok()? {
                 TickOutcome::Progressed(acc) => match acc.payload() {
@@ -4819,15 +4825,68 @@ mod durable_persistence_scenarios {
                         reason: CompositeEntryRejectionReason::RecordTooLarge,
                         ..
                     } => {
-                        rejected = true;
+                        rejections += 1;
                     }
                     _ => {}
                 },
-                TickOutcome::Completed(_) => return Some(rejected),
+                TickOutcome::Completed(_) => return Some(rejections),
                 _ => {}
             }
         }
         None
+    }
+
+    fn assert_rt25_worker_report_retires_cleanly<
+        S: EventLogStore,
+        C: symbiote_runtime::ContextStoreSink<String>,
+    >(
+        coord: &mut Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            ScriptedWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+            C,
+        >,
+        wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
+        half: &str,
+        tag: GuardTag,
+    ) -> Option<()> {
+        use symbiote_kernel::FailureKind;
+
+        let init_half = Context::try_new(vec![half.to_owned()]).ok()?;
+        let s2 = SessionId::const_new::<2>();
+        drop(coord.start_session(s2, wf, init_half, tag).ok()?);
+        let j1 = JobId::const_new::<1>();
+        for _ in 0..2 {
+            assert!(matches!(coord.tick(), Ok(TickOutcome::Progressed(_))));
+        }
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec![half.to_owned()],
+            expansion: None,
+        });
+        assert!(matches!(coord.tick(), Ok(TickOutcome::Progressed(_))));
+        let ctx_count_before = coord.contexts().len();
+        let retired = coord.tick().ok()?;
+        assert!(matches!(
+            retired,
+            TickOutcome::Progressed(ref acc)
+                if matches!(
+                    acc.payload(),
+                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                        if *job == j1
+                )
+        ));
+        assert_eq!(coord.view().job(j1).map(|rec| rec.phase), Some(JobPhase::Failed));
+        assert_eq!(coord.contexts().len(), ctx_count_before);
+        // pending_report is cleared: subsequent tick does not wedge and cancel does not hit PendingWorkerReport.
+        assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+        assert!(!matches!(coord.request_cancel(j1), Err(RuntimeError::PendingWorkerReport(_))));
+        Some(())
     }
 
     /// Bound to `spec/features/runtime.feature` (`@RT-25`).
@@ -4867,42 +4926,20 @@ mod durable_persistence_scenarios {
             assert_eq!(file_start.store().load_snapshot().ok()?.accepted.len(), 0);
             assert!(file_start.contexts().is_empty());
 
-            // 2. WorkerReport::Succeeded exceeding MAX_CONTEXT_TOTAL_BYTES fails early identically.
+            // 2. WorkerReport::Succeeded exceeding MAX_CONTEXT_TOTAL_BYTES retires cleanly with ValidationRejected.
             let dir_succ = TempSessionDir::new("rt25-succeeded-oversized").ok()?;
             let mut mem_succ = make_rt25_mem_coord(Capacity::const_new::<2>());
             let mut file_succ = make_rt25_file_coord(&dir_succ, Capacity::const_new::<2>())?;
             let half = "h".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1);
-            let init_half = Context::try_new(vec![half.clone()]).ok()?;
-            let s2 = SessionId::const_new::<2>();
-            drop(mem_succ.start_session(s2, wf_one.clone(), init_half.clone(), tag).ok()?);
-            drop(file_succ.start_session(s2, wf_one, init_half, tag).ok()?);
-            let j1 = JobId::const_new::<1>();
-            for _ in 0..2 {
-                assert!(matches!(mem_succ.tick(), Ok(TickOutcome::Progressed(_))));
-                assert!(matches!(file_succ.tick(), Ok(TickOutcome::Progressed(_))));
-            }
-            for reports in [&mut mem_succ.worker_mut().reports, &mut file_succ.worker_mut().reports]
-            {
-                reports.push_back(WorkerReport::Started { job: j1 });
-                reports.push_back(WorkerReport::Succeeded {
-                    job: j1,
-                    outcome: tag,
-                    context_delta: vec![half.clone()],
-                    expansion: None,
-                });
-            }
-            assert!(matches!(mem_succ.tick(), Ok(TickOutcome::Progressed(_))));
-            assert!(matches!(file_succ.tick(), Ok(TickOutcome::Progressed(_))));
-            assert_eq!(
-                mem_succ.tick(),
-                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
-            );
-            assert_eq!(
-                file_succ.tick(),
-                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
-            );
+            assert_rt25_worker_report_retires_cleanly(&mut mem_succ, wf_one.clone(), &half, tag)?;
+            assert_rt25_worker_report_retires_cleanly(&mut file_succ, wf_one, &half, tag)?;
+            let file_succ_ctx_len = file_succ.contexts().len();
+            drop(file_succ);
+            let bundle_succ = SessionPersistence::open(dir_succ.path()).ok()?;
+            let (_, recovered_succ_ctx) = bundle_succ.open_context_log::<String>().ok()?;
+            assert_eq!(recovered_succ_ctx.len(), file_succ_ctx_len);
 
-            // 3. Fan-in atomic join exceeding MAX_CONTEXT_TOTAL_BYTES fails early before dispatch.
+            // 3. Fan-in atomic join exceeding MAX_CONTEXT_TOTAL_BYTES retires cleanly before dispatch.
             let fan_wf = fan_out_join(
                 CapabilityId::const_new::<1>(),
                 vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
@@ -4912,24 +4949,23 @@ mod durable_persistence_scenarios {
             let dir_fan = TempSessionDir::new("rt25-fanin-oversized").ok()?;
             let mut mem_fan = make_rt25_mem_coord(Capacity::const_new::<4>());
             let mut file_fan = make_rt25_file_coord(&dir_fan, Capacity::const_new::<4>())?;
-            assert_eq!(
-                drive_rt25_fanin_to_error(&mut mem_fan, fan_wf.clone(), tag),
-                Some(RuntimeError::Context(ContextError::ByteLimitExceeded))
-            );
-            assert_eq!(
-                drive_rt25_fanin_to_error(&mut file_fan, fan_wf, tag),
-                Some(RuntimeError::Context(ContextError::ByteLimitExceeded))
-            );
+            let mem_rejected =
+                drive_rt25_fanin_to_validation_rejection(&mut mem_fan, fan_wf.clone(), tag)?;
+            let file_rejected =
+                drive_rt25_fanin_to_validation_rejection(&mut file_fan, fan_wf, tag)?;
+            assert_eq!(mem_rejected, file_rejected);
+            assert_eq!(mem_fan.view().job(mem_rejected)?.phase, JobPhase::Failed);
+            assert_eq!(file_fan.view().job(file_rejected)?.phase, JobPhase::Failed);
             assert_eq!(mem_fan.worker().dispatched.len(), 3);
             assert_eq!(file_fan.worker().dispatched.len(), 3);
 
-            // 4. Composite side-branch join exceeding MAX_CONTEXT_TOTAL_BYTES retires cleanly.
+            // 4. Composite side-branch join exceeding MAX_CONTEXT_TOTAL_BYTES emits RecordTooLarge once.
             let comp_wf = build_composite_join_net()?;
             let dir_comp = TempSessionDir::new("rt25-composite-byte-cap").ok()?;
             let mut mem_comp = make_rt25_mem_coord(Capacity::const_new::<4>());
             let mut file_comp = make_rt25_file_coord(&dir_comp, Capacity::const_new::<4>())?;
-            assert_eq!(drive_rt25_comp_to_done(&mut mem_comp, comp_wf.clone(), tag), Some(true));
-            assert_eq!(drive_rt25_comp_to_done(&mut file_comp, comp_wf, tag), Some(true));
+            assert_eq!(drive_rt25_comp_to_done(&mut mem_comp, comp_wf.clone(), tag), Some(1));
+            assert_eq!(drive_rt25_comp_to_done(&mut file_comp, comp_wf, tag), Some(1));
             Some(())
         })();
         assert_eq!(checked, Some(()));

@@ -259,8 +259,9 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
   Rule: In-memory and durable ContextStores enforce the identical MAX_CONTEXT_TOTAL_BYTES limit early
 
     @RT-25
-    Scenario: Coordinator fails oversized Contexts identically across in-memory and SessionPersistence stores
+    Scenario: Coordinator handles oversized Contexts identically across in-memory and SessionPersistence stores
       Given both an in-memory Coordinator and a SessionPersistence Coordinator configured with MAX_CONTEXT_TOTAL_BYTES
-      When start_session, WorkerReport::Succeeded, or a fan-in atomic Job produces a Context exceeding MAX_CONTEXT_TOTAL_BYTES
-      Then both Coordinators fail early with RuntimeError::Context(ContextError::ByteLimitExceeded) without writing partial durable state or dispatching oversized inputs
+      When start_session receives an initial Context exceeding MAX_CONTEXT_TOTAL_BYTES
+      Then both Coordinators fail early with RuntimeError::Context(ContextError::ByteLimitExceeded) without writing partial durable state
+      And when WorkerReport::Succeeded or a fan-in atomic Job exceeds MAX_CONTEXT_TOTAL_BYTES, both Coordinators retire the Job durably with FailureKind::ValidationRejected without stranding pending reports, blocking cancellation or sibling Jobs, writing oversized Contexts, or dispatching oversized inputs
       And when a Terminal side-branch Composite Transition join exceeds MAX_CONTEXT_TOTAL_BYTES, both Coordinators emit CompositeEntryRejectionReason::RecordTooLarge once and complete the healthy main path
