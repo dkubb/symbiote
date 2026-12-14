@@ -788,6 +788,38 @@ where
     }
 }
 
+fn rollback_published_log_error<R, S>(
+    dir_anchor: &DirAnchor,
+    dir: &Path,
+    file: &File,
+    path: &Path,
+    primary: StoreError,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> StoreError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&Path) -> Result<(), StoreError>,
+{
+    if let Err(err) = dir_anchor.ensure_matches(dir) {
+        return StoreError::Backend(format!(
+            "{primary}; refused to roll back newly created log `{}`: {err}",
+            path.display()
+        ));
+    }
+    match remove_owned_locked_file_with(file, path, remove_fn) {
+        Ok(true) => match sync_dir_fn(dir) {
+            Ok(()) => primary,
+            Err(sync_err) => StoreError::Backend(format!(
+                "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
+                path.display()
+            )),
+        },
+        Ok(false) => primary,
+        Err(rollback_err) => StoreError::Backend(format!("{primary}; {rollback_err}")),
+    }
+}
+
 struct PairMaterializeSpec<'a> {
     dir: &'a Path,
     event_path: &'a Path,
@@ -877,7 +909,9 @@ impl LockedFile {
         R: FnMut(&Path) -> io::Result<()>,
     {
         let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("session_log");
-        let tmp_path = next_temp_path(parent_dir_or_dot(path), file_name);
+        let parent_dir = parent_dir_or_dot(path);
+        let dir_anchor = DirAnchor::open(parent_dir).map_err(CreateLockedError::Fatal)?;
+        let tmp_path = next_temp_path(parent_dir, file_name);
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -904,18 +938,23 @@ impl LockedFile {
         let unlink_res = remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn);
         match (link_res, unlink_res) {
             (Ok(()), Ok(())) => {
+                dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
                 let check = locked_file_path_identity(locked.as_file(), path);
                 verify_published_locked_file(locked, check, path, op)
                     .map_err(CreateLockedError::Fatal)
             }
             (Ok(()), Err(unlink_err)) => {
                 let err = io_backend_error("remove temporary log file", &tmp_path, &unlink_err);
-                let err =
-                    match remove_owned_locked_file_with(locked.as_file(), path, &mut remove_fn) {
-                        Ok(_) => err,
-                        Err(rollback_err) => StoreError::Backend(format!("{err}; {rollback_err}")),
-                    };
-                Err(CreateLockedError::Fatal(err))
+                let mut sync_fn = sync_dir;
+                Err(CreateLockedError::Fatal(rollback_published_log_error(
+                    &dir_anchor,
+                    parent_dir,
+                    locked.as_file(),
+                    path,
+                    err,
+                    &mut remove_fn,
+                    &mut sync_fn,
+                )))
             }
             (Err(link_err), Ok(())) => {
                 let err = io_backend_error(op, path, &link_err);
@@ -5463,6 +5502,98 @@ mod tests {
                         res_wrong_dir,
                         StoreError::Backend(ref msg) if msg.contains("removed or replaced")
                     ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn covers_create_new_locked_parent_dir_anchor_and_rollback_sync() {
+                use super::super::super::{DirAnchor, remove_path, rollback_published_log_error};
+
+                let checked = (|| -> Option<()> {
+                    let d3 = TempSessionDir::new("create-parent-anchor").ok()?;
+                    fs::create_dir_all(d3.path()).ok()?;
+                    let anchor = DirAnchor::open(d3.path()).ok()?;
+                    let other_dir = d3.parent_path().join("other-parent-anchor");
+                    fs::create_dir_all(&other_dir).ok()?;
+                    let mut rm = remove_path;
+                    let mut sd = sync_dir;
+
+                    let pub_path = d3.path().join("pub_rb.jsonl");
+                    let pub_file = File::create(&pub_path).ok()?;
+                    let res_pub_sync = rollback_published_log_error(
+                        &anchor,
+                        d3.path(),
+                        &pub_file,
+                        &pub_path,
+                        StoreError::Backend("primary".into()),
+                        &mut rm,
+                        &mut |_: &Path| Err(StoreError::Backend("pub sync fail".into())),
+                    );
+                    assert!(matches!(
+                        res_pub_sync,
+                        StoreError::Backend(ref msg) if msg.contains("pub sync fail")
+                    ));
+                    let res_pub_missing = rollback_published_log_error(
+                        &anchor,
+                        d3.path(),
+                        &pub_file,
+                        &pub_path,
+                        StoreError::Backend("primary".into()),
+                        &mut rm,
+                        &mut sd,
+                    );
+                    assert_eq!(res_pub_missing, StoreError::Backend("primary".into()));
+                    let res_pub_dir = rollback_published_log_error(
+                        &anchor,
+                        &other_dir,
+                        &pub_file,
+                        &other_dir.join("pub_rb.jsonl"),
+                        StoreError::Backend("primary".into()),
+                        &mut rm,
+                        &mut sd,
+                    );
+                    assert!(matches!(
+                        res_pub_dir,
+                        StoreError::Backend(ref msg) if msg.contains("removed or replaced")
+                    ));
+
+                    let swap_state = d3.parent_path().join("create-swap-state");
+                    let swap_old = d3.parent_path().join("create-swap-old");
+                    let swap_other = d3.parent_path().join("create-swap-other");
+                    fs::create_dir_all(&swap_state).ok()?;
+                    fs::create_dir_all(&swap_other).ok()?;
+                    let swap_target = swap_state.join(EVENT_LOG_FILE_NAME);
+                    let res_swap = LockedFile::create_new_locked_with_hook(
+                        &swap_target,
+                        "create event log",
+                        |tmp_path| {
+                            if let Some(name) = tmp_path.file_name() {
+                                drop(fs::write(swap_other.join(name), b"other-tmp"));
+                            }
+                            drop(fs::rename(&swap_state, &swap_old));
+                            drop(fs::rename(&swap_other, &swap_state));
+                        },
+                    );
+                    assert!(matches!(
+                        res_swap,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    ));
+                    assert_eq!(fs::read(&swap_target).ok().as_deref(), Some(&b"other-tmp"[..]));
+
+                    let pre_ev_dir = TempSessionDir::new("existing-ev-raced-ctx").ok()?;
+                    let pre_ev_bundle = SessionPersistence::open(pre_ev_dir.path()).ok()?;
+                    fs::write(pre_ev_bundle.event_log_path(), b"").ok()?;
+                    let pre_ctx = pre_ev_bundle.context_log_path();
+                    let res_pre = pre_ev_bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                            fs::write(&pre_ctx, b"raced")
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        });
+                    assert!(res_pre.is_err());
+                    assert!(pre_ev_bundle.event_log_path().is_file());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
