@@ -4623,5 +4623,101 @@ mod proptests {
                 }
             }
         }
+
+        mod open_session_logs_with_guard {
+            use std::io::Write as _;
+
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn refused_guard_preserves_files_and_accepted_guard_sees_exact_snapshot(
+                    seqs in prop::collection::vec(1u64..=32, 0..=6),
+                    ctx_items in prop::collection::vec("[a-z]{1,6}", 1..=4),
+                    accept_guard in any::<bool>(),
+                    torn_tail in any::<bool>(),
+                ) {
+                    let dir = PropTempDir::new();
+                    prop_assert!(dir.is_ok());
+                    if let Ok(dir) = dir
+                        && let Ok(bundle) = SessionPersistence::open(dir.path())
+                    {
+                        // Refusing guard on fresh dir creates zero log files.
+                        let fresh_refused = bundle
+                            .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
+                                if snap.is_empty() && ctx.is_empty() {
+                                    Err(StoreError::Backend("refuse fresh".to_owned()))
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                        prop_assert!(fresh_refused.is_err());
+                        prop_assert!(!bundle.event_log_path().exists());
+                        prop_assert!(!bundle.context_log_path().exists());
+
+                        let mut expected_rejected = Vec::new();
+                        let mut expected_ctx_len = 0usize;
+                        if let Ok((mut ev_store, mut ctx_log, mut ctxs)) = bundle
+                            .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
+                        {
+                            for seq in seqs {
+                                if let Ok(id) = EventId::try_new(2, seq) {
+                                    prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
+                                    if !expected_rejected.contains(&id) {
+                                        expected_rejected.push(id);
+                                    }
+                                }
+                            }
+                            if let Ok(ctx) = Context::try_new(ctx_items) {
+                                let interned = ctxs
+                                    .intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
+                                prop_assert!(interned.is_ok());
+                            }
+                            expected_ctx_len = ctxs.len();
+                        }
+
+                        if torn_tail
+                            && let Ok(mut f) =
+                                fs::OpenOptions::new().append(true).open(bundle.event_log_path())
+                        {
+                            let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
+                            prop_assert!(wrote);
+                        }
+                        let ev_before = fs::read(bundle.event_log_path()).ok();
+
+                        let mut observed_rejected = None;
+                        let mut observed_ctx_len = None;
+                        let res = bundle.open_session_logs_with_guard::<String, StoreError, _>(
+                            |snap, ctx| {
+                                observed_rejected = Some(snap.rejected.clone());
+                                observed_ctx_len = Some(ctx.len());
+                                if accept_guard {
+                                    Ok(())
+                                } else {
+                                    Err(StoreError::Backend("guard denied".to_owned()))
+                                }
+                            },
+                        );
+                        prop_assert_eq!(observed_rejected, Some(expected_rejected));
+                        prop_assert_eq!(observed_ctx_len, Some(expected_ctx_len));
+                        if accept_guard {
+                            prop_assert!(res.is_ok());
+                            drop(res);
+                            if torn_tail {
+                                let ev_after = fs::read(bundle.event_log_path()).ok();
+                                prop_assert!(
+                                    ev_after.map(|b| b.len()) < ev_before.map(|b| b.len())
+                                );
+                            }
+                        } else {
+                            prop_assert!(res.is_err());
+                            prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), ev_before);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
