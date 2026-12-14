@@ -2007,16 +2007,27 @@ fn assert_durable_starter_catalog_resume(
         Err(AppError::InvalidConfig { field: "catalog", .. })
     ));
 
+    let post_resume_splice_stdout = json!({
+        "status": "SUCCESS",
+        "structured_output": {
+            "outcome": 1,
+            "context_delta": ["post-resume-diagnosed"],
+            "expansion": { "PatternRef": { "id": "remediation", "version": 1 } }
+        }
+    })
+    .to_string();
     let matched_resume = RunPlanOptions {
         resume: ResumeMode::Resume,
         max_ticks: MaxTicks::const_new::<64>(),
         ..part1_opts
     };
     let mut part2_runner = FakeProcessRunner::new();
-    part2_runner.push_stdout(agy_success_stdout("remediated-after-resume"));
+    part2_runner.push_stdout(post_resume_splice_stdout);
+    part2_runner.push_stdout(agy_success_stdout("post-resume-remediated"));
+    let part2_shared = Arc::new(Mutex::new(part2_runner));
     let PlanExecutionOutput::Executed(resumed_summary) = execute_plan_with_spawner(
         &matched_resume,
-        ThreadedProcessSpawner::new(part2_runner),
+        ThreadedProcessSpawner::new(Arc::clone(&part2_shared)),
         std::thread::sleep,
         |_| {},
     )
@@ -2024,9 +2035,15 @@ fn assert_durable_starter_catalog_resume(
     else {
         return None;
     };
-    assert_eq!(resumed_summary.splices_admitted.into_inner(), 1);
+    assert_eq!(resumed_summary.splices_admitted.into_inner(), 2);
     assert!(resumed_summary.final_context.items().iter().any(|s| s == "diagnosed"));
-    assert!(resumed_summary.final_context.items().iter().any(|s| s == "remediated-after-resume"));
+    assert!(resumed_summary.final_context.items().iter().any(|s| s == "post-resume-diagnosed"));
+    assert!(resumed_summary.final_context.items().iter().any(|s| s == "post-resume-remediated"));
+    let resumed_spec = part2_shared.lock().ok()?.recorded().first()?.clone();
+    let resumed_prompt =
+        format!("{}\n{}", resumed_spec.args.as_slice().join(" "), resumed_spec.stdin.as_str());
+    assert!(resumed_prompt.contains("remediation"));
+    assert!(resumed_prompt.contains("fan-out-implement"));
     assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Completed);
     Some(())
 }
