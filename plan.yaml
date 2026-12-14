@@ -1096,6 +1096,15 @@ tasks:
   git_branch: dkubb/add/atlas-deterministic-workflows
   git_base_revision: 1dc65f29fd4821ca73f6ae3dc7061b33f26561c7
   git_head_revision: 4cdb2101de550e31c6e1c3d96d26d729e1b6bad2
+- id: T-BUG-ATLAS-VERUS-SCHEMARS
+  title: Fix Atlas JsonSchema enum derives inside verin::verus! breaking downstream Verus builds
+  description: Move WorkflowAction and ActionExecutionPlan enum declarations outside verin::verus! in crates/symbiote-atlas/src/{action,routing}.rs so downstream crates enabling symbiote-atlas default schemars features (such as symbiote-adapter-cli --features verus) verify cleanly under cargo xtask verus.
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
+  git_branch: dkubb/fix/atlas-verus-schemars
+  git_base_revision: ab0012e36dac3fc6260372329236889616c79e26
 - id: T-EFF-ATLAS-CODEX
   title: Harden Atlas RTI test isolation, compact serde, bounded visitors, and atomic catalog seeding
   description: 'Follow-up from Codex Pass 37 on T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS (0 runtime P1s, 1 RTI-isolation P1, 5 P2, 4 P3): (1) mirror unit and property test modules per public method across action.rs, routing.rs, and sdlc.rs; (2) support compact binary round-trip on ActionExecutionPlan while preserving strict JSON rejection; (3) link recursive summarize_workflow to the verified action-sequence cost summary or prove flattened correspondence; (4) provide a constructive Arbitrary strategy for WorkflowCostSummary (generate total, llm <= total, derived native, and budget within valid interval) avoiding 99.96% filter rejection; (5) use bounded field/discriminator visitors in action.rs and routing.rs without unrestricted String allocation; (6) preflight all 4 keys in register_builtin_sdlc_patterns for atomic seeding, test both full-pipeline guard branches and direct registration order, clarify static per-transition budget wording in spec/GLOSSARY.md, and document/encode expressible WorkflowCostSummary JSON Schema constraints.'
