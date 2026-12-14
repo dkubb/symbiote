@@ -238,6 +238,13 @@ tasks:
   depends_on:
   - T-SEAM-CLOCK-AND-PROCESS-CONTROL
   git_branch: dkubb/fix/setsid-boundary
+- id: T-SEAM-PROCESS-CONTROL-PASS71
+  title: Harden ConfirmedTermination sealing, group-reap proof, stream caps, and sim cloning
+  description: 'Follow-up from Codex Pass 71 on T-SEAM-CLOCK-AND-PROCESS-CONTROL (0 new P1, 7 P2, 5 P3): (1) P2: prevent public extraction/reuse of ConfirmedTermination from ProcessOutput::confirmed_with_output, require explicit group-termination confirmation instead of assuming LeaderPollStatus::Reaped proves empty group (and fail closed on default probes), retain contradictory StillRunning/Inconclusive handles on threaded kill, enforce MAX_PROCESS_OUTPUT_BYTES at shared stream accumulation boundary, avoid spawning real SystemClock orphan-reaper threads for simulated handles, anchor PinnedWorktreeSpawner clock before inner.max_timeout(), and use exclusive temp-dir creation in lib.rs composition-root test; (2) P3: fix SimProcessControlPort clone FIFO sharing, strengthen SIM-20 capacity/non-empty-stdin and APP-22 T-B deadline assertions, close RTI module ownership gaps, and preserve commit hygiene.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SEAM-CLOCK-AND-PROCESS-CONTROL
 - id: T-SIM
   title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
   description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
