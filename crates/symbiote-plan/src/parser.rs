@@ -720,8 +720,13 @@ fn parse_depends_on_field(
 ) -> Result<(), PlanParseError> {
     let start_trimmed = trim_yaml_ws_start(raw_val);
     if start_trimmed.starts_with('[') {
-        let inner = collect_flow_sequence_inner(cursor, line_no, start_trimmed, field_indent)?;
-        return parse_inline_depends_inner(&inner, line_no, &mut builder.depends_on);
+        return parse_flow_depends_sequence(
+            cursor,
+            line_no,
+            start_trimmed,
+            field_indent,
+            &mut builder.depends_on,
+        );
     }
     let inline = strip_inline_comment(raw_val);
     if !inline.is_empty() {
@@ -752,6 +757,16 @@ fn parse_depends_on_field(
         let expected_indent = if let Some(si) = seq_indent {
             si
         } else {
+            if indent > field_indent && content.starts_with('[') {
+                cursor.advance();
+                return parse_flow_depends_sequence(
+                    cursor,
+                    item_line,
+                    content,
+                    field_indent,
+                    &mut builder.depends_on,
+                );
+            }
             if strip_seq_dash(content).is_none() {
                 return Err(PlanParseError::YamlSyntax {
                     line: item_line,
@@ -1218,12 +1233,12 @@ fn validate_quoted_trailing(
     Ok(())
 }
 
-fn parse_single_quoted(
-    cursor: &mut LineCursor<'_>,
-    input: &str,
+fn scan_single_quoted<'a: 'b, 'b>(
+    cursor: &mut LineCursor<'a>,
+    input: &'b str,
     start_line: usize,
     field_indent: usize,
-) -> Result<String, PlanParseError> {
+) -> Result<(String, usize, &'b str), PlanParseError> {
     let mut current = &input[1..];
     let mut current_line = start_line;
     let mut out = String::new();
@@ -1237,12 +1252,7 @@ fn parse_single_quoted(
                     out.push('\'');
                     continue;
                 }
-                validate_quoted_trailing(
-                    &current[rel_idx + 1..],
-                    current_line,
-                    "unexpected trailing characters after single-quoted scalar",
-                )?;
-                return Ok(out);
+                return Ok((out, current_line, &current[rel_idx + 1..]));
             }
             out.push(ch);
         }
@@ -1260,6 +1270,22 @@ fn parse_single_quoted(
         current = next_slice;
         current_line = next_line;
     }
+}
+
+fn parse_single_quoted(
+    cursor: &mut LineCursor<'_>,
+    input: &str,
+    start_line: usize,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let (out, closing_line, trailing) =
+        scan_single_quoted(cursor, input, start_line, field_indent)?;
+    validate_quoted_trailing(
+        trailing,
+        closing_line,
+        "unexpected trailing characters after single-quoted scalar",
+    )?;
+    Ok(out)
 }
 
 fn decode_hex_unicode(
@@ -1289,12 +1315,12 @@ fn decode_hex_unicode(
     })
 }
 
-fn parse_double_quoted(
-    cursor: &mut LineCursor<'_>,
-    input: &str,
+fn scan_double_quoted<'a: 'b, 'b>(
+    cursor: &mut LineCursor<'a>,
+    input: &'b str,
     start_line: usize,
     field_indent: usize,
-) -> Result<String, PlanParseError> {
+) -> Result<(String, usize, &'b str), PlanParseError> {
     let mut current = &input[1..];
     let mut current_line = start_line;
     let mut out = String::new();
@@ -1307,12 +1333,7 @@ fn parse_double_quoted(
         while let Some((rel_idx, ch)) = chars.next() {
             match ch {
                 '"' => {
-                    validate_quoted_trailing(
-                        &current[rel_idx + 1..],
-                        current_line,
-                        "unexpected trailing characters after double-quoted scalar",
-                    )?;
-                    return Ok(out);
+                    return Ok((out, current_line, &current[rel_idx + 1..]));
                 }
                 '\\' => {
                     raw_trailing_ws = 0;
@@ -1377,6 +1398,22 @@ fn parse_double_quoted(
     }
 }
 
+fn parse_double_quoted(
+    cursor: &mut LineCursor<'_>,
+    input: &str,
+    start_line: usize,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let (out, closing_line, trailing) =
+        scan_double_quoted(cursor, input, start_line, field_indent)?;
+    validate_quoted_trailing(
+        trailing,
+        closing_line,
+        "unexpected trailing characters after double-quoted scalar",
+    )?;
+    Ok(out)
+}
+
 fn strip_inline_comment_flagged(input: &str) -> (&str, bool) {
     let bytes = input.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
@@ -1389,45 +1426,6 @@ fn strip_inline_comment_flagged(input: &str) -> (&str, bool) {
 
 fn strip_inline_comment(input: &str) -> &str {
     strip_inline_comment_flagged(input).0
-}
-
-fn parse_inline_depends_item(
-    raw_part: &str,
-    line_no: usize,
-    out: &mut Vec<TaskId>,
-) -> Result<(), PlanParseError> {
-    let part = trim_yaml_ws(raw_part);
-    if part.is_empty() {
-        return Err(PlanParseError::YamlSyntax {
-            line: line_no,
-            detail: "empty element in inline sequence".to_owned(),
-        });
-    }
-    check_depends_on_cap(out.len(), line_no)?;
-    let mut empty_cursor = LineCursor { lines: Vec::new(), pos: 0 };
-    let parsed = if part.starts_with('\'') {
-        parse_single_quoted(&mut empty_cursor, part, line_no, 0)?
-    } else if part.starts_with('"') {
-        parse_double_quoted(&mut empty_cursor, part, line_no, 0)?
-    } else {
-        if part.bytes().any(|b| matches!(b, b'[' | b']' | b'{' | b'}')) {
-            return Err(PlanParseError::YamlSyntax {
-                line: line_no,
-                detail: "unexpected flow indicator inside inline sequence element".to_owned(),
-            });
-        }
-        validate_plain_scalar_start(part, line_no)?;
-        validate_plain_scalar_body(part, line_no)?;
-        if is_yaml_null_token(part) {
-            return Err(PlanParseError::InvalidFieldValue {
-                line: line_no,
-                field: "depends_on",
-                detail: "null value is not permitted in `depends_on`".to_owned(),
-            });
-        }
-        part.to_owned()
-    };
-    push_depends_on_item(parsed, line_no, out)
 }
 
 fn next_flow_sequence_continuation<'a>(
@@ -1459,132 +1457,145 @@ fn next_flow_sequence_continuation<'a>(
     Ok((next_line, &line_text[indent..]))
 }
 
-fn collect_flow_sequence_inner(
-    cursor: &mut LineCursor<'_>,
-    start_line: usize,
-    start_trimmed: &str,
+fn advance_flow_ws<'a: 'b, 'b>(
+    cursor: &mut LineCursor<'a>,
+    current: &mut &'b str,
+    current_line: &mut usize,
     field_indent: usize,
-) -> Result<String, PlanParseError> {
-    let mut current = &start_trimmed[1..];
-    let mut current_line = start_line;
-    let mut inner = String::new();
-
+    start_line: usize,
+) -> Result<(), PlanParseError> {
     loop {
-        let bytes = current.as_bytes();
-        let mut i = 0usize;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut closed_at = None;
-
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\'' if !in_double => {
-                    if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single = !in_single;
-                }
-                b'\\' if in_double => {
-                    if i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                }
-                b'"' if !in_single => {
-                    in_double = !in_double;
-                }
-                b'#' if !in_single && !in_double && (i == 0 || is_yaml_ws_byte(bytes[i - 1])) => {
-                    break;
-                }
-                b'[' if !in_single && !in_double => {
-                    return Err(PlanParseError::YamlSyntax {
-                        line: current_line,
-                        detail: "unexpected flow indicator inside inline sequence element"
-                            .to_owned(),
-                    });
-                }
-                b']' if !in_single && !in_double => {
-                    closed_at = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
+        let trimmed = trim_yaml_ws_start(current);
+        let had_ws = trimmed.len() < current.len();
+        if trimmed.is_empty() || (had_ws && trimmed.starts_with('#')) {
+            let (next_line, next_slice) =
+                next_flow_sequence_continuation(cursor, field_indent, start_line)?;
+            *current_line = next_line;
+            *current = next_slice;
+            continue;
         }
-
-        if in_single || in_double {
-            return Err(PlanParseError::YamlSyntax {
-                line: current_line,
-                detail: "unterminated quote inside inline sequence".to_owned(),
-            });
-        }
-
-        if let Some(end_idx) = closed_at {
-            inner.push_str(&current[..end_idx]);
-            validate_quoted_trailing(
-                &current[end_idx + 1..],
-                current_line,
-                "unexpected trailing characters after inline sequence",
-            )?;
-            return Ok(inner);
-        }
-
-        inner.push_str(&current[..i]);
-        inner.push(' ');
-        let (next_line, next_slice) =
-            next_flow_sequence_continuation(cursor, field_indent, start_line)?;
-        current = next_slice;
-        current_line = next_line;
+        *current = trimmed;
+        return Ok(());
     }
 }
 
-fn parse_inline_depends_inner(
-    inner: &str,
-    line_no: usize,
+fn parse_flow_plain_depends_item<'a>(
+    current: &'a str,
+    item_line: usize,
+    out: &mut Vec<TaskId>,
+) -> Result<&'a str, PlanParseError> {
+    let bytes = current.as_bytes();
+    let mut end = 0usize;
+    let mut hit_comment = false;
+    while end < bytes.len() {
+        match bytes[end] {
+            b',' | b']' => break,
+            b'[' | b'{' | b'}' => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: item_line,
+                    detail: "unexpected flow indicator inside inline sequence element".to_owned(),
+                });
+            }
+            b'#' if end > 0 && is_yaml_ws_byte(bytes[end - 1]) => {
+                hit_comment = true;
+                break;
+            }
+            _ => end += 1,
+        }
+    }
+    let part = trim_yaml_ws(&current[..end]);
+    validate_plain_scalar_start(part, item_line)?;
+    validate_plain_scalar_body(part, item_line)?;
+    if is_yaml_null_token(part) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: item_line,
+            field: "depends_on",
+            detail: "null value is not permitted in `depends_on`".to_owned(),
+        });
+    }
+    push_depends_on_item(part.to_owned(), item_line, out)?;
+    Ok(if hit_comment { "" } else { &current[end..] })
+}
+
+fn parse_flow_depends_sequence<'a: 'b, 'b>(
+    cursor: &mut LineCursor<'a>,
+    start_line: usize,
+    start_trimmed: &'b str,
+    field_indent: usize,
     out: &mut Vec<TaskId>,
 ) -> Result<(), PlanParseError> {
-    let trimmed = trim_yaml_ws(inner);
-    if trimmed.is_empty() {
-        return Ok(());
-    }
+    let mut current = &start_trimmed[1..];
+    let mut current_line = start_line;
 
-    let bytes = trimmed.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' if !in_double => {
-                if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = !in_single;
+    loop {
+        advance_flow_ws(cursor, &mut current, &mut current_line, field_indent, start_line)?;
+        match current.as_bytes()[0] {
+            b']' => {
+                validate_quoted_trailing(
+                    &current[1..],
+                    current_line,
+                    "unexpected trailing characters after inline sequence",
+                )?;
+                return Ok(());
             }
-            b'\\' if in_double => {
-                i += 2;
-                continue;
+            b',' => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: current_line,
+                    detail: "empty element in inline sequence".to_owned(),
+                });
             }
-            b'"' if !in_single => {
-                in_double = !in_double;
+            b'[' | b'{' | b'}' => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: current_line,
+                    detail: "unexpected flow indicator inside inline sequence element".to_owned(),
+                });
             }
-            b',' if !in_single && !in_double => {
-                parse_inline_depends_item(&trimmed[start..i], line_no, out)?;
-                start = i + 1;
+            b'\'' => {
+                let item_line = current_line;
+                check_depends_on_cap(out.len(), item_line)?;
+                let (val, end_line, rest) =
+                    scan_single_quoted(cursor, current, current_line, field_indent)?;
+                push_depends_on_item(val, item_line, out)?;
+                current_line = end_line;
+                current = rest;
             }
-            _ => {}
+            b'"' => {
+                let item_line = current_line;
+                check_depends_on_cap(out.len(), item_line)?;
+                let (val, end_line, rest) =
+                    scan_double_quoted(cursor, current, current_line, field_indent)?;
+                push_depends_on_item(val, item_line, out)?;
+                current_line = end_line;
+                current = rest;
+            }
+            _ => {
+                let item_line = current_line;
+                check_depends_on_cap(out.len(), item_line)?;
+                current = parse_flow_plain_depends_item(current, item_line, out)?;
+            }
         }
-        i += 1;
-    }
 
-    let tail = trim_yaml_ws(&trimmed[start..]);
-    if !tail.is_empty() {
-        parse_inline_depends_item(tail, line_no, out)?;
+        advance_flow_ws(cursor, &mut current, &mut current_line, field_indent, start_line)?;
+        match current.as_bytes()[0] {
+            b',' => {
+                current = &current[1..];
+            }
+            b']' => {
+                validate_quoted_trailing(
+                    &current[1..],
+                    current_line,
+                    "unexpected trailing characters after inline sequence",
+                )?;
+                return Ok(());
+            }
+            _ => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: current_line,
+                    detail: "expected `,` or `]` after inline sequence element".to_owned(),
+                });
+            }
+        }
     }
-    Ok(())
 }
 
 fn validate_git_object_id(
@@ -3383,6 +3394,162 @@ tasks:
                 ));
             }
         }
+
+        #[test]
+        fn parses_next_line_flow_sequences_and_multiline_quoted_continuations() {
+            // 1. Next-line indented flow-sequence opener with trailing comma.
+            let next_line = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on:
+    [T-A,
+     ]
+";
+            let parsed = TaskGraph::from_str(next_line);
+            assert!(parsed.is_ok(), "unexpected error: {parsed:?}");
+            if let (Ok(graph), Ok(tb_id)) = (parsed, TaskId::from_str("T-B")) {
+                let tb = graph.get(&tb_id);
+                assert_eq!(
+                    tb.map(|t| t.depends_on().iter().map(TaskId::as_str).collect::<Vec<_>>()),
+                    Some(vec!["T-A"])
+                );
+            }
+
+            // 2. Multiline double-quoted escaped continuation inside flow sequence.
+            let escaped_quote = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on: [\"T-\\
+    A\", # inline comment after comma
+    ]
+";
+            let parsed_q = TaskGraph::from_str(escaped_quote);
+            assert!(parsed_q.is_ok(), "unexpected error: {parsed_q:?}");
+            if let (Ok(graph), Ok(tb_id)) = (parsed_q, TaskId::from_str("T-B")) {
+                let tb = graph.get(&tb_id);
+                assert_eq!(
+                    tb.map(|t| t.depends_on().iter().map(TaskId::as_str).collect::<Vec<_>>()),
+                    Some(vec!["T-A"])
+                );
+            }
+
+            // 3. Multiline single-quoted scalar folds newline to space and reports InvalidFieldValue.
+            let single_multiline = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on: ['T-
+    A']
+";
+            assert!(matches!(
+                TaskGraph::from_str(single_multiline),
+                Err(PlanParseError::InvalidFieldValue { line: 8, field: "depends_on", .. })
+            ));
+        }
+
+        #[test]
+        fn preserves_physical_line_numbers_and_cap_order_in_multiline_flow_sequences() {
+            use core::fmt::Write as _;
+
+            // 1. Empty element on physical line 10 reports line 10 (not opener line 8).
+            let empty_on_line_10 = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on: [
+    T-A,
+    ,
+    T-A]
+";
+            assert!(matches!(
+                TaskGraph::from_str(empty_on_line_10),
+                Err(PlanParseError::YamlSyntax { line: 10, .. })
+            ));
+
+            // 2. Nested flow sequence after 65 valid elements must not mask the earlier cap error.
+            let mut over_cap = String::from(
+                "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on: [\n",
+            );
+            for idx in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(over_cap, "    D-{idx},");
+            }
+            over_cap.push_str("    [nested]\n  ]\n");
+            assert!(matches!(
+                TaskGraph::from_str(&over_cap),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+
+            // 3. Plain item with inline comment and missing comma or mid-item flow indicator.
+            let plain_comment = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on: [T-A # comment
+    ]
+";
+            assert!(TaskGraph::from_str(plain_comment).is_ok());
+
+            let missing_comma = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on: ['T-A' 'T-A']
+";
+            assert!(matches!(
+                TaskGraph::from_str(missing_comma),
+                Err(PlanParseError::YamlSyntax { line: 8, .. })
+            ));
+
+            let mid_flow = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+  depends_on: [T-A{bad}]
+";
+            assert!(matches!(
+                TaskGraph::from_str(mid_flow),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+
+            // 4. Unterminated multiline flow sequence hitting EOF or doc marker reports opener line.
+            for unterminated in [
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n  depends_on: [\n    T-A,\n",
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n  depends_on: [\n    T-A,\n...\n",
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n  depends_on: [\n    T-A,\n---\n",
+            ] {
+                assert!(matches!(
+                    TaskGraph::from_str(unterminated),
+                    Err(PlanParseError::YamlSyntax { line: 5, .. })
+                ));
+            }
+        }
     }
 }
 
@@ -3477,6 +3644,87 @@ mod proptests {
                     prop_assert_eq!(task.assignee(), None);
                 }
             }
+        }
+
+        #[test]
+        fn leading_bom_round_trips_while_double_bom_fails_closed(
+            id_num in 1u16..500,
+        ) {
+            let body = format!("tasks:\n- id: T-{id_num}\n  title: Task {id_num}\n  status: pending\n");
+            let single_bom = format!("\u{FEFF}{body}");
+            let double_bom = format!("\u{FEFF}\u{FEFF}{body}");
+            let plain = body.parse::<TaskGraph>();
+            let with_bom = single_bom.parse::<TaskGraph>();
+            prop_assert!(plain.is_ok());
+            prop_assert_eq!(with_bom, plain);
+            prop_assert!(double_bom.parse::<TaskGraph>().is_err());
+        }
+
+        #[test]
+        fn multiline_flow_depends_on_matches_block_sequence(
+            dep_count in 1usize..=6,
+            next_line_opener in any::<bool>(),
+            trailing_comma in any::<bool>(),
+            use_escaped_quote in any::<bool>(),
+        ) {
+            use core::fmt::Write as _;
+
+            let mut prefix = String::from("tasks:\n");
+            let mut ids = alloc::vec::Vec::new();
+            for i in 0..dep_count {
+                let id = format!("T-{i}");
+                let _ = writeln!(prefix, "- id: {id}\n  title: Dep {i}\n  status: pending");
+                ids.push(id);
+            }
+
+            let mut block_yaml = prefix.clone();
+            block_yaml.push_str("- id: T-JOIN\n  title: Join\n  status: pending\n  depends_on:\n");
+            for id in &ids {
+                let _ = writeln!(block_yaml, "    - {id}");
+            }
+
+            let mut flow_yaml = prefix;
+            flow_yaml.push_str("- id: T-JOIN\n  title: Join\n  status: pending\n  depends_on:");
+            if next_line_opener {
+                flow_yaml.push_str("\n    [\n");
+            } else {
+                flow_yaml.push_str(" [\n");
+            }
+            for (idx, id) in ids.iter().enumerate() {
+                let is_last = idx + 1 == ids.len();
+                let comma = if !is_last || trailing_comma { "," } else { "" };
+                if use_escaped_quote && idx == 0 {
+                    let _ = writeln!(flow_yaml, "      \"T-\\\n        {idx}\"{comma}");
+                } else {
+                    let _ = writeln!(flow_yaml, "      {id}{comma}");
+                }
+            }
+            flow_yaml.push_str("    ]\n");
+
+            let block_graph = block_yaml.parse::<TaskGraph>();
+            let flow_graph = flow_yaml.parse::<TaskGraph>();
+            prop_assert!(block_graph.is_ok());
+            prop_assert_eq!(flow_graph, block_graph);
+        }
+
+        #[test]
+        fn multiline_empty_element_reports_exact_physical_line(
+            extra_blank_lines in 0usize..5,
+        ) {
+            let mut yaml = String::from(
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on: [\n    T-A,\n"
+            );
+            for _ in 0..extra_blank_lines {
+                yaml.push('\n');
+            }
+            let expected_line = 10 + extra_blank_lines;
+            yaml.push_str("    ,\n    T-A]\n");
+            let err = yaml.parse::<TaskGraph>();
+            let matches_line = matches!(
+                err,
+                Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+            );
+            prop_assert!(matches_line);
         }
     }
 }
