@@ -656,6 +656,7 @@ mod tests {
 mod proptests {
     use core::time::Duration;
     use proptest::prelude::*;
+    use std::sync::Arc;
     use symbiote_kernel::EpochMillis;
 
     use super::{ClockPort, ManualClock, MonotonicInstant};
@@ -678,6 +679,48 @@ mod proptests {
                     prop_assert!(end.has_reached(start));
                     prop_assert_eq!(end.as_millis(), base.saturating_add(delta));
                     prop_assert_eq!(end.saturating_duration_since(start), end.as_millis() - base);
+                }
+            }
+        }
+    }
+
+    mod clock_port {
+        use super::*;
+
+        struct MonotonicOnlyClock(MonotonicInstant);
+
+        impl ClockPort for MonotonicOnlyClock {
+            fn now(&self) -> MonotonicInstant {
+                self.0
+            }
+
+            fn sleep(&self, _duration: Duration) {}
+        }
+
+        mod now_epoch_millis {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn default_projects_arbitrary_monotonic_millis_from_zero_origin(
+                    raw in any::<u64>(),
+                ) {
+                    let clock = MonotonicOnlyClock(MonotonicInstant::from_millis(raw));
+                    prop_assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(raw));
+                }
+
+                #[test]
+                fn reference_and_arc_impls_forward_anchored_epoch_millis(
+                    mono_ms in any::<u64>(),
+                    origin_ms in any::<u64>(),
+                ) {
+                    let origin = EpochMillis::from_millis(origin_ms);
+                    let anchored =
+                        Arc::new(ManualClock::at_epoch(MonotonicInstant::from_millis(mono_ms), origin));
+                    let clock_ref: &ManualClock = &anchored;
+                    let expected = origin.saturating_add_millis(mono_ms);
+                    prop_assert_eq!(ClockPort::now_epoch_millis(&anchored), expected);
+                    prop_assert_eq!(ClockPort::now_epoch_millis(&clock_ref), expected);
                 }
             }
         }
