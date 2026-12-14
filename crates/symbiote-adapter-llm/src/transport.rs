@@ -14,7 +14,7 @@ use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::{self, TryRecvError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -1202,7 +1202,7 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 #[derive(Debug)]
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<Result<HttpResponse, TransportError>>>,
-    done_rx: Option<mpsc::Receiver<()>>,
+    join_handle: Option<thread::JoinHandle<()>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
 }
@@ -1216,21 +1216,13 @@ impl ThreadedHttpHandle {
     }
 
     fn check_thread_exited(&mut self) -> bool {
-        if self.completed {
-            return true;
+        if self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return false;
         }
-        let exited = match self.done_rx.as_ref() {
-            None => true,
-            Some(rx) => match rx.try_recv() {
-                Ok(()) | Err(TryRecvError::Disconnected) => true,
-                Err(TryRecvError::Empty) => false,
-            },
-        };
-        if exited {
-            self.completed = true;
-            self.done_rx = None;
+        if let Some(finished) = self.join_handle.take() {
+            drop(finished.join());
         }
-        exited
+        true
     }
 }
 
@@ -1239,31 +1231,22 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
         if self.completed {
             return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
         }
-        let Some(receiver) = self.receiver.as_ref() else {
-            return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
-        };
-        match receiver.try_recv() {
-            Ok(result) => {
-                self.completed = true;
-                self.receiver = None;
-                self.done_rx = None;
-                result.map(Some)
-            }
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => {
-                self.completed = true;
-                self.receiver = None;
-                self.done_rx = None;
-                Err(TransportError::IoFailed(
-                    "HTTP worker thread exited without response".to_owned(),
-                ))
-            }
+        if !self.check_thread_exited() {
+            return Ok(None);
+        }
+        self.completed = true;
+        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
+            Some(result) => result.map(Some),
+            None => Err(TransportError::IoFailed(
+                "HTTP worker thread exited without response".to_owned(),
+            )),
         }
     }
 
     fn cancel(&mut self) -> Result<(), TransportError> {
         self.cancelled.store(true, AtomicOrdering::Release);
         if self.check_thread_exited() {
+            self.completed = true;
             self.receiver = None;
             return Ok(());
         }
@@ -1275,6 +1258,7 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
         if self.check_thread_exited() {
+            self.completed = true;
             self.receiver = None;
             HttpStopStatus::ConfirmedStopped
         } else {
@@ -1361,32 +1345,24 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, TransportError>>(1);
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
-        let _handle = thread::Builder::new()
+        let join_handle = thread::Builder::new()
             .spawn(move || {
-                // `_done_tx` is declared first so it drops last — strictly after `transport`
-                // finishes dropping (even on early return or panic).
-                let _done_tx = done_tx;
-                let outcome = {
-                    if cancelled_worker.load(AtomicOrdering::Acquire) {
-                        return;
-                    }
-                    let call_result = match budget_ms {
-                        Some(limit_ms) => transport.post_json_cancellable_with_budget(
-                            &owned_request,
-                            limit_ms,
-                            &cancelled_worker,
-                        ),
-                        None => transport.post_json_cancellable(&owned_request, &cancelled_worker),
-                    };
-                    let result = match call_result {
-                        Ok(Some(response)) => Ok(response),
-                        Ok(None) => return,
-                        Err(err) => Err(err),
-                    };
-                    drop(transport);
-                    result
+                if cancelled_worker.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let call_result = match budget_ms {
+                    Some(limit_ms) => transport.post_json_cancellable_with_budget(
+                        &owned_request,
+                        limit_ms,
+                        &cancelled_worker,
+                    ),
+                    None => transport.post_json_cancellable(&owned_request, &cancelled_worker),
+                };
+                let outcome = match call_result {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => return,
+                    Err(err) => Err(err),
                 };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(outcome));
@@ -1396,7 +1372,7 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
 
         Ok(ThreadedHttpHandle {
             receiver: Some(rx),
-            done_rx: Some(done_rx),
+            join_handle: Some(join_handle),
             cancelled,
             completed: false,
         })
@@ -2454,33 +2430,75 @@ mod tests {
 
         #[test]
         fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
+            use std::sync::mpsc;
+
+            struct GatedSharedTransport {
+                inner: FakeHttpTransport,
+                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+            }
+
+            impl HttpTransport for GatedSharedTransport {
+                fn post_json(
+                    &mut self,
+                    request: &HttpRequest,
+                ) -> Result<HttpResponse, TransportError> {
+                    if let Some((entered_tx, release_rx)) = self.gate.take() {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                    self.inner.post_json(request)
+                }
+            }
+
             let mut fake = FakeHttpTransport::new();
+            fake.push_json_ok(r#"{"id":"blocker"}"#);
             fake.push_json_ok(r#"{"id":"first"}"#);
             fake.push_json_ok(r#"{"id":"second"}"#);
-            let shared = Arc::new(Mutex::new(fake));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let shared = Arc::new(Mutex::new(GatedSharedTransport {
+                inner: fake,
+                gate: Some((entered_tx, release_rx)),
+            }));
             let mut spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
 
-            let checked = sample_request(Vec::new(), r#"{"req":"cancelled"}"#)
+            let checked = sample_request(Vec::new(), r#"{"req":"blocker"}"#)
+                .zip(sample_request(Vec::new(), r#"{"req":"cancelled"}"#))
                 .zip(sample_request(Vec::new(), r#"{"req":"live"}"#))
-                .map(|(cancelled_req, live_req)| {
-                    let guard = shared.lock();
-                    assert!(guard.is_ok());
+                .map(|((blocker_req, cancelled_req), live_req)| {
+                    let blocker_handle = spawner.spawn_post_json(&blocker_req);
+                    assert!(blocker_handle.is_ok());
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
                     let cancelled_handle = spawner.spawn_post_json(&cancelled_req);
                     assert!(cancelled_handle.is_ok());
-                    thread::sleep(Duration::from_millis(20));
 
-                    if let Ok(mut handle) = cancelled_handle {
-                        assert!(handle.cancel().is_err());
-                        assert!(handle.is_cancelled());
+                    if let (Ok(mut blocker), Ok(mut cancelled)) = (blocker_handle, cancelled_handle)
+                    {
+                        assert!(blocker.cancel().is_err());
+                        assert!(blocker.is_cancelled());
                         assert_eq!(
-                            handle.poll_stop_status(),
+                            blocker.poll_stop_status(),
                             super::super::HttpStopStatus::StillRunning
                         );
-                        drop(guard);
+                        drop(cancelled.cancel());
+                        assert!(cancelled.is_cancelled());
+
+                        let _ = release_tx.send(());
 
                         let deadline = Instant::now() + Duration::from_secs(5);
-                        while handle.poll_stop_status()
+                        while blocker.poll_stop_status()
+                            != super::super::HttpStopStatus::ConfirmedStopped
+                        {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for blocker HTTP worker to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(blocker.cancel(), Ok(()));
+
+                        while cancelled.poll_stop_status()
                             != super::super::HttpStopStatus::ConfirmedStopped
                         {
                             assert!(
@@ -2489,9 +2507,9 @@ mod tests {
                             );
                             thread::sleep(Duration::from_millis(1));
                         }
-                        assert_eq!(handle.cancel(), Ok(()));
+                        assert_eq!(cancelled.cancel(), Ok(()));
                     } else {
-                        drop(guard);
+                        let _ = release_tx.send(());
                     }
 
                     let live_handle = spawner.spawn_post_json(&live_req);
@@ -2502,10 +2520,144 @@ mod tests {
                     }
 
                     if let Ok(locked) = shared.lock() {
-                        assert_eq!(locked.recorded(), &[live_req]);
-                        assert_eq!(locked.remaining(), 1);
+                        assert_eq!(locked.inner.recorded(), &[blocker_req, live_req]);
+                        assert_eq!(locked.inner.remaining(), 1);
                     }
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct HttpDropGate {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Drop for HttpDropGate {
+            fn drop(&mut self) {
+                let _ = self.entered_tx.send(());
+                if let Ok(mut guard) = self.release_rx.lock()
+                    && let Some(rx) = guard.take()
+                {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct DropBlockingTransport {
+            run_entered_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            return_response: Option<HttpResponse>,
+            _drop_gate: Option<Arc<HttpDropGate>>,
+            pending_gate: Arc<Mutex<Option<HttpDropGate>>>,
+        }
+
+        impl HttpTransport for DropBlockingTransport {
+            fn post_json(
+                &mut self,
+                _request: &HttpRequest,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::NoScriptedResponse)
+            }
+
+            fn prepare_threaded(&mut self, _request: &HttpRequest) -> Self {
+                let gate =
+                    self.pending_gate.lock().ok().and_then(|mut slot| slot.take()).map(Arc::new);
+                Self {
+                    run_entered_tx: self.run_entered_tx.clone(),
+                    return_response: self.return_response.clone(),
+                    _drop_gate: gate,
+                    pending_gate: Arc::new(Mutex::new(None)),
+                }
+            }
+
+            fn post_json_cancellable(
+                &mut self,
+                _request: &HttpRequest,
+                cancelled: &AtomicBool,
+            ) -> Result<Option<HttpResponse>, TransportError> {
+                if let Some(tx) = self.run_entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(response) = self.return_response.clone() {
+                    return Ok(Some(response));
+                }
+                while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                Ok(None)
+            }
+        }
+
+        #[test]
+        fn threaded_http_handle_waits_for_drop_completion_on_early_cancel_return() {
+            use std::sync::mpsc;
+
+            let checked = sample_request(Vec::new(), r#"{"req":"drop-cancel"}"#).map(|req| {
+                let (run_tx, run_rx) = mpsc::sync_channel::<()>(1);
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let transport = DropBlockingTransport {
+                    run_entered_tx: Some(run_tx),
+                    return_response: None,
+                    _drop_gate: None,
+                    pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                };
+                let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+                let handle = spawner.spawn_post_json(&req);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(run_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(h.cancel().is_err());
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
+                    assert_eq!(h.try_poll(), Ok(None));
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != super::super::HttpStopStatus::ConfirmedStopped {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(h.cancel(), Ok(()));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_http_handle_waits_for_drop_completion_on_normal_response() {
+            use std::sync::mpsc;
+
+            let checked = sample_request(Vec::new(), r#"{"req":"drop-ok"}"#).map(|req| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: r#"{"after":"drop"}"#.to_owned(),
+                };
+                let transport = DropBlockingTransport {
+                    run_entered_tx: None,
+                    return_response: Some(expected.clone()),
+                    _drop_gate: None,
+                    pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                };
+                let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+                let handle = spawner.spawn_post_json(&req);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.try_poll(), Ok(None));
+                    assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
+                    let _ = release_tx.send(());
+                    let result = poll_http_until_done(&mut h, Duration::from_secs(5));
+                    assert_eq!(result, Ok(expected));
+                }
+            });
             assert_eq!(checked, Some(()));
         }
 
