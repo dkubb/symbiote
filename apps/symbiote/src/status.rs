@@ -30,7 +30,7 @@ pub enum StatusDisposition {
     /// Durable event log contains zero accepted `SessionStarted` facts.
     #[verin(wire = "not_started")]
     NotStarted,
-    /// `Session` has admitted live `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
+    /// `Session` has admitted live `Job`s, auto-finalizing `CancelObserved` `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
     #[verin(wire = "active")]
     Active,
     /// `Session` is stranded on `InDoubt` `Job`s with zero live admitted `Job`s or ready work and requires `sym reconcile`.
@@ -255,14 +255,12 @@ fn classify_status_disposition(
         SessionDisposition::Selected(_) => StatusDisposition::Active,
         SessionDisposition::Blocked(_) => {
             let has_in_doubt = jobs.iter().any(|job| job.phase == JobPhase::InDoubt);
-            let has_in_flight = jobs.iter().any(|job| {
-                matches!(
-                    job.phase,
-                    JobPhase::Submitted | JobPhase::Running | JobPhase::CancelObserved
-                )
-            });
-            let has_live_admitted = writer_lock == WriterLockState::Active && has_in_flight;
-            if (has_in_doubt || has_in_flight) && !has_live_admitted {
+            let has_orphanable_in_flight =
+                jobs.iter().any(|job| matches!(job.phase, JobPhase::Submitted | JobPhase::Running));
+            let has_cancel_observed = jobs.iter().any(|job| job.phase == JobPhase::CancelObserved);
+            let has_resumable_admitted = has_cancel_observed
+                || (writer_lock == WriterLockState::Active && has_orphanable_in_flight);
+            if (has_in_doubt || has_orphanable_in_flight) && !has_resumable_admitted {
                 StatusDisposition::InDoubt
             } else {
                 StatusDisposition::Active
@@ -962,6 +960,68 @@ mod tests {
                 let after_exit = inspect_session_status(&state_dir).ok()?;
                 assert_eq!(after_exit.jobs[0].phase, JobPhase::Running);
                 assert_eq!(after_exit.disposition, StatusDisposition::InDoubt);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reports_active_for_crashed_cancel_observed_session_and_resumes_to_cancelled() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("cancel-observed-crashed").ok()?;
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let (store, context_log, contexts) =
+                    persistence.open_session_logs::<String>().ok()?;
+                let wf = one_step_workflow(None)?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                    context_log,
+                );
+                let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.request_cancel(j1).ok()?);
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                drop(coord.tick().ok()?);
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+                // Crash/drop immediately after CancelAcknowledged (writer lock released):
+                // status must report Active (auto-resumable), NOT InDoubt.
+                drop(coord);
+                let after_crash = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(after_crash.jobs[0].phase, JobPhase::CancelObserved);
+                assert_eq!(after_crash.disposition, StatusDisposition::Active);
+
+                // Resuming directly finalizes CancelObserved -> Cancelled without reconcile.
+                let (rec_store, rec_ctx_log, rec_contexts) =
+                    persistence.open_session_logs::<String>().ok()?;
+                let mut resumed = Coordinator::recover_with_context_sink(
+                    rec_store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    rec_contexts,
+                    rec_ctx_log,
+                )
+                .ok()?;
+                drop(resumed.tick().ok()?);
+                assert_eq!(resumed.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                drop(resumed);
+
+                let after_resume = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(after_resume.jobs[0].phase, JobPhase::Cancelled);
+                assert_eq!(after_resume.disposition, StatusDisposition::Idle);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
