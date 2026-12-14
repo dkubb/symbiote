@@ -66,6 +66,21 @@ Verus gates over time.
     raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
     normalization that masks arrival-order divergence, and must cover every
     arrival-order-invariant `ExecutionView` accessor.
+- **Exhaustive enum matching in `symbiote-sim`:** Enforce
+    `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
+    generators, oracles, scenario runners, and fault injectors so adding any
+    variant to a product `#[verin::closed_set]` or product enum fails simulator
+    compilation until both generator coverage and oracle expectations are
+    updated. Permit explicit Rust 2024
+    `#[expect(clippy::wildcard_enum_match_arm, reason = "...")]` strictly for
+    genuinely non-exhaustive external enums (such as `std::io::ErrorKind`).
+- **Mechanical `@DST` contract tags:** Tag observable contract scenarios
+    governed by DST oracles (exit codes, refusal semantics, status or
+    disposition classification, caps and limits, and recovery outcomes) with
+    `@DST` alongside their scenario `@TAG` ID in `spec/features/*.feature`. Any
+    change to a `@DST`-tagged scenario requires updating and verifying the bound
+    `crates/symbiote-sim` oracle in the same task, enforced mechanically by
+    `cargo xtask verify`.
 - **Shared constructive and bimodal generators:** Place constructive and
     bimodal `proptest` generators behind each owning crate's `proptest` feature
     surface so crate proptests, RTI, and DST share and continuously strengthen
@@ -85,6 +100,17 @@ Verus gates over time.
 - **Injectable I/O and DST seams:** Keep Tiers 0 and 1 pure and Sans-I/O so
     Deterministic Simulation Testing runs the exact production kernel and
     scheduler under seeded faults.
+- **Composition-root isolation for concrete ports:** Maintain a canonical closed
+    manifest of injectable port traits (`RuntimeEnv`, `ClockPort`, `WorkerPort`,
+    `ProcessRunner`, `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
+    `HttpTransportSpawner`, `SpawnedHttpRequest`, `EventLogStore`,
+    `ContextStoreSink`, `ArtifactStore`, `Ranker`, and any future ports) with
+    simulator implementations in `crates/symbiote-sim`. Confine direct
+    construction of concrete real-world implementations (`SystemClock`, OS
+    process runners and spawners, HTTP transports, and file-backed stores) to an
+    explicit allowlist of composition roots. Non-root library and application
+    code must accept injected port traits, enforced mechanically by
+    `cargo xtask verify`.
 
 ## 3. Code Quality and Tooling
 
