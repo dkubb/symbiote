@@ -1759,7 +1759,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             *stream_status = match self.streams.poll_all() {
                 Ok(status) => status,
                 Err(err) => {
-                    drop(self.try_abort_active());
+                    if let Err(abort_err) = self.try_abort_active() {
+                        return Err(ProcessError::IoFailed(format!(
+                            "{err}; cleanup failed: {abort_err}"
+                        )));
+                    }
                     return Err(err);
                 }
             };
@@ -1779,7 +1783,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         let mut stream_status = match self.streams.poll_all() {
             Ok(status) => status,
             Err(err) => {
-                drop(self.try_abort_active());
+                if let Err(abort_err) = self.try_abort_active() {
+                    return Err(ProcessError::IoFailed(format!(
+                        "{err}; cleanup failed: {abort_err}"
+                    )));
+                }
                 return Err(err);
             }
         };
@@ -1934,6 +1942,96 @@ fn try_kill_and_reap<C: ManagedChild, Clk: ClockPort>(
     reap_after_group_kill(child, clock).map(|_| ())
 }
 
+const MAX_SYNC_CLEANUP_RETRIES: usize = 16;
+
+fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
+    managed: &mut ManagedProcess<C, Clk>,
+    primary_err: Option<&ProcessError>,
+) -> Result<(), ProcessError> {
+    let mut last_err = primary_err.cloned();
+    for attempt in 0..=MAX_SYNC_CLEANUP_RETRIES {
+        if !managed.is_active() {
+            return Ok(());
+        }
+        match managed.kill() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if matches!(
+                    managed.poll_stop_status(),
+                    ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
+                ) {
+                    return Ok(());
+                }
+                if attempt < MAX_SYNC_CLEANUP_RETRIES {
+                    managed.clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));
+                }
+            }
+        }
+    }
+    let detail = last_err.map_or_else(|| "unknown error".to_owned(), |err| err.to_string());
+    Err(ProcessError::IoFailed(format!(
+        "unconfirmed process termination after cleanup retries: {detail}"
+    )))
+}
+
+fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
+    managed: &mut ManagedProcess<C, Clk>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<ProcessOutput>, ProcessError> {
+    let mut yields = 0u8;
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            confirm_managed_abort(managed, None)?;
+            return Ok(None);
+        }
+        match managed.try_wait() {
+            Ok(Some(output)) => return Ok(Some(output)),
+            Ok(None) => {
+                if yields < 8 {
+                    yields += 1;
+                    thread::yield_now();
+                } else {
+                    managed.clock.sleep(Duration::from_millis(1));
+                }
+            }
+            Err(err) => {
+                if !managed.is_active() {
+                    return Err(err);
+                }
+                let hit_deadline = managed.clock.now().has_reached(managed.deadline);
+                confirm_managed_abort(managed, Some(&err))?;
+                if hit_deadline {
+                    return Err(ProcessError::TimedOut { timeout: managed.timeout });
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn cleanup_child_on_init_error<C: ManagedChild, Clk: ClockPort>(
+    child: &mut C,
+    clock: &Clk,
+    init_err: &io::Error,
+) -> ProcessError {
+    let mut last_err: Option<ProcessError> = None;
+    for attempt in 0..=MAX_SYNC_CLEANUP_RETRIES {
+        match try_kill_and_reap(child, clock) {
+            Ok(()) => return ProcessError::IoFailed(init_err.to_string()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < MAX_SYNC_CLEANUP_RETRIES {
+                    clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));
+                }
+            }
+        }
+    }
+    let detail = last_err.map_or_else(|| "unknown error".to_owned(), |err| err.to_string());
+    ProcessError::IoFailed(format!("{init_err}; unconfirmed process termination: {detail}"))
+}
+
+#[cfg(test)]
 fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
     drop(try_kill_and_reap(child, clock));
 }
@@ -2015,18 +2113,9 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
     ) -> Result<ProcessOutput, ProcessError> {
         let effective = if timeout < self.timeout { timeout } else { self.timeout };
         let mut handle = self.spawn_with_timeout(spec, effective)?;
-        let mut yields = 0u8;
-        loop {
-            if let Some(output) = handle.try_wait()? {
-                return Ok(output);
-            }
-            if yields < 8 {
-                yields += 1;
-                thread::yield_now();
-            } else {
-                self.clock.sleep(Duration::from_millis(1));
-            }
-        }
+        drive_managed_to_completion(&mut handle.inner, None)?.ok_or_else(|| {
+            ProcessError::IoFailed("process completed without captured output".to_owned())
+        })
     }
 
     fn run_cancellable(
@@ -2048,22 +2137,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         }
         let effective = if timeout < self.timeout { timeout } else { self.timeout };
         let mut handle = self.spawn_with_timeout(spec, effective)?;
-        let mut yields = 0u8;
-        loop {
-            if cancelled.load(AtomicOrdering::Acquire) {
-                handle.kill()?;
-                return Ok(None);
-            }
-            if let Some(output) = handle.try_wait()? {
-                return Ok(Some(output));
-            }
-            if yields < 8 {
-                yields += 1;
-                thread::yield_now();
-            } else {
-                self.clock.sleep(Duration::from_millis(1));
-            }
-        }
+        drive_managed_to_completion(&mut handle.inner, Some(cancelled))
     }
 }
 
@@ -2103,7 +2177,9 @@ impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
 
 impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
     fn drop(&mut self) {
-        drop(self.inner.kill());
+        if self.inner.is_active() {
+            drop(self.inner.kill());
+        }
     }
 }
 
@@ -2129,10 +2205,8 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         let stdin_state = match child.stdin.take() {
             Some(stdin_pipe) if !spec.stdin.is_empty() => {
                 let payload = spec.stdin.as_bytes().to_vec();
-                let rx = spawn_stdin_writer(stdin_pipe, payload).map_err(|err| {
-                    kill_and_reap(&mut child, &self.clock);
-                    ProcessError::IoFailed(err.to_string())
-                })?;
+                let rx = spawn_stdin_writer(stdin_pipe, payload)
+                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?;
                 Some(StreamSlot::Pending(rx))
             }
             other => {
@@ -2142,18 +2216,18 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         };
 
         let stdout_state = match child.stdout.take() {
-            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
-                kill_and_reap(&mut child, &self.clock);
-                ProcessError::IoFailed(err.to_string())
-            })?),
+            Some(pipe) => Some(
+                spawn_pipe_reader(pipe)
+                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?,
+            ),
             None => None,
         };
 
         let stderr_state = match child.stderr.take() {
-            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
-                kill_and_reap(&mut child, &self.clock);
-                ProcessError::IoFailed(err.to_string())
-            })?),
+            Some(pipe) => Some(
+                spawn_pipe_reader(pipe)
+                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?,
+            ),
             None => None,
         };
 
@@ -4481,6 +4555,157 @@ mod tests {
                 assert_eq!(kill_calls.load(Ordering::Acquire), 0);
                 // Subsequent polls continue reporting ConfirmedStopped (never "already completed").
                 assert_eq!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+            }
+
+            #[test]
+            fn sync_drive_preserves_managed_ownership_and_escalates_cleanup_retries() {
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{
+                    ActiveChild, LeaderPoll, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, drive_managed_to_completion,
+                };
+
+                // Case 1: Two consecutive EPERM kills on timeout followed by success ->
+                // retains ownership across the error boundary, retries cleanup, reaps child,
+                // and returns TimedOut (never dropping unconfirmed handle).
+                let timeout = CliTimeoutSecs::const_new::<2>();
+                let clock1 = Arc::new(ManualClock::new());
+                let reaps1 = Arc::new(AtomicUsize::new(0));
+                let child1 = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM-1")),
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM-2")),
+                        Ok(()),
+                    ],
+                    Arc::clone(&reaps1),
+                );
+                let mut managed1 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child1)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock1),
+                    deadline: clock1.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(clock1.advance_millis(2_000), MonotonicInstant::from_millis(2_000));
+                assert_eq!(
+                    drive_managed_to_completion(&mut managed1, None),
+                    Err(ProcessError::TimedOut { timeout })
+                );
+                assert!(!managed1.is_active());
+                assert_eq!(reaps1.load(Ordering::Acquire), 1);
+
+                // Case 2: Persistent EPERM across all cleanup retries -> reports explicit
+                // unconfirmed termination while keeping lifecycle active.
+                let clock2 = Arc::new(ManualClock::new());
+                let reaps2 = Arc::new(AtomicUsize::new(0));
+                let child2 = FakeManagedChild::new(
+                    (0..MAX_SYNC_CLEANUP_RETRIES + 4).map(|_| Ok(LeaderPoll::Running)).collect(),
+                    vec![],
+                    (0..=MAX_SYNC_CLEANUP_RETRIES + 2)
+                        .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
+                        .collect(),
+                    Arc::clone(&reaps2),
+                );
+                let mut managed2 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child2)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock2),
+                    deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(clock2.advance_millis(2_000), MonotonicInstant::from_millis(2_000));
+                assert!(matches!(
+                    drive_managed_to_completion(&mut managed2, None),
+                    Err(ProcessError::IoFailed(ref detail))
+                        if detail.contains("unconfirmed process termination")
+                ));
+                assert!(managed2.is_active());
+                assert_eq!(reaps2.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn sync_drive_cancel_and_stream_init_cleanup_escalate_retries_without_swallowing() {
+                use std::io;
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+                use super::super::super::{
+                    ActiveChild, LeaderPoll, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, cleanup_child_on_init_error,
+                    drive_managed_to_completion,
+                };
+
+                let timeout = CliTimeoutSecs::const_new::<2>();
+                // Case 1: Cancellation path with transient EPERM retries until confirmed stopped.
+                let clock3 = Arc::new(ManualClock::new());
+                let reaps3 = Arc::new(AtomicUsize::new(0));
+                let child3 = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM-cancel")),
+                        Ok(()),
+                    ],
+                    Arc::clone(&reaps3),
+                );
+                let mut managed3 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child3)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock3),
+                    deadline: clock3.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                let cancelled = AtomicBool::new(true);
+                assert_eq!(drive_managed_to_completion(&mut managed3, Some(&cancelled)), Ok(None));
+                assert!(!managed3.is_active());
+                assert_eq!(reaps3.load(Ordering::Acquire), 1);
+
+                // Case 4: Stream init cleanup retries and reports unconfirmed termination loudly.
+                let init_err = io::Error::other("pipe thread spawn failed");
+                let reaps4 = Arc::new(AtomicUsize::new(0));
+                let mut init_child = FakeManagedChild::new(
+                    vec![],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reaps4),
+                );
+                assert_eq!(
+                    cleanup_child_on_init_error(&mut init_child, &ManualClock::new(), &init_err),
+                    ProcessError::IoFailed("pipe thread spawn failed".to_owned())
+                );
+                assert_eq!(reaps4.load(Ordering::Acquire), 1);
+
+                let reaps5 = Arc::new(AtomicUsize::new(0));
+                let mut stuck_init_child = FakeManagedChild::new(
+                    vec![],
+                    vec![],
+                    (0..=MAX_SYNC_CLEANUP_RETRIES + 1)
+                        .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
+                        .collect(),
+                    Arc::clone(&reaps5),
+                );
+                assert!(matches!(
+                    cleanup_child_on_init_error(
+                        &mut stuck_init_child,
+                        &ManualClock::new(),
+                        &init_err
+                    ),
+                    ProcessError::IoFailed(ref detail)
+                        if detail.contains("unconfirmed process termination")
+                ));
+                assert_eq!(reaps5.load(Ordering::Acquire), 0);
             }
 
             #[test]
