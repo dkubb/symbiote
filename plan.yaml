@@ -1110,10 +1110,12 @@ tasks:
 - id: T-EFF-ATLAS-CODEX
   title: Harden Atlas RTI test isolation, compact serde, bounded visitors, and atomic catalog seeding
   description: 'Follow-up from Codex Pass 37 on T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS (0 runtime P1s, 1 RTI-isolation P1, 5 P2, 4 P3): (1) mirror unit and property test modules per public method across action.rs, routing.rs, and sdlc.rs; (2) support compact binary round-trip on ActionExecutionPlan while preserving strict JSON rejection; (3) link recursive summarize_workflow to the verified action-sequence cost summary or prove flattened correspondence; (4) provide a constructive Arbitrary strategy for WorkflowCostSummary (generate total, llm <= total, derived native, and budget within valid interval) avoiding 99.96% filter rejection; (5) use bounded field/discriminator visitors in action.rs and routing.rs without unrestricted String allocation; (6) preflight all 4 keys in register_builtin_sdlc_patterns for atomic seeding, test both full-pipeline guard branches and direct registration order, clarify static per-transition budget wording in spec/GLOSSARY.md, and document/encode expressible WorkflowCostSummary JSON Schema constraints.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
+  git_branch: dkubb/fix/atlas-codex
+  git_base_revision: bdd757c09ef674d2c4d834fdbb94a833c467f276
 - id: T-MODEL-STATE-SPACE-CODEX
   title: Align provider prompt/strict schemas, length-prefix schema_id, and tighten plan/scheduler invariants
   description: 'Codex Trailing Review Pass 23 follow-up on T-MODEL-STATE-SPACE-MINIMIZE: (1) P1: render provider_response_openai_strict_schema() in prompts for Codex and OpenResponses (matching --output-schema / text.format) and provider_response_json_schema() for Agy so prompts never contradict enforced schemas on InputPort.guard; (2) length-prefix generic parameter IDs in schema_id() across all 6 multi-parameter types (Pattern, WorkflowNet, PetriNet, Transition, TransitionBody, ColoredToken) so comma-bearing IDs cannot collide; (3) align ColoredToken Deserialize and JsonSchema required-field semantics for Option<T> fields; (4) cap TaskBinding capability to 1001..=1256, preserve JoinedLeaves/validated task payload in CompiledStepSummary, and tighten CompiledBudget/PlanTopology consistency (1-task -> 2 places); (5) eliminate Blocked/Waiting silent fallback on SelectedBatch/UnmatchedTokenBatch construction in symbiote-scheduler/src/plan.rs; (6) fix port.rs proptest PlaceId range (1..=4096), petri_scenarios.rs positional InputPort test [1,"dependency",1], and format.rs dry-run fixture consistency.'
