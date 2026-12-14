@@ -3037,10 +3037,13 @@ TOTAL                                         600                70    88.33%   
         ];
 
         for (args, expected_selector) in forbidden_cases {
-            let err = plan_dst_coverage_run_args(&owned_args(args));
-            assert!(
-                err.as_ref().is_err_and(|msg| msg.contains(expected_selector)),
-                "expected rejection naming `{expected_selector}` for {args:?}, got {err:?}"
+            let expected_err = format!(
+                "`dst-cov` is fixed to `-p symbiote-sim --test sim_scenarios`; target selector `{expected_selector}` is not allowed"
+            );
+            assert_eq!(
+                plan_dst_coverage_run_args(&owned_args(args)),
+                Err(expected_err),
+                "expected selector-specific rejection for {args:?}"
             );
         }
 
