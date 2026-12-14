@@ -3502,18 +3502,22 @@ tasks:
                 Err(PlanParseError::YamlSyntax { line: 10, .. })
             ));
 
-            // 2. Nested flow sequence after 65 valid elements must not mask the earlier cap error.
-            let mut over_cap = String::from(
-                "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on: [\n",
-            );
-            for idx in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
-                let _ = writeln!(over_cap, "    D-{idx},");
+            // 2. Nested flow sequence after 65 valid elements (plain, single-quoted, or
+            //    double-quoted 65th element) must not mask the earlier cap error.
+            for quote in ["", "'", "\""] {
+                let mut over_cap = String::from(
+                    "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on: [\n",
+                );
+                for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+                    let _ = writeln!(over_cap, "    D-{idx},");
+                }
+                let _ = writeln!(over_cap, "    {quote}D-64{quote},");
+                over_cap.push_str("    [nested]\n  ]\n");
+                assert!(matches!(
+                    TaskGraph::from_str(&over_cap),
+                    Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+                ));
             }
-            over_cap.push_str("    [nested]\n  ]\n");
-            assert!(matches!(
-                TaskGraph::from_str(&over_cap),
-                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
-            ));
 
             // 3. Plain item with inline comment and missing comma or mid-item flow indicator.
             let plain_comment = "\
@@ -3666,6 +3670,35 @@ mod proptests {
                 Err(super::PlanParseError::YamlSyntax { line: 7, .. })
             );
             prop_assert!(is_syntax_err);
+        }
+
+        #[test]
+        fn quoted_65th_depends_on_element_reports_cap_before_trailing_nested_syntax(
+            quote_idx in 0usize..3,
+            next_line_opener in any::<bool>(),
+        ) {
+            use core::fmt::Write as _;
+
+            const QUOTES: [&str; 3] = ["", "'", "\""];
+            let q = QUOTES[quote_idx];
+            let mut yaml = String::from(
+                "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on:",
+            );
+            if next_line_opener {
+                yaml.push_str("\n    [\n");
+            } else {
+                yaml.push_str(" [\n");
+            }
+            for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(yaml, "    D-{idx},");
+            }
+            let _ = writeln!(yaml, "    {q}D-64{q},");
+            yaml.push_str("    [nested]\n  ]\n");
+            let is_cap_err = matches!(
+                yaml.parse::<TaskGraph>(),
+                Err(super::PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            );
+            prop_assert!(is_cap_err);
         }
 
         #[test]
