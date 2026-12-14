@@ -20,7 +20,7 @@ use crate::gateway::{
 use crate::transport::{
     BoxedSpawnedHttpRequest, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus,
     HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner,
-    TransportError,
+    TransportError, TransportFailure,
 };
 
 fn build_open_responses_http_request(
@@ -282,27 +282,32 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
             (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
         };
 
-        let response = match budget_ms {
-            Some(remaining_ms) => self.transport.post_json_with_budget(&request, remaining_ms),
-            None => self.transport.post_json(&request),
-        };
+        let response = self.transport.post_json_with_stop_handle(&request, budget_ms, None);
         let response = match response {
-            Ok(resp) => resp,
-            Err(TransportError::UnconfirmedTermination(_)) => {
+            Ok(Some(resp)) => resp,
+            Ok(None) => {
+                return Some(WorkerReport::Failed {
+                    job: job.job_id,
+                    reason: FailureKind::CapabilityError,
+                });
+            }
+            Err(TransportFailure {
+                error: TransportError::UnconfirmedTermination(_),
+                unconfirmed_stop,
+            }) => {
                 let expired = self.clock.now().has_reached(live_deadline)
                     || job.deadline_epoch_ms.is_some_and(|deadline| {
                         self.clock.now_epoch_millis().has_reached(deadline)
                     });
                 let reason =
                     if expired { FailureKind::TimedOut } else { FailureKind::CapabilityError };
-                let handle = self.transport.take_unconfirmed_stop();
                 drop(self.unconfirmed_stops.insert(
                     job.job_id,
-                    UnconfirmedHttpStop { handle: UnconfirmedHttpSlot(handle), reason },
+                    UnconfirmedHttpStop { handle: UnconfirmedHttpSlot(unconfirmed_stop), reason },
                 ));
                 return None;
             }
-            Err(err) => {
+            Err(TransportFailure { error: err, .. }) => {
                 return Some(WorkerReport::Failed {
                     job: job.job_id,
                     reason: map_transport_error(&err),
@@ -858,12 +863,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                         (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
                     };
 
-                    let spawn_result = match budget_ms {
-                        Some(remaining_ms) => {
-                            self.spawner.spawn_post_json_with_budget(&request, remaining_ms)
-                        }
-                        None => self.spawner.spawn_post_json(&request),
-                    };
+                    let spawn_result =
+                        self.spawner.spawn_post_json_with_stop_handle(&request, budget_ms);
                     match spawn_result {
                         Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
                             handle,
@@ -871,14 +872,14 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                             deadline: live_deadline,
                             deadline_epoch_ms: job.deadline_epoch_ms,
                         }),
-                        Err(TransportError::UnconfirmedTermination(_)) => {
-                            let handle = self.spawner.take_unconfirmed_stop();
-                            InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
-                                handle: UnconfirmedHttpSlot(handle),
-                                reason: FailureKind::CapabilityError,
-                            })
-                        }
-                        Err(err) => {
+                        Err(TransportFailure {
+                            error: TransportError::UnconfirmedTermination(_),
+                            unconfirmed_stop,
+                        }) => InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
+                            handle: UnconfirmedHttpSlot(unconfirmed_stop),
+                            reason: FailureKind::CapabilityError,
+                        }),
+                        Err(TransportFailure { error: err, .. }) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,
                                 reason: map_transport_error(&err),
@@ -3206,7 +3207,6 @@ mod tests {
                 clock: Arc<ManualClock>,
                 advance_ms: u64,
                 state: Arc<AtomicU8>,
-                retained: Option<crate::transport::BoxedSpawnedHttpRequest>,
             }
 
             impl HttpTransport for UnconfirmedSyncTransport {
@@ -3214,19 +3214,25 @@ mod tests {
                     &mut self,
                     _req: &HttpRequest,
                 ) -> Result<HttpResponse, TransportError> {
-                    if self.advance_ms > 0 {
-                        let _ = self.clock.advance_millis(self.advance_ms);
-                    }
-                    self.retained = Some(crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
-                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
-                    )));
                     Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(
+                fn post_json_with_stop_handle(
                     &mut self,
-                ) -> Option<crate::transport::BoxedSpawnedHttpRequest> {
-                    self.retained.take()
+                    _req: &HttpRequest,
+                    _budget_ms: Option<u64>,
+                    _cancelled: Option<&std::sync::atomic::AtomicBool>,
+                ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure>
+                {
+                    if self.advance_ms > 0 {
+                        let _ = self.clock.advance_millis(self.advance_ms);
+                    }
+                    Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+                        TransportError::UnconfirmedTermination("EPERM".to_owned()),
+                        crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                            GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                        )),
+                    ))
                 }
             }
 
@@ -3240,7 +3246,6 @@ mod tests {
                             clock: Arc::clone(&clock),
                             advance_ms: 5_000,
                             state: Arc::clone(&state),
-                            retained: None,
                         },
                         Arc::clone(&clock),
                         Vec::new(),
@@ -3279,7 +3284,6 @@ mod tests {
                             clock: Arc::clone(&clock_init),
                             advance_ms: 0,
                             state: Arc::clone(&state_init),
-                            retained: None,
                         },
                         Arc::clone(&clock_init),
                         Vec::new(),
@@ -3312,7 +3316,6 @@ mod tests {
 
             struct InitFailHttpSpawner {
                 state: Arc<AtomicU8>,
-                retained: Option<crate::transport::BoxedSpawnedHttpRequest>,
             }
 
             impl HttpTransportSpawner for InitFailHttpSpawner {
@@ -3322,16 +3325,20 @@ mod tests {
                     &mut self,
                     _req: &HttpRequest,
                 ) -> Result<Self::Handle, TransportError> {
-                    self.retained = Some(crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
-                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
-                    )));
                     Err(TransportError::UnconfirmedTermination("init EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(
+                fn spawn_post_json_with_stop_handle(
                     &mut self,
-                ) -> Option<crate::transport::BoxedSpawnedHttpRequest> {
-                    self.retained.take()
+                    _req: &HttpRequest,
+                    _budget_ms: Option<u64>,
+                ) -> Result<Self::Handle, crate::transport::TransportFailure> {
+                    Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+                        TransportError::UnconfirmedTermination("init EPERM".to_owned()),
+                        crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                            GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                        )),
+                    ))
                 }
             }
 
@@ -3339,7 +3346,7 @@ mod tests {
                 let state = Arc::new(AtomicU8::new(0));
                 let mut port = ConcurrentOpenResponsesWorkerPort::new(
                     cfg,
-                    InitFailHttpSpawner { state: Arc::clone(&state), retained: None },
+                    InitFailHttpSpawner { state: Arc::clone(&state) },
                     Vec::new(),
                 );
                 let job = JobId::const_new::<2>();

@@ -1005,14 +1005,6 @@ pub trait ProcessRunner {
         };
         result.map_err(ProcessFailure::from_error)
     }
-
-    /// Take ownership of any still-live child handle retained after an
-    /// [`ProcessError::UnconfirmedTermination`] failure so callers can keep
-    /// polling [`SpawnedProcess::poll_stop_status`] without dropping the child.
-    #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
-        None
-    }
 }
 
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
@@ -1206,13 +1198,6 @@ pub trait ProcessSpawner {
             (None, _) => self.spawn(spec),
         };
         result.map_err(ProcessFailure::from_error)
-    }
-
-    /// Take ownership of any still-live child handle retained after a spawn
-    /// initialization failure returned [`ProcessError::UnconfirmedTermination`].
-    #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
-        None
     }
 }
 

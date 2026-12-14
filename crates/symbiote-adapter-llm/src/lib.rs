@@ -26,6 +26,6 @@ pub use crate::transport::{
     HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue,
     HttpHeaderValueError, HttpHeaders, HttpHeadersError, HttpRequest, HttpResponse, HttpStatusCode,
     HttpStopStatus, HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest,
-    ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportError,
+    ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportError, TransportFailure,
 };
 pub use crate::worker::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};

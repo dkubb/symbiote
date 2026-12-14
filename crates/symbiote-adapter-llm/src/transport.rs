@@ -20,8 +20,8 @@ use std::thread;
 
 use symbiote_adapter_cli::{
     CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
+    MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessFailure, ProcessOutput,
+    ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -567,6 +567,36 @@ impl fmt::Display for TransportError {
 
 impl core::error::Error for TransportError {}
 
+/// Execution failure carrying an optional retained HTTP exchange handle when
+/// termination could not be confirmed synchronously.
+#[derive(Debug)]
+pub struct TransportFailure {
+    /// Structured HTTP transport error.
+    pub error: TransportError,
+    /// Still-live exchange handle retained atomically alongside `error` when
+    /// termination remains unconfirmed.
+    pub unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
+}
+
+impl TransportFailure {
+    /// Wrap a [`TransportError`] with no retained unconfirmed stop handle.
+    #[inline]
+    #[must_use]
+    pub const fn from_error(error: TransportError) -> Self {
+        Self { error, unconfirmed_stop: None }
+    }
+
+    /// Wrap a [`TransportError`] together with its still-live exchange handle.
+    #[inline]
+    #[must_use]
+    pub const fn with_unconfirmed_stop(
+        error: TransportError,
+        handle: BoxedSpawnedHttpRequest,
+    ) -> Self {
+        Self { error, unconfirmed_stop: Some(handle) }
+    }
+}
+
 /// Injectable seam for sending HTTP POST JSON requests synchronously.
 pub trait HttpTransport {
     /// Return the transport's upper timeout ceiling, if it clamps per-request
@@ -682,12 +712,29 @@ pub trait HttpTransport {
         self.post_json_cancellable(request, cancelled)
     }
 
-    /// Take ownership of any still-live exchange handle retained after an
-    /// [`TransportError::UnconfirmedTermination`] failure so callers can keep
-    /// polling [`SpawnedHttpRequest::poll_stop_status`] without abandoning it.
-    #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
-        None
+    /// Execute an HTTP POST JSON request with optional exact millisecond
+    /// `budget_ms` and cooperative `cancelled` flag, returning any still-live
+    /// exchange handle atomically alongside [`TransportError`] across any lock
+    /// boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportFailure`] carrying the [`TransportError`] and any
+    /// retained [`BoxedSpawnedHttpRequest`] handle when termination could not
+    /// be confirmed synchronously.
+    fn post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<HttpResponse>, TransportFailure> {
+        let result = match (cancelled, budget_ms) {
+            (Some(flag), Some(ms)) => self.post_json_cancellable_with_budget(request, ms, flag),
+            (Some(flag), None) => self.post_json_cancellable(request, flag),
+            (None, Some(ms)) => self.post_json_with_budget(request, ms).map(Some),
+            (None, None) => self.post_json(request).map(Some),
+        };
+        result.map_err(TransportFailure::from_error)
     }
 }
 
@@ -808,11 +855,25 @@ pub trait HttpTransportSpawner {
         self.spawn_post_json(request)
     }
 
-    /// Take ownership of any still-live exchange handle retained after a spawn
-    /// initialization failure returned [`TransportError::UnconfirmedTermination`].
-    #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
-        None
+    /// Start sending `request` without blocking using optional exact
+    /// millisecond `budget_ms`, returning any still-live exchange handle
+    /// atomically alongside [`TransportError`] if initialization cleanup fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportFailure`] carrying the [`TransportError`] and any
+    /// retained [`BoxedSpawnedHttpRequest`] handle when initialization cleanup
+    /// leaves an unconfirmed exchange running.
+    fn spawn_post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, TransportFailure> {
+        let result = match budget_ms {
+            Some(ms) => self.spawn_post_json_with_budget(request, ms),
+            None => self.spawn_post_json(request),
+        };
+        result.map_err(TransportFailure::from_error)
     }
 }
 
@@ -963,8 +1024,36 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         guard.post_json_cancellable_with_budget(request, remaining_ms, cancelled)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
-        self.lock().ok().and_then(|mut guard| guard.take_unconfirmed_stop())
+    fn post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<HttpResponse>, TransportFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let started_at = std::time::Instant::now();
+        let mut guard = self.lock().map_err(|_| {
+            TransportFailure::from_error(TransportError::IoFailed(
+                "shared HTTP transport lock poisoned".to_owned(),
+            ))
+        })?;
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let adjusted_budget = if let Some(ms) = budget_ms {
+            let remaining_ms = remaining_budget_ms(started_at, ms);
+            if remaining_ms == 0 {
+                return Err(TransportFailure::from_error(TransportError::TimedOut(
+                    "request deadline budget exhausted".to_owned(),
+                )));
+            }
+            Some(remaining_ms)
+        } else {
+            None
+        };
+        guard.post_json_with_stop_handle(request, adjusted_budget, cancelled)
     }
 }
 
@@ -1106,6 +1195,17 @@ fn map_process_error(err: &ProcessError) -> TransportError {
     }
 }
 
+fn map_process_failure(failure: ProcessFailure) -> TransportFailure {
+    let error = map_process_error(&failure.error);
+    match failure.unconfirmed_stop {
+        Some(handle) => TransportFailure::with_unconfirmed_stop(
+            error,
+            BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })),
+        ),
+        None => TransportFailure::from_error(error),
+    }
+}
+
 fn clamp_cli_timeout_to_http(runner_cap: Option<CliTimeoutSecs>) -> Option<TimeoutSecs> {
     let raw = runner_cap?.as_u16().min(600);
     TimeoutSecs::try_new(raw).ok()
@@ -1205,10 +1305,33 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         interpret_curl_output(&output).map(Some)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
-        self.runner
-            .take_unconfirmed_stop()
-            .map(|handle| BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })))
+    fn post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<HttpResponse>, TransportFailure> {
+        let started_at = std::time::Instant::now();
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        if budget_ms == Some(0) {
+            return Err(TransportFailure::from_error(TransportError::TimedOut(
+                "request deadline budget exhausted".to_owned(),
+            )));
+        }
+        let spec = build_curl_command_spec(&self.program, request)
+            .map_err(TransportFailure::from_error)?;
+        let timeout = curl_process_timeout(request);
+        let remaining_budget = budget_ms.map(|limit| remaining_budget_ms(started_at, limit));
+        let Some(output) = self
+            .runner
+            .run_with_stop_handle(&spec, Some(timeout), remaining_budget, cancelled)
+            .map_err(map_process_failure)?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some).map_err(TransportFailure::from_error)
     }
 }
 
@@ -1277,10 +1400,26 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         Ok(CurlSpawnedRequest { handle })
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
-        self.runner
-            .take_unconfirmed_stop()
-            .map(|handle| BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })))
+    fn spawn_post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, TransportFailure> {
+        let started_at = std::time::Instant::now();
+        if budget_ms == Some(0) {
+            return Err(TransportFailure::from_error(TransportError::TimedOut(
+                "request deadline budget exhausted".to_owned(),
+            )));
+        }
+        let spec = build_curl_command_spec(&self.program, request)
+            .map_err(TransportFailure::from_error)?;
+        let timeout = curl_process_timeout(request);
+        let remaining_budget = budget_ms.map(|limit| remaining_budget_ms(started_at, limit));
+        let handle = self
+            .runner
+            .spawn_with_stop_handle(&spec, Some(timeout), remaining_budget)
+            .map_err(map_process_failure)?;
+        Ok(CurlSpawnedRequest { handle })
     }
 }
 
@@ -1525,30 +1664,30 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                     Some(limit_ms) => {
                         let remaining_ms = remaining_budget_ms(started_at, limit_ms);
                         if remaining_ms == 0 {
-                            Err(TransportError::TimedOut(
+                            Err(TransportFailure::from_error(TransportError::TimedOut(
                                 "request deadline budget exhausted".to_owned(),
-                            ))
+                            )))
                         } else {
-                            transport.post_json_cancellable_with_budget(
+                            transport.post_json_with_stop_handle(
                                 &owned_request,
-                                remaining_ms,
-                                &cancelled_worker,
+                                Some(remaining_ms),
+                                Some(&cancelled_worker),
                             )
                         }
                     }
-                    None => transport.post_json_cancellable(&owned_request, &cancelled_worker),
+                    None => transport.post_json_with_stop_handle(
+                        &owned_request,
+                        None,
+                        Some(&cancelled_worker),
+                    ),
                 };
-                let outcome = match call_result {
-                    Ok(Some(response)) => Ok(response),
+                let (outcome, unconfirmed_stop) = match call_result {
+                    Ok(Some(response)) => (Ok(response), None),
                     Ok(None) => return,
-                    Err(err) => Err(err),
+                    Err(TransportFailure { error, unconfirmed_stop }) => {
+                        (Err(error), unconfirmed_stop)
+                    }
                 };
-                let unconfirmed_stop =
-                    if matches!(outcome, Err(TransportError::UnconfirmedTermination(_))) {
-                        transport.take_unconfirmed_stop()
-                    } else {
-                        None
-                    };
                 if unconfirmed_stop.is_some() || !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(ThreadedHttpOutcome { result: outcome, unconfirmed_stop }));
                 }
@@ -3075,7 +3214,6 @@ mod tests {
         #[derive(Clone)]
         struct UnconfirmedCurlRunner {
             state: Arc<std::sync::atomic::AtomicU8>,
-            retained: Arc<Mutex<Option<symbiote_adapter_cli::BoxedSpawnedProcess>>>,
         }
 
         impl symbiote_adapter_cli::ProcessRunner for UnconfirmedCurlRunner {
@@ -3083,18 +3221,25 @@ mod tests {
                 &mut self,
                 _spec: &CommandSpec,
             ) -> Result<symbiote_adapter_cli::ProcessOutput, ProcessError> {
-                if let Ok(mut guard) = self.retained.lock() {
-                    *guard = Some(symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(
-                        GatedProcHandle(Arc::clone(&self.state)),
-                    )));
-                }
                 Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
             }
 
-            fn take_unconfirmed_stop(
+            fn run_with_stop_handle(
                 &mut self,
-            ) -> Option<symbiote_adapter_cli::BoxedSpawnedProcess> {
-                self.retained.lock().ok().and_then(|mut guard| guard.take())
+                _spec: &CommandSpec,
+                _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&AtomicBool>,
+            ) -> Result<
+                Option<symbiote_adapter_cli::ProcessOutput>,
+                symbiote_adapter_cli::ProcessFailure,
+            > {
+                Err(symbiote_adapter_cli::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                    symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(GatedProcHandle(
+                        Arc::clone(&self.state),
+                    ))),
+                ))
             }
         }
 
@@ -3104,18 +3249,21 @@ mod tests {
 
             let checked = sample_request(Vec::new(), r#"{"req":"unconfirmed"}"#).map(|req| {
                 let state = Arc::new(AtomicU8::new(0));
-                let mut curl = CurlHttpTransport::new(UnconfirmedCurlRunner {
-                    state: Arc::clone(&state),
-                    retained: Arc::new(Mutex::new(None)),
-                });
+                let mut curl =
+                    CurlHttpTransport::new(UnconfirmedCurlRunner { state: Arc::clone(&state) });
+                let err = curl.post_json_with_stop_handle(&req, None, None);
                 assert!(matches!(
-                    curl.post_json(&req),
-                    Err(TransportError::UnconfirmedTermination(ref detail))
-                        if detail.contains("EPERM")
+                    err,
+                    Err(super::super::TransportFailure {
+                        error: TransportError::UnconfirmedTermination(ref detail),
+                        unconfirmed_stop: Some(_),
+                    }) if detail.contains("EPERM")
                 ));
-                let stop_handle = curl.take_unconfirmed_stop();
-                assert!(stop_handle.is_some());
-                if let Some(mut handle) = stop_handle {
+                if let Err(super::super::TransportFailure {
+                    unconfirmed_stop: Some(mut handle),
+                    ..
+                }) = err
+                {
                     assert_eq!(
                         handle.poll_stop_status(),
                         super::super::HttpStopStatus::StillRunning
@@ -3135,10 +3283,7 @@ mod tests {
                 // Through ThreadedHttpTransportSpawner, unconfirmed stop handle is preserved.
                 let state2 = Arc::new(AtomicU8::new(0));
                 let mut threaded = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(
-                    UnconfirmedCurlRunner {
-                        state: Arc::clone(&state2),
-                        retained: Arc::new(Mutex::new(None)),
-                    },
+                    UnconfirmedCurlRunner { state: Arc::clone(&state2) },
                 ));
                 let spawned = threaded.spawn_post_json(&req);
                 assert!(spawned.is_ok());
@@ -3175,7 +3320,6 @@ mod tests {
             #[derive(Clone)]
             struct SignaledUnconfirmedRunner {
                 state: Arc<AtomicU8>,
-                retained: Arc<Mutex<Option<symbiote_adapter_cli::BoxedSpawnedProcess>>>,
                 done_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
             }
 
@@ -3184,23 +3328,30 @@ mod tests {
                     &mut self,
                     _spec: &CommandSpec,
                 ) -> Result<symbiote_adapter_cli::ProcessOutput, ProcessError> {
-                    if let Ok(mut guard) = self.retained.lock() {
-                        *guard = Some(symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(
-                            GatedProcHandle(Arc::clone(&self.state)),
-                        )));
-                    }
+                    Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+                }
+
+                fn run_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                    _cancelled: Option<&AtomicBool>,
+                ) -> Result<
+                    Option<symbiote_adapter_cli::ProcessOutput>,
+                    symbiote_adapter_cli::ProcessFailure,
+                > {
                     if let Ok(mut guard) = self.done_tx.lock()
                         && let Some(tx) = guard.take()
                     {
                         let _ = tx.send(());
                     }
-                    Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
-                }
-
-                fn take_unconfirmed_stop(
-                    &mut self,
-                ) -> Option<symbiote_adapter_cli::BoxedSpawnedProcess> {
-                    self.retained.lock().ok().and_then(|mut guard| guard.take())
+                    Err(symbiote_adapter_cli::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                        symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(GatedProcHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
                 }
             }
 
@@ -3211,7 +3362,6 @@ mod tests {
                     let mut threaded = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(
                         SignaledUnconfirmedRunner {
                             state: Arc::clone(&state),
-                            retained: Arc::new(Mutex::new(None)),
                             done_tx: Arc::new(Mutex::new(Some(done_tx))),
                         },
                     ));
@@ -3244,6 +3394,158 @@ mod tests {
                             super::super::HttpStopStatus::ConfirmedStopped
                         );
                         assert_eq!(h.cancel(), Ok(()));
+                    }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct TaggedHttpStopHandle {
+            stopped: Arc<AtomicBool>,
+            cancel_count: Arc<std::sync::atomic::AtomicU8>,
+        }
+
+        impl SpawnedHttpRequest for TaggedHttpStopHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                let _ = self.cancel_count.fetch_add(1, AtomicOrdering::AcqRel);
+                if self.stopped.load(AtomicOrdering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(TransportError::IoFailed("EPERM".to_owned()))
+                }
+            }
+
+            fn poll_stop_status(&mut self) -> super::super::HttpStopStatus {
+                if self.stopped.load(AtomicOrdering::Acquire) {
+                    super::super::HttpStopStatus::ConfirmedStopped
+                } else {
+                    super::super::HttpStopStatus::StillRunning
+                }
+            }
+        }
+
+        struct PairUnconfirmedTransport {
+            stopped_a: Arc<AtomicBool>,
+            stopped_b: Arc<AtomicBool>,
+            cancels_a: Arc<std::sync::atomic::AtomicU8>,
+            cancels_b: Arc<std::sync::atomic::AtomicU8>,
+            a_done_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            b_done_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        }
+
+        impl HttpTransport for PairUnconfirmedTransport {
+            fn post_json(
+                &mut self,
+                _request: &HttpRequest,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::UnconfirmedTermination("pair".to_owned()))
+            }
+
+            fn post_json_with_stop_handle(
+                &mut self,
+                request: &HttpRequest,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&AtomicBool>,
+            ) -> Result<Option<HttpResponse>, super::super::TransportFailure> {
+                let is_a = request.body.as_str().contains("job-a");
+                let (stopped, cancel_count, tx, msg) = if is_a {
+                    (&self.stopped_a, &self.cancels_a, self.a_done_tx.take(), "job-a stuck")
+                } else {
+                    (&self.stopped_b, &self.cancels_b, self.b_done_tx.take(), "job-b stuck")
+                };
+                if let Some(done_tx) = tx {
+                    let _ = done_tx.send(());
+                }
+                Err(super::super::TransportFailure::with_unconfirmed_stop(
+                    TransportError::UnconfirmedTermination(msg.to_owned()),
+                    super::super::BoxedSpawnedHttpRequest::new(Box::new(TaggedHttpStopHandle {
+                        stopped: Arc::clone(stopped),
+                        cancel_count: Arc::clone(cancel_count),
+                    })),
+                ))
+            }
+        }
+
+        #[test]
+        fn shared_transport_never_swaps_unconfirmed_stop_handles_across_concurrent_jobs() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+            use std::sync::mpsc;
+
+            let checked = sample_request(Vec::new(), r#"{"req":"job-a"}"#)
+                .zip(sample_request(Vec::new(), r#"{"req":"job-b"}"#))
+                .map(|(req_a, req_b)| {
+                    let stopped_a = Arc::new(AtomicBool::new(false));
+                    let stopped_b = Arc::new(AtomicBool::new(false));
+                    let cancels_a = Arc::new(AtomicU8::new(0));
+                    let cancels_b = Arc::new(AtomicU8::new(0));
+                    let (a_done_tx, a_done_rx) = mpsc::sync_channel::<()>(1);
+                    let (b_done_tx, b_done_rx) = mpsc::sync_channel::<()>(1);
+                    let shared = Arc::new(Mutex::new(PairUnconfirmedTransport {
+                        stopped_a: Arc::clone(&stopped_a),
+                        stopped_b: Arc::clone(&stopped_b),
+                        cancels_a: Arc::clone(&cancels_a),
+                        cancels_b: Arc::clone(&cancels_b),
+                        a_done_tx: Some(a_done_tx),
+                        b_done_tx: Some(b_done_tx),
+                    }));
+                    let mut spawner = ThreadedHttpTransportSpawner::new(shared);
+                    let handle_a = spawner.spawn_post_json(&req_a);
+                    assert!(handle_a.is_ok());
+                    assert_eq!(a_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    let handle_b = spawner.spawn_post_json(&req_b);
+                    assert!(handle_b.is_ok());
+                    assert_eq!(b_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+                    if let (Ok(mut a), Ok(mut b)) = (handle_a, handle_b) {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let err_b = loop {
+                            match b.try_poll() {
+                                Ok(None) => {
+                                    assert!(Instant::now() < deadline);
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                other => break other,
+                            }
+                        };
+                        let err_a = loop {
+                            match a.try_poll() {
+                                Ok(None) => {
+                                    assert!(Instant::now() < deadline);
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                other => break other,
+                            }
+                        };
+                        assert_eq!(
+                            err_b,
+                            Err(TransportError::UnconfirmedTermination("job-b stuck".to_owned()))
+                        );
+                        assert_eq!(
+                            err_a,
+                            Err(TransportError::UnconfirmedTermination("job-a stuck".to_owned()))
+                        );
+
+                        stopped_a.store(true, Ordering::Release);
+                        assert!(b.cancel().is_err());
+                        assert_eq!(cancels_b.load(Ordering::Acquire), 1);
+                        assert_eq!(cancels_a.load(Ordering::Acquire), 0);
+                        assert_eq!(
+                            b.poll_stop_status(),
+                            super::super::HttpStopStatus::StillRunning
+                        );
+                        assert_eq!(
+                            a.poll_stop_status(),
+                            super::super::HttpStopStatus::ConfirmedStopped
+                        );
+
+                        stopped_b.store(true, Ordering::Release);
+                        assert_eq!(
+                            b.poll_stop_status(),
+                            super::super::HttpStopStatus::ConfirmedStopped
+                        );
                     }
                 });
             assert_eq!(checked, Some(()));
@@ -3679,6 +3981,49 @@ mod tests {
             }
         }
     }
+
+    mod transport_failure {
+        use super::super::{BoxedSpawnedHttpRequest, TransportFailure};
+        use super::*;
+
+        struct NoopHttpHandle;
+
+        impl SpawnedHttpRequest for NoopHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        mod from_error {
+            use super::*;
+
+            #[test]
+            fn wraps_error_without_unconfirmed_stop_handle() {
+                let failure = TransportFailure::from_error(TransportError::NoScriptedResponse);
+                assert_eq!(failure.error, TransportError::NoScriptedResponse);
+                assert!(failure.unconfirmed_stop.is_none());
+            }
+        }
+
+        mod with_unconfirmed_stop {
+            use super::*;
+
+            #[test]
+            fn pairs_error_with_retained_stop_handle() {
+                let err = TransportError::UnconfirmedTermination("stuck".to_owned());
+                let failure = TransportFailure::with_unconfirmed_stop(
+                    err.clone(),
+                    BoxedSpawnedHttpRequest::new(Box::new(NoopHttpHandle)),
+                );
+                assert_eq!(failure.error, err);
+                assert!(failure.unconfirmed_stop.is_some());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3912,6 +4257,54 @@ mod proptests {
                         };
                         prop_assert_eq!(boxed.poll_stop_status(), expected_status);
                     }
+                }
+            }
+        }
+    }
+
+    mod transport_failure {
+        use super::super::{BoxedSpawnedHttpRequest, SpawnedHttpRequest, TransportFailure};
+        use super::*;
+
+        struct NoopPropHttpHandle;
+
+        impl SpawnedHttpRequest for NoopPropHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        mod from_error {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_error_and_omits_stop_handle(detail in "[a-z0-9 ]{0,24}") {
+                    let err = TransportError::IoFailed(detail);
+                    let failure = TransportFailure::from_error(err.clone());
+                    prop_assert_eq!(failure.error, err);
+                    prop_assert!(failure.unconfirmed_stop.is_none());
+                }
+            }
+        }
+
+        mod with_unconfirmed_stop {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_error_and_retains_stop_handle(detail in "[a-z0-9 ]{0,24}") {
+                    let err = TransportError::UnconfirmedTermination(detail);
+                    let failure = TransportFailure::with_unconfirmed_stop(
+                        err.clone(),
+                        BoxedSpawnedHttpRequest::new(Box::new(NoopPropHttpHandle)),
+                    );
+                    prop_assert_eq!(failure.error, err);
+                    prop_assert!(failure.unconfirmed_stop.is_some());
                 }
             }
         }
