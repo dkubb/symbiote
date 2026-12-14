@@ -3111,32 +3111,37 @@ impl SessionPersistence {
     /// Acquire exclusive writer locks on both `event_log.jsonl` and
     /// `contexts.jsonl` inside one canonicalized directory identity, invoke
     /// `guard(&canonical_dir, &event_snapshot, &contexts)` before any mutation,
-    /// materialize missing logs and repair torn trailing lines, and invoke
-    /// `commit(&canonical_dir)` while both exclusive locks remain held.
+    /// materialize missing logs and repair torn trailing lines, verify both log
+    /// identities, and invoke `commit(&canonical_dir, &verify_logs)` while both
+    /// exclusive locks remain held.
     ///
-    /// If `commit` fails, any log files newly created by this call are rolled
-    /// back while their exclusive locks remain held so failed startup leaves no
-    /// orphaned empty logs behind.
+    /// If final log identity verification fails after `commit` succeeds,
+    /// `rollback_commit` runs while both exclusive locks remain held before
+    /// newly created log files are rolled back.
     ///
     /// # Errors
     ///
     /// Returns `E` when locking, parsing, `guard`, materialization, durability
-    /// sync, or `commit` fails. If rolling back newly created logs also fails,
-    /// returns `E::from(StoreError::Backend(...))` detailing both errors.
-    pub fn open_session_logs_with_commit<Item, E, G, C>(
+    /// sync, `commit`, or post-commit verification fails. If rolling back the
+    /// committed artifact or newly created logs also fails, returns
+    /// `E::from(StoreError::Backend(...))` detailing every error.
+    pub fn open_session_logs_with_commit<Item, E, G, C, RB, T>(
         &self,
         guard: G,
         commit: C,
+        rollback_commit: RB,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        C: FnOnce(&Path) -> Result<(), E>,
+        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
+        RB: FnOnce(T) -> Result<(), E>,
     {
         self.open_session_logs_with_commit_ops(
             guard,
             commit,
+            rollback_commit,
             PairMaterializeOps {
                 sync_dir: DirAnchor::sync_all,
                 truncate: truncate_and_sync_file,
@@ -3146,26 +3151,42 @@ impl SessionPersistence {
         )
     }
 
-    fn open_session_logs_with_commit_ops<Item, E, G, C, S, T, R, CR>(
+    fn open_session_logs_with_commit_ops<Item, E, G, C, RB, T, S, TR, R, CR>(
         &self,
         guard: G,
         commit: C,
-        mut ops: PairMaterializeOps<S, T, R>,
+        rollback_commit: RB,
+        mut ops: PairMaterializeOps<S, TR, R>,
         commit_remove: CR,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        C: FnOnce(&Path) -> Result<(), E>,
+        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
+        RB: FnOnce(T) -> Result<(), E>,
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<()>,
+        TR: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
         CR: FnMut(&Path) -> io::Result<()>,
     {
         let prepared = self.prepare_session_logs_with_ops(guard, &mut ops)?;
-        let commit_res = commit(&prepared.canonical_dir)
-            .and_then(|()| prepared.verify_identities().map_err(E::from));
+        let verify_logs = || prepared.verify_identities();
+        let commit_res = match commit(&prepared.canonical_dir, &verify_logs) {
+            Ok(committed) => match prepared.verify_identities().map_err(E::from) {
+                Ok(()) => {
+                    drop(committed);
+                    Ok(())
+                }
+                Err(verify_err) => Err(match rollback_commit(committed) {
+                    Ok(()) => verify_err,
+                    Err(rb_err) => E::from(StoreError::Backend(format!(
+                        "{verify_err}; failed to roll back commit: {rb_err}"
+                    ))),
+                }),
+            },
+            Err(err) => Err(err),
+        };
         if let Err(err) = commit_res {
             return Err(
                 match prepared.pair.rollback_created_with(
@@ -6087,31 +6108,35 @@ mod tests {
                     let bundle = SessionPersistence::open(dir.path()).ok()?;
                     let mut guard_dir = None;
                     let mut commit_dir = None;
-                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
-                        |canonical_dir, snap, ctx| {
-                            assert!(snap.is_empty());
-                            assert!(ctx.is_empty());
-                            guard_dir = Some(canonical_dir.to_path_buf());
-                            Ok(())
-                        },
-                        |canonical_dir| {
-                            commit_dir = Some(canonical_dir.to_path_buf());
-                            let ev_probe = File::open(canonical_dir.join(EVENT_LOG_FILE_NAME))
-                                .map_err(|err| StoreError::Backend(err.to_string()))?;
-                            let ctx_probe = File::open(canonical_dir.join(CONTEXT_LOG_FILE_NAME))
-                                .map_err(|err| StoreError::Backend(err.to_string()))?;
-                            assert!(matches!(
-                                ev_probe.try_lock_shared(),
-                                Err(fs::TryLockError::WouldBlock)
-                            ));
-                            assert!(matches!(
-                                ctx_probe.try_lock_shared(),
-                                Err(fs::TryLockError::WouldBlock)
-                            ));
-                            drop((ev_probe, ctx_probe));
-                            Err(StoreError::Backend("binding publish failed".to_owned()))
-                        },
-                    );
+                    let res = bundle
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
+                            |canonical_dir, snap, ctx| {
+                                assert!(snap.is_empty());
+                                assert!(ctx.is_empty());
+                                guard_dir = Some(canonical_dir.to_path_buf());
+                                Ok(())
+                            },
+                            |canonical_dir, verify_logs| {
+                                commit_dir = Some(canonical_dir.to_path_buf());
+                                verify_logs()?;
+                                let ev_probe = File::open(canonical_dir.join(EVENT_LOG_FILE_NAME))
+                                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                let ctx_probe =
+                                    File::open(canonical_dir.join(CONTEXT_LOG_FILE_NAME))
+                                        .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                assert!(matches!(
+                                    ev_probe.try_lock_shared(),
+                                    Err(fs::TryLockError::WouldBlock)
+                                ));
+                                assert!(matches!(
+                                    ctx_probe.try_lock_shared(),
+                                    Err(fs::TryLockError::WouldBlock)
+                                ));
+                                drop((ev_probe, ctx_probe));
+                                Err(StoreError::Backend("binding publish failed".to_owned()))
+                            },
+                            |()| Ok(()),
+                        );
                     assert!(matches!(
                         res,
                         Err(StoreError::Backend(ref msg)) if msg == "binding publish failed"
@@ -6122,12 +6147,14 @@ mod tests {
 
                     // 2. Subsequent commit succeeds and persists marker in the canonical dir.
                     let (mut ev_store, ctx_log, _) = bundle
-                        .open_session_logs_with_commit::<String, StoreError, _, _>(
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                             |_, _, _| Ok(()),
-                            |canonical_dir| {
+                            |canonical_dir, verify_logs| {
+                                verify_logs()?;
                                 fs::write(canonical_dir.join("marker.json"), b"{}")
                                     .map_err(|err| StoreError::Backend(err.to_string()))
                             },
+                            |()| Ok(()),
                         )
                         .ok()?;
                     let (ev1, _) = sample_two_accepted()?;
@@ -6138,9 +6165,10 @@ mod tests {
                     let ev_before = fs::read(bundle.event_log_path()).ok()?;
                     let ctx_before = fs::read(bundle.context_log_path()).ok()?;
                     let existing_res = bundle
-                        .open_session_logs_with_commit::<String, StoreError, _, _>(
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("post-existing commit fail".to_owned())),
+                            |_, _| Err(StoreError::Backend("post-existing commit fail".to_owned())),
+                            |()| Ok(()),
                         );
                     assert!(matches!(
                         existing_res,
@@ -6153,9 +6181,10 @@ mod tests {
                     let err_dir = TempSessionDir::new("commit-rollback-cleanup-err").ok()?;
                     let err_bundle = SessionPersistence::open(err_dir.path()).ok()?;
                     let cleanup_res = err_bundle
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("commit boom".to_owned())),
+                            |_, _| Err(StoreError::Backend("commit boom".to_owned())),
+                            |()| Ok(()),
                             super::super::super::PairMaterializeOps {
                                 sync_dir: super::super::super::DirAnchor::sync_all,
                                 truncate: super::super::super::truncate_and_sync_file,
@@ -6188,9 +6217,10 @@ mod tests {
                     let mut sync_calls = 0usize;
                     let mut saw_logs_absent_during_rollback_sync = false;
                     let res = bundle
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |()| Ok(()),
                             PairMaterializeOps {
                                 sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls += 1;
@@ -6218,9 +6248,10 @@ mod tests {
                     let bundle_err = SessionPersistence::open(dir_err.path()).ok()?;
                     let mut err_sync_calls = 0usize;
                     let res_err = bundle_err
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |()| Ok(()),
                             PairMaterializeOps {
                                 sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     err_sync_calls += 1;
@@ -6263,9 +6294,10 @@ mod tests {
                     drop(existing_bundle.open_session_logs::<String>().ok()?);
                     let mut existing_sync_calls = 0usize;
                     let res_existing = existing_bundle
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("existing commit fail".to_owned())),
+                            |_, _| Err(StoreError::Backend("existing commit fail".to_owned())),
+                            |()| Ok(()),
                             PairMaterializeOps {
                                 sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     existing_sync_calls += 1;
@@ -6335,15 +6367,17 @@ mod tests {
                     fs::write(other.join(CONTEXT_LOG_FILE_NAME), other_ctx).ok()?;
 
                     let bundle = SessionPersistence::open(&state).ok()?;
-                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
-                        |_, _, _| Ok(()),
-                        |canonical_dir| {
-                            fs::rename(canonical_dir, &old)
-                                .and_then(|()| fs::rename(&other, canonical_dir))
-                                .map_err(|err| StoreError::Backend(err.to_string()))?;
-                            Err(StoreError::Backend("bindings exist".to_owned()))
-                        },
-                    );
+                    let res = bundle
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
+                            |_, _, _| Ok(()),
+                            |canonical_dir, _| {
+                                fs::rename(canonical_dir, &old)
+                                    .and_then(|()| fs::rename(&other, canonical_dir))
+                                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                Err(StoreError::Backend("bindings exist".to_owned()))
+                            },
+                            |()| Ok(()),
+                        );
                     assert!(matches!(
                         res,
                         Err(StoreError::Backend(ref msg))
@@ -6361,7 +6395,8 @@ mod tests {
                     );
                     assert!(old.join(EVENT_LOG_FILE_NAME).is_file());
 
-                    // 2. Empty replacement + succeeding commit -> fails closed, no split session!
+                    // 2. Empty replacement + succeeding commit -> fails closed, invokes
+                    //    rollback_commit, and surfaces rollback_commit errors cleanly!
                     let root2 = TempSessionDir::new("dir-replace-empty").ok()?;
                     let state2 = root2.parent_path().join("state2");
                     let old2 = root2.parent_path().join("old2");
@@ -6369,17 +6404,29 @@ mod tests {
                     fs::create_dir_all(&state2).ok()?;
                     fs::create_dir_all(&empty2).ok()?;
                     let bundle2 = SessionPersistence::open(&state2).ok()?;
-                    let res2 = bundle2.open_session_logs_with_commit::<String, StoreError, _, _>(
-                        |_, _, _| Ok(()),
-                        |canonical_dir| {
-                            fs::rename(canonical_dir, &old2)
-                                .and_then(|()| fs::rename(&empty2, canonical_dir))
-                                .map_err(|err| StoreError::Backend(err.to_string()))
-                        },
-                    );
+                    let mut rolled_back_commit = false;
+                    let res2 = bundle2
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, &'static str>(
+                            |_, _, _| Ok(()),
+                            |canonical_dir, _| {
+                                fs::rename(canonical_dir, &old2)
+                                    .and_then(|()| fs::rename(&empty2, canonical_dir))
+                                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                Ok("artifact")
+                            },
+                            |token| {
+                                assert_eq!(token, "artifact");
+                                rolled_back_commit = true;
+                                Err(StoreError::Backend("commit rollback refused".to_owned()))
+                            },
+                        );
+                    assert!(rolled_back_commit);
                     assert!(matches!(
                         res2,
-                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("removed or replaced")
+                                && msg.contains("failed to roll back commit")
+                                && msg.contains("commit rollback refused")
                     ));
                     assert!(!state2.join(EVENT_LOG_FILE_NAME).exists());
                     assert!(!state2.join(CONTEXT_LOG_FILE_NAME).exists());
@@ -6392,14 +6439,16 @@ mod tests {
                     fs::create_dir_all(&state3).ok()?;
                     fs::create_dir_all(&empty3).ok()?;
                     let bundle3 = SessionPersistence::open(&state3).ok()?;
-                    let res3 = bundle3.open_session_logs_with_commit::<String, StoreError, _, _>(
-                        |canonical_dir, _, _| {
-                            fs::rename(canonical_dir, &old3)
-                                .and_then(|()| fs::rename(&empty3, canonical_dir))
-                                .map_err(|err| StoreError::Backend(err.to_string()))
-                        },
-                        |_| Ok(()),
-                    );
+                    let res3 = bundle3
+                        .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
+                            |canonical_dir, _, _| {
+                                fs::rename(canonical_dir, &old3)
+                                    .and_then(|()| fs::rename(&empty3, canonical_dir))
+                                    .map_err(|err| StoreError::Backend(err.to_string()))
+                            },
+                            |_, _| Ok(()),
+                            |()| Ok(()),
+                        );
                     assert!(matches!(
                         res3,
                         Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
@@ -6420,13 +6469,14 @@ mod tests {
                     let d1 = TempSessionDir::new("replace-ev-file").ok()?;
                     let b1 = SessionPersistence::open(d1.path()).ok()?;
                     let rep_ev = b"{\"replaced\":\"ev\"}\n";
-                    let r1 = b1.open_session_logs_with_commit::<String, StoreError, _, _>(
+                    let r1 = b1.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |_, _, _| Ok(()),
-                        |dir| {
+                        |dir, _| {
                             fs::remove_file(dir.join(EVENT_LOG_FILE_NAME))
                                 .and_then(|()| fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev))
                                 .map_err(|err| StoreError::Backend(err.to_string()))
                         },
+                        |()| Ok(()),
                     );
                     assert!(matches!(
                         r1,
@@ -6442,13 +6492,14 @@ mod tests {
                     let d2 = TempSessionDir::new("replace-ctx-file").ok()?;
                     let b2 = SessionPersistence::open(d2.path()).ok()?;
                     let rep_ctx = b"{\"replaced\":\"ctx\"}\n";
-                    let r2 = b2.open_session_logs_with_commit::<String, StoreError, _, _>(
+                    let r2 = b2.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |_, _, _| Ok(()),
-                        |dir| {
+                        |dir, _| {
                             fs::remove_file(dir.join(CONTEXT_LOG_FILE_NAME))
                                 .and_then(|()| fs::write(dir.join(CONTEXT_LOG_FILE_NAME), rep_ctx))
                                 .map_err(|err| StoreError::Backend(err.to_string()))
                         },
+                        |()| Ok(()),
                     );
                     assert!(matches!(
                         r2,
@@ -6471,15 +6522,16 @@ mod tests {
                     //    renamed original inode MUST fail identity check and preserve the symlink.
                     let d3 = TempSessionDir::new("replace-ev-symlink").ok()?;
                     let b3 = SessionPersistence::open(d3.path()).ok()?;
-                    let r3 = b3.open_session_logs_with_commit::<String, StoreError, _, _>(
+                    let r3 = b3.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |_, _, _| Ok(()),
-                        |dir| {
+                        |dir, _| {
                             let ev = dir.join(EVENT_LOG_FILE_NAME);
                             let moved = dir.join("event_log.orig");
                             fs::rename(&ev, &moved)
                                 .and_then(|()| std::os::unix::fs::symlink(&moved, &ev))
                                 .map_err(|err| StoreError::Backend(err.to_string()))
                         },
+                        |()| Ok(()),
                     );
                     assert!(matches!(
                         r3,
@@ -6508,9 +6560,10 @@ mod tests {
                     let canonical4 = fs::canonicalize(&state4).ok()?;
                     let mut sync_calls4 = 0usize;
                     let r4 = b4
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                            |()| Ok(()),
                             super::super::super::PairMaterializeOps {
                                 sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls4 += 1;
@@ -8842,14 +8895,15 @@ mod proptests {
                     let mut guard_dir = None;
                     let mut commit_dir = None;
                     let mut observed_rejected = None;
-                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |canonical_dir, snap, _| {
                             guard_dir = Some(canonical_dir.to_path_buf());
                             observed_rejected = Some(snap.rejected.clone());
                             Ok(())
                         },
-                        |canonical_dir| {
+                        |canonical_dir, verify_logs| {
                             commit_dir = Some(canonical_dir.to_path_buf());
+                            verify_logs()?;
                             if commit_ok {
                                 fs::write(canonical_dir.join("commit.marker"), b"ok")
                                     .map_err(|err| StoreError::Backend(err.to_string()))
@@ -8857,6 +8911,7 @@ mod proptests {
                                 Err(StoreError::Backend("simulated commit failure".to_owned()))
                             }
                         },
+                        |()| Ok(()),
                     );
                     prop_assert_eq!(observed_rejected, Some(expected_rejected));
                     prop_assert_eq!(guard_dir.as_ref(), commit_dir.as_ref());
@@ -8905,9 +8960,10 @@ mod proptests {
                     }
                     let mut sync_calls = 0usize;
                     let res = bundle
-                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                             |_, _, _| Ok(()),
-                            |_| Err(StoreError::Backend("prop commit fail".to_owned())),
+                            |_, _| Err(StoreError::Backend("prop commit fail".to_owned())),
+                            |()| Ok(()),
                             super::super::super::PairMaterializeOps {
                                 sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls += 1;
@@ -8962,9 +9018,9 @@ mod proptests {
                     let Ok(bundle) = SessionPersistence::open(&state) else {
                         return Err(TestCaseError::fail("failed to open SessionPersistence"));
                     };
-                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |_, _, _| Ok(()),
-                        |canonical_dir| {
+                        |canonical_dir, _| {
                             fs::rename(canonical_dir, &old)
                                 .and_then(|()| fs::rename(&other, canonical_dir))
                                 .map_err(|err| StoreError::Backend(err.to_string()))?;
@@ -8974,6 +9030,7 @@ mod proptests {
                                 Err(StoreError::Backend("commit failed".to_owned()))
                             }
                         },
+                        |()| Ok(()),
                     );
                     let failed_closed = matches!(
                         res,

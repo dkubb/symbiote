@@ -2229,6 +2229,43 @@ where
     AppError::Io { operation: "write temporary plan bindings file", detail }
 }
 
+struct PublishedPlanBindings {
+    #[cfg(unix)]
+    file: File,
+    state_dir: PathBuf,
+    target_path: PathBuf,
+    identity: PlanFileIdentity,
+}
+
+impl PublishedPlanBindings {
+    fn rollback_with<R, S>(
+        self,
+        dir_anchor: &PlanDirAnchor,
+        mut remove_fn: R,
+        mut sync_dir_fn: S,
+    ) -> Result<(), AppError>
+    where
+        R: FnMut(&Path) -> io::Result<()>,
+        S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    {
+        let res = rollback_owned_plan_file_with_sync(
+            dir_anchor,
+            &self.state_dir,
+            self.identity,
+            &self.target_path,
+            &mut remove_fn,
+            &mut sync_dir_fn,
+        )
+        .map_err(|detail| AppError::Io {
+            operation: "roll back published plan bindings file",
+            detail,
+        });
+        #[cfg(unix)]
+        drop(self.file);
+        res
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, link results, and rollback ops"
@@ -2331,7 +2368,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
     encoded: &SerializedPlanBindings,
     before_publish: B,
     mut ops: PlanBindingsSaveOps<W, S, R>,
-) -> Result<(), AppError>
+) -> Result<PublishedPlanBindings, AppError>
 where
     W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
     S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
@@ -2395,9 +2432,20 @@ where
         &mut ops.sync_dir,
         &mut ops.remove,
     );
-    #[cfg(unix)]
-    drop(tmp_file);
-    res
+    match res {
+        Ok(()) => Ok(PublishedPlanBindings {
+            #[cfg(unix)]
+            file: tmp_file,
+            state_dir: state_dir.to_path_buf(),
+            target_path,
+            identity: tmp_identity,
+        }),
+        Err(err) => {
+            #[cfg(unix)]
+            drop(tmp_file);
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2413,6 +2461,7 @@ where
 {
     let dir_anchor = PlanDirAnchor::open(state_dir)?;
     save_plan_bindings_bytes_with_anchor_and_ops(state_dir, &dir_anchor, encoded, |_| {}, ops)
+        .map(|_| ())
 }
 
 fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
@@ -2420,7 +2469,7 @@ fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
     dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
     sync_dir_fn: F,
-) -> Result<(), AppError>
+) -> Result<PublishedPlanBindings, AppError>
 where
     F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
@@ -2448,6 +2497,7 @@ where
 {
     let dir_anchor = PlanDirAnchor::open(state_dir)?;
     save_plan_bindings_bytes_with_anchor_and_dir_sync(state_dir, &dir_anchor, encoded, sync_dir_fn)
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -2846,6 +2896,60 @@ fn validate_resume_snapshot_and_plan(
     Ok(())
 }
 
+fn open_fresh_persistent_logs_and_bindings_with_sync_hook<O, G, C, S>(
+    state_dir: &StateDirPath,
+    encoded_bindings: &SerializedPlanBindings,
+    initial_context: &Context<String>,
+    before_open: O,
+    after_guard: G,
+    before_commit: C,
+    mut sync_bindings_dir: S,
+) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
+where
+    O: FnOnce(),
+    G: FnOnce(&Path) -> Result<(), AppError>,
+    C: FnOnce(&Path) -> Result<(), AppError>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    initial_context
+        .check_byte_limit()
+        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
+    validate_fresh_state_readonly(state_dir)?;
+    before_open();
+    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
+    persistence
+        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (PublishedPlanBindings, S)>(
+            |canonical_dir, snapshot, contexts| {
+                validate_fresh_state_under_guard(
+                    state_dir,
+                    canonical_dir,
+                    snapshot,
+                    contexts,
+                    initial_context,
+                )?;
+                after_guard(canonical_dir)?;
+                Ok(())
+            },
+            |canonical_dir, verify_logs| {
+                before_commit(canonical_dir)?;
+                verify_logs().map_err(LockedOpenError::from)?;
+                let published = save_plan_bindings_bytes_with_anchor_and_dir_sync(
+                    canonical_dir,
+                    &dir_anchor,
+                    encoded_bindings,
+                    &mut sync_bindings_dir,
+                )?;
+                Ok((published, sync_bindings_dir))
+            },
+            |(published, mut sync_bindings_dir)| {
+                published
+                    .rollback_with(&dir_anchor, remove_plan_path, &mut sync_bindings_dir)
+                    .map_err(LockedOpenError::from)
+            },
+        )
+        .map_err(|err| err.0)
+}
+
 fn open_fresh_persistent_logs_and_bindings_with_race_hooks<O, G, C>(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
@@ -2859,37 +2963,15 @@ where
     G: FnOnce(&Path) -> Result<(), AppError>,
     C: FnOnce(&Path) -> Result<(), AppError>,
 {
-    initial_context
-        .check_byte_limit()
-        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
-    validate_fresh_state_readonly(state_dir)?;
-    before_open();
-    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
-    persistence
-        .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
-            |canonical_dir, snapshot, contexts| {
-                validate_fresh_state_under_guard(
-                    state_dir,
-                    canonical_dir,
-                    snapshot,
-                    contexts,
-                    initial_context,
-                )?;
-                after_guard(canonical_dir)?;
-                Ok(())
-            },
-            |canonical_dir| {
-                before_commit(canonical_dir)?;
-                save_plan_bindings_bytes_with_anchor_and_dir_sync(
-                    canonical_dir,
-                    &dir_anchor,
-                    encoded_bindings,
-                    PlanDirAnchor::sync_all,
-                )?;
-                Ok(())
-            },
-        )
-        .map_err(|err| err.0)
+    open_fresh_persistent_logs_and_bindings_with_sync_hook(
+        state_dir,
+        encoded_bindings,
+        initial_context,
+        before_open,
+        after_guard,
+        before_commit,
+        PlanDirAnchor::sync_all,
+    )
 }
 
 fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
@@ -2960,7 +3042,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
     let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let (store, context_log, contexts) = persistence
-        .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
+        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, ()>(
             |canonical_dir, snapshot, contexts| {
                 validate_resume_snapshot_and_plan(
                     state_dir,
@@ -2972,7 +3054,8 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
                 )?;
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
+            |()| Ok(()),
         )
         .map_err(|err| err.0)?;
     let canonical_dir = store.dir().to_path_buf();
@@ -6279,7 +6362,7 @@ tasks:
                     symbiote_runtime::SessionPersistence::open(sneaky_state.as_str()).ok()?;
                 let init_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
                 let guard_res = persistence
-                    .open_session_logs_with_commit::<String, super::super::LockedOpenError, _, _>(
+                    .open_session_logs_with_commit::<String, super::super::LockedOpenError, _, _, _, ()>(
                         |canonical_dir, snapshot, contexts| {
                             super::super::validate_fresh_state_under_guard(
                                 &sneaky_state,
@@ -6290,7 +6373,8 @@ tasks:
                             )?;
                             Ok(())
                         },
-                        |_| Ok(()),
+                        |_, _| Ok(()),
+                        |()| Ok(()),
                     );
                 assert!(matches!(
                     guard_res.err().map(|e| e.0),
@@ -6592,6 +6676,168 @@ tasks:
 
         #[cfg(unix)]
         #[test]
+        fn fresh_startup_verifies_logs_before_bindings_and_rolls_back_bindings_on_drift() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-tx-rollback").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+                // 1. Pass 54 P1 #2a: removing event_log.jsonl in before_commit while keeping
+                //    the directory intact MUST fail closed BEFORE publishing plan_bindings.json
+                //    and roll back contexts.jsonl so zero orphan plan_bindings.json remains!
+                let state3 = tmp.path.join("state3-remove-ev");
+                fs::create_dir(&state3).ok()?;
+                let state_dir3 = tmp.state_dir("state3-remove-ev")?;
+                let res_rm_ev = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &state_dir3,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |canonical_dir| {
+                        fs::remove_file(canonical_dir.join("event_log.jsonl")).map_err(|err| {
+                            AppError::Io {
+                                operation: "remove event log before commit",
+                                detail: err.to_string(),
+                            }
+                        })
+                    },
+                );
+                assert!(matches!(
+                    res_rm_ev,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("unlinked or replaced")
+                ));
+                assert_eq!(snapshot_dir_contents(&state3)?, std::collections::BTreeMap::new());
+
+                // 2. Pass 54 P1 #2 + P2 #6: if BOTH logs disappear during bindings dir sync
+                //    (after plan_bindings.json is already published), final verification fails,
+                //    PublishedPlanBindings::rollback_with removes plan_bindings.json AND
+                //    independently fsyncs the directory even when pair rollback unlinks nothing!
+                let state4 = tmp.path.join("state4-post-publish-rb");
+                fs::create_dir(&state4).ok()?;
+                let state_dir4 = tmp.state_dir("state4-post-publish-rb")?;
+                let mut bindings_sync_calls = 0usize;
+                let res_post_rb =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                        &state_dir4,
+                        &encoded,
+                        &init_ctx,
+                        || {},
+                        |_| Ok(()),
+                        |_| Ok(()),
+                        |anchor, dir| {
+                            bindings_sync_calls += 1;
+                            anchor.sync_all(dir)?;
+                            if bindings_sync_calls == 1 {
+                                fs::remove_file(dir.join("event_log.jsonl"))
+                                    .and_then(|()| fs::remove_file(dir.join("contexts.jsonl")))
+                                    .map_err(|err| AppError::Io {
+                                        operation: "remove both logs during bindings sync",
+                                        detail: err.to_string(),
+                                    })?;
+                            }
+                            Ok(())
+                        },
+                    );
+                assert_eq!(bindings_sync_calls, 2);
+                assert!(matches!(
+                    res_post_rb,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("unlinked or replaced")
+                ));
+                assert_eq!(snapshot_dir_contents(&state4)?, std::collections::BTreeMap::new());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fresh_startup_surfaces_bindings_rollback_sync_error_on_post_publish_drift() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-tx-rollback-sync-err").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+                let state5 = tmp.path.join("state5-post-publish-rb-sync-err");
+                fs::create_dir(&state5).ok()?;
+                let state_dir5 = tmp.state_dir("state5-post-publish-rb-sync-err")?;
+                let mut sync_calls5 = 0usize;
+                let res_post_rb_err =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                        &state_dir5,
+                        &encoded,
+                        &init_ctx,
+                        || {},
+                        |_| Ok(()),
+                        |_| Ok(()),
+                        |anchor, dir| {
+                            sync_calls5 += 1;
+                            if sync_calls5 == 1 {
+                                anchor.sync_all(dir)?;
+                                fs::remove_file(dir.join("event_log.jsonl")).map_err(|err| {
+                                    AppError::Io {
+                                        operation: "remove event log during bindings sync",
+                                        detail: err.to_string(),
+                                    }
+                                })
+                            } else {
+                                Err(AppError::Io {
+                                    operation: "sync plan bindings directory",
+                                    detail: "bindings rollback sync fail".to_owned(),
+                                })
+                            }
+                        },
+                    );
+                assert_eq!(sync_calls5, 2);
+                assert!(matches!(
+                    res_post_rb_err,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("unlinked or replaced")
+                        && msg.contains("failed to roll back commit")
+                        && msg.contains("bindings rollback sync fail")
+                ));
+                assert_eq!(snapshot_dir_contents(&state5)?, std::collections::BTreeMap::new());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn save_plan_bindings_preserves_replaced_target_on_publish_and_rollback() {
             let checked = (|| -> Option<()> {
                 let tmp = TempPlanDir::new("bindings-identity-rollback").ok()?;
@@ -6696,9 +6942,6 @@ tasks:
                 );
                 let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
                 let replacement = br#"{"owner":"replacement"}"#;
-
-                // Pass 54 P1 #2b: replacing plan_bindings.json during a succeeding dir sync
-                // MUST fail closed on post-sync verification and preserve replacement untouched!
                 let dir3 = tmp.path.join("swap-during-sync");
                 fs::create_dir(&dir3).ok()?;
                 let anchor3 = super::super::PlanDirAnchor::open(&dir3).ok()?;
@@ -7191,7 +7434,7 @@ tasks:
         #[test]
         fn covers_published_plan_target_recovery_and_owned_remove_branches() {
             let checked = (|| -> Option<()> {
-                let tmp = TempPlanDir::new("plan-published-recovery-helpers").ok()?;
+                let tmp = TempPlanDir::new("plan-pub-recovery-helpers").ok()?;
                 let dir = tmp.path.join("state");
                 fs::create_dir(&dir).ok()?;
                 let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
@@ -7199,7 +7442,6 @@ tasks:
                 let mut rm = super::super::remove_plan_path;
                 let mut sd = super::super::PlanDirAnchor::sync_all;
 
-                // Post-link target verification: MetadataError + rollback Ok & rollback Err.
                 let pub_f1 = dir.join("pub1.json");
                 let (p1, pid1) =
                     super::super::create_temp_plan_bindings_file(&anchor, &dir, &pub_f1, &mut rm)
