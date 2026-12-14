@@ -565,6 +565,7 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
     matches!(
         flag,
         "--archive-format"
+            | "--build-dir-remap"
             | "--build-jobs"
             | "--cargo-message-format"
             | "--cargo-profile"
@@ -3106,6 +3107,43 @@ TOTAL                                         600                70    88.33%   
     }
 
     #[test]
+    fn preserves_build_dir_remap_option_in_dst_coverage() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--build-dir-remap",
+                "custom-build",
+                "--test-threads",
+                "1",
+            ])),
+            Ok(dst_cov_base(&["--build-dir-remap", "custom-build", "--test-threads", "1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--build-dir-remap",
+                "custom-build",
+                "--exact",
+            ])),
+            Ok(dst_cov_base(&["--build-dir-remap", "custom-build", "--", "--exact"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap"])),
+            Err("option `--build-dir-remap` requires a value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap="])),
+            Err("option `--build-dir-remap` requires a non-empty value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap", ""])),
+            Err("option `--build-dir-remap` requires a non-empty value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--build-dir-remap", "--test-threads", "1",])),
+            Err("option `--build-dir-remap` requires a value, got `--test-threads`".to_owned())
+        );
+    }
+
+    #[test]
     fn allows_negative_numeric_thread_counts_in_dst_coverage() {
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["--test-threads", "-1"])),
@@ -3496,6 +3534,7 @@ TOTAL                                         600                70    88.33%   
             (&["-j", "-p", "symbiote-kernel"], "-p"),
             (&["--jobs", "--lib"], "--lib"),
             (&["--build-jobs", "--workspace"], "--workspace"),
+            (&["--build-dir-remap", "--lib"], "--lib"),
             (&["-vj", "-1p"], "-p"),
         ];
 
