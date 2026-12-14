@@ -3178,225 +3178,285 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
-        #[test]
-        fn open_session_logs_locks_both_files_before_truncating_torn_tails() {
-            use std::io::Write as _;
+        mod open_session_logs {
+            use super::*;
 
-            let checked = (|| -> Option<()> {
-                let dir = TempSessionDir::new("paired-lock-no-trunc").ok()?;
-                let bundle = SessionPersistence::open(dir.path()).ok()?;
-                let (mut ev_store, mut ctx_log, mut ctxs) =
-                    bundle.open_session_logs::<String>().ok()?;
-                let (ev1, _) = sample_two_accepted()?;
-                ev_store.persist_accepted(&ev1).ok()?;
-                let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
-                let _ = ctxs
-                    .intern_with_persist(c1, |id, c| ctx_log.persist_context(id, c))
-                    .ok()?
-                    .ok()?;
-                drop((ev_store, ctx_log));
+            #[test]
+            fn locks_both_files_before_truncating_torn_tails() {
+                use std::io::Write as _;
 
-                // Append torn trailing lines to BOTH event_log.jsonl and contexts.jsonl.
-                let mut ev_f =
-                    fs::OpenOptions::new().append(true).open(bundle.event_log_path()).ok()?;
-                ev_f.write_all(b"{\"kind\":\"accepted\",\"torn_ev").ok()?;
-                let mut ctx_f =
-                    fs::OpenOptions::new().append(true).open(bundle.context_log_path()).ok()?;
-                ctx_f.write_all(b"{\"kind\":\"entry\",\"torn_ctx").ok()?;
-                drop((ev_f, ctx_f));
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("paired-lock-no-trunc").ok()?;
+                    let bundle = SessionPersistence::open(dir.path()).ok()?;
+                    let (mut ev_store, mut ctx_log, mut ctxs) =
+                        bundle.open_session_logs::<String>().ok()?;
+                    let (ev1, _) = sample_two_accepted()?;
+                    ev_store.persist_accepted(&ev1).ok()?;
+                    let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                    let _ = ctxs
+                        .intern_with_persist(c1, |id, c| ctx_log.persist_context(id, c))
+                        .ok()?
+                        .ok()?;
+                    drop((ev_store, ctx_log));
 
-                let ev_bytes_before = fs::read(bundle.event_log_path()).ok()?;
-                let ctx_bytes_before = fs::read(bundle.context_log_path()).ok()?;
+                    // Append torn trailing lines to BOTH event_log.jsonl and contexts.jsonl.
+                    let mut ev_f =
+                        fs::OpenOptions::new().append(true).open(bundle.event_log_path()).ok()?;
+                    ev_f.write_all(b"{\"kind\":\"accepted\",\"torn_ev").ok()?;
+                    let mut ctx_f =
+                        fs::OpenOptions::new().append(true).open(bundle.context_log_path()).ok()?;
+                    ctx_f.write_all(b"{\"kind\":\"entry\",\"torn_ctx").ok()?;
+                    drop((ev_f, ctx_f));
 
-                // 1. Hold an exclusive lock on contexts.jsonl -> open_session_logs MUST NOT truncate event_log.jsonl!
-                let ctx_holder = fs::OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .open(bundle.context_log_path())
-                    .ok()?;
-                ctx_holder.try_lock().ok()?;
-                assert!(matches!(
-                    bundle.open_session_logs::<String>(),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
-                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
-                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
-                drop(ctx_holder.unlock());
-                drop(ctx_holder);
+                    let ev_bytes_before = fs::read(bundle.event_log_path()).ok()?;
+                    let ctx_bytes_before = fs::read(bundle.context_log_path()).ok()?;
 
-                // 2. Hold an exclusive lock on event_log.jsonl -> open_session_logs MUST NOT truncate contexts.jsonl!
-                let ev_holder = fs::OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .open(bundle.event_log_path())
-                    .ok()?;
-                ev_holder.try_lock().ok()?;
-                assert!(matches!(
-                    bundle.open_session_logs::<String>(),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
-                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
-                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
-                drop(ev_holder.unlock());
-                drop(ev_holder);
+                    // 1. Hold an exclusive lock on contexts.jsonl -> open_session_logs MUST NOT truncate event_log.jsonl!
+                    let ctx_holder = fs::OpenOptions::new()
+                        .read(true)
+                        .append(true)
+                        .open(bundle.context_log_path())
+                        .ok()?;
+                    ctx_holder.try_lock().ok()?;
+                    assert!(matches!(
+                        bundle.open_session_logs::<String>(),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+                    drop(ctx_holder.unlock());
+                    drop(ctx_holder);
 
-                // 3. Failing guard in open_session_logs_with_guard MUST NOT truncate either torn tail!
-                let guard_res =
-                    bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
-                        Err(StoreError::Backend("guard refused".to_owned()))
-                    });
-                assert!(matches!(
-                    guard_res,
-                    Err(StoreError::Backend(ref msg)) if msg == "guard refused"
-                ));
-                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
-                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+                    // 2. Hold an exclusive lock on event_log.jsonl -> open_session_logs MUST NOT truncate contexts.jsonl!
+                    let ev_holder = fs::OpenOptions::new()
+                        .read(true)
+                        .append(true)
+                        .open(bundle.event_log_path())
+                        .ok()?;
+                    ev_holder.try_lock().ok()?;
+                    assert!(matches!(
+                        bundle.open_session_logs::<String>(),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+                    drop(ev_holder.unlock());
+                    drop(ev_holder);
 
-                // 4. Once unlocked and guard succeeds, both torn tails are truncated cleanly!
-                let (reopened_ev, _reopened_ctx_log, reopened_ctxs) =
-                    bundle.open_session_logs::<String>().ok()?;
-                assert_eq!(reopened_ev.accepted(), &[ev1]);
-                assert_eq!(reopened_ctxs.len(), 1);
-                drop(reopened_ev);
-                assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
-                assert!(fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len());
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
-        }
-
-        #[test]
-        fn create_new_locked_publishes_already_locked_against_concurrent_shared_probe() {
-            use std::sync::{Arc, Barrier};
-
-            let checked = (|| -> Option<()> {
-                let dir = TempSessionDir::new("publish-already-locked").ok()?;
-                fs::create_dir_all(dir.path()).ok()?;
-                let target = dir.path().join(EVENT_LOG_FILE_NAME);
-
-                let before_pub_hit = Arc::new(Barrier::new(2));
-                let before_pub_release = Arc::new(Barrier::new(2));
-                let after_pub_hit = Arc::new(Barrier::new(2));
-                let after_pub_release = Arc::new(Barrier::new(2));
-                let tmp_slot = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
-
-                let reader_target = target.clone();
-                let b1 = Arc::clone(&before_pub_hit);
-                let b2 = Arc::clone(&before_pub_release);
-                let b3 = Arc::clone(&after_pub_hit);
-                let b4 = Arc::clone(&after_pub_release);
-                let reader_tmp = Arc::clone(&tmp_slot);
-
-                let reader = std::thread::spawn(move || -> Option<()> {
-                    let _ = b1.wait();
-                    assert_eq!(
-                        fs::File::open(&reader_target).err().map(|e| e.kind()),
-                        Some(io::ErrorKind::NotFound)
+                    // 3. Once unlocked, both torn tails are truncated cleanly!
+                    let (reopened_ev, _reopened_ctx_log, reopened_ctxs) =
+                        bundle.open_session_logs::<String>().ok()?;
+                    assert_eq!(reopened_ev.accepted(), &[ev1]);
+                    assert_eq!(reopened_ctxs.len(), 1);
+                    drop(reopened_ev);
+                    assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
+                    assert!(
+                        fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len()
                     );
-                    let tmp_path = reader_tmp.lock().ok()?.clone()?;
-                    let tmp_probe = fs::File::open(&tmp_path).ok()?;
-                    assert!(matches!(
-                        tmp_probe.try_lock_shared(),
-                        Err(fs::TryLockError::WouldBlock)
-                    ));
-                    drop(tmp_probe);
-                    let _ = b2.wait();
-
-                    let _ = b3.wait();
-                    let target_probe = fs::File::open(&reader_target).ok()?;
-                    assert!(matches!(
-                        target_probe.try_lock_shared(),
-                        Err(fs::TryLockError::WouldBlock)
-                    ));
-                    assert!(!tmp_path.exists());
-                    drop(target_probe);
-                    let _ = b4.wait();
                     Some(())
-                });
+                })();
+                assert_eq!(checked, Some(()));
+            }
 
-                let w_b1 = Arc::clone(&before_pub_hit);
-                let w_b2 = Arc::clone(&before_pub_release);
-                let w_tmp = Arc::clone(&tmp_slot);
-                let locked = super::super::LockedFile::create_new_locked_with_hook(
-                    &target,
-                    "create event log",
-                    |tmp_path| {
-                        if let Ok(mut guard) = w_tmp.lock() {
-                            *guard = Some(tmp_path.to_path_buf());
-                        }
-                        let _ = w_b1.wait();
-                        let _ = w_b2.wait();
-                    },
-                )
-                .ok()?;
-                let _ = after_pub_hit.wait();
-                let _ = after_pub_release.wait();
-                assert_eq!(reader.join().ok()?, Some(()));
-                drop(locked);
+            #[test]
+            fn create_new_locked_publishes_already_locked_against_concurrent_shared_probe() {
+                use std::sync::{Arc, Barrier};
 
-                let after_drop = fs::File::open(&target).ok()?;
-                assert!(after_drop.try_lock_shared().is_ok());
-                drop(after_drop.unlock());
-                drop(after_drop);
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("publish-already-locked").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+                    let target = dir.path().join(EVENT_LOG_FILE_NAME);
+
+                    let before_pub_hit = Arc::new(Barrier::new(2));
+                    let before_pub_release = Arc::new(Barrier::new(2));
+                    let after_pub_hit = Arc::new(Barrier::new(2));
+                    let after_pub_release = Arc::new(Barrier::new(2));
+                    let tmp_slot = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+
+                    let reader_target = target.clone();
+                    let b1 = Arc::clone(&before_pub_hit);
+                    let b2 = Arc::clone(&before_pub_release);
+                    let b3 = Arc::clone(&after_pub_hit);
+                    let b4 = Arc::clone(&after_pub_release);
+                    let reader_tmp = Arc::clone(&tmp_slot);
+
+                    let reader = std::thread::spawn(move || -> Option<()> {
+                        let _ = b1.wait();
+                        assert_eq!(
+                            fs::File::open(&reader_target).err().map(|e| e.kind()),
+                            Some(io::ErrorKind::NotFound)
+                        );
+                        let tmp_path = reader_tmp.lock().ok()?.clone()?;
+                        let tmp_probe = fs::File::open(&tmp_path).ok()?;
+                        assert!(matches!(
+                            tmp_probe.try_lock_shared(),
+                            Err(fs::TryLockError::WouldBlock)
+                        ));
+                        drop(tmp_probe);
+                        let _ = b2.wait();
+
+                        let _ = b3.wait();
+                        let target_probe = fs::File::open(&reader_target).ok()?;
+                        assert!(matches!(
+                            target_probe.try_lock_shared(),
+                            Err(fs::TryLockError::WouldBlock)
+                        ));
+                        assert!(!tmp_path.exists());
+                        drop(target_probe);
+                        let _ = b4.wait();
+                        Some(())
+                    });
+
+                    let w_b1 = Arc::clone(&before_pub_hit);
+                    let w_b2 = Arc::clone(&before_pub_release);
+                    let w_tmp = Arc::clone(&tmp_slot);
+                    let locked = super::super::super::LockedFile::create_new_locked_with_hook(
+                        &target,
+                        "create event log",
+                        |tmp_path| {
+                            if let Ok(mut guard) = w_tmp.lock() {
+                                *guard = Some(tmp_path.to_path_buf());
+                            }
+                            let _ = w_b1.wait();
+                            let _ = w_b2.wait();
+                        },
+                    )
+                    .ok()?;
+                    let _ = after_pub_hit.wait();
+                    let _ = after_pub_release.wait();
+                    assert_eq!(reader.join().ok()?, Some(()));
+                    drop(locked);
+
+                    let after_drop = fs::File::open(&target).ok()?;
+                    assert!(after_drop.try_lock_shared().is_ok());
+                    drop(after_drop.unlock());
+                    drop(after_drop);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
 
-        #[test]
-        fn open_or_create_locked_handles_competitor_and_pair_rolls_back_partial_create() {
-            let checked = (|| -> Option<()> {
-                let dir = TempSessionDir::new("competitor-and-rollback").ok()?;
-                fs::create_dir_all(dir.path()).ok()?;
+        mod open_session_logs_with_guard {
+            use super::*;
 
-                let raced_locked = dir.path().join("raced_locked.jsonl");
-                let mut holder: Option<fs::File> = None;
-                let res_locked = super::super::LockedFile::open_or_create_locked_with_hook(
-                    &raced_locked,
-                    "open raced log",
-                    |_| {
-                        if let Ok(f) = fs::OpenOptions::new()
-                            .create_new(true)
-                            .read(true)
-                            .append(true)
-                            .open(&raced_locked)
-                            && f.try_lock().is_ok()
-                        {
-                            holder = Some(f);
-                        }
-                    },
-                );
-                assert!(matches!(
-                    res_locked,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
-                drop(holder);
+            #[test]
+            fn failing_guard_preserves_torn_tails_and_handles_competitor_rollback() {
+                use std::io::Write as _;
 
-                let raced_unlocked = dir.path().join("raced_unlocked.jsonl");
-                let res_unlocked = super::super::LockedFile::open_or_create_locked_with_hook(
-                    &raced_unlocked,
-                    "open raced unlocked log",
-                    |_| {
-                        drop(fs::write(&raced_unlocked, b""));
-                    },
-                );
-                assert!(res_unlocked.is_ok());
-                drop(res_unlocked);
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("guard-no-trunc").ok()?;
+                    let bundle = SessionPersistence::open(dir.path()).ok()?;
+                    let (mut ev_store, mut ctx_log, mut ctxs) = bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
+                        .ok()?;
+                    let (ev1, _) = sample_two_accepted()?;
+                    ev_store.persist_accepted(&ev1).ok()?;
+                    let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                    let _ = ctxs
+                        .intern_with_persist(c1, |id, c| ctx_log.persist_context(id, c))
+                        .ok()?
+                        .ok()?;
+                    drop((ev_store, ctx_log));
 
-                let pair_dir = TempSessionDir::new("rollback-partial-pair").ok()?;
-                let bundle = SessionPersistence::open(pair_dir.path()).ok()?;
-                let ctx_path = bundle.context_log_path();
-                let pair_res =
-                    bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
-                        fs::write(&ctx_path, b"raced")
-                            .map_err(|err| StoreError::Backend(err.to_string()))
-                    });
-                assert!(matches!(pair_res, Err(StoreError::Backend(_))));
-                assert!(!bundle.event_log_path().exists());
-                assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&b"raced"[..]));
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
+                    let mut ev_f =
+                        fs::OpenOptions::new().append(true).open(bundle.event_log_path()).ok()?;
+                    ev_f.write_all(b"{\"kind\":\"accepted\",\"torn_ev").ok()?;
+                    let mut ctx_f =
+                        fs::OpenOptions::new().append(true).open(bundle.context_log_path()).ok()?;
+                    ctx_f.write_all(b"{\"kind\":\"entry\",\"torn_ctx").ok()?;
+                    drop((ev_f, ctx_f));
+
+                    let ev_bytes_before = fs::read(bundle.event_log_path()).ok()?;
+                    let ctx_bytes_before = fs::read(bundle.context_log_path()).ok()?;
+
+                    let guard_res =
+                        bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                            Err(StoreError::Backend("guard refused".to_owned()))
+                        });
+                    assert!(matches!(
+                        guard_res,
+                        Err(StoreError::Backend(ref msg)) if msg == "guard refused"
+                    ));
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+
+                    let (reopened_ev, _reopened_ctx_log, reopened_ctxs) = bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
+                            assert_eq!(snap.accepted, core::slice::from_ref(&ev1));
+                            assert_eq!(ctx.len(), 1);
+                            Ok(())
+                        })
+                        .ok()?;
+                    assert_eq!(reopened_ev.accepted(), &[ev1]);
+                    assert_eq!(reopened_ctxs.len(), 1);
+                    drop(reopened_ev);
+                    assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
+                    assert!(
+                        fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len()
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn open_or_create_locked_handles_competitor_and_pair_rolls_back_partial_create() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("competitor-and-rollback").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+
+                    let raced_locked = dir.path().join("raced_locked.jsonl");
+                    let mut holder: Option<fs::File> = None;
+                    let res_locked =
+                        super::super::super::LockedFile::open_or_create_locked_with_hook(
+                            &raced_locked,
+                            "open raced log",
+                            |_| {
+                                if let Ok(f) = fs::OpenOptions::new()
+                                    .create_new(true)
+                                    .read(true)
+                                    .append(true)
+                                    .open(&raced_locked)
+                                    && f.try_lock().is_ok()
+                                {
+                                    holder = Some(f);
+                                }
+                            },
+                        );
+                    assert!(matches!(
+                        res_locked,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    drop(holder);
+
+                    let raced_unlocked = dir.path().join("raced_unlocked.jsonl");
+                    let res_unlocked =
+                        super::super::super::LockedFile::open_or_create_locked_with_hook(
+                            &raced_unlocked,
+                            "open raced unlocked log",
+                            |_| {
+                                drop(fs::write(&raced_unlocked, b""));
+                            },
+                        );
+                    assert!(res_unlocked.is_ok());
+                    drop(res_unlocked);
+
+                    let pair_dir = TempSessionDir::new("rollback-partial-pair").ok()?;
+                    let bundle = SessionPersistence::open(pair_dir.path()).ok()?;
+                    let ctx_path = bundle.context_log_path();
+                    let pair_res =
+                        bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                            fs::write(&ctx_path, b"raced")
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        });
+                    assert!(matches!(pair_res, Err(StoreError::Backend(_))));
+                    assert!(!bundle.event_log_path().exists());
+                    assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&b"raced"[..]));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 
