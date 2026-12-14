@@ -1827,6 +1827,51 @@ fn persist_bindings_if_initial_context_fits(
     save_plan_bindings(state_dir, bindings)
 }
 
+struct LockedOpenError(AppError);
+
+impl From<symbiote_runtime::StoreError> for LockedOpenError {
+    fn from(err: symbiote_runtime::StoreError) -> Self {
+        Self(AppError::Runtime(RuntimeError::Store(err)))
+    }
+}
+
+impl From<AppError> for LockedOpenError {
+    fn from(err: AppError) -> Self {
+        Self(err)
+    }
+}
+
+fn validate_resume_snapshot_and_plan(
+    state_dir: &StateDirPath,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &ContextStore<String>,
+    compiled: &CompiledPlan,
+    expected_bindings: &PersistedPlanBindings,
+) -> Result<(), AppError> {
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot resume empty state directory `{}` with zero persisted events",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    verify_resumed_plan(Path::new(state_dir.as_str()), state.view(), compiled, expected_bindings)?;
+    verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
+    drop(
+        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+            .map_err(RuntimeError::Kernel)?,
+    );
+    Ok(())
+}
+
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
@@ -1841,18 +1886,21 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
         .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
-    if !store.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "state directory `{}` already contains an event log; pass --resume to recover",
-                state_dir.as_str()
-            ),
-        });
-    }
-    let (context_log, contexts) =
-        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let (store, context_log, contexts) = persistence
+        .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
+            if !snapshot.is_empty() {
+                return Err(LockedOpenError(AppError::InvalidConfig {
+                    field: "state_dir",
+                    detail: format!(
+                        "state directory `{}` already contains an event log; pass --resume to recover",
+                        state_dir.as_str()
+                    ),
+                }));
+            }
+            validate_initial_context_for_store(contexts, &initial_context)?;
+            Ok(())
+        })
+        .map_err(|err| err.0)?;
     persist_bindings_if_initial_context_fits(
         Path::new(state_dir.as_str()),
         bindings,
@@ -1888,18 +1936,18 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
 ) -> Result<PlanRunSummary, AppError> {
     let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
-    if store.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot resume empty state directory `{}` with zero persisted events",
-                state_dir.as_str()
-            ),
-        });
-    }
-    let (context_log, contexts) =
-        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let (store, context_log, contexts) = persistence
+        .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
+            validate_resume_snapshot_and_plan(
+                state_dir,
+                snapshot,
+                contexts,
+                params.compiled,
+                expected_bindings,
+            )?;
+            Ok(())
+        })
+        .map_err(|err| err.0)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         catalog_for_mode(params.options.catalog),
@@ -4214,6 +4262,76 @@ tasks:
                     )))
                 ));
                 assert!(!bindings_path.exists());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn refused_resume_on_locked_context_log_preserves_torn_event_log_bytes() {
+            use std::io::Write as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("locked-resume-no-trunc").ok()?;
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("a-done"));
+                let mut part1 = base_options(plan_path);
+                part1.state_dir = Some(state_dir.clone());
+                part1.max_ticks = MaxTicks::const_new::<4>();
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &part1,
+                        ThreadedProcessSpawner::new(fake),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<4>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
+                );
+
+                // Append a torn trailing line to event_log.jsonl and hold an exclusive lock on contexts.jsonl.
+                let state_path = Path::new(state_dir.as_str());
+                let mut ev_file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(state_path.join("event_log.jsonl"))
+                    .ok()?;
+                ev_file.write_all(b"{\"kind\":\"accepted\",\"torn_tail").ok()?;
+                drop(ev_file);
+                let before = snapshot_dir_contents(state_path)?;
+
+                let ctx_lock = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(state_path.join("contexts.jsonl"))
+                    .ok()?;
+                ctx_lock.try_lock().ok()?;
+
+                let mut resume_opts = part1;
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                let res = execute_plan_with_spawner(
+                    &resume_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                );
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("exclusive lock")
+                ));
+                assert_eq!(snapshot_dir_contents(state_path)?, before);
+
+                drop(ctx_lock.unlock());
+                drop(ctx_lock);
                 Some(())
             })();
             assert_eq!(checked, Some(()));

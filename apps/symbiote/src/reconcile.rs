@@ -428,6 +428,57 @@ pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSum
     reconcile_session_jobs_with_max_events(options, DEFAULT_MAX_EVENTS)
 }
 
+struct LockedReconcileError(AppError);
+
+impl From<symbiote_runtime::StoreError> for LockedReconcileError {
+    fn from(err: symbiote_runtime::StoreError) -> Self {
+        Self(AppError::Runtime(RuntimeError::Store(err)))
+    }
+}
+
+impl From<AppError> for LockedReconcileError {
+    fn from(err: AppError) -> Self {
+        Self(err)
+    }
+}
+
+fn validate_reconcile_snapshot(
+    options: &ReconcileOptions,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &symbiote_context::ContextStore<String>,
+    max_events: usize,
+) -> Result<(), AppError> {
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile empty state directory `{}` with zero persisted events",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    let Some(session_id) = state.view().session_id() else {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
+        });
+    };
+    drop(
+        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+            .map_err(RuntimeError::Kernel)?,
+    );
+    let targets = select_target_jobs(state.view(), options.target)?;
+    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
+    Ok(())
+}
+
 fn reconcile_session_jobs_with_max_events(
     options: &ReconcileOptions,
     max_events: usize,
@@ -436,9 +487,12 @@ fn reconcile_session_jobs_with_max_events(
 
     let persistence =
         SessionPersistence::open(options.state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
-    let (context_log, contexts) =
-        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let (store, context_log, contexts) = persistence
+        .open_session_logs_with_guard::<String, LockedReconcileError, _>(|snapshot, contexts| {
+            validate_reconcile_snapshot(options, snapshot, contexts, max_events)?;
+            Ok(())
+        })
+        .map_err(|err| err.0)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
@@ -1104,6 +1158,51 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
             assert_eq!(parsed["reconciled_jobs"][0]["resolution"], "cancelled");
             assert!(parsed["reconciled_jobs"][0]["cancelled_event"].is_string());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn refused_reconcile_on_locked_context_log_preserves_torn_event_log_bytes() {
+        use std::io::Write as _;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("locked-no-trunc").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+
+            // Append a torn trailing line to event_log.jsonl and hold an exclusive lock on contexts.jsonl.
+            let mut ev_file =
+                fs::OpenOptions::new().append(true).open(tmp.path.join("event_log.jsonl")).ok()?;
+            ev_file.write_all(b"{\"kind\":\"accepted\",\"torn_tail").ok()?;
+            drop(ev_file);
+            let before = snapshot_dir(&tmp.path)?;
+
+            let ctx_lock = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(tmp.path.join("contexts.jsonl"))
+                .ok()?;
+            ctx_lock.try_lock().ok()?;
+
+            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+            let res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(
+                res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                    symbiote_runtime::StoreError::Backend(ref msg)
+                ))) if msg.contains("exclusive lock")
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+            drop(ctx_lock.unlock());
+            drop(ctx_lock);
             Some(())
         })();
         assert_eq!(checked, Some(()));
