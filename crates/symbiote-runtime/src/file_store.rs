@@ -564,45 +564,85 @@ struct MaterializedLogPair {
 }
 
 impl MaterializedLogPair {
-    fn rollback_created_with<R>(
+    fn rollback_created_with<R, S>(
         &self,
+        dir: &Path,
         event_path: &Path,
         context_path: &Path,
         mut remove_fn: R,
+        mut sync_dir_fn: S,
     ) -> Result<(), String>
     where
         R: FnMut(&Path) -> io::Result<()>,
+        S: FnMut(&Path) -> Result<(), StoreError>,
     {
         let mut failures = Vec::new();
-        if self.created_event
-            && let Err(err) = remove_file_ignoring_not_found_with(event_path, &mut remove_fn)
-        {
-            failures.push(format!("`{}`: {err}", event_path.display()));
+        let mut unlinked_any = false;
+        if self.created_event {
+            match remove_file_ignoring_not_found_with(event_path, &mut remove_fn) {
+                Ok(()) => unlinked_any = true,
+                Err(err) => failures.push(format!("`{}`: {err}", event_path.display())),
+            }
         }
-        if self.created_context
-            && let Err(err) = remove_file_ignoring_not_found_with(context_path, &mut remove_fn)
-        {
-            failures.push(format!("`{}`: {err}", context_path.display()));
+        if self.created_context {
+            match remove_file_ignoring_not_found_with(context_path, &mut remove_fn) {
+                Ok(()) => unlinked_any = true,
+                Err(err) => failures.push(format!("`{}`: {err}", context_path.display())),
+            }
+        }
+        if unlinked_any && let Err(err) = sync_dir_fn(dir) {
+            failures.push(format!("sync directory: {err}"));
         }
         if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
     }
 }
 
-fn rollback_pair_error<R>(
+fn rollback_pair_error<R, S>(
     pair: &MaterializedLogPair,
+    dir: &Path,
     event_path: &Path,
     context_path: &Path,
     primary: StoreError,
     remove_fn: R,
+    sync_dir_fn: S,
 ) -> StoreError
 where
     R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&Path) -> Result<(), StoreError>,
 {
-    match pair.rollback_created_with(event_path, context_path, remove_fn) {
+    match pair.rollback_created_with(dir, event_path, context_path, remove_fn, sync_dir_fn) {
         Ok(()) => primary,
         Err(cleanup_err) => {
             StoreError::Backend(format!("{primary}; failed to roll back logs: {cleanup_err}"))
         }
+    }
+}
+
+fn rollback_single_event_error<R, S>(
+    dir: &Path,
+    event_path: &Path,
+    primary: StoreError,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> StoreError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&Path) -> Result<(), StoreError>,
+{
+    match remove_file_ignoring_not_found_with(event_path, remove_fn) {
+        Ok(()) => match sync_dir_fn(dir) {
+            Ok(()) => primary,
+            Err(sync_err) => StoreError::Backend(format!(
+                "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
+                event_path.display()
+            )),
+        },
+        Err(cleanup_err) => attach_cleanup_error(
+            &primary,
+            "roll back newly created event log",
+            event_path,
+            &cleanup_err,
+        ),
     }
 }
 
@@ -855,10 +895,10 @@ impl LockedFile {
         spec: &PairMaterializeSpec<'_>,
         event_existing: Option<Self>,
         context_existing: Option<Self>,
-        mut ops: PairMaterializeOps<S, T, R>,
+        ops: &mut PairMaterializeOps<S, T, R>,
     ) -> Result<MaterializedLogPair, StoreError>
     where
-        S: FnOnce(&Path) -> Result<(), StoreError>,
+        S: FnMut(&Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
@@ -874,16 +914,13 @@ impl LockedFile {
                 Ok(locked) => locked,
                 Err(err) => {
                     return Err(if created_event {
-                        match remove_file_ignoring_not_found_with(spec.event_path, &mut ops.remove)
-                        {
-                            Ok(()) => err,
-                            Err(cleanup_err) => attach_cleanup_error(
-                                &err,
-                                "roll back newly created event log",
-                                spec.event_path,
-                                &cleanup_err,
-                            ),
-                        }
+                        rollback_single_event_error(
+                            spec.dir,
+                            spec.event_path,
+                            err,
+                            &mut ops.remove,
+                            &mut ops.sync_dir,
+                        )
                     } else {
                         err
                     });
@@ -895,10 +932,12 @@ impl LockedFile {
         if let Err(err) = (ops.sync_dir)(spec.dir) {
             return Err(rollback_pair_error(
                 &pair,
+                spec.dir,
                 spec.event_path,
                 spec.context_path,
                 err,
-                ops.remove,
+                &mut ops.remove,
+                &mut ops.sync_dir,
             ));
         }
         if let Some(len) = spec.event_truncate_len
@@ -911,10 +950,12 @@ impl LockedFile {
             );
             return Err(rollback_pair_error(
                 &pair,
+                spec.dir,
                 spec.event_path,
                 spec.context_path,
                 primary,
-                ops.remove,
+                &mut ops.remove,
+                &mut ops.sync_dir,
             ));
         }
         if let Some(len) = spec.context_truncate_len
@@ -927,10 +968,12 @@ impl LockedFile {
             );
             return Err(rollback_pair_error(
                 &pair,
+                spec.dir,
                 spec.event_path,
                 spec.context_path,
                 primary,
-                ops.remove,
+                &mut ops.remove,
+                &mut ops.sync_dir,
             ));
         }
         Ok(pair)
@@ -2379,7 +2422,7 @@ impl SessionPersistence {
         &self,
         guard: G,
         commit: C,
-        ops: PairMaterializeOps<S, T, R>,
+        mut ops: PairMaterializeOps<S, T, R>,
         commit_remove: CR,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
@@ -2387,18 +2430,20 @@ impl SessionPersistence {
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         C: FnOnce(&Path) -> Result<(), E>,
-        S: FnOnce(&Path) -> Result<(), StoreError>,
+        S: FnMut(&Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
         CR: FnMut(&Path) -> io::Result<()>,
     {
-        let prepared = self.prepare_session_logs_with_ops(guard, ops)?;
+        let prepared = self.prepare_session_logs_with_ops(guard, &mut ops)?;
         if let Err(err) = commit(&prepared.canonical_dir) {
             return Err(
                 match prepared.pair.rollback_created_with(
+                    &prepared.canonical_dir,
                     &prepared.event_path,
                     &prepared.context_path,
                     commit_remove,
+                    &mut ops.sync_dir,
                 ) {
                     Ok(()) => err,
                     Err(cleanup_err) => E::from(StoreError::Backend(format!(
@@ -2413,29 +2458,29 @@ impl SessionPersistence {
     fn open_session_logs_with_ops<Item, E, F, S, T, R>(
         &self,
         guard: F,
-        ops: PairMaterializeOps<S, T, R>,
+        mut ops: PairMaterializeOps<S, T, R>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        S: FnOnce(&Path) -> Result<(), StoreError>,
+        S: FnMut(&Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
-        self.prepare_session_logs_with_ops(guard, ops).map(PreparedSessionLogs::into_stores)
+        self.prepare_session_logs_with_ops(guard, &mut ops).map(PreparedSessionLogs::into_stores)
     }
 
     fn prepare_session_logs_with_ops<Item, E, F, S, T, R>(
         &self,
         guard: F,
-        ops: PairMaterializeOps<S, T, R>,
+        ops: &mut PairMaterializeOps<S, T, R>,
     ) -> Result<PreparedSessionLogs<Item>, E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        S: FnOnce(&Path) -> Result<(), StoreError>,
+        S: FnMut(&Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
@@ -4393,21 +4438,38 @@ mod tests {
                         fs::read(bundle_ctx.context_log_path()).ok().as_deref(),
                         Some(&torn_ctx[..])
                     );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
 
-                    // 3. Failing sync_dir on fresh pair rolls back BOTH newly created logs.
+            #[test]
+            fn rolls_back_fresh_pair_and_surfaces_cleanup_failure_when_dir_sync_fails() {
+                use super::super::super::{PairMaterializeOps, remove_path};
+
+                let checked = (|| -> Option<()> {
+                    // 1. Failing sync_dir on fresh pair rolls back BOTH newly created logs and
+                    //    syncs the directory after rollback.
                     let dir_sync = TempSessionDir::new("rollback-sync-dir").ok()?;
                     let bundle_sync = SessionPersistence::open(dir_sync.path()).ok()?;
+                    let mut sync_calls = 0usize;
                     let res_sync = bundle_sync
                         .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                             |_, _, _| Ok(()),
                             PairMaterializeOps {
-                                sync_dir: |_: &Path| {
-                                    Err(StoreError::Backend("simulated dir sync fail".to_owned()))
+                                sync_dir: |d: &Path| {
+                                    sync_calls += 1;
+                                    if sync_calls == 1 {
+                                        Err(StoreError::Backend("simulated dir sync fail".into()))
+                                    } else {
+                                        sync_dir(d)
+                                    }
                                 },
                                 truncate: super::super::super::truncate_and_sync_file,
                                 remove: remove_path,
                             },
                         );
+                    assert_eq!(sync_calls, 2);
                     assert!(matches!(
                         res_sync,
                         Err(StoreError::Backend(ref msg)) if msg == "simulated dir sync fail"
@@ -4415,7 +4477,7 @@ mod tests {
                     assert!(!bundle_sync.event_log_path().exists());
                     assert!(!bundle_sync.context_log_path().exists());
 
-                    // 4. Cleanup failure during rollback is surfaced in the returned error.
+                    // 2. Cleanup failure during rollback is surfaced in the returned error.
                     let dir_clean = TempSessionDir::new("rollback-cleanup-err").ok()?;
                     let bundle_clean = SessionPersistence::open(dir_clean.path()).ok()?;
                     let res_clean = bundle_clean
@@ -4851,6 +4913,149 @@ mod tests {
                                 && msg.contains("failed to roll back logs")
                                 && msg.contains("rollback unlink denied")
                     ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn syncs_directory_after_rollback_unlinks_and_surfaces_sync_error() {
+                use super::super::super::{
+                    PairMaterializeOps, remove_path, truncate_and_sync_file,
+                };
+
+                let checked = (|| -> Option<()> {
+                    // 1. Fresh commit failure unlinks both logs AND invokes sync_dir afterward.
+                    let dir = TempSessionDir::new("commit-rollback-fsync").ok()?;
+                    let bundle = SessionPersistence::open(dir.path()).ok()?;
+                    let mut sync_calls = 0usize;
+                    let mut saw_logs_absent_during_rollback_sync = false;
+                    let res = bundle
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            PairMaterializeOps {
+                                sync_dir: |d: &Path| {
+                                    sync_calls += 1;
+                                    if sync_calls == 2 {
+                                        saw_logs_absent_during_rollback_sync =
+                                            !d.join(EVENT_LOG_FILE_NAME).exists()
+                                                && !d.join(CONTEXT_LOG_FILE_NAME).exists();
+                                    }
+                                    sync_dir(d)
+                                },
+                                truncate: truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                            remove_path,
+                        );
+                    assert!(matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg)) if msg == "commit rejected"
+                    ));
+                    assert_eq!(sync_calls, 2);
+                    assert!(saw_logs_absent_during_rollback_sync);
+
+                    // 2. Rollback directory-sync failure is surfaced alongside the primary error.
+                    let dir_err = TempSessionDir::new("commit-rollback-fsync-err").ok()?;
+                    let bundle_err = SessionPersistence::open(dir_err.path()).ok()?;
+                    let mut err_sync_calls = 0usize;
+                    let res_err = bundle_err
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            PairMaterializeOps {
+                                sync_dir: |d: &Path| {
+                                    err_sync_calls += 1;
+                                    if err_sync_calls == 1 {
+                                        sync_dir(d)
+                                    } else {
+                                        Err(StoreError::Backend("rollback fsync failed".to_owned()))
+                                    }
+                                },
+                                truncate: truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                            remove_path,
+                        );
+                    assert_eq!(err_sync_calls, 2);
+                    assert!(matches!(
+                        res_err,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("commit rejected")
+                                && msg.contains("failed to roll back logs")
+                                && msg.contains("sync directory")
+                                && msg.contains("rollback fsync failed")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn skips_rollback_sync_for_existing_logs_and_surfaces_partial_create_sync_error() {
+                use super::super::super::{
+                    PairMaterializeOps, remove_path, truncate_and_sync_file,
+                };
+
+                let checked = (|| -> Option<()> {
+                    // 1. Existing logs commit failure unlinks nothing and skips rollback sync.
+                    let existing_dir =
+                        TempSessionDir::new("existing-commit-no-rollback-sync").ok()?;
+                    let existing_bundle = SessionPersistence::open(existing_dir.path()).ok()?;
+                    drop(existing_bundle.open_session_logs::<String>().ok()?);
+                    let mut existing_sync_calls = 0usize;
+                    let res_existing = existing_bundle
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("existing commit fail".to_owned())),
+                            PairMaterializeOps {
+                                sync_dir: |d: &Path| {
+                                    existing_sync_calls += 1;
+                                    sync_dir(d)
+                                },
+                                truncate: truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                            remove_path,
+                        );
+                    assert!(matches!(
+                        res_existing,
+                        Err(StoreError::Backend(ref msg)) if msg == "existing commit fail"
+                    ));
+                    assert_eq!(existing_sync_calls, 1);
+
+                    // 2. Partial-create rollback (event created, context create fails) syncs dir
+                    //    and surfaces rollback dir-sync failures.
+                    let partial_dir = TempSessionDir::new("partial-rollback-fsync-err").ok()?;
+                    let partial_bundle = SessionPersistence::open(partial_dir.path()).ok()?;
+                    let partial_ctx = partial_bundle.context_log_path();
+                    let mut partial_sync_calls = 0usize;
+                    let res_partial = partial_bundle
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| {
+                                fs::write(&partial_ctx, b"raced")
+                                    .map_err(|err| StoreError::Backend(err.to_string()))
+                            },
+                            PairMaterializeOps {
+                                sync_dir: |_: &Path| {
+                                    partial_sync_calls += 1;
+                                    Err(StoreError::Backend(
+                                        "partial rollback fsync err".to_owned(),
+                                    ))
+                                },
+                                truncate: truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                        );
+                    assert_eq!(partial_sync_calls, 1);
+                    assert!(matches!(
+                        res_partial,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("failed to sync directory after rolling back")
+                                && msg.contains("partial rollback fsync err")
+                    ));
+                    assert!(!partial_bundle.event_log_path().exists());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -6570,6 +6775,61 @@ mod proptests {
                             prop_assert!(!bundle.event_log_path().exists());
                             prop_assert!(!bundle.context_log_path().exists());
                         }
+                    }
+                }
+
+                #[test]
+                fn syncs_directory_after_rollback_iff_newly_created_logs_were_unlinked(
+                    preseed in any::<bool>(),
+                    fail_rollback_sync in any::<bool>(),
+                ) {
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                        return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                    };
+                    if preseed {
+                        let Ok(opened) = bundle.open_session_logs::<String>() else {
+                            return Err(TestCaseError::fail("preseed open failed"));
+                        };
+                        drop(opened);
+                    }
+                    let mut sync_calls = 0usize;
+                    let res = bundle
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("prop commit fail".to_owned())),
+                            super::super::super::PairMaterializeOps {
+                                sync_dir: |d: &Path| {
+                                    sync_calls += 1;
+                                    if sync_calls == 2 && fail_rollback_sync {
+                                        Err(StoreError::Backend("prop rollback sync fail".to_owned()))
+                                    } else {
+                                        super::super::super::sync_dir(d)
+                                    }
+                                },
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: super::super::super::remove_path,
+                            },
+                            super::super::super::remove_path,
+                        );
+                    let expected_syncs = if preseed { 1 } else { 2 };
+                    prop_assert_eq!(sync_calls, expected_syncs);
+                    if !preseed && fail_rollback_sync {
+                        let surfaced = matches!(
+                            res,
+                            Err(StoreError::Backend(ref msg))
+                                if msg.contains("prop commit fail")
+                                    && msg.contains("prop rollback sync fail")
+                        );
+                        prop_assert!(surfaced);
+                    } else {
+                        let primary_only = matches!(
+                            res,
+                            Err(StoreError::Backend(ref msg)) if msg == "prop commit fail"
+                        );
+                        prop_assert!(primary_only);
                     }
                 }
             }
