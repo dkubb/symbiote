@@ -1597,6 +1597,36 @@ mod tests {
                 }
             }
         }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use proptest::prelude::Arbitrary;
+                use proptest::strategy::{Strategy, ValueTree};
+                use proptest::test_runner::TestRunner;
+
+                use super::super::*;
+
+                #[test]
+                fn generates_both_native_and_llm_actions_deterministically() {
+                    let strategy = <WorkflowAction as Arbitrary>::arbitrary_with(());
+                    let mut runner = TestRunner::deterministic();
+                    let mut saw_native = false;
+                    let mut saw_llm = false;
+                    for _ in 0..32 {
+                        let generated = strategy.new_tree(&mut runner).map(|tree| {
+                            let action = tree.current();
+                            assert_ne!(action.as_native().is_some(), action.as_llm().is_some());
+                            saw_native |= action.is_native();
+                            saw_llm |= action.is_llm();
+                        });
+                        assert_eq!(generated, Ok(()));
+                    }
+                    assert!(saw_native);
+                    assert!(saw_llm);
+                }
+            }
+        }
     }
 }
 
@@ -2290,6 +2320,29 @@ mod proptests {
                                 .is_err()
                             );
                         }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use super::super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig {
+                        max_local_rejects: 0,
+                        ..ProptestConfig::default()
+                    })]
+
+                    #[test]
+                    fn generates_valid_native_and_llm_actions_without_rejections(
+                        action in <WorkflowAction as Arbitrary>::arbitrary_with(()),
+                    ) {
+                        prop_assert_ne!(action.as_native().is_some(), action.as_llm().is_some());
+                        prop_assert!(!action.label().as_str().is_empty());
+                        prop_assert!(action.label().as_str().len() <= 64);
                     }
                 }
             }
