@@ -223,6 +223,16 @@ verin::verus! {
             route
         }
 
+        /// Specification static LLM token budget for a projected [`ActionCostKind`].
+        spec fn spec_kind_budget(self, kind: ActionCostKind) -> int {
+            match kind {
+                ActionCostKind::Native => 0int,
+                ActionCostKind::Llm(capability) => {
+                    self.spec_route_for(capability).spec_token_budget()@
+                }
+            }
+        }
+
         /// Resolve a [`WorkflowAction`] into a deterministic [`ActionExecutionPlan`].
         ///
         /// Native actions resolve to [`ActionExecutionPlan::Native`] with zero
@@ -508,6 +518,65 @@ verin::verus! {
             Self::try_new(0, 0, 0, 0).unwrap()
         }
 
+        /// Record one projected [`ActionCostKind`] resolved under `policy`,
+        /// returning `None` if `total_transitions` is already at `u16::MAX`.
+        #[inline]
+        #[must_use]
+        fn record_cost_kind(
+            self,
+            policy: &RoutingPolicy,
+            kind: &ActionCostKind,
+        ) -> (out: Option<Self>)
+            ensures
+                match out {
+                    None => self.spec_total_transitions() == u16::MAX,
+                    Some(next) => {
+                        self.spec_total_transitions() < u16::MAX
+                            && next.spec_total_transitions()
+                                == self.spec_total_transitions() + 1
+                            && next.spec_native_transitions() as int
+                                + next.spec_llm_transitions() as int
+                                == next.spec_total_transitions() as int
+                            && next.spec_max_llm_token_budget() as int
+                                == self.spec_max_llm_token_budget() as int
+                                    + policy.spec_kind_budget(*kind)
+                            && match *kind {
+                                ActionCostKind::Native => {
+                                    next.spec_native_transitions()
+                                        == self.spec_native_transitions() + 1
+                                        && next.spec_llm_transitions()
+                                            == self.spec_llm_transitions()
+                                        && next.spec_max_llm_token_budget()
+                                            == self.spec_max_llm_token_budget()
+                                }
+                                ActionCostKind::Llm(_) => {
+                                    next.spec_native_transitions()
+                                        == self.spec_native_transitions()
+                                        && next.spec_llm_transitions()
+                                            == self.spec_llm_transitions() + 1
+                                }
+                            }
+                    }
+                },
+        {
+            let total = *self.total_transitions();
+            if total == u16::MAX {
+                return None;
+            }
+            let native = *self.native_transitions();
+            let llm = *self.llm_transitions();
+            let budget = *self.max_llm_token_budget();
+            let (next_native, next_llm, next_budget) = match kind {
+                ActionCostKind::Native => (native + 1, llm, budget),
+                ActionCostKind::Llm(capability) => {
+                    let route = policy.route_for(*capability);
+                    let step_budget = u64::from(route.token_budget().as_u32());
+                    (native, llm + 1, budget + step_budget)
+                }
+            };
+            Self::try_new(next_native, next_llm, total + 1, next_budget).ok()
+        }
+
         /// Record one [`WorkflowAction`] resolved under `policy`, returning `None`
         /// if `total_transitions` is already at `u16::MAX`.
         ///
@@ -553,22 +622,8 @@ verin::verus! {
                     }
                 },
         {
-            let total = *self.total_transitions();
-            if total == u16::MAX {
-                return None;
-            }
-            let native = *self.native_transitions();
-            let llm = *self.llm_transitions();
-            let budget = *self.max_llm_token_budget();
-            let (next_native, next_llm, next_budget) = match action {
-                WorkflowAction::Native(_) => (native + 1, llm, budget),
-                WorkflowAction::Llm(tr) => {
-                    let route = policy.route_for(*tr.capability());
-                    let step_budget = u64::from(route.token_budget().as_u32());
-                    (native, llm + 1, budget + step_budget)
-                }
-            };
-            Self::try_new(next_native, next_llm, total + 1, next_budget).ok()
+            let kind = ActionCostKind::from_action(action);
+            self.record_cost_kind(policy, &kind)
         }
 
         /// Combine two [`WorkflowCostSummary`] values, returning `None` if their
@@ -682,18 +737,112 @@ verin::verus! {
         }
     }
 
+    /// Minimal cost-accounting projection of a [`WorkflowAction`], avoiding owned
+    /// `StepLabel` clones during workflow traversal.
+    enum ActionCostKind {
+        Native,
+        Llm(CapabilityClass),
+    }
+
+    impl ActionCostKind {
+        /// Specification projection of a [`WorkflowAction`] to its cost kind.
+        spec fn spec_from_action(action: WorkflowAction) -> Self {
+            match action {
+                WorkflowAction::Native(_) => Self::Native,
+                WorkflowAction::Llm(tr) => Self::Llm(tr.spec_capability()),
+            }
+        }
+
+        /// Project a [`WorkflowAction`] without cloning its `StepLabel`.
+        #[inline]
+        fn from_action(action: &WorkflowAction) -> (out: Self)
+            ensures
+                out == Self::spec_from_action(*action),
+        {
+            match action {
+                WorkflowAction::Native(_) => Self::Native,
+                WorkflowAction::Llm(tr) => Self::Llm(*tr.capability()),
+            }
+        }
+    }
+
+    /// Recursive specification count of [`ActionCostKind::Native`] items in `kinds`.
+    spec fn spec_kind_native_count(kinds: Seq<ActionCostKind>) -> nat
+        decreases kinds.len(),
+    {
+        if kinds.len() == 0 {
+            0nat
+        } else {
+            spec_kind_native_count(kinds.drop_last())
+                + if kinds.last() is Native { 1nat } else { 0nat }
+        }
+    }
+
+    /// Recursive specification count of [`ActionCostKind::Llm`] items in `kinds`.
+    spec fn spec_kind_llm_count(kinds: Seq<ActionCostKind>) -> nat
+        decreases kinds.len(),
+    {
+        if kinds.len() == 0 {
+            0nat
+        } else {
+            spec_kind_llm_count(kinds.drop_last()) + if kinds.last() is Llm { 1nat } else { 0nat }
+        }
+    }
+
+    /// Recursive specification sum of LLM token budgets across projected `kinds`.
+    spec fn spec_kinds_budget(policy: RoutingPolicy, kinds: Seq<ActionCostKind>) -> int
+        decreases kinds.len(),
+    {
+        if kinds.len() == 0 {
+            0int
+        } else {
+            spec_kinds_budget(policy, kinds.drop_last()) + policy.spec_kind_budget(kinds.last())
+        }
+    }
+
+    /// Specification element-wise projection from `WorkflowAction` to `ActionCostKind`.
+    spec fn spec_project_actions(actions: Seq<WorkflowAction>) -> Seq<ActionCostKind> {
+        Seq::new(actions.len(), |i: int| ActionCostKind::spec_from_action(actions[i]))
+    }
+
+    /// Prove that projecting `WorkflowAction` items to [`ActionCostKind`] preserves
+    /// length, native/LLM counts, and exact static LLM token budgets.
+    proof fn lemma_project_actions_preserves_accounting(
+        policy: RoutingPolicy,
+        actions: Seq<WorkflowAction>,
+    )
+        ensures
+            spec_project_actions(actions).len() == actions.len(),
+            spec_kind_native_count(spec_project_actions(actions)) == spec_native_count(actions),
+            spec_kind_llm_count(spec_project_actions(actions)) == spec_llm_count(actions),
+            spec_kinds_budget(policy, spec_project_actions(actions))
+                == spec_actions_budget(policy, actions),
+        decreases actions.len(),
+    {
+        let projected = spec_project_actions(actions);
+        if actions.len() == 0 {
+            assert(projected =~= Seq::empty());
+        } else {
+            let prefix = actions.drop_last();
+            let projected_prefix = spec_project_actions(prefix);
+            assert(projected.drop_last() =~= projected_prefix);
+            assert(projected.last() == ActionCostKind::spec_from_action(actions.last()));
+            lemma_project_actions_preserves_accounting(policy, prefix);
+        }
+    }
+
     /// Recursive transition-body tree projected from a `WorkflowNet<WorkflowAction, G>`.
     enum ActionTreeNode {
-        Atomic(WorkflowAction),
+        Atomic(ActionCostKind),
         Composite(Vec<ActionTreeNode>),
     }
 
-    /// Specification flattening of one [`ActionTreeNode`] into its atomic action sequence.
-    spec fn spec_flatten_node(node: ActionTreeNode) -> Seq<WorkflowAction>
+    /// Specification flattening of one [`ActionTreeNode`] into its projected cost kinds.
+    spec fn spec_flatten_node(node: ActionTreeNode) -> Seq<ActionCostKind>
         decreases node,
     {
         match node {
-            ActionTreeNode::Atomic(action) => seq![action],
+            ActionTreeNode::Atomic(kind) => seq![kind],
             ActionTreeNode::Composite(children) => {
                 spec_flatten_forest_prefix(children@, children@.len())
             }
@@ -704,7 +853,7 @@ verin::verus! {
     spec fn spec_flatten_forest_prefix(
         nodes: Seq<ActionTreeNode>,
         len: nat,
-    ) -> Seq<WorkflowAction>
+    ) -> Seq<ActionCostKind>
         decreases nodes, len,
     {
         if len == 0 || len > nodes.len() {
@@ -715,8 +864,8 @@ verin::verus! {
         }
     }
 
-    /// Specification flattening of an entire [`ActionTreeNode`] slice into atomic actions.
-    spec fn spec_flatten_forest(nodes: Seq<ActionTreeNode>) -> Seq<WorkflowAction> {
+    /// Specification flattening of an entire [`ActionTreeNode`] slice into projected cost kinds.
+    spec fn spec_flatten_forest(nodes: Seq<ActionTreeNode>) -> Seq<ActionCostKind> {
         spec_flatten_forest_prefix(nodes, nodes.len())
     }
 
@@ -744,6 +893,31 @@ verin::verus! {
         }
     }
 
+    /// Prove that concatenating two projected kind sequences adds their counts and budgets.
+    proof fn lemma_concat_kind_counts_and_budget(
+        policy: RoutingPolicy,
+        left: Seq<ActionCostKind>,
+        right: Seq<ActionCostKind>,
+    )
+        ensures
+            spec_kind_native_count(left + right)
+                == spec_kind_native_count(left) + spec_kind_native_count(right),
+            spec_kind_llm_count(left + right)
+                == spec_kind_llm_count(left) + spec_kind_llm_count(right),
+            spec_kinds_budget(policy, left + right)
+                == spec_kinds_budget(policy, left) + spec_kinds_budget(policy, right),
+        decreases right.len(),
+    {
+        if right.len() == 0 {
+            assert(left + right =~= left);
+        } else {
+            let right_prefix = right.drop_last();
+            assert((left + right).drop_last() =~= left + right_prefix);
+            assert((left + right).last() == right.last());
+            lemma_concat_kind_counts_and_budget(policy, left, right_prefix);
+        }
+    }
+
     /// Prove that flattened forest prefix length is monotonic in the prefix count.
     proof fn lemma_flatten_prefix_len_monotonic(
         nodes: Seq<ActionTreeNode>,
@@ -764,7 +938,7 @@ verin::verus! {
     }
 
     /// Recursively summarize an [`ActionTreeNode`] slice and prove exact
-    /// equivalence to flattened action-sequence accounting.
+    /// equivalence to flattened projected-kind accounting.
     fn summarize_action_nodes(
         policy: &RoutingPolicy,
         nodes: &[ActionTreeNode],
@@ -775,11 +949,12 @@ verin::verus! {
                 Some(summary) => {
                     let flat = spec_flatten_forest(nodes@);
                     flat.len() <= u16::MAX as int
-                        && summary.spec_native_transitions() as nat == spec_native_count(flat)
-                        && summary.spec_llm_transitions() as nat == spec_llm_count(flat)
+                        && summary.spec_native_transitions() as nat
+                            == spec_kind_native_count(flat)
+                        && summary.spec_llm_transitions() as nat == spec_kind_llm_count(flat)
                         && summary.spec_total_transitions() as int == flat.len()
                         && summary.spec_max_llm_token_budget() as int
-                            == spec_actions_budget(*policy, flat)
+                            == spec_kinds_budget(*policy, flat)
                 }
             },
         decreases nodes@,
@@ -791,29 +966,29 @@ verin::verus! {
                 idx <= nodes.len(),
                 ({
                     let flat = spec_flatten_forest_prefix(nodes@, idx as nat);
-                    summary.spec_native_transitions() as nat == spec_native_count(flat)
-                        && summary.spec_llm_transitions() as nat == spec_llm_count(flat)
+                    summary.spec_native_transitions() as nat == spec_kind_native_count(flat)
+                        && summary.spec_llm_transitions() as nat == spec_kind_llm_count(flat)
                         && summary.spec_total_transitions() as int == flat.len()
                         && summary.spec_max_llm_token_budget() as int
-                            == spec_actions_budget(*policy, flat)
+                            == spec_kinds_budget(*policy, flat)
                 }),
             decreases nodes.len() - idx,
         {
             match &nodes[idx] {
-                ActionTreeNode::Atomic(action) => {
-                    let next = summary.record_action(policy, action);
+                ActionTreeNode::Atomic(kind) => {
+                    let next = summary.record_cost_kind(policy, kind);
                     match next {
                         Some(updated) => {
                             proof {
                                 let prev_flat = spec_flatten_forest_prefix(nodes@, idx as nat);
                                 let next_flat =
                                     spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
-                                let step_seq = seq![*action];
-                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*action));
+                                let step_seq = seq![*kind];
+                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*kind));
                                 assert(spec_flatten_node(nodes@[idx as int]) == step_seq);
                                 assert(next_flat =~= prev_flat + step_seq);
                                 assert(next_flat.drop_last() =~= prev_flat);
-                                assert(next_flat.last() == *action);
+                                assert(next_flat.last() == *kind);
                             }
                             summary = updated;
                         }
@@ -822,8 +997,8 @@ verin::verus! {
                                 let prev_flat = spec_flatten_forest_prefix(nodes@, idx as nat);
                                 let next_flat =
                                     spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
-                                let step_seq = seq![*action];
-                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*action));
+                                let step_seq = seq![*kind];
+                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*kind));
                                 assert(spec_flatten_node(nodes@[idx as int]) == step_seq);
                                 assert(next_flat =~= prev_flat + step_seq);
                                 lemma_flatten_prefix_len_monotonic(
@@ -854,7 +1029,7 @@ verin::verus! {
                                         let child_flat = spec_flatten_forest(children@);
                                         assert(spec_flatten_node(nodes@[idx as int]) == child_flat);
                                         assert(next_flat =~= prev_flat + child_flat);
-                                        lemma_concat_counts_and_budget(
+                                        lemma_concat_kind_counts_and_budget(
                                             *policy,
                                             prev_flat,
                                             child_flat,
@@ -906,18 +1081,33 @@ verin::verus! {
     }
 }
 
-fn workflow_to_action_nodes<G>(workflow: &WorkflowNet<WorkflowAction, G>) -> Vec<ActionTreeNode> {
-    workflow
-        .net()
-        .transitions()
-        .iter()
-        .map(|transition| match transition.body() {
-            TransitionBody::Atomic(action) => ActionTreeNode::Atomic(action.clone()),
-            TransitionBody::Composite(child) => {
-                ActionTreeNode::Composite(workflow_to_action_nodes(child))
+/// Maximum number of atomic transitions projected before stopping early to
+/// witness [`CostSummaryError::TransitionCountOverflow`] (`u16::MAX + 1`).
+const MAX_PROJECTED_ATOMIC_NODES: usize = (u16::MAX as usize) + 1;
+
+fn project_action_nodes_bounded<G>(
+    workflow: &WorkflowNet<WorkflowAction, G>,
+    observed_atomic: &mut usize,
+) -> Vec<ActionTreeNode> {
+    let mut nodes = Vec::new();
+    for transition in workflow.net().transitions() {
+        if *observed_atomic >= MAX_PROJECTED_ATOMIC_NODES {
+            break;
+        }
+        match transition.body() {
+            TransitionBody::Atomic(action) => {
+                *observed_atomic += 1;
+                nodes.push(ActionTreeNode::Atomic(ActionCostKind::from_action(action)));
             }
-        })
-        .collect()
+            TransitionBody::Composite(child) => {
+                nodes.push(ActionTreeNode::Composite(project_action_nodes_bounded(
+                    child,
+                    observed_atomic,
+                )));
+            }
+        }
+    }
+    nodes
 }
 
 impl RoutingPolicy {
@@ -926,7 +1116,8 @@ impl RoutingPolicy {
     /// validated `WorkflowNet`.
     ///
     /// Composite transitions are traversed recursively so every declared nested
-    /// atomic [`WorkflowAction`] is counted once. The resulting
+    /// atomic [`WorkflowAction`] is counted once, stopping projection as soon
+    /// as `u16::MAX + 1` atomic transitions have been observed. The resulting
     /// `max_llm_token_budget` is a static sum across declared transitions and
     /// does not bound dynamic re-execution in cyclic feedback loops.
     ///
@@ -938,7 +1129,8 @@ impl RoutingPolicy {
         &self,
         workflow: &WorkflowNet<WorkflowAction, G>,
     ) -> Result<WorkflowCostSummary, CostSummaryError> {
-        let nodes = workflow_to_action_nodes(workflow);
+        let mut observed_atomic = 0usize;
+        let nodes = project_action_nodes_bounded(workflow, &mut observed_atomic);
         summarize_action_nodes(self, &nodes).ok_or(CostSummaryError::TransitionCountOverflow)
     }
 }
@@ -2223,6 +2415,75 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn bounds_projection_at_u16_max_plus_one_for_million_action_workflow() {
+                let checked = sample_policy()
+                    .zip(native_action("step", NativeOperation::FormatCheck))
+                    .map(|(policy, step)| {
+                        let leaf_255 = sequence(vec![step; 255]).ok();
+                        let mid_255 = leaf_255.as_ref().and_then(|wf| repeat_composite(wf, 255));
+                        // 255 * 255 * 16 = 1_040_400 atomic actions; projection stops at 65_536.
+                        let huge = mid_255.as_ref().and_then(|wf| repeat_composite(wf, 16));
+                        assert_eq!(
+                            huge.as_ref().map(|wf| {
+                                let mut observed = 0usize;
+                                let _nodes =
+                                    crate::routing::project_action_nodes_bounded(wf, &mut observed);
+                                observed
+                            }),
+                            Some(crate::routing::MAX_PROJECTED_ATOMIC_NODES)
+                        );
+                        assert_eq!(
+                            huge.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                            Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+
+                        // Exact 65_535 atomic actions (255 * 255 + 255 + 255) succeeds.
+                        let exact_max = mid_255.zip(leaf_255).and_then(|(b65025, b255)| {
+                            let p1 = PlaceId::const_new::<1>();
+                            let p2 = PlaceId::const_new::<2>();
+                            let p3 = PlaceId::const_new::<3>();
+                            let p4 = PlaceId::const_new::<4>();
+                            let t1 = Transition::try_composite(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                b65025,
+                            )
+                            .ok();
+                            let t2 = Transition::try_composite(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                b255.clone(),
+                            )
+                            .ok();
+                            let t3 = Transition::try_composite(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p4],
+                                b255,
+                            )
+                            .ok();
+                            t1.zip(t2)
+                                .zip(t3)
+                                .and_then(|((tr1, tr2), tr3)| {
+                                    PetriNet::try_new(vec![p1, p2, p3, p4], vec![tr1, tr2, tr3])
+                                        .ok()
+                                })
+                                .and_then(|net| WorkflowNet::try_new(net, p1, p4, Vec::new()).ok())
+                        });
+                        assert_eq!(
+                            exact_max
+                                .as_ref()
+                                .and_then(|wf| policy.summarize_workflow(wf).ok())
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((u16::MAX, 0, u16::MAX, 0))
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 
@@ -2792,6 +3053,36 @@ mod proptests {
                             });
                         prop_assert_eq!(
                             atomic_overflow.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                            Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+                    }
+                }
+
+                #[test]
+                fn stops_projection_at_u16_max_plus_one_for_oversized_composite_trees(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    outer_count in 2u16..=16u16,
+                ) {
+                    let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
+                    prop_assert!(built.is_some());
+                    if let Some((policy, label)) = built {
+                        let step = WorkflowAction::native(label, NativeOperation::members()[op_idx]);
+                        let leaf_255 = sequence(vec![step; 255]).ok();
+                        let mid_255 = leaf_255.as_ref().and_then(|wf| repeat_composite_prop(wf, 255));
+                        let huge =
+                            mid_255.as_ref().and_then(|wf| repeat_composite_prop(wf, outer_count));
+                        prop_assert_eq!(
+                            huge.as_ref().map(|wf| {
+                                let mut observed = 0usize;
+                                let _nodes =
+                                    crate::routing::project_action_nodes_bounded(wf, &mut observed);
+                                observed
+                            }),
+                            Some(crate::routing::MAX_PROJECTED_ATOMIC_NODES)
+                        );
+                        prop_assert_eq!(
+                            huge.as_ref().map(|wf| policy.summarize_workflow(wf)),
                             Some(Err(CostSummaryError::TransitionCountOverflow))
                         );
                     }
