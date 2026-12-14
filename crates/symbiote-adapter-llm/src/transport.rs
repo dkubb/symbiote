@@ -1291,20 +1291,26 @@ fn encode_curl_stdin_with_limit(
         .map_err(|_| TransportError::RequestBodyTooLarge { actual, max: MAX_COMMAND_STDIN_BYTES })
 }
 
-fn build_curl_command_spec(
+fn format_curl_max_time(remaining_request_ms: u64) -> String {
+    if remaining_request_ms.is_multiple_of(1_000) {
+        (remaining_request_ms / 1_000).to_string()
+    } else {
+        format!("{}.{:03}", remaining_request_ms / 1_000, remaining_request_ms % 1_000)
+    }
+}
+
+fn build_curl_command_spec_with_max_time(
     program: &ProgramName,
-    request: &HttpRequest,
+    stdin: CommandStdin,
+    max_time_arg: String,
 ) -> Result<CommandSpec, TransportError> {
-    validate_transport_security(request)?;
-    let stdin_raw = build_curl_stdin_config(request);
-    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
     let args = CommandArgs::try_new(vec![
         "-q".to_owned(),
         "-sS".to_owned(),
         "-X".to_owned(),
         "POST".to_owned(),
         "--max-time".to_owned(),
-        request.timeout_secs.into_inner().to_string(),
+        max_time_arg,
         "--write-out".to_owned(),
         "\n%{http_code}".to_owned(),
         "-K".to_owned(),
@@ -1312,6 +1318,20 @@ fn build_curl_command_spec(
     ])
     .map_err(|err| TransportError::IoFailed(err.to_string()))?;
     Ok(CommandSpec { program: program.clone(), args, stdin, working_dir: None })
+}
+
+fn build_curl_command_spec(
+    program: &ProgramName,
+    request: &HttpRequest,
+) -> Result<CommandSpec, TransportError> {
+    validate_transport_security(request)?;
+    let stdin_raw = build_curl_stdin_config(request);
+    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
+    build_curl_command_spec_with_max_time(
+        program,
+        stdin,
+        request.timeout_secs.into_inner().to_string(),
+    )
 }
 
 fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, TransportError> {
@@ -1327,17 +1347,6 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
 }
 
 const CURL_PROCESS_TIMEOUT_GRACE_SECS: u16 = 5;
-
-fn curl_process_timeout(request: &HttpRequest) -> CliTimeoutSecs {
-    let raw = request
-        .timeout_secs
-        .into_inner()
-        .saturating_add(CURL_PROCESS_TIMEOUT_GRACE_SECS)
-        .min(MAX_CLI_TIMEOUT_SECS);
-    NonZeroU16::new(raw)
-        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
-        .unwrap_or(CliTimeoutSecs::MAX)
-}
 
 fn map_process_error(err: &ProcessError) -> TransportError {
     match err {
@@ -1378,16 +1387,75 @@ fn clamp_cli_timeout_to_http(runner_cap: Option<CliTimeoutSecs>) -> Option<Timeo
     TimeoutSecs::try_new(raw).ok()
 }
 
-fn curl_effective_limit(
+fn curl_request_budget_ms(
     request: &HttpRequest,
     runner_cap: Option<CliTimeoutSecs>,
     budget_ms: Option<u64>,
+) -> u64 {
+    shortest_http_budget_ms(request.timeout_secs, clamp_cli_timeout_to_http(runner_cap), budget_ms)
+}
+
+fn curl_process_limit(
+    remaining_request_ms: u64,
+    runner_cap: Option<CliTimeoutSecs>,
+    explicit_budget: bool,
 ) -> (CliTimeoutSecs, u64) {
-    let base = curl_process_timeout(request);
-    let effective = runner_cap.map_or(base, |cap| base.min(cap));
-    let limit_ms =
-        budget_ms.map_or_else(|| effective.as_millis(), |ms| effective.as_millis().min(ms));
-    (effective, limit_ms)
+    let grace_ms = if explicit_budget {
+        0
+    } else {
+        u64::from(CURL_PROCESS_TIMEOUT_GRACE_SECS).saturating_mul(1_000)
+    };
+    let max_cli_ms = u64::from(MAX_CLI_TIMEOUT_SECS).saturating_mul(1_000);
+    let cap_ms = runner_cap.map_or(max_cli_ms, CliTimeoutSecs::as_millis);
+    let process_budget_ms = remaining_request_ms.saturating_add(grace_ms).min(cap_ms);
+    let secs =
+        u16::try_from(process_budget_ms.div_ceil(1_000).clamp(1, u64::from(MAX_CLI_TIMEOUT_SECS)))
+            .unwrap_or(MAX_CLI_TIMEOUT_SECS);
+    let derived = NonZeroU16::new(secs)
+        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
+        .unwrap_or(CliTimeoutSecs::MAX);
+    let process_timeout = runner_cap.map_or(derived, |cap| derived.min(cap));
+    (process_timeout, process_budget_ms)
+}
+
+fn prepare_curl_dispatch_with_anchor(
+    program: &ProgramName,
+    request: &HttpRequest,
+    runner_cap: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+    anchor: &SharedHttpBudgetAnchor,
+    setup_hook: impl FnOnce(),
+) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
+    let request_budget_ms = curl_request_budget_ms(request, runner_cap, budget_ms);
+    if request_budget_ms == 0 {
+        return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
+    }
+    validate_transport_security(request)?;
+    let stdin_raw = build_curl_stdin_config(request);
+    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
+    setup_hook();
+    let remaining_request_ms = anchor.remaining_ms(request_budget_ms);
+    if remaining_request_ms == 0 {
+        return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
+    }
+    let spec = build_curl_command_spec_with_max_time(
+        program,
+        stdin,
+        format_curl_max_time(remaining_request_ms),
+    )?;
+    let (timeout, process_budget_ms) =
+        curl_process_limit(remaining_request_ms, runner_cap, budget_ms.is_some());
+    Ok((spec, timeout, process_budget_ms))
+}
+
+fn prepare_curl_dispatch(
+    program: &ProgramName,
+    request: &HttpRequest,
+    runner_cap: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
+    let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
+    prepare_curl_dispatch_with_anchor(program, request, runner_cap, budget_ms, &anchor, || {})
 }
 
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
@@ -1396,8 +1464,13 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     }
 
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let (_, limit_ms) = curl_effective_limit(request, self.runner.max_timeout(), None);
-        self.post_json_with_budget(request, limit_ms)
+        let (spec, timeout, process_budget_ms) =
+            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
+        let output = self
+            .runner
+            .run_with_budget(&spec, timeout, process_budget_ms)
+            .map_err(|err| map_process_error(&err))?;
+        interpret_curl_output(&output)
     }
 
     fn post_json_with_budget(
@@ -1405,17 +1478,15 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<HttpResponse, TransportError> {
-        let started_at = std::time::Instant::now();
-        if budget_ms == 0 {
-            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-        }
-        let (timeout, limit_ms) =
-            curl_effective_limit(request, self.runner.max_timeout(), Some(budget_ms));
-        let spec = build_curl_command_spec(&self.program, request)?;
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
+            &self.program,
+            request,
+            self.runner.max_timeout(),
+            Some(budget_ms),
+        )?;
         let output = self
             .runner
-            .run_with_budget(&spec, timeout, remaining_ms)
+            .run_with_budget(&spec, timeout, process_budget_ms)
             .map_err(|err| map_process_error(&err))?;
         interpret_curl_output(&output)
     }
@@ -1441,8 +1512,19 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         request: &HttpRequest,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        let (_, limit_ms) = curl_effective_limit(request, self.runner.max_timeout(), None);
-        self.post_json_cancellable_with_budget(request, limit_ms, cancelled)
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let (spec, timeout, process_budget_ms) =
+            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
+        let Some(output) = self
+            .runner
+            .run_cancellable_with_budget(&spec, timeout, process_budget_ms, cancelled)
+            .map_err(|err| map_process_error(&err))?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1451,20 +1533,18 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         budget_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        let started_at = std::time::Instant::now();
         if cancelled.load(AtomicOrdering::Acquire) {
             return Ok(None);
         }
-        if budget_ms == 0 {
-            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-        }
-        let (timeout, limit_ms) =
-            curl_effective_limit(request, self.runner.max_timeout(), Some(budget_ms));
-        let spec = build_curl_command_spec(&self.program, request)?;
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
+            &self.program,
+            request,
+            self.runner.max_timeout(),
+            Some(budget_ms),
+        )?;
         let Some(output) = self
             .runner
-            .run_cancellable_with_budget(&spec, timeout, remaining_ms, cancelled)
+            .run_cancellable_with_budget(&spec, timeout, process_budget_ms, cancelled)
             .map_err(|err| map_process_error(&err))?
         else {
             return Ok(None);
@@ -1478,23 +1558,15 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<HttpResponse>, TransportFailure> {
-        let started_at = std::time::Instant::now();
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        if budget_ms == Some(0) {
-            return Err(TransportFailure::from_error(TransportError::TimedOut(
-                "request deadline budget exhausted".to_owned(),
-            )));
-        }
-        let (timeout, limit_ms) =
-            curl_effective_limit(request, self.runner.max_timeout(), budget_ms);
-        let spec = build_curl_command_spec(&self.program, request)
-            .map_err(TransportFailure::from_error)?;
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        let (spec, timeout, process_budget_ms) =
+            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
+                .map_err(TransportFailure::from_error)?;
         let Some(output) = self
             .runner
-            .run_with_stop_handle(&spec, Some(timeout), Some(remaining_ms), cancelled)
+            .run_with_stop_handle(&spec, Some(timeout), Some(process_budget_ms), cancelled)
             .map_err(map_process_failure)?
         else {
             return Ok(None);
@@ -1540,8 +1612,13 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
     }
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
-        let (_, limit_ms) = curl_effective_limit(request, self.runner.max_timeout(), None);
-        self.spawn_post_json_with_budget(request, limit_ms)
+        let (spec, timeout, process_budget_ms) =
+            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
+        let handle = self
+            .runner
+            .spawn_with_budget(&spec, timeout, process_budget_ms)
+            .map_err(|err| map_process_error(&err))?;
+        Ok(CurlSpawnedRequest { handle })
     }
 
     fn spawn_post_json_with_budget(
@@ -1549,17 +1626,15 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<Self::Handle, TransportError> {
-        let started_at = std::time::Instant::now();
-        if budget_ms == 0 {
-            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-        }
-        let (timeout, limit_ms) =
-            curl_effective_limit(request, self.runner.max_timeout(), Some(budget_ms));
-        let spec = build_curl_command_spec(&self.program, request)?;
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
+            &self.program,
+            request,
+            self.runner.max_timeout(),
+            Some(budget_ms),
+        )?;
         let handle = self
             .runner
-            .spawn_with_budget(&spec, timeout, remaining_ms)
+            .spawn_with_budget(&spec, timeout, process_budget_ms)
             .map_err(|err| map_process_error(&err))?;
         Ok(CurlSpawnedRequest { handle })
     }
@@ -1569,20 +1644,12 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         request: &HttpRequest,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, TransportFailure> {
-        let started_at = std::time::Instant::now();
-        if budget_ms == Some(0) {
-            return Err(TransportFailure::from_error(TransportError::TimedOut(
-                "request deadline budget exhausted".to_owned(),
-            )));
-        }
-        let (timeout, limit_ms) =
-            curl_effective_limit(request, self.runner.max_timeout(), budget_ms);
-        let spec = build_curl_command_spec(&self.program, request)
-            .map_err(TransportFailure::from_error)?;
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        let (spec, timeout, process_budget_ms) =
+            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
+                .map_err(TransportFailure::from_error)?;
         let handle = self
             .runner
-            .spawn_with_stop_handle(&spec, Some(timeout), Some(remaining_ms))
+            .spawn_with_stop_handle(&spec, Some(timeout), Some(process_budget_ms))
             .map_err(map_process_failure)?;
         Ok(CurlSpawnedRequest { handle })
     }
@@ -2277,8 +2344,17 @@ mod tests {
                             assert_eq!(spec.program.as_str(), "curl");
                             assert!(spec.args.contains(&"-K".to_owned()));
                             assert!(spec.args.contains(&"-".to_owned()));
-                            assert!(spec.args.contains(&"--max-time".to_owned()));
-                            assert!(spec.args.contains(&"30".to_owned()));
+                            let max_time_idx = spec.args.iter().position(|arg| arg == "--max-time");
+                            assert!(max_time_idx.is_some());
+                            if let Some(idx) = max_time_idx {
+                                let raw_max_time =
+                                    spec.args.get(idx + 1).and_then(|s| s.parse::<f64>().ok());
+                                assert!(
+                                    raw_max_time.is_some_and(|v| v > 0.0 && v <= 30.0),
+                                    "unexpected --max-time value: {:?}",
+                                    spec.args.get(idx + 1)
+                                );
+                            }
                             // Credentials and payload MUST NOT appear in process argv or Debug/Display formatting.
                             assert!(!spec.args.iter().any(|arg| arg.contains("sk-never-in-argv")));
                             assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
@@ -3623,17 +3699,85 @@ mod tests {
         #[test]
         fn curl_transport_clamps_pre_setup_budget_to_runner_ceiling_and_forwards_stop_spawn() {
             let cap = symbiote_adapter_cli::CliTimeoutSecs::const_new::<4>();
+            let cap30 = symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>();
             let checked = sample_request(Vec::new(), r#"{"req":"curl-cap"}"#).map(|req| {
-                // Request timeout is 30s (curl process timeout = 35s), runner ceiling is 4s.
-                assert_eq!(super::super::curl_effective_limit(&req, Some(cap), None), (cap, 4_000));
+                // Request expiry is separate from process cleanup grace.
+                assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), None), 4_000);
                 assert_eq!(
-                    super::super::curl_effective_limit(&req, Some(cap), Some(10_000)),
-                    (cap, 4_000)
+                    super::super::curl_request_budget_ms(&req, Some(cap), Some(10_000)),
+                    4_000
+                );
+                assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), Some(750)), 750);
+                assert_eq!(
+                    super::super::curl_process_limit(750, Some(cap), true),
+                    (symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>(), 750)
                 );
                 assert_eq!(
-                    super::super::curl_effective_limit(&req, Some(cap), Some(750)),
-                    (cap, 750)
+                    super::super::curl_process_limit(700, Some(cap30), false),
+                    (symbiote_adapter_cli::CliTimeoutSecs::const_new::<6>(), 5_700)
                 );
+
+                // Deterministic setup-delay tests using ManualClock:
+                // 1) 1s request + 30s runner ceiling + 1.2s setup -> rejected BEFORE launch!
+                let mut one_sec_req = req.clone();
+                one_sec_req.timeout_secs = TimeoutSecs::const_new::<1>();
+                let clk1 = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor1 = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk1),
+                    started_at: symbiote_runtime::ClockPort::now(clk1.as_ref()),
+                };
+                let expired_res = super::super::prepare_curl_dispatch_with_anchor(
+                    &ProgramName::CURL,
+                    &one_sec_req,
+                    Some(cap30),
+                    None,
+                    &anchor1,
+                    || {
+                        let _ = clk1.advance_millis(1_200);
+                    },
+                );
+                assert!(matches!(expired_res, Err(TransportError::TimedOut(_))));
+
+                // 2) 1s request + 30s ceiling + 300ms setup -> --max-time 0.700, process budget 5_700ms.
+                let clk2 = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor2 = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk2),
+                    started_at: symbiote_runtime::ClockPort::now(clk2.as_ref()),
+                };
+                let partial_res = super::super::prepare_curl_dispatch_with_anchor(
+                    &ProgramName::CURL,
+                    &one_sec_req,
+                    Some(cap30),
+                    None,
+                    &anchor2,
+                    || {
+                        let _ = clk2.advance_millis(300);
+                    },
+                );
+                assert!(partial_res.is_ok());
+                if let Ok((spec, timeout, process_budget_ms)) = partial_res {
+                    assert!(spec.args.contains(&"0.700".to_owned()));
+                    assert_eq!(timeout, symbiote_adapter_cli::CliTimeoutSecs::const_new::<6>());
+                    assert_eq!(process_budget_ms, 5_700);
+                }
+
+                // 3) Explicit budget exhausted during setup -> rejected BEFORE delegating to runner!
+                let clk3 = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor3 = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk3),
+                    started_at: symbiote_runtime::ClockPort::now(clk3.as_ref()),
+                };
+                let explicit_exhausted = super::super::prepare_curl_dispatch_with_anchor(
+                    &ProgramName::CURL,
+                    &req,
+                    Some(cap),
+                    Some(750),
+                    &anchor3,
+                    || {
+                        let _ = clk3.advance_millis(750);
+                    },
+                );
+                assert!(matches!(explicit_exhausted, Err(TransportError::TimedOut(_))));
 
                 let mut curl = CurlHttpTransport::new(CurlCeilingSpyRunner {
                     ceiling: Some(cap),
@@ -3641,7 +3785,7 @@ mod tests {
                 });
                 assert!(curl.post_json(&req).is_ok());
                 assert_eq!(curl.runner().last_timeout, Some(cap));
-                assert!(curl.runner().last_budget_ms.is_some_and(|ms| ms <= 4_000));
+                assert!(curl.runner().last_budget_ms.is_some_and(|ms| ms > 0 && ms <= 4_000));
 
                 assert!(matches!(
                     curl.spawn_post_json_with_stop_handle(&req, Some(0)),
@@ -3650,7 +3794,7 @@ mod tests {
                 let ok_spawn = curl.spawn_post_json_with_stop_handle(&req, Some(10_000));
                 assert!(ok_spawn.is_ok());
                 assert_eq!(curl.runner().last_timeout, Some(cap));
-                assert!(curl.runner().last_budget_ms.is_some_and(|ms| ms <= 4_000));
+                assert!(curl.runner().last_budget_ms.is_some_and(|ms| ms > 0 && ms <= 4_000));
 
                 curl.runner_mut().fail_with_stop = true;
                 assert!(matches!(
