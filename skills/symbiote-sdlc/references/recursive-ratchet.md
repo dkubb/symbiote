@@ -153,12 +153,18 @@ in chat history:
 - When a design or review choice reveals a recurring preference, capture a
   candidate entry in the handoff with:
     1. **Name and rule** — clear statement in `asd-ste100` Strict mode.
+    1. **Origin** — motivating `Task:` ID or incident.
     1. **Distinction and expected outcome** — what bad pattern it prevents or
        what good property it preserves.
-    1. **What evidence could change it** — conditions that would justify
-       revising or retiring the preference.
-    1. **Enforcement owner** — `prose/rubric`, `clippy`, `dylint`, `type`, or
-       `test/proof`.
+    1. **Revisit when** — concrete evidence or changed condition that would
+       justify revising or retiring the preference.
+    1. **Enforcement owner & status** — `prose/rubric`, `clippy`, `dylint`,
+       `xtask verify`, `type`, or `test/proof`, tagged explicitly as active or
+       `planned (<TASK-ID>)`.
+- Carry the same **constraint provenance** (`origin_task`, `enforcement_owner`,
+  and `Revisit when:`) on every ratified entry in `spec/PREFERENCES.md`, every
+  mechanical check in `xtask`, and every shrinking allowlist entry so rules
+  never fossilize after their founding assumption changes.
 - Dan explicitly ratifies candidate preferences before they enter
   `spec/PREFERENCES.md` as active policy. Usually observe a judgment recur
   before generalizing a single incident into a standing rule.
@@ -184,6 +190,10 @@ into deterministic lints as soon as they earn their cost:
   in production code or tests to evade `clippy::unwrap_used` or mask invalid
   state. Propagate errors with `?` or fail loudly, and graduate recurring
   patterns into `cargo xtask verify` and `dylint` checks.
+- **Prefer compiler-enforced boundaries over custom AST scanners**: before
+  writing a new `syn` or text scanner in `xtask`, check whether Rust module
+  visibility, a sealed constructor token, a `verin` type, or a built-in Clippy
+  lint can reject the violation at compile time with less maintenance mass.
 - **Graduate custom preferences into `dylint`**: when a ratified preference or
   domain-specific invariant cannot be expressed cleanly via Rust types or
   built-in Clippy lints, implement it as a custom `dylint` lint.
@@ -235,10 +245,23 @@ deterministically?"**
        `skills/README.md` lists no missing skills.
     1. Every relative Markdown link across `skills/` (and `docs/` / `spec/`)
        resolves to an existing target.
-- **Concrete example (`spec/`)**:
-    1. `spec/GLOSSARY.md` has unique canonical terms with no duplicate entries.
-    1. Trace IDs referenced in tests, `.feature` files, or formal models
-       resolve cleanly with no dangling references.
+- **Concrete example (`spec/` and `docs/`)**:
+    1. `spec/GLOSSARY.md` has unique canonical terms with an explicit `Scope`
+       column and zero duplicate entries.
+    1. Trace IDs referenced in `.feature` files bind to executable tests
+       (`#[test]` or `proptest!`, never bare comments) with zero dangling
+       references.
+    1. Every `cargo xtask <cmd>` cited in `AGENTS.md`, `docs/`, `spec/`, and
+       `skills/` parses as a real `TaskCommand` unless explicitly labeled
+       `planned (<TASK-ID>)`.
+    1. Crate lists, port inventories, and Verus-verified crate tables in
+       `docs/architecture.md` and `docs/verification.md` stay synchronized
+       with `Cargo.toml` and `PUBLIC_TRAIT_MANIFEST` (verified mechanically or
+       generated rather than hand-maintained as parallel copies).
+    1. Every `completed` task in `plan.yaml` has a reachable `git_head_revision`
+       OID in Git and an `evidence:` block (or explicit `evidence_waived:`
+       reason) with every contract clause either delivered or split to a named
+       follow-up task.
 - **Verifier honesty**: every `cargo xtask verify` status message and check
   name must state the exact scope it actually inspects. Never print
   `AST hygiene` for a substring scan or `TCB manifest` for a file-existence
@@ -301,6 +324,8 @@ input to the SDLC itself:
    become blocking. When governing meaning, ranking, or assurance changes, bump
    `metadata.version` in `SKILL.md` and run `read-back` on the updated SOP to
    confirm a fresh agent interprets it faithfully.
-1. **Prune what stops paying rent**: remove or simplify any SOP rule, lint, or
-   process step whose maintenance and context cost exceeds the errors it
-   prevents.
+1. **Prune and compact what stops paying rent**: pair `T-RATCHET-*` milestones
+   with deliberate compaction — remove or simplify SOP rules, lints, duplicate
+   domain types, unwired speculative modules, obsolete `verus_keep_ghost`
+   splits, and oversized single-file monoliths whose working-set and
+   maintenance cost exceeds the value they deliver.

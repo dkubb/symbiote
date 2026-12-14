@@ -36,6 +36,19 @@ Rules:
 - Never write per-private-helper Gherkin files. Keep Gherkin at component and
   public behavioral boundaries. Use STE Rust docstrings for type- and
   function-level contracts.
+- **Keep Gherkin steps contract-level (zero symbol leakage):** express
+  `Given / When / Then` steps strictly in terms of observable boundary inputs,
+  transitions, and outputs using approved glossary nouns. Never write Rust
+  `Type::path` symbols, internal snake_case helper names, or test-double names
+  (`Fake*`, `InMemory*`, `Scripted*`, `Deterministic*`) in `.feature` step
+  lines; place Rust code bindings in the executable test doc comment next to
+  its `@TAG`.
+- **Version persisted and external wire contracts explicitly:** every persisted
+  on-disk format (`event_log.jsonl`, `contexts.jsonl`, `plan_bindings.json`,
+  and future session files) and external wire DTO must carry an explicit
+  `format_version` discriminator plus checked-in golden compatibility fixtures
+  under `tests/`. Never infer legacy formats solely from omitted
+  `#[serde(default)]` fields.
 - Never mirror every Rust function in Lean. Keep day-to-day invariants in
   `verin` and Verus proofs close to the code, and add sparing Lean only when a
   cross-cutting law genuinely outgrows local Verus proofs.
@@ -88,14 +101,16 @@ Rules:
 ## 3. Project Glossary (`spec/GLOSSARY.md`)
 
 - Maintain one canonical glossary in `spec/GLOSSARY.md`.
-- Each entry needs: **term**, **part of speech / role**, **concise STE
-  definition**, and **forbidden synonyms** (if any).
-- Scope forbidden synonyms cleanly by architectural layer (Tier 0/1 domain
-  vocabulary vs. Tier 3 external adapter/CLI boundary terms) so
-  `cargo xtask verify` can enforce them deterministically without false
-  positives on external protocol names.
+- Each entry needs: **term**, **role**, **architectural `Scope`** (`core`,
+  `runtime`, `adapter-cli`, `plan`, `atlas`), **concise STE definition**, and
+  **forbidden synonyms** (if any).
+- Keep cross-cutting domain vocabulary global (`core` / `runtime`) and OS or
+  adapter-specific concepts scoped to their owning crate so
+  `cargo xtask verify` enforces forbidden synonyms cleanly per crate path
+  without broad global exemptions or false positives on external protocol
+  names.
 - Reuse the exact same domain noun/verb across Gherkin scenarios, Verus/Lean
-  declarations, and Rust types/docstrings.
+  declarations, and Rust types/docstrings within its declared scope.
 - Introducing a new concept or renaming an existing one is an explicit glossary
   change, never casual prose variation.
 
@@ -154,7 +169,12 @@ Every atomic commit is a semantic delta across its owned surfaces:
 Having three surfaces only pays off if disagreements stay visible:
 
 - Enforce 100% `@TAG` trace parity between `spec/features/*.feature` and
-  executable tests (checked deterministically in `cargo xtask verify`).
+  executable tests (`#[test]` or `proptest!`, never bare comments), checked
+  deterministically in `cargo xtask verify`.
+- Record each Verus/Lean proof claim's exact executable linkage tier in
+  `docs/verification.md` (`exec ensures`, `verified helper call`, or
+  `model + tests/DST`) so abstract model proofs are never mistaken for direct
+  proofs of unverified executable functions.
 - Periodically spawn a fresh worker to derive behavior purely from the Rust
   implementation and compare it against the Gherkin spec and formal proofs.
 - When any two surfaces disagree:

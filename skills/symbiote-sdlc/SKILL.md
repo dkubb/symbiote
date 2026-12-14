@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v2"
+  version: "2026-12-v3"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -185,39 +185,75 @@ Load these local references when needed:
 Load [`references/triad-and-glossary.md`](references/triad-and-glossary.md)
 and apply the triad according to task maturity and boundary criticality:
 
-- **Glossary first**: use only approved terms from `spec/GLOSSARY.md` (scoped
-  by architectural layer). Propose and define any new domain term explicitly.
-  Never introduce silent synonyms.
-- **Gherkin first at behavioral boundaries**: write `Given / When / Then`
-  scenarios first using approved glossary terms, `@TAG` IDs, and `asd-ste100`
-  Strict prose. Never defer `.feature` specs to a trailing wrap-up commit.
+- **Glossary first (layer-scoped)**: use only approved terms from
+  `spec/GLOSSARY.md` within each entry's declared architectural `Scope`
+  (`core`, `runtime`, `adapter-cli`, `plan`, `atlas`). Keep cross-cutting
+  domain concepts global and OS or adapter mechanics local to their owning
+  crate. Propose and define any new domain term explicitly. Never introduce
+  silent synonyms within scope.
+- **Gherkin first at behavioral boundaries (zero symbol leakage)**: write
+  `Given / When / Then` scenarios first using approved glossary terms, `@TAG`
+  IDs, and `asd-ste100` Strict prose. State observable boundary inputs,
+  transitions, and outputs only — never put Rust `Type::path` symbols, internal
+  helper names, or test-double names (`Fake*`, `InMemory*`, `Scripted*`) in
+  `.feature` steps (keep code bindings in the executable test doc comment next
+  to `@TAG`). Never defer `.feature` specs to a trailing wrap-up commit.
   Cross-check and iterate with code until both match at the specificity proper
   to each medium.
-- **`verin` + Verus first (+ sparing Lean at edges)**: encode domain bounds and
-  core state-machine invariants with `verin` and inline Verus proofs. Reserve
-  sparing Lean for subtle cross-cutting edge laws that outgrow local Verus
-  proofs. Skip formal proofs for trivial glue or disposable spikes (record the
-  explicit reason).
+- **Explicit compatibility versioning at persisted and wire boundaries**: give
+  every persisted on-disk format (`event_log.jsonl`, `contexts.jsonl`,
+  `plan_bindings.json`, and future session files) and external wire DTO an
+  explicit `format_version` discriminator plus checked-in golden compatibility
+  fixtures; never infer legacy versions solely from omitted `#[serde(default)]`
+  fields.
+- **`verin` + Verus first (+ sparing Lean at edges, honest linkage)**: encode
+  domain bounds and core state-machine invariants with `verin` and inline Verus
+  proofs, and record each proof's exact executable linkage tier in
+  `docs/verification.md` (`exec ensures`, `verified helper call`, or
+  `model + tests/DST`). Reserve sparing Lean for subtle cross-cutting edge laws
+  that outgrow local Verus proofs. Skip formal proofs for trivial glue or
+  disposable spikes (record the explicit reason).
+- **Independent oracles**: simulation and conformance oracles must never
+  evaluate a component by calling its own production decision function; compare
+  materialized public views and persisted side-channel state (metadata,
+  cursors) directly against independent expectations and back each oracle with
+  negative-control tests.
 - **Rust implementation + STE docstrings**: encode invariants in types per
   `data-modelling`, document public types and functions in clear STE using
   glossary words, and bind every `@TAG` Gherkin scenario to executable tests.
+- **Working-set hygiene and periodic compaction**: keep modules within
+  comfortable single-session comprehension. Prefer compiler visibility,
+  sealed types, or `verin` bounds over custom AST scanners in `xtask` whenever
+  the compiler can enforce the rule directly. When extracting inline tests out
+  of production files, prefer `./tests/unit/`, `./tests/integration/`, and
+  `./tests/property/` **across the entire workspace (never halfway)**, and only
+  after verifying that `rti` still discovers method-scoped unit and property
+  tests in that layout.
 - **Bug-fix representation and twins gate**: before implementing any bug fix,
   answer two explicit questions: *"What tighter type, closed set, typestate, or
   Verus invariant makes this bug unrepresentable?"* and *"What twin stores,
   readers, or callers share the same invariant?"* Prefer fixing the
   representation (landing the tighter type and fix atomically) over layering a
   point runtime check onto a loose type, and update every twin together.
-- **Verify every artifact class**: whenever adding or modifying any artifact
-  (code, spec, glossary, skill, doc, or config), ask *"How do we verify this
-  deterministically?"* Encode mechanical invariants (such as skill `symbiote-*`
-  naming, frontmatter schema, `skills/README.md` parity, and dead link checks)
-  in `cargo xtask`. When an invariant cannot be checked deterministically,
-  document it explicitly in a skill, checklist, or `spec/PREFERENCES.md` and
-  state whether it is enforced in pre-work context, post-work review, or both.
+- **Verify every artifact class (active-vs-planned honesty)**: whenever adding
+  or modifying any artifact (code, spec, glossary, skill, doc, or config), ask
+  *"How do we verify this deterministically?"* Encode mechanical invariants
+  (such as skill `symbiote-*` naming, frontmatter schema, `skills/README.md`
+  parity, documented `cargo xtask` command parity, crate/port manifest
+  projections, and dead link checks) in `cargo xtask`. Never document planned
+  commands, lints, or gates in present tense — mark unimplemented rules
+  explicitly as `planned (<TASK-ID>)` until mechanically active. When an
+  invariant cannot be checked deterministically, document it explicitly in a
+  skill, checklist, or `spec/PREFERENCES.md` with its `Revisit when:` condition
+  and state whether it is enforced in pre-work context, post-work review, or
+  both.
 - **Capture verified issues immediately in `plan.yaml`**: as soon as any bug,
   weakness, coverage/RTI gap, or spec mismatch is found and verified (by a
   worker, gate, audit, or trailing reviewer), add it to `plan.yaml` with its
-  evidence and prerequisites instead of tracking it in chat context.
+  evidence and prerequisites instead of tracking it in chat context. Before
+  marking any task `completed`, audit every clause in its contract: every
+  clause must be delivered with verified reachable `git_head_revision` OIDs and
+  `evidence:`, or explicitly split into a named follow-up task.
 - **Treat disagreement as signal**: if Gherkin, Verus/Lean, and Rust disagree,
   do not silently bend one to match another. Capture the exact ambiguity and
   escalate it as a question task or planner query.
@@ -268,8 +304,24 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Task ran in its dedicated `dag-chart` 1:1 worktree with verified claim and
   explicit maturity level (`provisional` or `publishable`).
 - All public specs, Gherkin scenarios, and Rust docstrings use approved
-  `spec/GLOSSARY.md` terms with no silent synonyms and follow `asd-ste100`
-  **Strict** mode without weakening precision or modality.
+  `spec/GLOSSARY.md` terms within their declared `Scope` with no silent
+  synonyms and follow `asd-ste100` **Strict** mode without weakening precision
+  or modality.
+- Gherkin steps describe observable boundary behavior without Rust `Type::path`
+  symbols, internal helper names, or test-double names, and every `@TAG` binds
+  to an executable test (never a bare comment).
+- Persisted on-disk formats and external wire DTOs carry an explicit
+  `format_version` discriminator plus checked-in golden compatibility fixtures.
+- Simulation and conformance oracles verify materialized public views and
+  persisted side-channel state independently without calling production
+  decision functions, and `docs/verification.md` states each proof's exact
+  executable linkage tier.
+- Docs, preferences, and gates state active vs. `planned (<TASK-ID>)` status
+  honestly, and every preference, `xtask verify` check, and allowlist entry
+  records its motivating task, enforcement owner, and `Revisit when:` condition.
+- Every clause of a completed task's `plan.yaml` contract is delivered (with
+  reachable `git_head_revision` OIDs and `evidence:`) or explicitly split into
+  a named follow-up task.
 - Gherkin (written first with 100% `@TAG` test binding), Verus/sparing Lean
   (where applicable), and Rust agree on observable behavior, or any
   disagreement was surfaced explicitly as a decision.
