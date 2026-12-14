@@ -6171,6 +6171,8 @@ fn collect_pub_traits_in_items(
 struct ImportScope {
     crate_ident: String,
     aliases: BTreeMap<String, Vec<String>>,
+    local_defs: BTreeMap<String, Vec<String>>,
+    super_glob_aliases: BTreeMap<String, Vec<String>>,
     globs: Vec<Vec<String>>,
 }
 
@@ -6187,9 +6189,30 @@ impl ImportScope {
             Self {
                 crate_ident: crate_ident.to_owned(),
                 aliases: BTreeMap::new(),
+                local_defs: BTreeMap::new(),
+                super_glob_aliases: BTreeMap::new(),
                 globs: Vec::new(),
             }
         };
+        for item in items {
+            if item_is_cfg_test(item) {
+                continue;
+            }
+            let local_ident = match item {
+                syn::Item::Trait(i) => Some(&i.ident),
+                syn::Item::TraitAlias(i) => Some(&i.ident),
+                syn::Item::Struct(i) => Some(&i.ident),
+                syn::Item::Enum(i) => Some(&i.ident),
+                syn::Item::Union(i) => Some(&i.ident),
+                syn::Item::Mod(i) => Some(&i.ident),
+                syn::Item::Type(i) => Some(&i.ident),
+                _ => None,
+            };
+            if let Some(ident) = local_ident {
+                let name = unraw_ident(ident);
+                scope.local_defs.insert(name.clone(), vec![crate_ident.to_owned(), name]);
+            }
+        }
         let bindings =
             collect_item_use_bindings(items.iter().filter(|item| !item_is_cfg_test(item)));
 
@@ -6208,7 +6231,13 @@ impl ImportScope {
                         && let Some(parent_scope) = parent
                     {
                         for (k, v) in &parent_scope.aliases {
-                            scope.aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        for (k, v) in &parent_scope.local_defs {
+                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        for (k, v) in &parent_scope.super_glob_aliases {
+                            scope.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for g in &parent_scope.globs {
                             if !scope.globs.contains(g) {
@@ -6288,7 +6317,11 @@ impl ImportScope {
             ["super", rest @ ..] => {
                 if let Some(parent_scope) = parent {
                     if let Some((&first, tail)) = rest.split_first()
-                        && let Some(parent_target) = parent_scope.aliases.get(first)
+                        && let Some(parent_target) = parent_scope
+                            .aliases
+                            .get(first)
+                            .or_else(|| parent_scope.local_defs.get(first))
+                            .or_else(|| parent_scope.super_glob_aliases.get(first))
                     {
                         let mut out = parent_target.clone();
                         out.extend(tail.iter().map(|s| (*s).to_owned()));
@@ -6328,6 +6361,16 @@ impl ImportScope {
         }
         if let Some(alias_target) = self.aliases.get(&segs[0]) {
             let mut out = alias_target.clone();
+            out.extend(segs.into_iter().skip(1));
+            return vec![out];
+        }
+        if let Some(local_target) = self.local_defs.get(&segs[0]) {
+            let mut out = local_target.clone();
+            out.extend(segs.into_iter().skip(1));
+            return vec![out];
+        }
+        if let Some(super_target) = self.super_glob_aliases.get(&segs[0]) {
+            let mut out = super_target.clone();
             out.extend(segs.into_iter().skip(1));
             return vec![out];
         }
@@ -10170,13 +10213,21 @@ runs:
             },
         ];
 
-        // Local shadowing trait and `#[cfg(test)]` impl must NOT satisfy parity.
+        // Local shadowing trait (including alongside `use demo_rt::*;`) and `#[cfg(test)]` impl
+        // must NOT satisfy parity.
         dir.write(
             "crates/symbiote-sim/src/lib.rs",
             concat!(
+                "use demo_rt::*;\n",
                 "trait ClockPort {}\n",
                 "struct FakeClock;\n",
                 "impl ClockPort for FakeClock {}\n",
+                "mod shadowed_super {\n",
+                "    use super::*;\n",
+                "    trait TransportPort {}\n",
+                "    struct LocalTransport;\n",
+                "    impl TransportPort for LocalTransport {}\n",
+                "}\n",
                 "#[cfg(test)]\n",
                 "mod tests {\n",
                 "    use demo_rt::StoragePort;\n",
