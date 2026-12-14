@@ -519,7 +519,6 @@ enum Value {
     U64(u64),
     Str(String),
     Seq(Vec<Value>),
-    Fail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -858,7 +857,6 @@ impl<'de> de::Deserializer<'de> for CompactDeserializer {
                 iter: items.into_iter(),
                 human_readable: self.human_readable,
             }),
-            Value::Fail => Err(Error(String::from("injected deserialize failure"))),
         }
     }
 
@@ -875,13 +873,15 @@ fn native_and_llm_transitions_round_trip_compact_serde() -> Result<(), Box<dyn s
         StepLabel::try_new("format-check".to_owned())?,
         NativeOperation::FormatCheck,
     );
-    let _hr_native = to_value(&native, true, None)?;
+    let _hr_native = to_arity_tokens(&native, true, None)?;
     for fail_step in 0..=4 {
-        assert!(to_value(&native, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&native, true, Some(fail_step)).is_err());
     }
     for fail_step in 0..=2 {
-        assert!(to_value(&native, false, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&native, false, Some(fail_step)).is_err());
     }
+    let arity_native = to_arity_tokens(&native, false, None)?;
+    assert_eq!(from_arity_tokens::<NativeTransition>(arity_native)?, native);
     let encoded_native = to_value(&native, false, None)?;
     assert_eq!(from_value::<NativeTransition>(encoded_native.clone(), false)?, native);
     assert!(from_value::<NativeTransition>(encoded_native.clone(), true).is_err());
@@ -892,13 +892,15 @@ fn native_and_llm_transitions_round_trip_compact_serde() -> Result<(), Box<dyn s
 
     let llm =
         LlmTransition::new(StepLabel::try_new("implement".to_owned())?, CapabilityClass::Implement);
-    let _hr_llm = to_value(&llm, true, None)?;
+    let _hr_llm = to_arity_tokens(&llm, true, None)?;
     for fail_step in 0..=4 {
-        assert!(to_value(&llm, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&llm, true, Some(fail_step)).is_err());
     }
     for fail_step in 0..=2 {
-        assert!(to_value(&llm, false, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&llm, false, Some(fail_step)).is_err());
     }
+    let arity_llm = to_arity_tokens(&llm, false, None)?;
+    assert_eq!(from_arity_tokens::<LlmTransition>(arity_llm)?, llm);
     let encoded_llm = to_value(&llm, false, None)?;
     assert_eq!(from_value::<LlmTransition>(encoded_llm.clone(), false)?, llm);
     assert!(from_value::<LlmTransition>(encoded_llm.clone(), true).is_err());
@@ -1064,6 +1066,8 @@ fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::E
     for fail_step in 0..=3 {
         assert!(to_value(&route, false, Some(fail_step)).is_err());
     }
+    let arity_route = to_arity_tokens(&route, false, None)?;
+    assert_eq!(from_arity_tokens::<ModelRoute>(arity_route)?, route);
     let encoded_route = to_value(&route, false, None)?;
     assert_eq!(from_value::<ModelRoute>(encoded_route.clone(), false)?, route);
     assert!(from_value::<ModelRoute>(encoded_route.clone(), true).is_err());
@@ -1081,6 +1085,8 @@ fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::E
     for fail_step in 0..=5 {
         assert!(to_value(&policy, false, Some(fail_step)).is_err());
     }
+    let arity_policy = to_arity_tokens(&policy, false, None)?;
+    assert_eq!(from_arity_tokens::<RoutingPolicy>(arity_policy)?, policy);
     let encoded_policy = to_value(&policy, false, None)?;
     assert_eq!(from_value::<RoutingPolicy>(encoded_policy.clone(), false)?, policy);
     assert!(from_value::<RoutingPolicy>(encoded_policy.clone(), true).is_err());
@@ -1097,6 +1103,8 @@ fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::E
     for fail_step in 0..=4 {
         assert!(to_value(&summary, false, Some(fail_step)).is_err());
     }
+    let arity_summary = to_arity_tokens(&summary, false, None)?;
+    assert_eq!(from_arity_tokens::<WorkflowCostSummary>(arity_summary)?, summary);
     let encoded_summary = to_value(&summary, false, None)?;
     assert_eq!(from_value::<WorkflowCostSummary>(encoded_summary.clone(), false)?, summary);
     assert!(from_value::<WorkflowCostSummary>(encoded_summary.clone(), true).is_err());
@@ -1110,36 +1118,17 @@ fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::E
 #[test]
 fn action_execution_plans_round_trip_compact_serde() -> Result<(), Box<dyn std::error::Error>> {
     let native_plan = ActionExecutionPlan::Native { operation: NativeOperation::FormatCheck };
-    let _hr_native = to_value(&native_plan, true, None)?;
+    let _hr_native = to_arity_tokens(&native_plan, true, None)?;
     for fail_step in 0..=4 {
-        assert!(to_value(&native_plan, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&native_plan, true, Some(fail_step)).is_err());
     }
-    for fail_step in 0..=2 {
-        assert!(to_value(&native_plan, false, Some(fail_step)).is_err());
-    }
-    let encoded_native = to_value(&native_plan, false, None)?;
-    assert_eq!(from_value::<ActionExecutionPlan>(encoded_native.clone(), false)?, native_plan);
-    assert!(from_value::<ActionExecutionPlan>(encoded_native.clone(), true).is_err());
-    assert!(from_value::<ActionExecutionPlan>(Value::Seq(vec![]), false).is_err());
-    assert!(from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::U32(1)]), false).is_err());
-    assert!(
-        from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::Str("native".to_owned())]), false)
-            .is_err()
-    );
-    assert!(
-        from_value::<ActionExecutionPlan>(
-            Value::Seq(vec![Value::Str("native".to_owned()), Value::Str("bogus".to_owned())]),
-            false
-        )
-        .is_err()
-    );
-    if let Value::Seq(mut extra) = encoded_native {
-        let mut fail_trailing = extra.clone();
-        fail_trailing.push(Value::Fail);
-        assert!(from_value::<ActionExecutionPlan>(Value::Seq(fail_trailing), false).is_err());
-        extra.push(Value::Str("trailing".to_owned()));
-        assert!(from_value::<ActionExecutionPlan>(Value::Seq(extra), false).is_err());
-    }
+    assert!(to_arity_tokens(&native_plan, false, Some(0)).is_err());
+    let encoded_native = to_arity_tokens(&native_plan, false, None)?;
+    assert_eq!(encoded_native, vec![BinToken::U32(0), BinToken::Str("format_check".to_owned())]);
+    assert_eq!(from_arity_tokens::<ActionExecutionPlan>(encoded_native.clone())?, native_plan);
+    let mut extra_native = encoded_native;
+    extra_native.push(BinToken::Str("trailing".to_owned()));
+    assert!(from_arity_tokens::<ActionExecutionPlan>(extra_native).is_err());
 
     let route = ModelRoute::new(
         ProviderFamily::Gemini,
@@ -1147,48 +1136,114 @@ fn action_execution_plans_round_trip_compact_serde() -> Result<(), Box<dyn std::
         TokenBudget::const_new::<96_000>(),
     );
     let llm_plan = ActionExecutionPlan::Llm { capability: CapabilityClass::Review, route };
-    let _hr_llm = to_value(&llm_plan, true, None)?;
+    let _hr_llm = to_arity_tokens(&llm_plan, true, None)?;
     for fail_step in 0..=6 {
-        assert!(to_value(&llm_plan, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&llm_plan, true, Some(fail_step)).is_err());
     }
-    for fail_step in 0..=3 {
-        assert!(to_value(&llm_plan, false, Some(fail_step)).is_err());
+    for fail_step in 0..=2 {
+        assert!(to_arity_tokens(&llm_plan, false, Some(fail_step)).is_err());
     }
-    let encoded_llm = to_value(&llm_plan, false, None)?;
-    assert_eq!(from_value::<ActionExecutionPlan>(encoded_llm.clone(), false)?, llm_plan);
-    assert!(from_value::<ActionExecutionPlan>(encoded_llm.clone(), true).is_err());
+    let encoded_llm = to_arity_tokens(&llm_plan, false, None)?;
+    assert_eq!(
+        encoded_llm,
+        vec![
+            BinToken::U32(1),
+            BinToken::Str("review".to_owned()),
+            BinToken::Str("gemini".to_owned()),
+            BinToken::Str("gemini-2.5-pro".to_owned()),
+            BinToken::U32(96_000),
+        ]
+    );
+    assert_eq!(from_arity_tokens::<ActionExecutionPlan>(encoded_llm.clone())?, llm_plan);
+    let mut extra_llm = encoded_llm;
+    extra_llm.push(BinToken::Str("trailing".to_owned()));
+    assert!(from_arity_tokens::<ActionExecutionPlan>(extra_llm).is_err());
+
+    // Back-to-back mixed stream round-trip proves exact arity framing across variants.
+    let pair = vec![native_plan.clone(), llm_plan.clone()];
+    let encoded_pair = to_arity_tokens(&pair, false, None)?;
+    assert_eq!(from_arity_tokens::<Vec<ActionExecutionPlan>>(encoded_pair)?, pair);
+
+    let action = WorkflowAction::native(
+        StepLabel::try_new("format-check".to_owned())?,
+        NativeOperation::FormatCheck,
+    );
+    let mixed = (action, native_plan, llm_plan);
+    let encoded_mixed = to_arity_tokens(&mixed, false, None)?;
+    assert_eq!(
+        from_arity_tokens::<(WorkflowAction, ActionExecutionPlan, ActionExecutionPlan)>(
+            encoded_mixed
+        )?,
+        mixed
+    );
+    Ok(())
+}
+
+#[test]
+fn action_execution_plans_reject_invalid_compact_and_numeric_discriminators() {
+    assert!(from_arity_tokens::<ActionExecutionPlan>(vec![]).is_err());
+    assert!(from_arity_tokens::<ActionExecutionPlan>(vec![BinToken::NotEnum]).is_err());
+    // Replace only the discriminator in an otherwise complete valid payload sequence.
     assert!(
-        from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::Str("llm".to_owned())]), false)
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U32(2),
+            BinToken::Str("format_check".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U16(0),
+            BinToken::Str("format_check".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::Str("x".repeat(256)),
+            BinToken::Str("format_check".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ActionExecutionPlan>(r#"{"kind":0,"operation":"format_check"}"#)
             .is_err()
     );
     assert!(
-        from_value::<ActionExecutionPlan>(
-            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("bogus".to_owned())]),
-            false
+        serde_json::from_str::<ActionExecutionPlan>(
+            r#"{"kind":1,"capability":"review","route":{"provider":"gemini","model":"gemini-2.5-pro","token_budget":96000}}"#
         )
+        .is_err()
+    );
+    assert!(from_arity_tokens::<ActionExecutionPlan>(vec![BinToken::U32(0)]).is_err());
+    assert!(
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U32(0),
+            BinToken::Str("bogus".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(from_arity_tokens::<ActionExecutionPlan>(vec![BinToken::U32(1)]).is_err());
+    assert!(
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U32(1),
+            BinToken::Str("bogus".to_owned()),
+        ])
         .is_err()
     );
     assert!(
-        from_value::<ActionExecutionPlan>(
-            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("review".to_owned())]),
-            false
-        )
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U32(1),
+            BinToken::Str("review".to_owned()),
+        ])
         .is_err()
     );
     assert!(
-        from_value::<ActionExecutionPlan>(
-            Value::Seq(vec![
-                Value::Str("llm".to_owned()),
-                Value::Str("review".to_owned()),
-                Value::U32(99),
-            ]),
-            false
-        )
+        from_arity_tokens::<ActionExecutionPlan>(vec![
+            BinToken::U32(1),
+            BinToken::Str("review".to_owned()),
+            BinToken::U32(99),
+        ])
         .is_err()
     );
-    if let Value::Seq(mut extra) = encoded_llm {
-        extra.push(Value::Str("trailing".to_owned()));
-        assert!(from_value::<ActionExecutionPlan>(Value::Seq(extra), false).is_err());
-    }
-    Ok(())
 }

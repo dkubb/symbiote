@@ -1028,7 +1028,7 @@ impl serde::Serialize for ActionExecutionPlan {
     where
         S: serde::Serializer,
     {
-        use serde::ser::{SerializeMap, SerializeStruct};
+        use serde::ser::SerializeMap;
 
         if serializer.is_human_readable() {
             match self {
@@ -1048,19 +1048,18 @@ impl serde::Serialize for ActionExecutionPlan {
             }
         } else {
             match self {
-                Self::Native { operation } => {
-                    let mut state = serializer.serialize_struct("ActionExecutionPlan", 2)?;
-                    state.serialize_field("kind", "native")?;
-                    state.serialize_field("operation", operation)?;
-                    state.end()
-                }
-                Self::Llm { capability, route } => {
-                    let mut state = serializer.serialize_struct("ActionExecutionPlan", 3)?;
-                    state.serialize_field("kind", "llm")?;
-                    state.serialize_field("capability", capability)?;
-                    state.serialize_field("route", route)?;
-                    state.end()
-                }
+                Self::Native { operation } => serializer.serialize_newtype_variant(
+                    "ActionExecutionPlan",
+                    0,
+                    "native",
+                    operation,
+                ),
+                Self::Llm { capability, route } => serializer.serialize_newtype_variant(
+                    "ActionExecutionPlan",
+                    1,
+                    "llm",
+                    &(capability, route),
+                ),
             }
         }
     }
@@ -1071,6 +1070,9 @@ const MAX_SERDE_DIAGNOSTIC_BYTES: usize = 64;
 
 #[cfg(feature = "serde")]
 const EXECUTION_PLAN_FIELDS: &[&str] = &["kind", "operation", "capability", "route"];
+
+#[cfg(feature = "serde")]
+const EXECUTION_PLAN_VARIANTS: &[&str] = &["native", "llm"];
 
 #[cfg(feature = "serde")]
 const fn bounded_serde_label(raw: &str) -> &str {
@@ -1155,7 +1157,7 @@ impl<'de> serde::Deserialize<'de> for PlanKind {
                     "llm" => Ok(PlanKind::Llm),
                     other => Err(serde::de::Error::unknown_variant(
                         bounded_serde_label(other),
-                        &["native", "llm"],
+                        EXECUTION_PLAN_VARIANTS,
                     )),
                 }
             }
@@ -1166,49 +1168,69 @@ impl<'de> serde::Deserialize<'de> for PlanKind {
 }
 
 #[cfg(feature = "serde")]
-struct ActionExecutionPlanVisitor {
-    human_readable: bool,
+#[derive(Clone, Copy)]
+enum CompactPlanVariant {
+    Native,
+    Llm,
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanVisitor {
+impl<'de> serde::Deserialize<'de> for CompactPlanVariant {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CompactPlanVariantVisitor;
+
+        impl serde::de::Visitor<'_> for CompactPlanVariantVisitor {
+            type Value = CompactPlanVariant;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ActionExecutionPlan variant (`native`/0 or `llm`/1)")
+            }
+
+            fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    0 => Ok(CompactPlanVariant::Native),
+                    1 => Ok(CompactPlanVariant::Llm),
+                    other => Err(serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Unsigned(u64::from(other)),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "native" => Ok(CompactPlanVariant::Native),
+                    "llm" => Ok(CompactPlanVariant::Llm),
+                    other => Err(serde::de::Error::unknown_variant(
+                        bounded_serde_label(other),
+                        EXECUTION_PLAN_VARIANTS,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(CompactPlanVariantVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct ActionExecutionPlanMapVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanMapVisitor {
     type Value = ActionExecutionPlan;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a tagged ActionExecutionPlan with kind `native` or `llm`")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        if self.human_readable {
-            return Err(serde::de::Error::invalid_type(serde::de::Unexpected::Seq, &self));
-        }
-        let kind = seq
-            .next_element::<PlanKind>()?
-            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-        let (plan, expected_len) = match kind {
-            PlanKind::Native => {
-                let operation = seq
-                    .next_element::<NativeOperation>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                (ActionExecutionPlan::Native { operation }, 2)
-            }
-            PlanKind::Llm => {
-                let capability = seq
-                    .next_element::<CapabilityClass>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let route = seq
-                    .next_element::<ModelRoute>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                (ActionExecutionPlan::Llm { capability, route }, 3)
-            }
-        };
-        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-            return Err(serde::de::Error::invalid_length(expected_len + 1, &self));
-        }
-        Ok(plan)
+        f.write_str("a tagged ActionExecutionPlan object with kind `native` or `llm`")
     }
 
     fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
@@ -1282,17 +1304,52 @@ impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanVisitor {
 }
 
 #[cfg(feature = "serde")]
+struct ActionExecutionPlanEnumVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanEnumVisitor {
+    type Value = ActionExecutionPlan;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a compact ActionExecutionPlan enum (`native` or `llm`)")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        use serde::de::VariantAccess;
+
+        let (variant, access) = data.variant::<CompactPlanVariant>()?;
+        match variant {
+            CompactPlanVariant::Native => {
+                let operation = access.newtype_variant::<NativeOperation>()?;
+                Ok(ActionExecutionPlan::Native { operation })
+            }
+            CompactPlanVariant::Llm => {
+                let (capability, route) =
+                    access.newtype_variant::<(CapabilityClass, ModelRoute)>()?;
+                Ok(ActionExecutionPlan::Llm { capability, route })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for ActionExecutionPlan {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let human_readable = deserializer.is_human_readable();
-        deserializer.deserialize_struct(
-            "ActionExecutionPlan",
-            EXECUTION_PLAN_FIELDS,
-            ActionExecutionPlanVisitor { human_readable },
-        )
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_map(ActionExecutionPlanMapVisitor)
+        } else {
+            deserializer.deserialize_enum(
+                "ActionExecutionPlan",
+                EXECUTION_PLAN_VARIANTS,
+                ActionExecutionPlanEnumVisitor,
+            )
+        }
     }
 }
 
@@ -1638,6 +1695,264 @@ mod tests {
                             assert_eq!(llm.token_cost_bound(), 42_000);
                         });
                 assert_eq!(checked, Some(()));
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod serialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <ActionExecutionPlan as Serialize>::serialize as serialize::serialize"
+            )]
+            mod serialize {
+                use super::super::*;
+                use crate::compact_codec::{BinToken, encode_tokens};
+
+                #[test]
+                fn serializes_human_readable_json_and_compact_tuple_variants() {
+                    let checked = route(
+                        ProviderFamily::Gemini,
+                        "gemini-2.5-pro",
+                        TokenBudget::const_new::<96_000>(),
+                    )
+                    .map(|r| {
+                        let native =
+                            ActionExecutionPlan::Native { operation: NativeOperation::FormatCheck };
+                        assert_eq!(
+                            serde_json::to_string(&native).ok().as_deref(),
+                            Some(r#"{"kind":"native","operation":"format_check"}"#)
+                        );
+                        assert!(encode_tokens(&native, true, None).is_ok());
+                        assert_eq!(
+                            encode_tokens(&native, false, None),
+                            Ok(vec![BinToken::U32(0), BinToken::Str("format_check".to_owned())])
+                        );
+                        for fail_step in 0..=4 {
+                            assert!(encode_tokens(&native, true, Some(fail_step)).is_err());
+                        }
+                        assert!(encode_tokens(&native, false, Some(0)).is_err());
+
+                        let llm = ActionExecutionPlan::Llm {
+                            capability: CapabilityClass::Review,
+                            route: r,
+                        };
+                        assert_eq!(
+                            serde_json::to_string(&llm).ok().as_deref(),
+                            Some(
+                                r#"{"kind":"llm","capability":"review","route":{"provider":"gemini","model":"gemini-2.5-pro","token_budget":96000}}"#
+                            )
+                        );
+                        assert!(encode_tokens(&llm, true, None).is_ok());
+                        assert_eq!(
+                            encode_tokens(&llm, false, None),
+                            Ok(vec![
+                                BinToken::U32(1),
+                                BinToken::Str("review".to_owned()),
+                                BinToken::Str("gemini".to_owned()),
+                                BinToken::Str("gemini-2.5-pro".to_owned()),
+                                BinToken::U32(96_000),
+                            ])
+                        );
+                        for fail_step in 0..=6 {
+                            assert!(encode_tokens(&llm, true, Some(fail_step)).is_err());
+                        }
+                        for fail_step in 0..=2 {
+                            assert!(encode_tokens(&llm, false, Some(fail_step)).is_err());
+                        }
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <ActionExecutionPlan as Deserialize>::deserialize as deserialize::deserialize"
+            )]
+            mod deserialize {
+                use super::super::*;
+                use crate::compact_codec::{
+                    BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
+                };
+
+                #[test]
+                fn deserializes_compact_variants_and_rejects_invalid_discriminators() {
+                    let checked = route(
+                        ProviderFamily::Gemini,
+                        "gemini-2.5-pro",
+                        TokenBudget::const_new::<96_000>(),
+                    )
+                    .map(|r| {
+                        let native =
+                            ActionExecutionPlan::Native { operation: NativeOperation::FormatCheck };
+                        let llm = ActionExecutionPlan::Llm {
+                            capability: CapabilityClass::Review,
+                            route: r,
+                        };
+                        for plan in [&native, &llm] {
+                            let tokens = encode_tokens(plan, false, None).ok();
+                            assert_eq!(
+                                tokens.and_then(|t| decode_tokens::<ActionExecutionPlan>(t).ok()),
+                                Some(plan.clone())
+                            );
+                        }
+
+                        assert_eq!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::Str("native".to_owned()),
+                                BinToken::Str("format_check".to_owned()),
+                            ]),
+                            Ok(native)
+                        );
+                        assert_eq!(
+                            decode_tokens::<ActionExecutionPlan>(vec![
+                                BinToken::Str("llm".to_owned()),
+                                BinToken::Str("review".to_owned()),
+                                BinToken::Str("gemini".to_owned()),
+                                BinToken::Str("gemini-2.5-pro".to_owned()),
+                                BinToken::U32(96_000),
+                            ]),
+                            Ok(llm)
+                        );
+
+                        let invalid_compact = [
+                            vec![BinToken::NotEnum],
+                            vec![BinToken::U32(2), BinToken::Str("format_check".to_owned())],
+                            vec![BinToken::U16(0), BinToken::Str("format_check".to_owned())],
+                            vec![
+                                BinToken::Str("bogus".to_owned()),
+                                BinToken::Str("format_check".to_owned()),
+                            ],
+                            vec![BinToken::U32(0), BinToken::Str("bogus".to_owned())],
+                            vec![BinToken::U32(1), BinToken::Str("bogus".to_owned())],
+                            vec![
+                                BinToken::U32(1),
+                                BinToken::Str("review".to_owned()),
+                                BinToken::U32(99),
+                            ],
+                        ];
+                        for bad in invalid_compact {
+                            assert!(decode_tokens::<ActionExecutionPlan>(bad).is_err());
+                        }
+                        assert!(
+                            decode_tokens_with_mode::<ActionExecutionPlan>(
+                                vec![BinToken::U32(0)],
+                                true,
+                            )
+                            .is_err()
+                        );
+                        let oversized = "x".repeat(256);
+                        let oversized_err = decode_tokens::<ActionExecutionPlan>(vec![
+                            BinToken::Str(oversized),
+                            BinToken::Str("format_check".to_owned()),
+                        ])
+                        .err()
+                        .map(|e| e.to_string());
+                        assert!(
+                            oversized_err.as_deref().is_some_and(|m| m.contains("<oversized>"))
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn rejects_truncated_compact_variants() {
+                    let truncated = [
+                        vec![],
+                        vec![BinToken::U32(0)],
+                        vec![BinToken::U32(1)],
+                        vec![BinToken::U32(1), BinToken::Str("review".to_owned())],
+                    ];
+                    for bad in truncated {
+                        assert!(decode_tokens::<ActionExecutionPlan>(bad).is_err());
+                    }
+                }
+
+                #[test]
+                fn deserializes_strict_json_and_rejects_malformed_and_numeric_discriminators() {
+                    let checked = route(
+                        ProviderFamily::Gemini,
+                        "gemini-2.5-pro",
+                        TokenBudget::const_new::<80_000>(),
+                    )
+                    .map(|r| {
+                        let native =
+                            ActionExecutionPlan::Native { operation: NativeOperation::VerifyGate };
+                        let llm = ActionExecutionPlan::Llm {
+                            capability: CapabilityClass::Review,
+                            route: r,
+                        };
+                        for plan in [&native, &llm] {
+                            let json = serde_json::to_string(plan).ok();
+                            assert_eq!(
+                                json.and_then(|raw| {
+                                    serde_json::from_str::<ActionExecutionPlan>(&raw).ok()
+                                }),
+                                Some(plan.clone())
+                            );
+                        }
+
+                        let route_json =
+                            r#"{"provider":"gemini","model":"gemini-2.5-pro","token_budget":80000}"#;
+                        let invalid = [
+                            "123".to_owned(),
+                            r#"["native","verify_gate"]"#.to_owned(),
+                            r#"{"kind":0,"operation":"verify_gate"}"#.to_owned(),
+                            alloc::format!(r#"{{"kind":1,"capability":"review","route":{route_json}}}"#),
+                            r#"{"operation":"verify_gate"}"#.to_owned(),
+                            r#"{"kind":"native","kind":"llm","operation":"verify_gate"}"#.to_owned(),
+                            r#"{"kind":"bogus","operation":"verify_gate"}"#.to_owned(),
+                            r#"{"kind":"native"}"#.to_owned(),
+                            r#"{"kind":"native","operation":"verify_gate","operation":"lint_check"}"#.to_owned(),
+                            r#"{"kind":"native","operation":"bogus"}"#.to_owned(),
+                            r#"{"kind":"native","operation":"verify_gate","capability":"plan"}"#.to_owned(),
+                            alloc::format!(r#"{{"kind":"native","operation":"verify_gate","route":{route_json}}}"#),
+                            r#"{"kind":"native","operation":"verify_gate","extra":true}"#.to_owned(),
+                            alloc::format!(r#"{{"kind":"llm","route":{route_json}}}"#),
+                            r#"{"kind":"llm","capability":"plan"}"#.to_owned(),
+                            alloc::format!(r#"{{"kind":"llm","capability":"plan","capability":"review","route":{route_json}}}"#),
+                            alloc::format!(r#"{{"kind":"llm","capability":"bogus","route":{route_json}}}"#),
+                            alloc::format!(r#"{{"kind":"llm","capability":"plan","route":{route_json},"route":{route_json}}}"#),
+                            r#"{"kind":"llm","capability":"plan","route":123}"#.to_owned(),
+                            alloc::format!(r#"{{"kind":"llm","capability":"plan","route":{route_json},"operation":"verify_gate"}}"#),
+                        ];
+                        for payload in &invalid {
+                            assert!(serde_json::from_str::<ActionExecutionPlan>(payload).is_err());
+                        }
+                        let oversized = "k".repeat(256);
+                        let oversized_key = alloc::format!(
+                            r#"{{"kind":"native","operation":"verify_gate","{oversized}":1}}"#
+                        );
+                        assert!(
+                            serde_json::from_str::<ActionExecutionPlan>(&oversized_key)
+                                .err()
+                                .map(|e| e.to_string())
+                                .as_deref()
+                                .is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        let oversized_kind = alloc::format!(
+                            r#"{{"kind":"{oversized}","operation":"verify_gate"}}"#
+                        );
+                        assert!(
+                            serde_json::from_str::<ActionExecutionPlan>(&oversized_kind)
+                                .err()
+                                .map(|e| e.to_string())
+                                .as_deref()
+                                .is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        let non_string_key =
+                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                                core::iter::once((1u32, 2u32)),
+                            );
+                        assert!(
+                            <ActionExecutionPlan as serde::Deserialize>::deserialize(non_string_key)
+                                .is_err()
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
             }
         }
     }
@@ -2534,6 +2849,196 @@ mod proptests {
                             };
                             prop_assert_eq!(plan.token_cost_bound(), raw_budget);
                         }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod serialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <ActionExecutionPlan as Serialize>::serialize as serialize::serialize"
+            )]
+            mod serialize {
+                use super::super::*;
+                use crate::compact_codec::{BinToken, encode_tokens};
+
+                proptest! {
+                    #[test]
+                    fn emits_expected_json_and_compact_tokens_across_variants(
+                        is_native in any::<bool>(),
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        prov_idx in 0usize..ProviderFamily::members().len(),
+                        raw_budget in 1u32..=MAX_TOKEN_BUDGET,
+                    ) {
+                        if is_native {
+                            let op = NativeOperation::members()[op_idx];
+                            let plan = ActionExecutionPlan::Native { operation: op };
+                            prop_assert_eq!(
+                                serde_json::to_string(&plan).ok(),
+                                Some(alloc::format!(
+                                    r#"{{"kind":"native","operation":"{}"}}"#,
+                                    op.as_str()
+                                ))
+                            );
+                            prop_assert_eq!(
+                                encode_tokens(&plan, false, None),
+                                Ok(vec![BinToken::U32(0), BinToken::Str(op.as_str().to_owned())])
+                            );
+                            prop_assert!(encode_tokens(&plan, true, Some(0)).is_err());
+                            prop_assert!(encode_tokens(&plan, false, Some(0)).is_err());
+                        } else {
+                            let cap = CapabilityClass::members()[cap_idx];
+                            let prov = ProviderFamily::members()[prov_idx];
+                            let route = ModelName::try_new("gpt-5.4".to_owned())
+                                .ok()
+                                .zip(
+                                    core::num::NonZeroU32::new(raw_budget)
+                                        .and_then(|nz| TokenBudget::try_new(nz).ok()),
+                                )
+                                .map(|(m, b)| ModelRoute::new(prov, m, b));
+                            prop_assert!(route.is_some());
+                            if let Some(route) = route {
+                                let plan = ActionExecutionPlan::Llm { capability: cap, route };
+                                prop_assert_eq!(
+                                    encode_tokens(&plan, false, None),
+                                    Ok(vec![
+                                        BinToken::U32(1),
+                                        BinToken::Str(cap.as_str().to_owned()),
+                                        BinToken::Str(prov.as_str().to_owned()),
+                                        BinToken::Str("gpt-5.4".to_owned()),
+                                        BinToken::U32(raw_budget),
+                                    ])
+                                );
+                                prop_assert!(serde_json::to_string(&plan).is_ok());
+                                prop_assert!(encode_tokens(&plan, true, Some(0)).is_err());
+                                prop_assert!(encode_tokens(&plan, false, Some(0)).is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <ActionExecutionPlan as Deserialize>::deserialize as deserialize::deserialize"
+            )]
+            mod deserialize {
+                use super::super::*;
+                use crate::compact_codec::{
+                    BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
+                };
+
+                proptest! {
+                    #[test]
+                    fn round_trips_json_and_compact_and_rejects_invalid_discriminators(
+                        is_native in any::<bool>(),
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        prov_idx in 0usize..ProviderFamily::members().len(),
+                        raw_budget in 1u32..=MAX_TOKEN_BUDGET,
+                        bad_variant in 2u32..=100u32,
+                    ) {
+                        if is_native {
+                            let op = NativeOperation::members()[op_idx];
+                            let plan = ActionExecutionPlan::Native { operation: op };
+                            let json = serde_json::to_string(&plan).ok();
+                            prop_assert_eq!(
+                                json.and_then(|raw| serde_json::from_str::<ActionExecutionPlan>(&raw).ok()),
+                                Some(plan.clone())
+                            );
+                            let tokens = encode_tokens(&plan, false, None).ok();
+                            prop_assert_eq!(
+                                tokens.and_then(|t| decode_tokens::<ActionExecutionPlan>(t).ok()),
+                                Some(plan.clone())
+                            );
+                            prop_assert_eq!(
+                                decode_tokens::<ActionExecutionPlan>(vec![
+                                    BinToken::Str("native".to_owned()),
+                                    BinToken::Str(op.as_str().to_owned()),
+                                ]),
+                                Ok(plan)
+                            );
+                            prop_assert!(
+                                decode_tokens::<ActionExecutionPlan>(vec![
+                                    BinToken::U32(bad_variant),
+                                    BinToken::Str(op.as_str().to_owned()),
+                                ])
+                                .is_err()
+                            );
+                            let bad_json = alloc::format!(
+                                r#"{{"kind":0,"operation":"{}"}}"#,
+                                op.as_str()
+                            );
+                            prop_assert!(serde_json::from_str::<ActionExecutionPlan>(&bad_json).is_err());
+                        } else {
+                            let cap = CapabilityClass::members()[cap_idx];
+                            let prov = ProviderFamily::members()[prov_idx];
+                            let route = ModelName::try_new("gpt-5.4".to_owned())
+                                .ok()
+                                .zip(
+                                    core::num::NonZeroU32::new(raw_budget)
+                                        .and_then(|nz| TokenBudget::try_new(nz).ok()),
+                                )
+                                .map(|(m, b)| ModelRoute::new(prov, m, b));
+                            prop_assert!(route.is_some());
+                            if let Some(route) = route {
+                                let plan = ActionExecutionPlan::Llm { capability: cap, route };
+                                let json = serde_json::to_string(&plan).ok();
+                                prop_assert_eq!(
+                                    json.and_then(|raw| serde_json::from_str::<ActionExecutionPlan>(&raw).ok()),
+                                    Some(plan.clone())
+                                );
+                                let tokens = encode_tokens(&plan, false, None).ok();
+                                prop_assert_eq!(
+                                    tokens.and_then(|t| decode_tokens::<ActionExecutionPlan>(t).ok()),
+                                    Some(plan.clone())
+                                );
+                                prop_assert_eq!(
+                                    decode_tokens::<ActionExecutionPlan>(vec![
+                                        BinToken::Str("llm".to_owned()),
+                                        BinToken::Str(cap.as_str().to_owned()),
+                                        BinToken::Str(prov.as_str().to_owned()),
+                                        BinToken::Str("gpt-5.4".to_owned()),
+                                        BinToken::U32(raw_budget),
+                                    ]),
+                                    Ok(plan)
+                                );
+                                prop_assert!(
+                                    decode_tokens::<ActionExecutionPlan>(vec![
+                                        BinToken::U32(bad_variant),
+                                        BinToken::Str(cap.as_str().to_owned()),
+                                        BinToken::Str(prov.as_str().to_owned()),
+                                        BinToken::Str("gpt-5.4".to_owned()),
+                                        BinToken::U32(raw_budget),
+                                    ])
+                                    .is_err()
+                                );
+                                let bad_json = alloc::format!(
+                                    r#"{{"kind":1,"capability":"{}","route":{{"provider":"{}","model":"gpt-5.4","token_budget":{raw_budget}}}}}"#,
+                                    cap.as_str(),
+                                    prov.as_str()
+                                );
+                                prop_assert!(
+                                    serde_json::from_str::<ActionExecutionPlan>(&bad_json).is_err()
+                                );
+                            }
+                        }
+                        prop_assert!(
+                            decode_tokens::<ActionExecutionPlan>(vec![BinToken::NotEnum]).is_err()
+                        );
+                        prop_assert!(
+                            decode_tokens_with_mode::<ActionExecutionPlan>(
+                                vec![BinToken::U32(0)],
+                                true,
+                            )
+                            .is_err()
+                        );
                     }
                 }
             }
