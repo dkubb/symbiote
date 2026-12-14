@@ -255,8 +255,8 @@ pub trait WorkerPort<Item> {
     }
 
     /// Return this worker's current wall-clock timestamp for evaluating
-    /// recorded durable `Job` deadlines during crash recovery, or `None` when
-    /// this worker has no wall-clock source.
+    /// recorded durable `Job` deadlines, or `None` when this worker has no
+    /// wall-clock source.
     #[must_use]
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         None

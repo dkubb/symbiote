@@ -4217,10 +4217,9 @@ mod durable_persistence_scenarios {
     }
 
     #[test]
-    fn crash_recovery_fails_unowned_expired_job_with_timed_out_and_marks_unexpired_in_doubt() {
+    fn crash_recovery_keeps_unowned_expired_job_in_doubt_preserving_deadline_and_capacity() {
         use std::sync::Arc;
 
-        use symbiote_kernel::FailureKind;
         use symbiote_runtime::{EpochMillis, InMemoryEventLogStore, ManualClock, MonotonicInstant};
 
         let checked = (|| -> Option<()> {
@@ -4268,8 +4267,14 @@ mod durable_persistence_scenarios {
             .ok()?;
             drop(rec_before.tick().ok()?);
             assert_eq!(rec_before.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+            assert_eq!(
+                rec_before.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            assert_eq!(rec_before.view().admission_count(), 1);
 
-            // Case 2: Crash and recover with a fresh unowned worker AT/AFTER deadline -> Failed(TimedOut).
+            // Case 2: Crash and recover AT/AFTER deadline -> STILL InDoubt (wall-clock expiry
+            // does NOT prove physical stop, so capacity stays occupied and deadline is preserved).
             let after_clock = Arc::new(ManualClock::at_epoch(
                 MonotonicInstant::ZERO,
                 origin.saturating_add_millis(5_000),
@@ -4284,18 +4289,16 @@ mod durable_persistence_scenarios {
             )
             .ok()?;
             let after_outcome = rec_after.tick().ok()?;
-            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::Failed));
+            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+            assert_eq!(
+                rec_after.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            assert_eq!(rec_after.view().admission_count(), 1);
             assert!(matches!(
                 after_outcome,
                 TickOutcome::Progressed(acc)
-                    if matches!(
-                        acc.payload(),
-                        Fact::JobFailed {
-                            job: failed_job,
-                            reason: FailureKind::TimedOut,
-                            ..
-                        } if *failed_job == job
-                    )
+                    if matches!(acc.payload(), Fact::JobInDoubt { job: doubted, .. } if *doubted == job)
             ));
 
             // Case 3: Surviving worker that still OWNS the job keeps ownership past deadline.
@@ -4314,6 +4317,85 @@ mod durable_persistence_scenarios {
             .ok()?;
             assert!(matches!(rec_owned.tick(), Ok(TickOutcome::Blocked(_))));
             assert_eq!(rec_owned.view().job(job).map(|rec| rec.phase), Some(JobPhase::Submitted));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn crash_recovery_cancelled_in_doubt_job_stays_consistent_across_deadline_until_resolved() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, InMemoryEventLogStore, ManualClock, MonotonicInstant};
+
+        let checked = (|| -> Option<()> {
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ClockedWorker { clock, timeout_ms: 5_000, owned: None },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+            let job = JobId::const_new::<1>();
+            drop(coord.request_cancel(job).ok()?);
+            let cancel_store = coord.store().clone();
+            let cancel_contexts = coord.contexts().clone();
+
+            let mut rec_before = Coordinator::recover(
+                cancel_store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ClockedWorker {
+                    clock: Arc::new(ManualClock::at_epoch(
+                        MonotonicInstant::ZERO,
+                        origin.saturating_add_millis(4_999),
+                    )),
+                    timeout_ms: 5_000,
+                    owned: None,
+                },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                cancel_contexts.clone(),
+            )
+            .ok()?;
+            drop(rec_before.tick().ok()?);
+            assert_eq!(
+                rec_before.view().job(job).map(|rec| (rec.phase, rec.cancel_requested)),
+                Some((JobPhase::InDoubt, true))
+            );
+
+            // Second recovery at expiry from rec_before's store stays InDoubt with capacity held
+            // until explicit resolve_in_doubt_cancelled confirms physical stop.
+            let mut rec_after = Coordinator::recover(
+                rec_before.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ClockedWorker {
+                    clock: Arc::new(ManualClock::at_epoch(
+                        MonotonicInstant::ZERO,
+                        origin.saturating_add_millis(5_000),
+                    )),
+                    timeout_ms: 5_000,
+                    owned: None,
+                },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                cancel_contexts,
+            )
+            .ok()?;
+            assert!(matches!(rec_after.tick(), Ok(TickOutcome::Blocked(_))));
+            assert_eq!(rec_after.view().admission_count(), 1);
+            drop(rec_after.resolve_in_doubt_cancelled(job).ok()?);
+            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::Cancelled));
+            assert_eq!(rec_after.view().admission_count(), 0);
             Some(())
         })();
         assert_eq!(checked, Some(()));

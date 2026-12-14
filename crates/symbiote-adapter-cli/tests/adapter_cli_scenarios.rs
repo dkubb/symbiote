@@ -1881,18 +1881,33 @@ fn acli_14_cli_workers_enforce_bounded_wall_clock_timeouts() {
 }
 
 #[test]
-fn crash_recovery_records_cli_deadline_and_times_out_unowned_expired_job() {
+fn crash_recovery_records_cli_deadline_and_keeps_unowned_expired_job_in_doubt() {
     use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
 
-    let checked = sequence(vec![CapabilityId::const_new::<1>()]).ok().and_then(|workflow| {
+    let checked = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok()
+    .and_then(|workflow| {
         let origin = EpochMillis::from_millis(1_700_000_000_000);
         let cfg = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>());
+        let mut router = CapabilityTaskRouter::new();
+        assert_eq!(
+            router.insert(
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            ),
+            Ok(None)
+        );
         let worker = ConcurrentCliWorkerPort::with_clock(
             cfg.clone(),
             FailingKillSpawner,
             Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin)),
             Vec::new(),
-        );
+        )
+        .with_task_router(router.clone());
         let mut coord = Coordinator::new(
             InMemoryEventLogStore::new(),
             InMemoryPatternCatalog::new(),
@@ -1911,48 +1926,33 @@ fn crash_recovery_records_cli_deadline_and_times_out_unowned_expired_job() {
                 )
                 .ok()?,
         );
-        // Tick 1: CreateJob, Tick 2: SubmitJob (records durable deadline_epoch_ms = origin + 5_000).
-        drop(coord.tick().ok()?);
-        drop(coord.tick().ok()?);
+        for _ in 0..20 {
+            if matches!(coord.tick(), Ok(TickOutcome::Blocked(_))) {
+                break;
+            }
+        }
 
-        let job = JobId::const_new::<1>();
+        let first = JobId::const_new::<2>();
+        let sibling = JobId::const_new::<3>();
         let expected_deadline = origin.saturating_add_millis(5_000);
         assert_eq!(
-            coord.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+            coord.view().job(first).and_then(|rec| rec.deadline_epoch_ms),
             Some(expected_deadline)
         );
+        assert_eq!(coord.view().job(sibling).map(|rec| rec.phase), Some(JobPhase::Created));
         let store = coord.store().clone();
         let contexts = coord.contexts().clone();
 
-        // Recovering before deadline with a fresh unowned CLI worker marks the job InDoubt.
-        let before_worker = ConcurrentCliWorkerPort::with_clock(
-            cfg.clone(),
-            FailingKillSpawner,
-            Arc::new(ManualClock::at_epoch(
-                MonotonicInstant::ZERO,
-                origin.saturating_add_millis(4_999),
-            )),
-            Vec::new(),
-        );
-        let mut rec_before = Coordinator::recover(
-            store.clone(),
-            InMemoryPatternCatalog::new(),
-            before_worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-            contexts.clone(),
-        )
-        .ok()?;
-        drop(rec_before.tick().ok()?);
-        assert_eq!(rec_before.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
-
-        // Recovering at/after deadline with a fresh unowned CLI worker fails it as TimedOut.
+        // Recovering at/after deadline with a fresh unowned CLI worker MUST keep the job
+        // InDoubt with admission_count == 1 and NEVER admit the sibling while physical stop
+        // of the crashed coordinator's subprocess is unconfirmed.
         let after_worker = ConcurrentCliWorkerPort::with_clock(
             cfg,
             FailingKillSpawner,
             Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, expected_deadline)),
             Vec::new(),
-        );
+        )
+        .with_task_router(router);
         let mut rec_after = Coordinator::recover(
             store,
             InMemoryPatternCatalog::new(),
@@ -1963,19 +1963,19 @@ fn crash_recovery_records_cli_deadline_and_times_out_unowned_expired_job() {
         )
         .ok()?;
         let outcome = rec_after.tick().ok()?;
-        assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::Failed));
+        assert_eq!(rec_after.view().job(first).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+        assert_eq!(
+            rec_after.view().job(first).and_then(|rec| rec.deadline_epoch_ms),
+            Some(expected_deadline)
+        );
         assert!(matches!(
             outcome,
             TickOutcome::Progressed(acc)
-                if matches!(
-                    acc.payload(),
-                    Fact::JobFailed {
-                        job: failed_job,
-                        reason: FailureKind::TimedOut,
-                        ..
-                    } if *failed_job == job
-                )
+                if matches!(acc.payload(), Fact::JobInDoubt { job: doubted, .. } if *doubted == first)
         ));
+        assert!(matches!(rec_after.tick(), Ok(TickOutcome::Blocked(_))));
+        assert_eq!(rec_after.view().admission_count(), 1);
+        assert_eq!(rec_after.view().job(sibling).map(|rec| rec.phase), Some(JobPhase::Created));
         Some(())
     });
     assert_eq!(checked, Some(()));

@@ -1154,7 +1154,7 @@ impl HttpTransportSpawner for PendingHttpSpawner {
 }
 
 #[test]
-fn crash_recovery_records_llm_deadline_and_times_out_unowned_expired_job() {
+fn crash_recovery_records_llm_deadline_and_keeps_unowned_expired_job_in_doubt() {
     use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
 
     let checked = default_config()
@@ -1199,29 +1199,9 @@ fn crash_recovery_records_llm_deadline_and_times_out_unowned_expired_job() {
             let store = coord.store().clone();
             let contexts = coord.contexts().clone();
 
-            // Recovering before deadline with a fresh unowned LLM worker marks the job InDoubt.
-            let before_worker = ConcurrentOpenResponsesWorkerPort::with_clock(
-                cfg.clone(),
-                PendingHttpSpawner,
-                Arc::new(ManualClock::at_epoch(
-                    MonotonicInstant::ZERO,
-                    origin.saturating_add_millis(4_999),
-                )),
-                Vec::new(),
-            );
-            let mut rec_before = Coordinator::recover(
-                store.clone(),
-                InMemoryPatternCatalog::new(),
-                before_worker,
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                contexts.clone(),
-            )
-            .ok()?;
-            drop(rec_before.tick().ok()?);
-            assert_eq!(rec_before.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
-
-            // Recovering at/after deadline with a fresh unowned LLM worker fails it as TimedOut.
+            // Recovering at/after deadline with a fresh unowned LLM worker preserves the
+            // recorded deadline and keeps the job InDoubt so capacity is never released
+            // without physical stop confirmation.
             let after_worker = ConcurrentOpenResponsesWorkerPort::with_clock(
                 cfg,
                 PendingHttpSpawner,
@@ -1238,18 +1218,16 @@ fn crash_recovery_records_llm_deadline_and_times_out_unowned_expired_job() {
             )
             .ok()?;
             let outcome = rec_after.tick().ok()?;
-            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::Failed));
+            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+            assert_eq!(
+                rec_after.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            assert_eq!(rec_after.view().admission_count(), 1);
             assert!(matches!(
                 outcome,
                 TickOutcome::Progressed(acc)
-                    if matches!(
-                        acc.payload(),
-                        Fact::JobFailed {
-                            job: failed_job,
-                            reason: FailureKind::TimedOut,
-                            ..
-                        } if *failed_job == job
-                    )
+                    if matches!(acc.payload(), Fact::JobInDoubt { job: doubted, .. } if *doubted == job)
             ));
             Some(())
         });
