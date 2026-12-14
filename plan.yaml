@@ -1219,9 +1219,10 @@ tasks:
 - id: T-XTASK-NEXTEST
   title: Transition xtask test, coverage, dst-cov, and CI to cargo-nextest while keeping cargo test --doc
   description: 'Transition non-doc test execution in xtask and GitHub Actions CI from cargo test to cargo nextest run (keeping cargo test --workspace --doc for doctests): (1) update plan_test_invocations in xtask/src/main.rs so workspace, unified-feature, isolated schemars schema_tests, and xtask tests execute via cargo nextest run while doc tests remain on cargo test --workspace --doc; (2) update xtask/src/coverage.rs and dst-cov in xtask/src/main.rs to run cargo llvm-cov nextest; (3) add .config/nextest.toml with strict zero-retry deterministic CI/local defaults; (4) pin cargo-nextest@0.9.122 via SHA-pinned taiki-e/install-action in .github/workflows/ci.yml for both ci and coverage jobs; (5) verify all 3,123+ workspace and xtask tests pass under nextest with zero skips/leaks and update docs/verification.md and xtask unit tests.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-VERIN-PIN-CODEX
   git_branch: dkubb/change/xtask-nextest
-  git_base_revision: 53538b617faffff92136feb022999dddd613a59e
+  git_base_revision: 9295a9ae16c2b61d60fbef853cedbf2dcf2f19d3
+  git_head_revision: 3969848e1c68ba7d5a3c0c29599d1ea4a1cab9ec
