@@ -7561,6 +7561,98 @@ fn scan_expr_for_concrete_ports(
     Ok(())
 }
 
+fn scan_macro_tokens_for_concrete_ports(
+    tokens: TokenStream,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    if ctx.violation.is_some() {
+        return Ok(());
+    }
+    let expr_list_parser =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+    if let Ok(exprs) = syn::parse::Parser::parse2(expr_list_parser, tokens.clone()) {
+        for expr in &exprs {
+            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+        }
+        return Ok(());
+    }
+    let repeat_parser =
+        |input: syn::parse::ParseStream<'_>| -> syn::Result<(syn::Expr, syn::Expr)> {
+            let elem: syn::Expr = input.parse()?;
+            let _semi: syn::Token![;] = input.parse()?;
+            let count: syn::Expr = input.parse()?;
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens in repeat macro"));
+            }
+            Ok((elem, count))
+        };
+    if let Ok((elem, count)) = syn::parse::Parser::parse2(repeat_parser, tokens.clone()) {
+        scan_expr_for_concrete_ports(&elem, scope, self_port, ctx)?;
+        scan_expr_for_concrete_ports(&count, scope, self_port, ctx)?;
+        return Ok(());
+    }
+    if let Ok(stmts) = syn::parse::Parser::parse2(syn::Block::parse_within, tokens.clone()) {
+        let block = syn::Block { brace_token: syn::token::Brace::default(), stmts };
+        return scan_block_for_concrete_ports(&block, scope, self_port, ctx);
+    }
+    if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
+        let mut child = ImportScope::from_items(ctx.crate_ident, Some(scope), true, &file.items);
+        extend_scope_with_type_aliases(&mut child, &file.items);
+        return scan_items_for_concrete_ports(&file.items, &child, self_port, ctx);
+    }
+
+    // Fallback for mixed DSL macros (e.g. `matches!(expr, pat)`): split top-level
+    // clauses on `,` / `;` / `=>` and recurse into nested token groups.
+    let stream_tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut chunk = Vec::new();
+    let mut i = 0;
+    while i < stream_tokens.len() {
+        let is_fat_arrow = matches!(
+            (&stream_tokens[i], stream_tokens.get(i + 1)),
+            (TokenTree::Punct(p1), Some(TokenTree::Punct(p2)))
+                if p1.as_char() == '=' && p2.as_char() == '>'
+        );
+        let is_sep =
+            matches!(&stream_tokens[i], TokenTree::Punct(p) if matches!(p.as_char(), ',' | ';'));
+        if is_fat_arrow || is_sep {
+            if !chunk.is_empty() {
+                scan_macro_fallback_chunk(std::mem::take(&mut chunk), scope, self_port, ctx)?;
+            }
+            i += if is_fat_arrow { 2 } else { 1 };
+            continue;
+        }
+        chunk.push(stream_tokens[i].clone());
+        i += 1;
+    }
+    if !chunk.is_empty() {
+        scan_macro_fallback_chunk(chunk, scope, self_port, ctx)?;
+    }
+    Ok(())
+}
+
+fn scan_macro_fallback_chunk(
+    chunk: Vec<TokenTree>,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    if ctx.violation.is_some() {
+        return Ok(());
+    }
+    let chunk_stream: TokenStream = chunk.iter().cloned().collect();
+    if let Ok(expr) = syn::parse2::<syn::Expr>(chunk_stream) {
+        return scan_expr_for_concrete_ports(&expr, scope, self_port, ctx);
+    }
+    for tt in chunk {
+        if let TokenTree::Group(group) = tt {
+            scan_macro_tokens_for_concrete_ports(group.stream(), scope, self_port, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 fn scan_macro_for_concrete_ports(
     mac: &syn::Macro,
     scope: &ImportScope,
@@ -7589,20 +7681,7 @@ fn scan_macro_for_concrete_ports(
             ctx.observed_allowances,
         );
     }
-    let expr_list_parser =
-        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-    if let Ok(exprs) = syn::parse::Parser::parse2(expr_list_parser, mac.tokens.clone()) {
-        for expr in &exprs {
-            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
-        }
-        return Ok(());
-    }
-    if let Ok(file) = syn::parse2::<syn::File>(mac.tokens.clone()) {
-        let mut child = ImportScope::from_items(ctx.crate_ident, Some(scope), true, &file.items);
-        extend_scope_with_type_aliases(&mut child, &file.items);
-        return scan_items_for_concrete_ports(&file.items, &child, self_port, ctx);
-    }
-    Ok(())
+    scan_macro_tokens_for_concrete_ports(mac.tokens.clone(), scope, self_port, ctx)
 }
 
 #[cfg(test)]
@@ -10833,6 +10912,16 @@ runs:
             (
                 "macro argument",
                 "use demo_rt::SystemClock;\npub fn bad() { let _ = vec![SystemClock::new()]; }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "repeat-form macro argument",
+                "pub fn bad() { let _ = vec![demo_rt::SystemClock::new(); 2]; }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "matches macro expression argument",
+                "pub fn bad() { let _ = matches!(demo_rt::SystemClock::new(), _); }\n",
                 "demo-rt::SystemClock",
             ),
         ] {
