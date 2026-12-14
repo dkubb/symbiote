@@ -1475,7 +1475,27 @@ fn build_persisted_plan_bindings(
     }
 }
 
-fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
+#[cfg(unix)]
+fn sync_plan_bindings_dir(dir: &Path) -> Result<(), AppError> {
+    File::open(dir).and_then(|dir_file| dir_file.sync_all()).map_err(|err| AppError::Io {
+        operation: "sync plan bindings directory",
+        detail: format!("`{}`: {err}", dir.display()),
+    })
+}
+
+#[cfg(not(unix))]
+const fn sync_plan_bindings_dir(_dir: &Path) -> Result<(), AppError> {
+    Ok(())
+}
+
+fn save_plan_bindings_with_dir_sync<F>(
+    state_dir: &Path,
+    bindings: &PersistedPlanBindings,
+    sync_dir_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path) -> Result<(), AppError>,
+{
     let bytes = serde_json::to_vec(bindings).map_err(|err| AppError::InvalidConfig {
         field: "plan_bindings",
         detail: format!("failed to serialize plan bindings: {err}"),
@@ -1513,10 +1533,11 @@ fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Res
             detail: format!("`{}`: {err}", target_path.display()),
         });
     }
-    if let Ok(dir) = File::open(state_dir) {
-        drop(dir.sync_all());
-    }
-    Ok(())
+    sync_dir_fn(state_dir)
+}
+
+fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
+    save_plan_bindings_with_dir_sync(state_dir, bindings, sync_plan_bindings_dir)
 }
 
 fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
@@ -4052,6 +4073,54 @@ tasks:
                         if detail.contains("not empty")
                 ));
                 assert_eq!(snapshot_dir_contents(&watermark_dir)?, before_wm);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn save_plan_bindings_propagates_parent_directory_fsync_errors() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-dir-sync").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let state_dir = tmp.path.join("state");
+                fs::create_dir(&state_dir).ok()?;
+
+                let err =
+                    super::super::save_plan_bindings_with_dir_sync(&state_dir, &bindings, |dir| {
+                        Err(AppError::Io {
+                            operation: "sync plan bindings directory",
+                            detail: format!("`{}`: simulated EIO", dir.display()),
+                        })
+                    });
+                assert!(matches!(
+                    err,
+                    Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                        if detail.contains("simulated EIO")
+                ));
+
+                #[cfg(unix)]
+                {
+                    let missing = tmp.path.join("no-such-dir");
+                    assert!(matches!(
+                        super::super::sync_plan_bindings_dir(&missing),
+                        Err(AppError::Io { operation: "sync plan bindings directory", .. })
+                    ));
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));
