@@ -19,68 +19,68 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     And the Context reports empty status
 
   @CTX-004
-  Scenario: Context accepts sequences up to MAX_CONTEXT_ITEMS
+  Scenario: Context accepts sequences up to the item limit
     Given a sequence of 256 items
     When the caller constructs a Context from that sequence
     Then construction succeeds with all 256 items in exact order
 
   @CTX-005
-  Scenario: Context rejects sequences larger than MAX_CONTEXT_ITEMS
+  Scenario: Context rejects sequences larger than the item limit
     Given a sequence of 257 items
     When the caller constructs a Context from that sequence
-    Then construction returns ContextError::LimitExceeded
+    Then construction fails with a limit-exceeded error
 
   @CTX-006
-  Scenario: Context extend appends suffix items immutably
+  Scenario: Context extension appends suffix items immutably
     Given a Context containing items 1 and 2
     When the caller extends the Context with items 3 and 4
     Then the returned Context contains items 1, 2, 3, and 4
     And the original Context still contains only items 1 and 2
 
   @CTX-007
-  Scenario: Context extend rejects combined length above MAX_CONTEXT_ITEMS
+  Scenario: Context extension rejects combined length above the item limit
     Given a Context containing 255 items
     When the caller extends the Context with 2 items
-    Then extend returns ContextError::LimitExceeded
+    Then extension fails with a limit-exceeded error
 
   @CTX-008
-  Scenario: common_prefix_len finds the maximal shared prefix across slices
-    Given slices [1, 2, 3], [1, 2, 4], and [1, 2, 5, 6]
-    When the caller computes common_prefix_len
-    Then common_prefix_len returns 2
-    And an empty slice list returns 0
+  Scenario: Shared prefix length finds the maximal common prefix across sequences
+    Given sequences [1, 2, 3], [1, 2, 4], and [1, 2, 5, 6]
+    When the caller computes the maximal shared prefix length
+    Then the shared prefix length equals 2
+    And an empty list of sequences returns 0
 
   @CTX-009
-  Scenario: Context join rejects an empty input slice
+  Scenario: Context join rejects an empty input list
     Given an empty list of Context inputs
-    When the caller invokes Context::join
-    Then join returns ContextError::EmptyJoin
+    When the caller joins the Context inputs
+    Then joining fails with an empty-join error
 
   @CTX-010
   Scenario: Context join on one Context returns an equal Context
     Given one Context containing items 1, 2, and 3
-    When the caller invokes Context::join on that single Context
-    Then join returns a Context equal to [1, 2, 3]
+    When the caller joins that single Context
+    Then joining returns a Context equal to [1, 2, 3]
 
   @CTX-011
   Scenario: Context join deduplicates the longest common prefix once
     Given Context [1, 2, 3] on port 0 and Context [1, 2, 4] on port 1
-    When the caller invokes Context::join in port order
-    Then join returns [1, 2, 3, 4]
+    When the caller joins the Contexts in port order
+    Then joining returns [1, 2, 3, 4]
 
   @CTX-012
   Scenario: Context join preserves declared input-port order
     Given Context [1, 2] and Context [1, 3]
     When the caller joins [1, 2] before [1, 3]
-    Then join returns [1, 2, 3]
+    Then joining returns [1, 2, 3]
     And when the caller joins [1, 3] before [1, 2]
-    Then join returns [1, 3, 2]
+    Then joining returns [1, 3, 2]
 
   @CTX-013
-  Scenario: Context join rejects combined length above MAX_CONTEXT_ITEMS
+  Scenario: Context join rejects combined length above the item limit
     Given Context A with 200 distinct items and Context B with 100 distinct items sharing no prefix
-    When the caller invokes Context::join
-    Then join returns ContextError::LimitExceeded
+    When the caller joins Context A and Context B
+    Then joining fails with a limit-exceeded error
 
   @CTX-014
   Scenario: EffectiveInput keys with equal capability and Context are equal
@@ -109,20 +109,20 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     When the caller interns Context [1] and then interns Context [2]
     Then the first intern returns ContextId 9223372036854775807
     And interning Context [1] again returns ContextId 9223372036854775807
-    And interning Context [2] returns ContextError::LimitExceeded
+    And interning Context [2] fails with a limit-exceeded error
 
   @CTX-018
-  Scenario: ContextStore caps distinct entries at MAX_CONTEXT_STORE_ENTRIES with hash-indexed deduplication
+  Scenario: ContextStore caps distinct entries at the store entry limit with hash-indexed deduplication
     Given an empty ContextStore
-    When the caller interns MAX_CONTEXT_STORE_ENTRIES distinct Context values and re-interns an existing value
-    Then all MAX_CONTEXT_STORE_ENTRIES distinct Contexts receive ascending ContextIds and the duplicate reuses its existing ContextId
-    And interning one additional distinct Context returns ContextError::StoreCapacityExceeded
-    And restoring more than MAX_CONTEXT_STORE_ENTRIES entries returns ContextStoreError::CapacityExceeded
+    When the caller interns the maximum distinct Context entries and re-interns an existing value
+    Then all distinct Contexts receive ascending ContextIds and the duplicate reuses its existing ContextId
+    And interning one additional distinct Context fails with a store-capacity-exceeded error
+    And restoring more than the maximum distinct Context entries fails with a store-capacity-exceeded error
 
   @CTX-019
-  Scenario: ContextStore rejects Context values whose payload exceeds MAX_CONTEXT_TOTAL_BYTES
+  Scenario: ContextStore rejects Context values whose payload exceeds the byte limit
     Given an empty ContextStore
-    When the caller interns a Context at MAX_CONTEXT_TOTAL_BYTES and then a Context at MAX_CONTEXT_TOTAL_BYTES + 1 bytes
-    Then the Context at MAX_CONTEXT_TOTAL_BYTES interns cleanly
-    And the Context exceeding MAX_CONTEXT_TOTAL_BYTES returns ContextError::ByteLimitExceeded without invoking persist or advancing next_id
-    And restoring an entry exceeding MAX_CONTEXT_TOTAL_BYTES returns ContextStoreError::ByteLimitExceeded
+    When the caller interns a Context at the maximum Context byte limit and then a Context one byte over the limit
+    Then the Context at the maximum byte limit interns cleanly
+    And the Context exceeding the maximum byte limit fails with a byte-limit-exceeded error without persisting or advancing the next ContextId
+    And restoring an entry exceeding the maximum byte limit fails with a byte-limit-exceeded error
