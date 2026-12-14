@@ -5475,6 +5475,156 @@ enum CfgExpr {
     Any(Vec<Self>),
 }
 
+impl CfgExpr {
+    fn and(lhs: Self, rhs: Self) -> Self {
+        Self::All(vec![lhs, rhs]).simplify()
+    }
+
+    fn or(lhs: Self, rhs: Self) -> Self {
+        Self::Any(vec![lhs, rhs]).simplify()
+    }
+
+    fn negate(self) -> Self {
+        Self::Not(Box::new(self)).simplify()
+    }
+
+    fn simplify(self) -> Self {
+        match self {
+            Self::True | Self::False | Self::Atom(_) => self,
+            Self::Not(inner) => match inner.simplify() {
+                Self::True => Self::False,
+                Self::False => Self::True,
+                Self::Not(double_inner) => *double_inner,
+                other => Self::Not(Box::new(other)),
+            },
+            Self::All(items) => {
+                let mut flat = Vec::new();
+                for item in items {
+                    match item.simplify() {
+                        Self::False => return Self::False,
+                        Self::True => {}
+                        Self::All(nested) => flat.extend(nested),
+                        other => flat.push(other),
+                    }
+                }
+                flat.sort();
+                flat.dedup();
+                for expr in &flat {
+                    let negated = expr.clone().negate();
+                    if flat.binary_search(&negated).is_ok() {
+                        return Self::False;
+                    }
+                }
+                match flat.len() {
+                    0 => Self::True,
+                    1 => flat.into_iter().next().unwrap_or(Self::True),
+                    _ => Self::All(flat),
+                }
+            }
+            Self::Any(items) => {
+                let mut flat = Vec::new();
+                for item in items {
+                    match item.simplify() {
+                        Self::True => return Self::True,
+                        Self::False => {}
+                        Self::Any(nested) => flat.extend(nested),
+                        other => flat.push(other),
+                    }
+                }
+                flat.sort();
+                flat.dedup();
+                for expr in &flat {
+                    let negated = expr.clone().negate();
+                    if flat.binary_search(&negated).is_ok() {
+                        return Self::True;
+                    }
+                }
+                match flat.len() {
+                    0 => Self::False,
+                    1 => flat.into_iter().next().unwrap_or(Self::False),
+                    _ => Self::Any(flat),
+                }
+            }
+        }
+    }
+
+    fn substitute(&self, atom: &str, value: bool) -> Self {
+        match self {
+            Self::True => Self::True,
+            Self::False => Self::False,
+            Self::Atom(name) if name == atom => {
+                if value {
+                    Self::True
+                } else {
+                    Self::False
+                }
+            }
+            Self::Atom(name) => Self::Atom(name.clone()),
+            Self::Not(inner) => inner.substitute(atom, value).negate(),
+            Self::All(items) => {
+                Self::All(items.iter().map(|i| i.substitute(atom, value)).collect()).simplify()
+            }
+            Self::Any(items) => {
+                Self::Any(items.iter().map(|i| i.substitute(atom, value)).collect()).simplify()
+            }
+        }
+    }
+
+    fn first_unit_literal(&self) -> Option<(String, bool)> {
+        match self {
+            Self::Atom(name) => Some((name.clone(), true)),
+            Self::Not(inner) => match inner.as_ref() {
+                Self::Atom(name) => Some((name.clone(), false)),
+                _ => None,
+            },
+            Self::All(items) => items.iter().find_map(|item| match item {
+                Self::Atom(name) => Some((name.clone(), true)),
+                Self::Not(inner) => match inner.as_ref() {
+                    Self::Atom(name) => Some((name.clone(), false)),
+                    _ => None,
+                },
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn first_atom(&self) -> Option<String> {
+        match self {
+            Self::True | Self::False => None,
+            Self::Atom(name) => Some(name.clone()),
+            Self::Not(inner) => inner.first_atom(),
+            Self::All(items) | Self::Any(items) => items.iter().find_map(Self::first_atom),
+        }
+    }
+
+    fn is_satisfiable(&self) -> bool {
+        let mut budget = 256usize;
+        Self::is_satisfiable_dpll(&self.clone().simplify(), &mut budget)
+    }
+
+    fn is_satisfiable_dpll(expr: &Self, budget: &mut usize) -> bool {
+        match expr {
+            Self::True => return true,
+            Self::False => return false,
+            _ => {}
+        }
+        if let Some((atom, val)) = expr.first_unit_literal() {
+            let next = expr.substitute(&atom, val);
+            return Self::is_satisfiable_dpll(&next, budget);
+        }
+        let Some(atom) = expr.first_atom() else {
+            return true;
+        };
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        Self::is_satisfiable_dpll(&expr.substitute(&atom, true), budget)
+            || Self::is_satisfiable_dpll(&expr.substitute(&atom, false), budget)
+    }
+}
+
 fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
     if input.peek(syn::LitBool) {
         let lit: syn::LitBool = input.parse()?;
@@ -5557,71 +5707,38 @@ fn parse_cfg_attr_args(tokens: TokenStream) -> Option<(CfgExpr, Vec<syn::Meta>)>
     syn::parse::Parser::parse2(parser, tokens).ok()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProductionCfgTruth {
-    AlwaysTrue,
-    AlwaysFalse,
-    Unknown,
-}
-
-fn eval_production_cfg_expr(expr: &CfgExpr) -> ProductionCfgTruth {
-    match expr {
-        CfgExpr::True => ProductionCfgTruth::AlwaysTrue,
-        CfgExpr::False => ProductionCfgTruth::AlwaysFalse,
-        CfgExpr::Atom(_) => ProductionCfgTruth::Unknown,
-        CfgExpr::Not(inner) => match eval_production_cfg_expr(inner) {
-            ProductionCfgTruth::AlwaysTrue => ProductionCfgTruth::AlwaysFalse,
-            ProductionCfgTruth::AlwaysFalse => ProductionCfgTruth::AlwaysTrue,
-            ProductionCfgTruth::Unknown => ProductionCfgTruth::Unknown,
-        },
-        CfgExpr::All(items) => {
-            let mut all_true = true;
-            for item in items {
-                match eval_production_cfg_expr(item) {
-                    ProductionCfgTruth::AlwaysFalse => return ProductionCfgTruth::AlwaysFalse,
-                    ProductionCfgTruth::Unknown => all_true = false,
-                    ProductionCfgTruth::AlwaysTrue => {}
-                }
-            }
-            if all_true { ProductionCfgTruth::AlwaysTrue } else { ProductionCfgTruth::Unknown }
-        }
-        CfgExpr::Any(items) => {
-            let mut all_false = true;
-            for item in items {
-                match eval_production_cfg_expr(item) {
-                    ProductionCfgTruth::AlwaysTrue => return ProductionCfgTruth::AlwaysTrue,
-                    ProductionCfgTruth::Unknown => all_false = false,
-                    ProductionCfgTruth::AlwaysFalse => {}
-                }
-            }
-            if all_false { ProductionCfgTruth::AlwaysFalse } else { ProductionCfgTruth::Unknown }
-        }
-    }
-}
-
-fn meta_excludes_production(meta: &syn::Meta) -> bool {
+fn extract_cfg_expr_from_meta(meta: &syn::Meta) -> CfgExpr {
     let segs: Vec<String> =
         meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let syn::Meta::List(list) = meta else {
-        return false;
+        return CfgExpr::True;
     };
     if matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
-        return parse_cfg_expr_tokens(list.tokens.clone()).is_some_and(|pred| {
-            eval_production_cfg_expr(&pred) == ProductionCfgTruth::AlwaysFalse
-        });
+        return parse_cfg_expr_tokens(list.tokens.clone()).map_or(CfgExpr::True, CfgExpr::simplify);
     }
     if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
-        && eval_production_cfg_expr(&pred) == ProductionCfgTruth::AlwaysTrue
     {
-        return metas.iter().any(meta_excludes_production);
+        let nested =
+            CfgExpr::All(metas.iter().map(extract_cfg_expr_from_meta).collect()).simplify();
+        return CfgExpr::or(pred.negate(), nested);
     }
-    false
+    CfgExpr::True
+}
+
+fn attrs_cfg_expr(attrs: &[syn::Attribute]) -> CfgExpr {
+    CfgExpr::All(attrs.iter().map(|attr| extract_cfg_expr_from_meta(&attr.meta)).collect())
+        .simplify()
+}
+
+fn conjoin_attrs_cfg(inherited: &CfgExpr, attrs: &[syn::Attribute]) -> Option<CfgExpr> {
+    let combined = CfgExpr::and(inherited.clone(), attrs_cfg_expr(attrs));
+    combined.is_satisfiable().then_some(combined)
 }
 
 fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| meta_excludes_production(&attr.meta))
+    conjoin_attrs_cfg(&CfgExpr::True, attrs).is_none()
 }
 
 fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
@@ -5818,11 +5935,11 @@ fn resolve_include_macro_file_strict(
 
 fn collect_mod_path_candidates_from_meta(
     meta: &syn::Meta,
-    inherited_truth: ProductionCfgTruth,
+    inherited_cfg: &CfgExpr,
     source_file: &Path,
-    out: &mut Vec<(ProductionCfgTruth, String)>,
+    out: &mut Vec<(CfgExpr, String)>,
 ) -> Result<(), String> {
-    if inherited_truth == ProductionCfgTruth::AlwaysFalse {
+    if !inherited_cfg.is_satisfiable() {
         return Ok(());
     }
     let segs: Vec<String> =
@@ -5832,7 +5949,7 @@ fn collect_mod_path_candidates_from_meta(
         if let syn::Meta::NameValue(nv) = meta
             && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
         {
-            out.push((inherited_truth, lit.value()));
+            out.push((inherited_cfg.clone(), lit.value()));
             return Ok(());
         }
         return Err(format!(
@@ -5844,17 +5961,11 @@ fn collect_mod_path_candidates_from_meta(
         && let syn::Meta::List(list) = meta
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {
-        let combined = match (inherited_truth, eval_production_cfg_expr(&pred)) {
-            (_, ProductionCfgTruth::AlwaysFalse) | (ProductionCfgTruth::AlwaysFalse, _) => {
-                ProductionCfgTruth::AlwaysFalse
+        let combined = CfgExpr::and(inherited_cfg.clone(), pred);
+        if combined.is_satisfiable() {
+            for nested in &metas {
+                collect_mod_path_candidates_from_meta(nested, &combined, source_file, out)?;
             }
-            (ProductionCfgTruth::AlwaysTrue, ProductionCfgTruth::AlwaysTrue) => {
-                ProductionCfgTruth::AlwaysTrue
-            }
-            _ => ProductionCfgTruth::Unknown,
-        };
-        for nested in &metas {
-            collect_mod_path_candidates_from_meta(nested, combined, source_file, out)?;
         }
     }
     Ok(())
@@ -5862,16 +5973,12 @@ fn collect_mod_path_candidates_from_meta(
 
 fn extract_all_mod_path_attrs(
     attrs: &[syn::Attribute],
+    mod_cfg: &CfgExpr,
     source_file: &Path,
-) -> Result<Vec<(ProductionCfgTruth, String)>, String> {
+) -> Result<Vec<(CfgExpr, String)>, String> {
     let mut out = Vec::new();
     for attr in attrs {
-        collect_mod_path_candidates_from_meta(
-            &attr.meta,
-            ProductionCfgTruth::AlwaysTrue,
-            source_file,
-            &mut out,
-        )?;
+        collect_mod_path_candidates_from_meta(&attr.meta, mod_cfg, source_file, &mut out)?;
     }
     Ok(out)
 }
@@ -5881,32 +5988,36 @@ fn resolve_out_of_line_mod_files_all(
     path_attr_dir: &Path,
     submod_dir: &Path,
     source_file: &Path,
-) -> Result<Vec<(PathBuf, bool)>, String> {
-    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, source_file)?;
-    let has_unconditional_path =
-        path_attrs.iter().any(|(truth, _)| *truth == ProductionCfgTruth::AlwaysTrue);
-    let mut resolved = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut push_if_file = |candidate: PathBuf, is_path_attr: bool| {
-        if candidate.is_file() {
+    mod_cfg: &CfgExpr,
+) -> Result<Vec<(PathBuf, bool, CfgExpr)>, String> {
+    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, mod_cfg, source_file)?;
+    let mut resolved: Vec<(PathBuf, bool, CfgExpr)> = Vec::new();
+    let mut index_by_key: BTreeMap<(PathBuf, bool), usize> = BTreeMap::new();
+    let mut push_if_file = |candidate: PathBuf, is_path_attr: bool, cfg: CfgExpr| {
+        if cfg.is_satisfiable() && candidate.is_file() {
             let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-            if seen.insert((canonical, is_path_attr)) {
-                resolved.push((candidate, is_path_attr));
+            if let Some(&idx) = index_by_key.get(&(canonical.clone(), is_path_attr)) {
+                resolved[idx].2 = CfgExpr::or(resolved[idx].2.clone(), cfg);
+            } else {
+                index_by_key.insert((canonical, is_path_attr), resolved.len());
+                resolved.push((candidate, is_path_attr, cfg));
             }
         }
     };
-    for (_, rel) in &path_attrs {
-        push_if_file(path_attr_dir.join(rel), true);
+    let mut default_cfg = mod_cfg.clone();
+    for (branch_cfg, rel) in &path_attrs {
+        push_if_file(path_attr_dir.join(rel), true, branch_cfg.clone());
+        default_cfg = CfgExpr::and(default_cfg, branch_cfg.clone().negate());
     }
-    if !has_unconditional_path {
+    if default_cfg.is_satisfiable() {
         let name = unraw_ident(&item_mod.ident);
         let direct = submod_dir.join(format!("{name}.rs"));
         if direct.is_file() {
-            push_if_file(direct, false);
+            push_if_file(direct, false, default_cfg);
         } else {
             let nested = submod_dir.join(&name).join("mod.rs");
             if nested.is_file() {
-                push_if_file(nested, false);
+                push_if_file(nested, false, default_cfg);
             }
         }
     }
@@ -5918,21 +6029,28 @@ fn resolve_inline_mod_dirs(
     path_attr_dir: &Path,
     submod_dir: &Path,
     source_file: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, source_file)?;
-    let has_unconditional_path =
-        path_attrs.iter().any(|(truth, _)| *truth == ProductionCfgTruth::AlwaysTrue);
-    let mut dirs = Vec::new();
-    for (_, rel) in &path_attrs {
+    mod_cfg: &CfgExpr,
+) -> Result<Vec<(PathBuf, CfgExpr)>, String> {
+    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, mod_cfg, source_file)?;
+    let mut dirs: Vec<(PathBuf, CfgExpr)> = Vec::new();
+    let mut default_cfg = mod_cfg.clone();
+    for (branch_cfg, rel) in &path_attrs {
         let dir = path_attr_dir.join(rel);
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
+        if let Some(existing) = dirs.iter_mut().find(|(existing_dir, _)| *existing_dir == dir) {
+            existing.1 = CfgExpr::or(existing.1.clone(), branch_cfg.clone());
+        } else {
+            dirs.push((dir, branch_cfg.clone()));
         }
+        default_cfg = CfgExpr::and(default_cfg, branch_cfg.clone().negate());
     }
-    if !has_unconditional_path {
+    if default_cfg.is_satisfiable() {
         let default_dir = submod_dir.join(unraw_ident(&item_mod.ident));
-        if !dirs.contains(&default_dir) {
-            dirs.push(default_dir);
+        if let Some(existing) =
+            dirs.iter_mut().find(|(existing_dir, _)| *existing_dir == default_dir)
+        {
+            existing.1 = CfgExpr::or(existing.1.clone(), default_cfg);
+        } else {
+            dirs.push((default_dir, default_cfg));
         }
     }
     Ok(dirs)
@@ -6111,10 +6229,12 @@ struct CrateRootReexports {
 }
 
 impl CrateRootReexports {
-    fn record_from_root_items(&mut self, items: &[syn::Item]) {
-        for binding in
-            collect_item_use_bindings(items.iter().filter(|item| !item_is_cfg_test(item)))
-        {
+    fn record_from_root_items(&mut self, items: &[syn::Item], inherited_cfg: &CfgExpr) {
+        for binding in collect_item_use_bindings(
+            items
+                .iter()
+                .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
+        ) {
             if !binding.is_exported || binding.leading_colon {
                 continue;
             }
@@ -6174,6 +6294,7 @@ fn collect_crate_pub_traits(
             &entry,
             true,
             &[],
+            &CfgExpr::True,
             &mut safe_macro_rules,
             &mut active_stack,
             reexports,
@@ -6185,13 +6306,14 @@ fn collect_crate_pub_traits(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree trait discovery threads explicit crate, module path, macro set, and cycle guard"
+    reason = "module-tree trait discovery threads explicit crate, module path, cfg, macro set, and cycle guard"
 )]
 fn collect_pub_traits_in_file(
     pkg_dir: &Path,
     file: &Path,
     is_root_or_path_attr: bool,
     mod_path: &[String],
+    inherited_cfg: &CfgExpr,
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateRootReexports,
@@ -6206,11 +6328,11 @@ fn collect_pub_traits_in_file(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        if has_cfg_test_attr(&parsed.attrs) {
+        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
-        }
+        };
         if mod_path.is_empty() {
-            reexports.record_from_root_items(&parsed.items);
+            reexports.record_from_root_items(&parsed.items, &file_cfg);
         }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
@@ -6222,6 +6344,7 @@ fn collect_pub_traits_in_file(
             &path_attr_dir,
             &submod_dir,
             mod_path,
+            &file_cfg,
             &parsed.items,
             safe_macro_rules,
             active_stack,
@@ -6235,7 +6358,7 @@ fn collect_pub_traits_in_file(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree trait discovery threads explicit module path, directories, macro set, and cycle guard"
+    reason = "module-tree trait discovery threads explicit module path, directories, cfg, macro set, and cycle guard"
 )]
 fn collect_pub_traits_in_items(
     pkg_dir: &Path,
@@ -6245,6 +6368,7 @@ fn collect_pub_traits_in_items(
     path_attr_dir: &Path,
     submod_dir: &Path,
     mod_path: &[String],
+    inherited_cfg: &CfgExpr,
     items: &[syn::Item],
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -6252,9 +6376,9 @@ fn collect_pub_traits_in_items(
     out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<(), String> {
     for item in items {
-        if item_is_cfg_test(item) {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
-        }
+        };
         match item {
             syn::Item::Trait(item_trait) => {
                 if matches!(item_trait.vis, syn::Visibility::Public(_)) {
@@ -6272,9 +6396,13 @@ fn collect_pub_traits_in_items(
                 let mut child_mod_path = mod_path.to_vec();
                 child_mod_path.push(unraw_ident(&item_mod.ident));
                 if let Some((_, mod_items)) = &item_mod.content {
-                    for inner_dir in
-                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, file)?
-                    {
+                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        file,
+                        &item_cfg,
+                    )? {
                         collect_pub_traits_in_items(
                             pkg_dir,
                             file,
@@ -6283,6 +6411,7 @@ fn collect_pub_traits_in_items(
                             &inner_dir,
                             &inner_dir,
                             &child_mod_path,
+                            &branch_cfg,
                             mod_items,
                             safe_macro_rules,
                             active_stack,
@@ -6291,17 +6420,19 @@ fn collect_pub_traits_in_items(
                         )?;
                     }
                 } else {
-                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
                         item_mod,
                         path_attr_dir,
                         submod_dir,
                         file,
+                        &item_cfg,
                     )? {
                         collect_pub_traits_in_file(
                             pkg_dir,
                             &mod_file,
                             is_path_attr,
                             &child_mod_path,
+                            &branch_cfg,
                             safe_macro_rules,
                             active_stack,
                             reexports,
@@ -6316,6 +6447,7 @@ fn collect_pub_traits_in_items(
                     file,
                     file_dir,
                     mod_path,
+                    &item_cfg,
                     item_macro,
                     safe_macro_rules,
                     active_stack,
@@ -6331,13 +6463,14 @@ fn collect_pub_traits_in_items(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "item-macro trait discovery threads explicit crate, module path, macro set, and cycle guard"
+    reason = "item-macro trait discovery threads explicit crate, module path, cfg, macro set, and cycle guard"
 )]
 fn collect_pub_traits_in_item_macro(
     pkg_dir: &Path,
     file: &Path,
     file_dir: &Path,
     mod_path: &[String],
+    inherited_cfg: &CfgExpr,
     item_macro: &syn::ItemMacro,
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -6363,6 +6496,7 @@ fn collect_pub_traits_in_item_macro(
             &inc_file,
             false,
             mod_path,
+            inherited_cfg,
             safe_macro_rules,
             active_stack,
             reexports,
@@ -6420,6 +6554,7 @@ impl ImportScope {
         crate_ident: &str,
         parent: Option<&Self>,
         inherit_all_from_parent: bool,
+        inherited_cfg: &CfgExpr,
         items: &[syn::Item],
     ) -> Self {
         let mut scope = if inherit_all_from_parent && let Some(parent_scope) = parent {
@@ -6435,7 +6570,7 @@ impl ImportScope {
             }
         };
         for item in items {
-            if item_is_cfg_test(item) {
+            if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
                 continue;
             }
             let local_ident = match item {
@@ -6453,8 +6588,11 @@ impl ImportScope {
                 scope.local_defs.insert(name.clone(), vec![crate_ident.to_owned(), name]);
             }
         }
-        let bindings =
-            collect_item_use_bindings(items.iter().filter(|item| !item_is_cfg_test(item)));
+        let bindings = collect_item_use_bindings(
+            items
+                .iter()
+                .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
+        );
 
         for binding in &bindings {
             let expanded = Self::expand_binding_prefix(crate_ident, parent, binding);
@@ -6494,11 +6632,16 @@ impl ImportScope {
             }
         }
 
+        scope.resolve_chained_aliases();
+        scope
+    }
+
+    fn resolve_chained_aliases(&mut self) {
         // Resolve chained module aliases (e.g. `use symbiote_runtime as rt; use rt::ClockPort;`).
         for _ in 0..8 {
-            let snapshot = scope.aliases.clone();
+            let snapshot = self.aliases.clone();
             let mut changed = false;
-            for target in scope.aliases.values_mut() {
+            for target in self.aliases.values_mut() {
                 if let Some(first) = target.first()
                     && let Some(replacement) = snapshot.get(first)
                     && replacement.first() != Some(first)
@@ -6509,7 +6652,7 @@ impl ImportScope {
                     changed = true;
                 }
             }
-            for glob in &mut scope.globs {
+            for glob in &mut self.globs {
                 if let Some(first) = glob.first()
                     && let Some(replacement) = snapshot.get(first)
                     && replacement.first() != Some(first)
@@ -6524,8 +6667,6 @@ impl ImportScope {
                 break;
             }
         }
-
-        scope
     }
 
     fn expand_binding_prefix(
@@ -6656,6 +6797,7 @@ fn collect_sim_implemented_ports(
             true,
             None,
             false,
+            &CfgExpr::True,
             expected_port_paths,
             &mut active_stack,
             &mut implemented,
@@ -6666,7 +6808,7 @@ fn collect_sim_implemented_ports(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file, path-attr, parent scope, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file, path-attr, parent scope, cfg, and cycle-guard state"
 )]
 fn collect_sim_impls_in_file(
     sim_dir: &Path,
@@ -6674,6 +6816,7 @@ fn collect_sim_impls_in_file(
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
+    inherited_cfg: &CfgExpr,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
@@ -6687,15 +6830,16 @@ fn collect_sim_impls_in_file(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        if has_cfg_test_attr(&parsed.attrs) {
+        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
-        }
+        };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         let scope = ImportScope::from_items(
             "symbiote_sim",
             parent_scope,
             inherit_all_from_parent,
+            &file_cfg,
             &parsed.items,
         );
         collect_sim_impls_in_items(
@@ -6704,6 +6848,7 @@ fn collect_sim_impls_in_file(
             file_dir,
             &path_attr_dir,
             &submod_dir,
+            &file_cfg,
             &parsed.items,
             &scope,
             expected_port_paths,
@@ -6717,7 +6862,7 @@ fn collect_sim_impls_in_file(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file/module directories, scope, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file/module directories, cfg, scope, and cycle-guard state"
 )]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
@@ -6725,6 +6870,7 @@ fn collect_sim_impls_in_items(
     file_dir: &Path,
     path_attr_dir: &Path,
     submod_dir: &Path,
+    inherited_cfg: &CfgExpr,
     items: &[syn::Item],
     scope: &ImportScope,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
@@ -6732,9 +6878,9 @@ fn collect_sim_impls_in_items(
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
     for item in items {
-        if item_is_cfg_test(item) {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
-        }
+        };
         match item {
             syn::Item::Impl(item_impl) => {
                 if let Some((trait_path, _)) = &item_impl.trait_ {
@@ -6747,17 +6893,27 @@ fn collect_sim_impls_in_items(
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let child_scope =
-                        ImportScope::from_items("symbiote_sim", Some(scope), false, mod_items);
-                    for inner_dir in
-                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file)?
-                    {
+                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                        &item_cfg,
+                    )? {
+                        let child_scope = ImportScope::from_items(
+                            "symbiote_sim",
+                            Some(scope),
+                            false,
+                            &branch_cfg,
+                            mod_items,
+                        );
                         collect_sim_impls_in_items(
                             sim_dir,
                             source_file,
                             file_dir,
                             &inner_dir,
                             &inner_dir,
+                            &branch_cfg,
                             mod_items,
                             &child_scope,
                             expected_port_paths,
@@ -6766,11 +6922,12 @@ fn collect_sim_impls_in_items(
                         )?;
                     }
                 } else {
-                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
                         item_mod,
                         path_attr_dir,
                         submod_dir,
                         source_file,
+                        &item_cfg,
                     )? {
                         collect_sim_impls_in_file(
                             sim_dir,
@@ -6778,6 +6935,7 @@ fn collect_sim_impls_in_items(
                             is_path_attr,
                             Some(scope),
                             false,
+                            &branch_cfg,
                             expected_port_paths,
                             active_stack,
                             implemented,
@@ -6798,6 +6956,7 @@ fn collect_sim_impls_in_items(
                         false,
                         Some(scope),
                         true,
+                        &item_cfg,
                         expected_port_paths,
                         active_stack,
                         implemented,
@@ -7050,6 +7209,7 @@ fn check_composition_root_isolation_with(
                     true,
                     None,
                     false,
+                    &CfgExpr::True,
                     &port_by_key,
                     &allowed_pairs,
                     &mut active_stack,
@@ -7222,10 +7382,14 @@ fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
     false
 }
 
-fn extend_scope_with_type_aliases(scope: &mut ImportScope, items: &[syn::Item]) {
+fn extend_scope_with_type_aliases(
+    scope: &mut ImportScope,
+    items: &[syn::Item],
+    inherited_cfg: &CfgExpr,
+) {
     let type_aliases: Vec<(String, &syn::Path)> = items
         .iter()
-        .filter(|item| !item_is_cfg_test(item))
+        .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some())
         .filter_map(|item| {
             if let syn::Item::Type(item_type) = item
                 && let syn::Type::Path(type_path) = item_type.ty.as_ref()
@@ -7262,7 +7426,7 @@ fn extend_scope_with_type_aliases(scope: &mut ImportScope, items: &[syn::Item]) 
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "AST scan threads explicit repository, package, scope, and allowlist state without hidden globals"
+    reason = "AST scan threads explicit repository, package, scope, cfg, and allowlist state without hidden globals"
 )]
 fn scan_file_for_concrete_ports(
     repo_root: &Path,
@@ -7273,6 +7437,7 @@ fn scan_file_for_concrete_ports(
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
+    inherited_cfg: &CfgExpr,
     port_by_key: &BTreeMap<(String, String), ConcretePortInfo>,
     allowed_pairs: &BTreeSet<(&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -7287,18 +7452,19 @@ fn scan_file_for_concrete_ports(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        if has_cfg_test_attr(&parsed.attrs) {
+        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
-        }
+        };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         let mut scope = ImportScope::from_items(
             crate_ident,
             parent_scope,
             inherit_all_from_parent,
+            &file_cfg,
             &parsed.items,
         );
-        extend_scope_with_type_aliases(&mut scope, &parsed.items);
+        extend_scope_with_type_aliases(&mut scope, &parsed.items, &file_cfg);
         let mut ctx = ConcretePortScanCtx {
             repo_root,
             pkg_dir,
@@ -7314,7 +7480,7 @@ fn scan_file_for_concrete_ports(
             observed_allowances,
             violation: None,
         };
-        scan_items_for_concrete_ports(&parsed.items, &scope, None, &mut ctx)?;
+        scan_items_for_concrete_ports(&parsed.items, &scope, None, &file_cfg, &mut ctx)?;
         if let Some(err) = ctx.violation {
             return Err(err);
         }
@@ -7438,85 +7604,119 @@ fn scan_items_for_concrete_ports(
     items: &[syn::Item],
     scope: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     for item in items {
         if ctx.violation.is_some() {
             return Ok(());
         }
-        if item_is_cfg_test(item) {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
-        }
+        };
         match item {
             syn::Item::Fn(item_fn) => {
-                scan_block_for_concrete_ports(&item_fn.block, scope, self_port, ctx)?;
+                scan_block_for_concrete_ports(&item_fn.block, scope, self_port, &item_cfg, ctx)?;
             }
             syn::Item::Const(item_const) => {
-                scan_expr_for_concrete_ports(&item_const.expr, scope, self_port, ctx)?;
+                scan_expr_for_concrete_ports(&item_const.expr, scope, self_port, &item_cfg, ctx)?;
             }
             syn::Item::Static(item_static) => {
-                scan_expr_for_concrete_ports(&item_static.expr, scope, self_port, ctx)?;
+                scan_expr_for_concrete_ports(&item_static.expr, scope, self_port, &item_cfg, ctx)?;
             }
             syn::Item::Impl(item_impl) => {
-                let impl_self_port = match item_impl.self_ty.as_ref() {
-                    syn::Type::Path(tp) if tp.qself.is_none() => {
-                        ctx.match_type_path(&tp.path, scope, self_port)
-                    }
-                    _ => None,
-                };
-                for impl_item in &item_impl.items {
-                    if ctx.violation.is_some() {
-                        return Ok(());
-                    }
-                    match impl_item {
-                        syn::ImplItem::Fn(method) if !has_cfg_test_attr(&method.attrs) => {
-                            scan_block_for_concrete_ports(
-                                &method.block,
-                                scope,
-                                impl_self_port,
-                                ctx,
-                            )?;
-                        }
-                        syn::ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
-                            scan_expr_for_concrete_ports(&c.expr, scope, impl_self_port, ctx)?;
-                        }
-                        syn::ImplItem::Macro(m) if !has_cfg_test_attr(&m.attrs) => {
-                            scan_macro_for_concrete_ports(&m.mac, scope, impl_self_port, ctx)?;
-                        }
-                        _ => {}
-                    }
-                }
+                scan_impl_items_for_concrete_ports(item_impl, scope, self_port, &item_cfg, ctx)?;
             }
             syn::Item::Trait(item_trait) => {
-                for trait_item in &item_trait.items {
-                    if ctx.violation.is_some() {
-                        return Ok(());
-                    }
-                    match trait_item {
-                        syn::TraitItem::Fn(method)
-                            if !has_cfg_test_attr(&method.attrs)
-                                && let Some(body) = &method.default =>
-                        {
-                            scan_block_for_concrete_ports(body, scope, self_port, ctx)?;
-                        }
-                        syn::TraitItem::Const(c)
-                            if !has_cfg_test_attr(&c.attrs)
-                                && let Some((_, expr)) = &c.default =>
-                        {
-                            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
-                        }
-                        syn::TraitItem::Macro(m) if !has_cfg_test_attr(&m.attrs) => {
-                            scan_macro_for_concrete_ports(&m.mac, scope, self_port, ctx)?;
-                        }
-                        _ => {}
-                    }
-                }
+                scan_trait_items_for_concrete_ports(item_trait, scope, self_port, &item_cfg, ctx)?;
             }
             syn::Item::Mod(item_mod) => {
-                scan_mod_for_concrete_ports(item_mod, scope, ctx)?;
+                scan_mod_for_concrete_ports(item_mod, scope, &item_cfg, ctx)?;
             }
             syn::Item::Macro(item_macro) => {
-                scan_macro_for_concrete_ports(&item_macro.mac, scope, self_port, ctx)?;
+                scan_macro_for_concrete_ports(&item_macro.mac, scope, self_port, &item_cfg, ctx)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn scan_impl_items_for_concrete_ports(
+    item_impl: &syn::ItemImpl,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    item_cfg: &CfgExpr,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    let impl_self_port = match item_impl.self_ty.as_ref() {
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            ctx.match_type_path(&tp.path, scope, self_port)
+        }
+        _ => None,
+    };
+    for impl_item in &item_impl.items {
+        if ctx.violation.is_some() {
+            return Ok(());
+        }
+        match impl_item {
+            syn::ImplItem::Fn(method) => {
+                if let Some(method_cfg) = conjoin_attrs_cfg(item_cfg, &method.attrs) {
+                    scan_block_for_concrete_ports(
+                        &method.block,
+                        scope,
+                        impl_self_port,
+                        &method_cfg,
+                        ctx,
+                    )?;
+                }
+            }
+            syn::ImplItem::Const(c) => {
+                if let Some(const_cfg) = conjoin_attrs_cfg(item_cfg, &c.attrs) {
+                    scan_expr_for_concrete_ports(&c.expr, scope, impl_self_port, &const_cfg, ctx)?;
+                }
+            }
+            syn::ImplItem::Macro(m) => {
+                if let Some(mac_cfg) = conjoin_attrs_cfg(item_cfg, &m.attrs) {
+                    scan_macro_for_concrete_ports(&m.mac, scope, impl_self_port, &mac_cfg, ctx)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn scan_trait_items_for_concrete_ports(
+    item_trait: &syn::ItemTrait,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    item_cfg: &CfgExpr,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    for trait_item in &item_trait.items {
+        if ctx.violation.is_some() {
+            return Ok(());
+        }
+        match trait_item {
+            syn::TraitItem::Fn(method) => {
+                if let Some(body) = &method.default
+                    && let Some(method_cfg) = conjoin_attrs_cfg(item_cfg, &method.attrs)
+                {
+                    scan_block_for_concrete_ports(body, scope, self_port, &method_cfg, ctx)?;
+                }
+            }
+            syn::TraitItem::Const(c) => {
+                if let Some((_, expr)) = &c.default
+                    && let Some(const_cfg) = conjoin_attrs_cfg(item_cfg, &c.attrs)
+                {
+                    scan_expr_for_concrete_ports(expr, scope, self_port, &const_cfg, ctx)?;
+                }
+            }
+            syn::TraitItem::Macro(m) => {
+                if let Some(mac_cfg) = conjoin_attrs_cfg(item_cfg, &m.attrs) {
+                    scan_macro_for_concrete_ports(&m.mac, scope, self_port, &mac_cfg, ctx)?;
+                }
             }
             _ => {}
         }
@@ -7527,15 +7727,25 @@ fn scan_items_for_concrete_ports(
 fn scan_mod_for_concrete_ports(
     item_mod: &syn::ItemMod,
     scope: &ImportScope,
+    mod_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     if let Some((_, mod_items)) = &item_mod.content {
-        let mut child_scope =
-            ImportScope::from_items(ctx.crate_ident, Some(scope), false, mod_items);
-        extend_scope_with_type_aliases(&mut child_scope, mod_items);
-        for inner_dir in
-            resolve_inline_mod_dirs(item_mod, ctx.path_attr_dir, ctx.submod_dir, ctx.source_file)?
-        {
+        for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
+            item_mod,
+            ctx.path_attr_dir,
+            ctx.submod_dir,
+            ctx.source_file,
+            mod_cfg,
+        )? {
+            let mut child_scope = ImportScope::from_items(
+                ctx.crate_ident,
+                Some(scope),
+                false,
+                &branch_cfg,
+                mod_items,
+            );
+            extend_scope_with_type_aliases(&mut child_scope, mod_items, &branch_cfg);
             let mut child_ctx = ConcretePortScanCtx {
                 repo_root: ctx.repo_root,
                 pkg_dir: ctx.pkg_dir,
@@ -7551,7 +7761,13 @@ fn scan_mod_for_concrete_ports(
                 observed_allowances: ctx.observed_allowances,
                 violation: None,
             };
-            scan_items_for_concrete_ports(mod_items, &child_scope, None, &mut child_ctx)?;
+            scan_items_for_concrete_ports(
+                mod_items,
+                &child_scope,
+                None,
+                &branch_cfg,
+                &mut child_ctx,
+            )?;
             if let Some(err) = child_ctx.violation {
                 ctx.violation = Some(err);
                 break;
@@ -7559,11 +7775,12 @@ fn scan_mod_for_concrete_ports(
         }
         return Ok(());
     }
-    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
         item_mod,
         ctx.path_attr_dir,
         ctx.submod_dir,
         ctx.source_file,
+        mod_cfg,
     )? {
         let mod_rel = normalize_repo_rel_path(ctx.repo_root, &mod_file);
         scan_file_for_concrete_ports(
@@ -7575,6 +7792,7 @@ fn scan_mod_for_concrete_ports(
             is_path_attr,
             Some(scope),
             false,
+            &branch_cfg,
             ctx.port_by_key,
             ctx.allowed_pairs,
             ctx.active_stack,
@@ -7588,21 +7806,32 @@ fn scan_block_for_concrete_ports(
     block: &syn::Block,
     enclosing: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     let local_items: Vec<syn::Item> = block
         .stmts
         .iter()
         .filter_map(|stmt| match stmt {
-            syn::Stmt::Item(item) if !item_is_cfg_test(item) => Some(item.clone()),
+            syn::Stmt::Item(item)
+                if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some() =>
+            {
+                Some(item.clone())
+            }
             _ => None,
         })
         .collect();
     let local_scope = if local_items.is_empty() {
         None
     } else {
-        let mut s = ImportScope::from_items(ctx.crate_ident, Some(enclosing), true, &local_items);
-        extend_scope_with_type_aliases(&mut s, &local_items);
+        let mut s = ImportScope::from_items(
+            ctx.crate_ident,
+            Some(enclosing),
+            true,
+            inherited_cfg,
+            &local_items,
+        );
+        extend_scope_with_type_aliases(&mut s, &local_items, inherited_cfg);
         Some(s)
     };
     let scope = local_scope.as_ref().unwrap_or(enclosing);
@@ -7613,25 +7842,31 @@ fn scan_block_for_concrete_ports(
         }
         match stmt {
             syn::Stmt::Local(local) => {
-                if has_cfg_test_attr(&local.attrs) {
+                let Some(local_cfg) = conjoin_attrs_cfg(inherited_cfg, &local.attrs) else {
                     continue;
-                }
+                };
                 if let Some(init) = &local.init {
-                    scan_expr_for_concrete_ports(&init.expr, scope, self_port, ctx)?;
+                    scan_expr_for_concrete_ports(&init.expr, scope, self_port, &local_cfg, ctx)?;
                     if let Some((_, diverge)) = &init.diverge {
-                        scan_expr_for_concrete_ports(diverge, scope, self_port, ctx)?;
+                        scan_expr_for_concrete_ports(diverge, scope, self_port, &local_cfg, ctx)?;
                     }
                 }
             }
             syn::Stmt::Item(item) => {
-                scan_items_for_concrete_ports(std::slice::from_ref(item), scope, self_port, ctx)?;
+                scan_items_for_concrete_ports(
+                    std::slice::from_ref(item),
+                    scope,
+                    self_port,
+                    inherited_cfg,
+                    ctx,
+                )?;
             }
             syn::Stmt::Expr(expr, _) => {
-                scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+                scan_expr_for_concrete_ports(expr, scope, self_port, inherited_cfg, ctx)?;
             }
             syn::Stmt::Macro(stmt_mac) => {
-                if !has_cfg_test_attr(&stmt_mac.attrs) {
-                    scan_macro_for_concrete_ports(&stmt_mac.mac, scope, self_port, ctx)?;
+                if let Some(mac_cfg) = conjoin_attrs_cfg(inherited_cfg, &stmt_mac.attrs) {
+                    scan_macro_for_concrete_ports(&stmt_mac.mac, scope, self_port, &mac_cfg, ctx)?;
                 }
             }
         }
@@ -7642,6 +7877,7 @@ fn scan_block_for_concrete_ports(
 struct ConcretePortExprVisitor<'a, 'b> {
     scope: &'a ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: CfgExpr,
     ctx: &'a mut ConcretePortScanCtx<'b>,
     err: Option<String>,
 }
@@ -7651,8 +7887,13 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if let Err(err) = scan_block_for_concrete_ports(block, self.scope, self.self_port, self.ctx)
-        {
+        if let Err(err) = scan_block_for_concrete_ports(
+            block,
+            self.scope,
+            self.self_port,
+            &self.inherited_cfg,
+            self.ctx,
+        ) {
             self.err = Some(err);
         }
     }
@@ -7665,6 +7906,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
             std::slice::from_ref(item),
             self.scope,
             self.self_port,
+            &self.inherited_cfg,
             self.ctx,
         ) {
             self.err = Some(err);
@@ -7675,30 +7917,36 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if expr_is_cfg_test(expr) {
+        let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, expr_attrs(expr)) else {
             return;
-        }
+        };
+        let prev = std::mem::replace(&mut self.inherited_cfg, next_cfg);
         syn::visit::visit_expr(self, expr);
+        self.inherited_cfg = prev;
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if has_cfg_test_attr(&arm.attrs) {
+        let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, &arm.attrs) else {
             return;
-        }
+        };
+        let prev = std::mem::replace(&mut self.inherited_cfg, next_cfg);
         syn::visit::visit_arm(self, arm);
+        self.inherited_cfg = prev;
     }
 
     fn visit_field_value(&mut self, field_value: &'ast syn::FieldValue) {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if has_cfg_test_attr(&field_value.attrs) {
+        let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, &field_value.attrs) else {
             return;
-        }
+        };
+        let prev = std::mem::replace(&mut self.inherited_cfg, next_cfg);
         syn::visit::visit_field_value(self, field_value);
+        self.inherited_cfg = prev;
     }
 
     fn visit_expr_path(&mut self, expr_path: &'ast syn::ExprPath) {
@@ -7768,14 +8016,20 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if let Err(err) = scan_macro_for_concrete_ports(mac, self.scope, self.self_port, self.ctx) {
+        if let Err(err) = scan_macro_for_concrete_ports(
+            mac,
+            self.scope,
+            self.self_port,
+            &self.inherited_cfg,
+            self.ctx,
+        ) {
             self.err = Some(err);
         }
     }
 }
 
-fn expr_is_cfg_test(expr: &syn::Expr) -> bool {
-    let attrs: &[syn::Attribute] = match expr {
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
         syn::Expr::Array(e) => &e.attrs,
         syn::Expr::Assign(e) => &e.attrs,
         syn::Expr::Async(e) => &e.attrs,
@@ -7814,17 +8068,23 @@ fn expr_is_cfg_test(expr: &syn::Expr) -> bool {
         syn::Expr::While(e) => &e.attrs,
         syn::Expr::Yield(e) => &e.attrs,
         _ => &[],
-    };
-    has_cfg_test_attr(attrs)
+    }
 }
 
 fn scan_expr_for_concrete_ports(
     expr: &syn::Expr,
     scope: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
-    let mut visitor = ConcretePortExprVisitor { scope, self_port, ctx, err: None };
+    let mut visitor = ConcretePortExprVisitor {
+        scope,
+        self_port,
+        inherited_cfg: inherited_cfg.clone(),
+        ctx,
+        err: None,
+    };
     syn::visit::Visit::visit_expr(&mut visitor, expr);
     if let Some(err) = visitor.err {
         return Err(err);
@@ -7836,6 +8096,7 @@ fn scan_macro_tokens_for_concrete_ports(
     tokens: TokenStream,
     scope: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     if ctx.violation.is_some() {
@@ -7845,7 +8106,7 @@ fn scan_macro_tokens_for_concrete_ports(
         syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
     if let Ok(exprs) = syn::parse::Parser::parse2(expr_list_parser, tokens.clone()) {
         for expr in &exprs {
-            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+            scan_expr_for_concrete_ports(expr, scope, self_port, inherited_cfg, ctx)?;
         }
         return Ok(());
     }
@@ -7860,18 +8121,19 @@ fn scan_macro_tokens_for_concrete_ports(
             Ok((elem, count))
         };
     if let Ok((elem, count)) = syn::parse::Parser::parse2(repeat_parser, tokens.clone()) {
-        scan_expr_for_concrete_ports(&elem, scope, self_port, ctx)?;
-        scan_expr_for_concrete_ports(&count, scope, self_port, ctx)?;
+        scan_expr_for_concrete_ports(&elem, scope, self_port, inherited_cfg, ctx)?;
+        scan_expr_for_concrete_ports(&count, scope, self_port, inherited_cfg, ctx)?;
         return Ok(());
     }
     if let Ok(stmts) = syn::parse::Parser::parse2(syn::Block::parse_within, tokens.clone()) {
         let block = syn::Block { brace_token: syn::token::Brace::default(), stmts };
-        return scan_block_for_concrete_ports(&block, scope, self_port, ctx);
+        return scan_block_for_concrete_ports(&block, scope, self_port, inherited_cfg, ctx);
     }
     if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
-        let mut child = ImportScope::from_items(ctx.crate_ident, Some(scope), true, &file.items);
-        extend_scope_with_type_aliases(&mut child, &file.items);
-        return scan_items_for_concrete_ports(&file.items, &child, self_port, ctx);
+        let mut child =
+            ImportScope::from_items(ctx.crate_ident, Some(scope), true, inherited_cfg, &file.items);
+        extend_scope_with_type_aliases(&mut child, &file.items, inherited_cfg);
+        return scan_items_for_concrete_ports(&file.items, &child, self_port, inherited_cfg, ctx);
     }
 
     // Fallback for mixed DSL macros (e.g. `matches!(expr, pat)`): split top-level
@@ -7889,7 +8151,13 @@ fn scan_macro_tokens_for_concrete_ports(
             matches!(&stream_tokens[i], TokenTree::Punct(p) if matches!(p.as_char(), ',' | ';'));
         if is_fat_arrow || is_sep {
             if !chunk.is_empty() {
-                scan_macro_fallback_chunk(std::mem::take(&mut chunk), scope, self_port, ctx)?;
+                scan_macro_fallback_chunk(
+                    std::mem::take(&mut chunk),
+                    scope,
+                    self_port,
+                    inherited_cfg,
+                    ctx,
+                )?;
             }
             i += if is_fat_arrow { 2 } else { 1 };
             continue;
@@ -7898,7 +8166,7 @@ fn scan_macro_tokens_for_concrete_ports(
         i += 1;
     }
     if !chunk.is_empty() {
-        scan_macro_fallback_chunk(chunk, scope, self_port, ctx)?;
+        scan_macro_fallback_chunk(chunk, scope, self_port, inherited_cfg, ctx)?;
     }
     Ok(())
 }
@@ -7907,6 +8175,7 @@ fn scan_macro_fallback_chunk(
     chunk: Vec<TokenTree>,
     scope: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     if ctx.violation.is_some() {
@@ -7914,11 +8183,17 @@ fn scan_macro_fallback_chunk(
     }
     let chunk_stream: TokenStream = chunk.iter().cloned().collect();
     if let Ok(expr) = syn::parse2::<syn::Expr>(chunk_stream) {
-        return scan_expr_for_concrete_ports(&expr, scope, self_port, ctx);
+        return scan_expr_for_concrete_ports(&expr, scope, self_port, inherited_cfg, ctx);
     }
     for tt in chunk {
         if let TokenTree::Group(group) = tt {
-            scan_macro_tokens_for_concrete_ports(group.stream(), scope, self_port, ctx)?;
+            scan_macro_tokens_for_concrete_ports(
+                group.stream(),
+                scope,
+                self_port,
+                inherited_cfg,
+                ctx,
+            )?;
         }
     }
     Ok(())
@@ -7928,6 +8203,7 @@ fn scan_macro_for_concrete_ports(
     mac: &syn::Macro,
     scope: &ImportScope,
     self_port: Option<ConcreteRealWorldPort>,
+    inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     if is_inert_macro_path(&mac.path) || is_macro_rules_path(&mac.path) {
@@ -7946,13 +8222,14 @@ fn scan_macro_for_concrete_ports(
             false,
             Some(scope),
             true,
+            inherited_cfg,
             ctx.port_by_key,
             ctx.allowed_pairs,
             ctx.active_stack,
             ctx.observed_allowances,
         );
     }
-    scan_macro_tokens_for_concrete_ports(mac.tokens.clone(), scope, self_port, ctx)
+    scan_macro_tokens_for_concrete_ports(mac.tokens.clone(), scope, self_port, inherited_cfg, ctx)
 }
 
 #[cfg(test)]
@@ -11671,6 +11948,99 @@ runs:
         dir.write("crates/demo-rt/src/alt_trait.rs", "pub trait ClockPort {}\n")?;
         dir.write("crates/symbiote-sim/src/lib.rs", "impl demo_rt::m::ClockPort for () {}\n")?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn contradictory_inherited_cfg_and_complementary_cfg_attr_paths_are_excluded()
+    -> Result<(), String> {
+        let dir = TempDir::new("contradictory-inherited-cfg")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // Contradictory parent `#[cfg(feature = "x")] mod child;` and child
+        // `#[cfg(not(feature = "x"))] impl demo_rt::ClockPort` must NOT satisfy parity.
+        dir.write("crates/symbiote-sim/src/lib.rs", "#[cfg(feature = \"x\")]\nmod child;\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/child.rs",
+            "#[cfg(not(feature = \"x\"))]\nimpl demo_rt::ClockPort for () {}\n",
+        )?;
+        let contra_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected contradictory inherited cfg impl to fail parity".to_owned())?;
+        assert!(contra_err.contains("demo-rt::ClockPort"), "unexpected error: {contra_err}");
+
+        // Complementary `cfg_attr` path alternatives make the default `child.rs` unreachable.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg_attr(feature = \"a\", path = \"alt_a.rs\")]\n",
+                "#[cfg_attr(not(feature = \"a\"), path = \"alt_b.rs\")]\n",
+                "mod child;\n",
+            ),
+        )?;
+        dir.write("crates/symbiote-sim/src/alt_a.rs", "")?;
+        dir.write(
+            "crates/symbiote-sim/src/alt_b.rs",
+            "#[cfg(feature = \"a\")]\nimpl demo_rt::ClockPort for () {}\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/child.rs", "impl demo_rt::ClockPort for u8 {}\n")?;
+        let comp_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected unreachable default child.rs and contradicted alt_b.rs to fail".to_owned()
+            })?;
+        assert!(comp_err.contains("demo-rt::ClockPort"), "unexpected error: {comp_err}");
+
+        // Same complementary `cfg_attr` exclusion for trait discovery: unreachable default
+        // `ports.rs` must not trigger an unclassified trait error.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "#[cfg_attr(feature = \"a\", path = \"ports_a.rs\")]\n",
+                "#[cfg_attr(not(feature = \"a\"), path = \"ports_b.rs\")]\n",
+                "pub mod ports;\n",
+            ),
+        )?;
+        dir.write("crates/demo-rt/src/ports_a.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/demo-rt/src/ports_b.rs", "")?;
+        dir.write("crates/demo-rt/src/ports.rs", "pub trait UnreachablePort {}\n")?;
+        dir.write("crates/symbiote-sim/src/lib.rs", "impl demo_rt::ports::ClockPort for () {}\n")?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Composition-root isolation also excludes contradictory inherited cfg blocks.
+        let comp = setup_composition_root_fixture("contradictory-cfg-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+        comp.write("crates/demo-core/src/lib.rs", "#[cfg(feature = \"x\")]\nmod child;\n")?;
+        comp.write(
+            "crates/demo-core/src/child.rs",
+            "#[cfg(not(feature = \"x\"))]\npub fn unreachable() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
 
         Ok(())
     }
