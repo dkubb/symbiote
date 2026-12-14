@@ -10392,17 +10392,59 @@ mod proptests {
 
                         let expected_a = a.session_binding();
                         let expected_b = b.session_binding();
-                        prop_assert_eq!(
-                            PropCoord::verify_worker_binding(a.store(), a.contexts(), a.worker()),
-                            Ok(expected_a)
+                        let verify_match =
+                            PropCoord::verify_worker_binding(a.store(), a.contexts(), a.worker());
+                        let rec_match = Coordinator::recover(
+                            a.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            a.contexts().clone(),
                         );
+                        let try_rec_match = Coordinator::try_recover_with_context_sink(
+                            a.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            a.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        );
+                        prop_assert_eq!(verify_match, Ok(expected_a));
+                        prop_assert_eq!(rec_match.ok().and_then(|c| c.session_binding()), expected_a);
                         prop_assert_eq!(
-                            PropCoord::verify_worker_binding(b.store(), b.contexts(), a.worker())
-                                .err(),
-                            expected_a.map(|actual| RuntimeError::WorkerSessionMismatch {
-                                expected: expected_b,
-                                actual,
-                            })
+                            try_rec_match.ok().and_then(|c| c.session_binding()),
+                            expected_a
+                        );
+
+                        let expected_mismatch = expected_a.map(|actual| {
+                            RuntimeError::WorkerSessionMismatch { expected: expected_b, actual }
+                        });
+                        let verify_mismatch =
+                            PropCoord::verify_worker_binding(b.store(), b.contexts(), a.worker());
+                        let rec_mismatch = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        );
+                        let try_rec_mismatch = Coordinator::try_recover_with_context_sink(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        );
+                        prop_assert_eq!(verify_mismatch.err(), expected_mismatch.clone());
+                        prop_assert_eq!(rec_mismatch.err(), expected_mismatch.clone());
+                        prop_assert_eq!(
+                            try_rec_mismatch.err().map(|(_w, e)| e),
+                            expected_mismatch
                         );
                     }
                 }
