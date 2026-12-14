@@ -620,13 +620,37 @@ fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError
 }
 
 #[cfg(unix)]
-fn verify_published_locked_file(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
+)]
+fn finalize_published_locked_file_with<R, S>(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
     locked: LockedFile,
-    check: Result<PathIdentityCheck, StoreError>,
+    dir_check: Result<(), StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
     op: &str,
-) -> Result<LockedFile, StoreError> {
-    match check {
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<LockedFile, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+{
+    if let Err(err) = dir_check {
+        return Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        ));
+    }
+    match file_check {
         Ok(PathIdentityCheck::Matches) => Ok(locked),
         Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
             Err(StoreError::Backend(format!(
@@ -634,20 +658,60 @@ fn verify_published_locked_file(
                 path.display()
             )))
         }
-        Err(err) => Err(err),
+        Err(err) => Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        )),
     }
 }
 
 #[cfg(not(unix))]
-fn verify_published_locked_file(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Unix helper signature for cross-platform callers"
+)]
+fn finalize_published_locked_file_with<R, S>(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
     locked: LockedFile,
-    check: Result<PathIdentityCheck, StoreError>,
-    _path: &Path,
+    dir_check: Result<(), StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
     _op: &str,
-) -> Result<LockedFile, StoreError> {
-    match check {
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<LockedFile, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+{
+    if let Err(err) = dir_check {
+        return Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        ));
+    }
+    match file_check {
         Ok(PathIdentityCheck::Matches) => Ok(locked),
-        Err(err) => Err(err),
+        Err(err) => Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        )),
     }
 }
 
@@ -1190,10 +1254,21 @@ impl LockedFile {
         );
         match (link_res, unlink_res) {
             (Ok(()), Ok(_)) => {
-                dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
-                let check = locked_file_path_identity(locked.as_file(), path);
-                verify_published_locked_file(locked, check, path, op)
-                    .map_err(CreateLockedError::Fatal)
+                let dir_check = dir_anchor.ensure_matches(parent_dir);
+                let file_check = locked_file_path_identity(locked.as_file(), path);
+                let mut sync_fn = DirAnchor::sync_all;
+                finalize_published_locked_file_with(
+                    dir_anchor,
+                    parent_dir,
+                    locked,
+                    dir_check,
+                    file_check,
+                    path,
+                    op,
+                    &mut remove_fn,
+                    &mut sync_fn,
+                )
+                .map_err(CreateLockedError::Fatal)
             }
             (Ok(()), Err(unlink_err)) => {
                 let err = StoreError::Backend(format!(
@@ -3781,19 +3856,7 @@ mod tests {
                             if msg.contains("verify locked file path")
                     ));
 
-                    // Pure helper branches for publication verification and owned-file rollback.
                     let probe_path = dir.path().join("verify_helper.jsonl");
-                    let probe_locked =
-                        LockedFile::create_new_locked(&probe_path, "create probe").ok()?;
-                    assert!(matches!(
-                        super::super::super::verify_published_locked_file(
-                            probe_locked,
-                            Err(StoreError::Backend("stat failure".to_owned())),
-                            &probe_path,
-                            "create probe",
-                        ),
-                        Err(StoreError::Backend(ref msg)) if msg == "stat failure"
-                    ));
                     assert_eq!(
                         super::super::super::remove_owned_locked_file_for_check(
                             Ok(super::super::super::PathIdentityCheck::Missing),
@@ -3810,6 +3873,79 @@ mod tests {
                         ),
                         Err(StoreError::Backend(ref msg)) if msg == "check error"
                     ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn finalize_published_locked_file_recovers_on_metadata_errors() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("finalize-pub-meta-err").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+                    let probe_anchor = super::super::super::DirAnchor::open(dir.path()).ok()?;
+                    let mut probe_rm = super::super::super::remove_path;
+                    let mut probe_sync = super::super::super::DirAnchor::sync_all;
+                    let probe_path = dir.path().join("verify_helper.jsonl");
+                    let probe_locked =
+                        LockedFile::create_new_locked(&probe_path, "create probe").ok()?;
+                    assert!(matches!(
+                        super::super::super::finalize_published_locked_file_with(
+                            &probe_anchor,
+                            dir.path(),
+                            probe_locked,
+                            Ok(()),
+                            Err(StoreError::Backend("stat failure".to_owned())),
+                            &probe_path,
+                            "create probe",
+                            &mut probe_rm,
+                            &mut probe_sync,
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "stat failure"
+                    ));
+                    assert!(!probe_path.exists());
+
+                    let probe_dir_path = dir.path().join("verify_dir_helper.jsonl");
+                    let probe_dir_locked =
+                        LockedFile::create_new_locked(&probe_dir_path, "create probe dir").ok()?;
+                    assert!(matches!(
+                        super::super::super::finalize_published_locked_file_with(
+                            &probe_anchor,
+                            dir.path(),
+                            probe_dir_locked,
+                            Err(StoreError::Backend("dir stat failure".to_owned())),
+                            Ok(super::super::super::PathIdentityCheck::Matches),
+                            &probe_dir_path,
+                            "create probe dir",
+                            &mut probe_rm,
+                            &mut probe_sync,
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "dir stat failure"
+                    ));
+                    assert!(!probe_dir_path.exists());
+
+                    let probe_fail_path = dir.path().join("verify_cleanup_fail.jsonl");
+                    let probe_fail_locked =
+                        LockedFile::create_new_locked(&probe_fail_path, "create probe fail")
+                            .ok()?;
+                    assert!(matches!(
+                        super::super::super::finalize_published_locked_file_with(
+                            &probe_anchor,
+                            dir.path(),
+                            probe_fail_locked,
+                            Ok(()),
+                            Err(StoreError::Backend("stat failure".to_owned())),
+                            &probe_fail_path,
+                            "create probe fail",
+                            &mut |_: &Path| Err(io::Error::other("rollback unlink denied")),
+                            &mut probe_sync,
+                        ),
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("stat failure")
+                                && msg.contains("rollback unlink denied")
+                    ));
+                    assert!(probe_fail_path.is_file());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
