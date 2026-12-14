@@ -78,6 +78,25 @@ fn deserialize_bounded_event_ids<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
+    struct RejectExcessElement {
+        max: usize,
+        label: &'static str,
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for RejectExcessElement {
+        type Value = ();
+
+        fn deserialize<D>(self, _deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Err(serde::de::Error::custom(format!(
+                "{} event count exceeds maximum {} in EventLogIdSnapshot",
+                self.label, self.max
+            )))
+        }
+    }
+
     struct BoundedEventIdSeqVisitor {
         max: usize,
         label: &'static str,
@@ -98,12 +117,10 @@ where
             let mut ids = Vec::with_capacity(initial_cap);
             loop {
                 if ids.len() >= self.max {
-                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                        return Err(serde::de::Error::custom(format!(
-                            "{} event count exceeds maximum {} in EventLogIdSnapshot",
-                            self.label, self.max
-                        )));
-                    }
+                    let _ = seq.next_element_seed(RejectExcessElement {
+                        max: self.max,
+                        label: self.label,
+                    })?;
                     break;
                 }
                 let Some(id) = seq.next_element::<EventId>()? else {
@@ -684,81 +701,254 @@ mod tests {
 
     #[cfg(feature = "serde")]
     mod event_log_id_snapshot {
-        use super::super::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLogIdSnapshot};
-        use crate::EventId;
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+            )]
+            mod deserialize {
+                use super::super::super::super::{
+                    DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLogIdSnapshot,
+                };
+                use crate::EventId;
 
-        #[test]
-        fn deserialize_rejects_accepted_and_rejected_past_default_caps() {
-            let over_accepted: Vec<EventId> = (1..=u64::try_from(DEFAULT_MAX_EVENTS + 1)
-                .unwrap_or(0))
-                .filter_map(|seq| EventId::try_new(1, seq).ok())
-                .collect();
-            assert_eq!(over_accepted.len(), DEFAULT_MAX_EVENTS + 1);
-            let accepted_json = serde_json::json!({
-                "accepted": over_accepted,
-                "rejected": [],
-            })
-            .to_string();
-            let err = serde_json::from_str::<EventLogIdSnapshot>(&accepted_json).err();
-            assert!(
-                err.as_ref().is_some_and(|e| e.to_string().contains("accepted event count")),
-                "expected accepted capacity error, got {err:?}"
-            );
+                fn json_array_of_ids(producer: u16, count: usize) -> String {
+                    let ids: Vec<EventId> = (1..=u64::try_from(count).unwrap_or(0))
+                        .filter_map(|seq| EventId::try_new(producer, seq).ok())
+                        .collect();
+                    assert_eq!(ids.len(), count);
+                    serde_json::to_string(&ids).unwrap_or_default()
+                }
 
-            let over_rejected: Vec<EventId> = (1..=u64::try_from(DEFAULT_MAX_REJECTED + 1)
-                .unwrap_or(0))
-                .filter_map(|seq| EventId::try_new(2, seq).ok())
-                .collect();
-            assert_eq!(over_rejected.len(), DEFAULT_MAX_REJECTED + 1);
-            let rejected_json = serde_json::json!({
-                "accepted": [],
-                "rejected": over_rejected,
-            })
-            .to_string();
-            let err = serde_json::from_str::<EventLogIdSnapshot>(&rejected_json).err();
-            assert!(
-                err.as_ref().is_some_and(|e| e.to_string().contains("rejected event count")),
-                "expected rejected capacity error, got {err:?}"
-            );
+                #[test]
+                fn deserialize_accepts_exact_caps_and_rejects_duplicates_overlap_or_bad_shape() {
+                    let valid_json = r#"{"accepted":[{"producer":1,"seq":1},{"producer":1,"seq":2}],"rejected":[{"producer":2,"seq":1}]}"#;
+                    let valid = serde_json::from_str::<EventLogIdSnapshot>(valid_json).ok();
+                    assert_eq!(valid.as_ref().map(|s| s.accepted().len()), Some(2));
+                    assert_eq!(valid.as_ref().map(|s| s.rejected().len()), Some(1));
+
+                    let exact_accepted = format!(
+                        r#"{{"accepted":{},"rejected":[]}}"#,
+                        json_array_of_ids(1, DEFAULT_MAX_EVENTS)
+                    );
+                    let snap_acc = serde_json::from_str::<EventLogIdSnapshot>(&exact_accepted).ok();
+                    assert_eq!(
+                        snap_acc.as_ref().map(|s| s.accepted().len()),
+                        Some(DEFAULT_MAX_EVENTS)
+                    );
+
+                    let exact_rejected = format!(
+                        r#"{{"accepted":[],"rejected":{}}}"#,
+                        json_array_of_ids(2, DEFAULT_MAX_REJECTED)
+                    );
+                    let snap_rej = serde_json::from_str::<EventLogIdSnapshot>(&exact_rejected).ok();
+                    assert_eq!(
+                        snap_rej.as_ref().map(|s| s.rejected().len()),
+                        Some(DEFAULT_MAX_REJECTED)
+                    );
+
+                    let dup_acc = r#"{"accepted":[{"producer":1,"seq":1},{"producer":1,"seq":1}],"rejected":[]}"#;
+                    assert!(
+                        serde_json::from_str::<EventLogIdSnapshot>(dup_acc)
+                            .err()
+                            .is_some_and(|e| e.to_string().contains("duplicate accepted"))
+                    );
+
+                    let dup_rej = r#"{"accepted":[],"rejected":[{"producer":2,"seq":1},{"producer":2,"seq":1}]}"#;
+                    assert!(
+                        serde_json::from_str::<EventLogIdSnapshot>(dup_rej)
+                            .err()
+                            .is_some_and(|e| e.to_string().contains("duplicate rejected"))
+                    );
+
+                    let overlap = r#"{"accepted":[{"producer":1,"seq":1}],"rejected":[{"producer":1,"seq":1}]}"#;
+                    assert!(
+                        serde_json::from_str::<EventLogIdSnapshot>(overlap)
+                            .err()
+                            .is_some_and(|e| e.to_string().contains("both accepted and rejected"))
+                    );
+
+                    let non_seq = r#"{"accepted":"not-a-seq","rejected":[]}"#;
+                    assert!(
+                        serde_json::from_str::<EventLogIdSnapshot>(non_seq)
+                            .err()
+                            .is_some_and(|e| e.to_string().contains("a sequence of at most"))
+                    );
+                }
+
+                #[test]
+                fn deserialize_rejects_excess_element_before_parsing_incomplete_value_at_cap_plus_one()
+                 {
+                    let accepted_prefix = json_array_of_ids(1, DEFAULT_MAX_EVENTS);
+                    let accepted_prefix_inner =
+                        accepted_prefix.strip_suffix(']').unwrap_or(&accepted_prefix);
+                    let accepted_truncated =
+                        format!(r#"{{"accepted":{accepted_prefix_inner},[[[[[[[["#);
+                    let err = serde_json::from_str::<EventLogIdSnapshot>(&accepted_truncated).err();
+                    assert!(
+                        err.as_ref()
+                            .is_some_and(|e| e.to_string().contains("accepted event count")),
+                        "expected immediate accepted capacity error before EOF, got {err:?}"
+                    );
+
+                    let rejected_prefix = json_array_of_ids(2, DEFAULT_MAX_REJECTED);
+                    let rejected_prefix_inner =
+                        rejected_prefix.strip_suffix(']').unwrap_or(&rejected_prefix);
+                    let rejected_truncated =
+                        format!(r#"{{"accepted":[],"rejected":{rejected_prefix_inner},[[[[[[[["#);
+                    let err = serde_json::from_str::<EventLogIdSnapshot>(&rejected_truncated).err();
+                    assert!(
+                        err.as_ref()
+                            .is_some_and(|e| e.to_string().contains("rejected event count")),
+                        "expected immediate rejected capacity error before EOF, got {err:?}"
+                    );
+                }
+            }
         }
+    }
+}
 
-        #[test]
-        fn deserialize_stops_at_cap_before_parsing_trailing_malformed_element() {
-            let mut accepted_values: Vec<serde_json::Value> =
-                (1..=u64::try_from(DEFAULT_MAX_EVENTS + 1).unwrap_or(0))
-                    .filter_map(|seq| EventId::try_new(1, seq).ok())
-                    .filter_map(|id| serde_json::to_value(id).ok())
-                    .collect();
-            assert_eq!(accepted_values.len(), DEFAULT_MAX_EVENTS + 1);
-            accepted_values.push(serde_json::json!("malformed-event-id"));
-            let accepted_json = serde_json::json!({
-                "accepted": accepted_values,
-                "rejected": [],
-            })
-            .to_string();
-            let err = serde_json::from_str::<EventLogIdSnapshot>(&accepted_json).err();
-            assert!(
-                err.as_ref().is_some_and(|e| e.to_string().contains("accepted event count")),
-                "expected early accepted capacity error before trailing malformed item, got {err:?}"
-            );
+#[cfg(all(test, feature = "serde"))]
+mod proptests {
+    mod event_log_id_snapshot {
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+            )]
+            mod deserialize {
+                use std::collections::BTreeSet;
 
-            let mut rejected_values: Vec<serde_json::Value> =
-                (1..=u64::try_from(DEFAULT_MAX_REJECTED + 1).unwrap_or(0))
-                    .filter_map(|seq| EventId::try_new(2, seq).ok())
-                    .filter_map(|id| serde_json::to_value(id).ok())
-                    .collect();
-            assert_eq!(rejected_values.len(), DEFAULT_MAX_REJECTED + 1);
-            rejected_values.push(serde_json::json!("malformed-event-id"));
-            let rejected_json = serde_json::json!({
-                "accepted": [],
-                "rejected": rejected_values,
-            })
-            .to_string();
-            let err = serde_json::from_str::<EventLogIdSnapshot>(&rejected_json).err();
-            assert!(
-                err.as_ref().is_some_and(|e| e.to_string().contains("rejected event count")),
-                "expected early rejected capacity error before trailing malformed item, got {err:?}"
-            );
+                use proptest::prelude::*;
+
+                use super::super::super::super::{
+                    DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLogIdSnapshot,
+                };
+                use crate::EventId;
+
+                proptest! {
+                    #[test]
+                    fn round_trips_valid_disjoint_snapshots_and_rejects_duplicates_or_overlap(
+                        acc_seqs in prop::collection::btree_set(1u64..=100, 0..=16),
+                        rej_seqs in prop::collection::btree_set(101u64..=200, 0..=16),
+                    ) {
+                        let accepted: Vec<EventId> = acc_seqs
+                            .iter()
+                            .filter_map(|&s| EventId::try_new(1, s).ok())
+                            .collect();
+                        let rejected: Vec<EventId> = rej_seqs
+                            .iter()
+                            .filter_map(|&s| EventId::try_new(1, s).ok())
+                            .collect();
+                        let json = serde_json::json!({
+                            "accepted": accepted,
+                            "rejected": rejected,
+                        })
+                        .to_string();
+                        let parsed = serde_json::from_str::<EventLogIdSnapshot>(&json);
+                        prop_assert!(parsed.is_ok());
+                        if let Ok(snap) = parsed {
+                            prop_assert_eq!(snap.accepted(), accepted.as_slice());
+                            let expected_rej: BTreeSet<EventId> =
+                                rejected.iter().copied().collect();
+                            prop_assert_eq!(snap.rejected(), &expected_rej);
+                            let reencoded = serde_json::to_string(&snap);
+                            prop_assert!(reencoded.is_ok());
+                            if let Ok(re_json) = reencoded {
+                                prop_assert_eq!(
+                                    serde_json::from_str::<EventLogIdSnapshot>(&re_json).ok(),
+                                    Some(snap)
+                                );
+                            }
+                        }
+
+                        if let Some(&first_acc) = accepted.first() {
+                            let dup_acc_json = serde_json::json!({
+                                "accepted": [first_acc, first_acc],
+                                "rejected": [],
+                            })
+                            .to_string();
+                            prop_assert!(
+                                serde_json::from_str::<EventLogIdSnapshot>(&dup_acc_json).is_err()
+                            );
+
+                            let overlap_json = serde_json::json!({
+                                "accepted": [first_acc],
+                                "rejected": [first_acc],
+                            })
+                            .to_string();
+                            prop_assert!(
+                                serde_json::from_str::<EventLogIdSnapshot>(&overlap_json).is_err()
+                            );
+                        }
+                        if let Some(&first_rej) = rejected.first() {
+                            let dup_rej_json = serde_json::json!({
+                                "accepted": [],
+                                "rejected": [first_rej, first_rej],
+                            })
+                            .to_string();
+                            prop_assert!(
+                                serde_json::from_str::<EventLogIdSnapshot>(&dup_rej_json).is_err()
+                            );
+                        }
+                    }
+                }
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(4))]
+
+                    #[test]
+                    fn rejects_cap_plus_one_malformed_token_before_eof(
+                        is_rejected in any::<bool>(),
+                        tail in prop_oneof![
+                            Just("[[[["),
+                            Just("{\"broken\":"),
+                            Just("\"unterminated"),
+                            Just("null"),
+                        ],
+                    ) {
+                        let (max, label) = if is_rejected {
+                            (DEFAULT_MAX_REJECTED, "rejected event count")
+                        } else {
+                            (DEFAULT_MAX_EVENTS, "accepted event count")
+                        };
+                        let ids: Vec<EventId> = (1..=u64::try_from(max).unwrap_or(0))
+                            .filter_map(|seq| EventId::try_new(1, seq).ok())
+                            .collect();
+                        let arr = serde_json::to_string(&ids).unwrap_or_default();
+                        let exact_raw = if is_rejected {
+                            format!(r#"{{"accepted":[],"rejected":{arr}}}"#)
+                        } else {
+                            format!(r#"{{"accepted":{arr},"rejected":[]}}"#)
+                        };
+                        let exact_parsed = serde_json::from_str::<EventLogIdSnapshot>(&exact_raw);
+                        prop_assert!(exact_parsed.is_ok());
+
+                        let bad_type_raw = if is_rejected {
+                            r#"{"accepted":[],"rejected":"bad"}"#
+                        } else {
+                            r#"{"accepted":"bad","rejected":[]}"#
+                        };
+                        prop_assert!(
+                            serde_json::from_str::<EventLogIdSnapshot>(bad_type_raw)
+                                .err()
+                                .is_some_and(|e| e.to_string().contains("a sequence of at most"))
+                        );
+
+                        let prefix = arr.strip_suffix(']').unwrap_or(&arr);
+                        let raw = if is_rejected {
+                            format!(r#"{{"accepted":[],"rejected":{prefix},{tail}"#)
+                        } else {
+                            format!(r#"{{"accepted":{prefix},{tail}"#)
+                        };
+                        let err = serde_json::from_str::<EventLogIdSnapshot>(&raw).err();
+                        prop_assert!(
+                            err.as_ref().is_some_and(|e| e.to_string().contains(label)),
+                            "expected {label} error, got {err:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
