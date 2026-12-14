@@ -614,15 +614,39 @@ mod tests {
         mod clock_port {
             use super::*;
 
-            #[test]
-            fn returns_non_decreasing_monotonic_instants_and_positive_epoch() {
-                let clock = SystemClock::new();
-                let before = clock.now();
-                let epoch_before = clock.now_epoch_millis();
-                clock.sleep(Duration::from_millis(2));
-                let after = clock.now();
-                assert!(after >= before);
-                assert!(epoch_before.as_millis() > 0);
+            mod now {
+                use super::*;
+
+                #[test]
+                fn returns_non_decreasing_monotonic_instants() {
+                    let clock = SystemClock::new();
+                    let before = clock.now();
+                    let after = clock.now();
+                    assert!(after >= before);
+                }
+            }
+
+            mod now_epoch_millis {
+                use super::*;
+
+                #[test]
+                fn returns_positive_unix_epoch_millis() {
+                    let clock = SystemClock::new();
+                    assert!(clock.now_epoch_millis().as_millis() > 0);
+                }
+            }
+
+            mod sleep {
+                use super::*;
+
+                #[test]
+                fn blocks_without_moving_monotonic_clock_backwards() {
+                    let clock = SystemClock::new();
+                    let before = clock.now();
+                    clock.sleep(Duration::from_millis(2));
+                    let after = clock.now();
+                    assert!(after >= before);
+                }
             }
         }
     }
