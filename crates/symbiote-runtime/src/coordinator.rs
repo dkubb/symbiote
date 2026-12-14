@@ -14,7 +14,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
-    BlockedCounts, CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
+    AdmissionCount, BlockedCounts, CausalFifoRanker, CreatedJobCount, Ranker, SchedulerPolicy,
+    SessionDisposition, plan_submissions,
 };
 
 use crate::domain::{
@@ -1107,6 +1108,7 @@ where
             return Ok(TickOutcome::Progressed(accepted));
         }
 
+        let mut skip_orphan_sweep = false;
         loop {
             if self.pending_report.is_none()
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
@@ -1124,7 +1126,12 @@ where
                 }
                 dropped_capped += 1;
                 if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-                    return Ok(self.diagnose_without_mutation());
+                    let diagnosis = self.diagnose_without_mutation();
+                    if diagnosis == TickOutcome::Idle && self.has_ready_structural_work() {
+                        skip_orphan_sweep = true;
+                        break;
+                    }
+                    return Ok(diagnosis);
                 }
                 continue;
             }
@@ -1141,7 +1148,7 @@ where
             return self.admit_pending_worker_command(report_job, command);
         }
 
-        if let Some((job, command)) = self.next_unowned_recovered_job() {
+        if !skip_orphan_sweep && let Some((job, command)) = self.next_unowned_recovered_job() {
             let accepted = self.apply_coordinator_command(command)?;
             let _ = self.recovered_jobs.remove(&job);
             return Ok(TickOutcome::Progressed(accepted));
@@ -1412,11 +1419,28 @@ where
         }
     }
 
+    fn has_ready_structural_work(&self) -> bool {
+        let view = self.persisted.view();
+        !view.pending_expansions().is_empty()
+            || !view.ready_composite_exits().is_empty()
+            || !view.ready_composite_entries().is_empty()
+            || !view.ready_atomic_transitions().is_empty()
+    }
+
     fn diagnose_without_mutation(&self) -> TickOutcome {
-        match plan_submissions(&self.persisted.view(), &self.policy) {
+        let view = self.persisted.view();
+        match plan_submissions(&view, &self.policy) {
             SessionDisposition::Blocked(counts) => TickOutcome::Blocked(counts),
+            SessionDisposition::Selected(_) => {
+                let admitted = AdmissionCount::try_new(view.admission_count())
+                    .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
+                let queued = CreatedJobCount::try_new(view.created_jobs().len())
+                    .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
+                BlockedCounts::try_new(admitted, queued)
+                    .map_or(TickOutcome::Idle, TickOutcome::Blocked)
+            }
             SessionDisposition::Stuck(tokens) => TickOutcome::Stuck(tokens.into_vec()),
-            SessionDisposition::Selected(_) | SessionDisposition::Waiting => TickOutcome::Idle,
+            SessionDisposition::Waiting => TickOutcome::Idle,
         }
     }
 
@@ -8220,6 +8244,74 @@ mod tests {
                 assert_eq!(coord.worker().acked - acked_before, 5);
                 assert_eq!(coord.view().event_log().accepted().len(), accepted_at_cap + 1);
                 assert_eq!(coord.view().event_log().rejected().len(), rejected_at_cap);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn drop_budget_exhaustion_with_schedulable_created_job_returns_resumable_blocked() {
+            use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+            use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<415>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                // Retire j1 via InDoubt -> RetryEvidence -> RetryJob, leaving j2 in Created.
+                let j1 = JobId::const_new::<1>();
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(coord.mark_in_doubt(j1).ok()?);
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                let ev_id = coord.record_retry_evidence(j1, ev).ok()?.id();
+                drop(coord.retry_job(j1, ev_id).ok()?);
+                for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: format!("fill-{idx}"),
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                // Queue exactly MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK excess notifications
+                // while replacement j2 is admissible in Created.
+                for idx in 0..MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: format!("flood-{idx}"),
+                    });
+                }
+                let acked_before = coord.worker().acked;
+                let first = coord.tick().ok()?;
+                assert!(
+                    matches!(first, TickOutcome::Blocked(counts) if counts.queued().as_usize() == 1),
+                    "expected resumable Blocked with queued replacement job, got {first:?}"
+                );
+                assert_eq!(
+                    coord.worker().acked - acked_before,
+                    MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK
+                );
+                // Subsequent tick submits replacement j2 cleanly.
+                let second = coord.tick().ok()?;
+                assert_eq!(second.kind(), TickKind::Progressed);
+                assert_eq!(
+                    coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+                    Some(JobPhase::Submitted)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
