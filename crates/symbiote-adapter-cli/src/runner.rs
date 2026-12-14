@@ -1054,6 +1054,12 @@ fn kill_process_group(pgid: u32) -> io::Result<GroupKillOutcome> {
     Err(io::Error::other("process group kill exited unsuccessfully"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupStopState {
+    NoLiveMembers,
+    LiveMembersRemain,
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> Option<bool> {
     let mut saw_leader_zombie = false;
@@ -1081,6 +1087,49 @@ fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> Option<bool
     Some(saw_any_row && saw_leader_zombie)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_group_stop_state(stdout: &str, pgid: u32) -> Option<GroupStopState> {
+    let mut saw_any_row = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let _member_pid = parts.next()?.parse::<u32>().ok()?;
+        let group_id = parts.next()?.parse::<u32>().ok()?;
+        let stat = parts.next()?;
+        if parts.next().is_some() || group_id != pgid {
+            return None;
+        }
+        saw_any_row = true;
+        if !stat.starts_with('Z') {
+            return Some(GroupStopState::LiveMembersRemain);
+        }
+    }
+    saw_any_row.then_some(GroupStopState::NoLiveMembers)
+}
+
+#[cfg(unix)]
+fn process_group_is_absent_via_kill_zero(pgid: u32) -> io::Result<bool> {
+    let target = format!("-{pgid}");
+    let output = Command::new("/bin/kill")
+        .env_clear()
+        .args(["-0", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        return Ok(false);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No such process") {
+        return Ok(true);
+    }
+    Err(io::Error::other("inconclusive process group existence check"))
+}
+
 #[cfg(target_os = "macos")]
 fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
     let pgid_arg = leader_pid.to_string();
@@ -1096,6 +1145,92 @@ fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_ps_group_has_only_zombies(&stdout, leader_pid).unwrap_or(false))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
+    #[cfg(target_os = "macos")]
+    {
+        let pgid_arg = pgid.to_string();
+        let output = Command::new("/bin/ps")
+            .env_clear()
+            .args(["-o", "pid=,pgid=,stat=", "-g", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return parse_ps_group_stop_state(&stdout, pgid)
+                .ok_or_else(|| io::Error::other("inconclusive process group inspection"));
+        }
+        if process_group_is_absent_via_kill_zero(pgid)? {
+            return Ok(GroupStopState::NoLiveMembers);
+        }
+        Err(io::Error::other("inconclusive process group inspection"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(member_pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            let stat = match std::fs::read_to_string(format!("/proc/{member_pid}/stat")) {
+                Ok(content) => content,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(member_pgid) = parse_proc_stat_pgid(&stat) else {
+                return Err(io::Error::other("malformed /proc stat during group inspection"));
+            };
+            if member_pgid != pgid {
+                continue;
+            }
+            let status = match std::fs::read_to_string(format!("/proc/{member_pid}/status")) {
+                Ok(content) => content,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match parse_proc_status_is_waitable_zombie(&status) {
+                Some(true) => {}
+                Some(false) => return Ok(GroupStopState::LiveMembersRemain),
+                None => {
+                    return Err(io::Error::other("malformed /proc status during group inspection"));
+                }
+            }
+        }
+        Ok(GroupStopState::NoLiveMembers)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if process_group_is_absent_via_kill_zero(pgid)? {
+            Ok(GroupStopState::NoLiveMembers)
+        } else {
+            Err(io::Error::other("inconclusive process group inspection"))
+        }
+    }
 }
 
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
@@ -1419,6 +1554,9 @@ trait ManagedChild {
     fn poll_leader_state(&mut self) -> io::Result<LeaderPoll>;
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
     fn send_kill(&mut self) -> io::Result<()>;
+    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
+        Ok(GroupStopState::NoLiveMembers)
+    }
 }
 
 impl ManagedChild for Child {
@@ -1442,6 +1580,17 @@ impl ManagedChild for Child {
 
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
         self.try_wait().map(|status| status.map(status_to_process_exit))
+    }
+
+    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
+        #[cfg(unix)]
+        {
+            probe_process_group_stopped(self.id())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(GroupStopState::NoLiveMembers)
+        }
     }
 
     fn send_kill(&mut self) -> io::Result<()> {
@@ -1670,7 +1819,24 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
     clock: &Clk,
 ) -> Result<ProcessExit, ProcessError> {
     child.send_kill().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+    let mut group_confirmed = false;
     for attempt in 0..BOUNDED_REAP_ATTEMPTS {
+        if !group_confirmed {
+            match child.confirm_group_stopped() {
+                Ok(GroupStopState::NoLiveMembers) => {
+                    group_confirmed = true;
+                }
+                Ok(GroupStopState::LiveMembersRemain) => {
+                    if attempt < BOUNDED_REAP_YIELD_ATTEMPTS {
+                        thread::yield_now();
+                    } else {
+                        clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));
+                    }
+                    continue;
+                }
+                Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+            }
+        }
         match child.try_wait_exit() {
             Ok(Some(exit)) => return Ok(exit),
             Ok(None) => {
@@ -1682,6 +1848,11 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
             }
             Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
         }
+    }
+    if !group_confirmed {
+        return Err(ProcessError::IoFailed(
+            "live process group members remained after termination signal".to_owned(),
+        ));
     }
     Err(ProcessError::IoFailed(
         "child process did not exit within bounded reap window after termination signal".to_owned(),
@@ -3251,6 +3422,9 @@ mod tests {
                     std::collections::VecDeque<std::io::Result<super::super::super::LeaderPoll>>,
                 try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
                 kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
+                group_checks: std::collections::VecDeque<
+                    std::io::Result<super::super::super::GroupStopState>,
+                >,
                 reap_calls: Arc<std::sync::atomic::AtomicUsize>,
             }
 
@@ -3265,8 +3439,17 @@ mod tests {
                         leader_polls: std::collections::VecDeque::from(leader_polls),
                         try_wait_outcomes: std::collections::VecDeque::from(try_wait_outcomes),
                         kill_outcomes: std::collections::VecDeque::from(kill_outcomes),
+                        group_checks: std::collections::VecDeque::new(),
                         reap_calls,
                     }
+                }
+
+                fn with_group_checks(
+                    mut self,
+                    checks: Vec<std::io::Result<super::super::super::GroupStopState>>,
+                ) -> Self {
+                    self.group_checks = std::collections::VecDeque::from(checks);
+                    self
                 }
             }
 
@@ -3289,6 +3472,14 @@ mod tests {
 
                 fn send_kill(&mut self) -> std::io::Result<()> {
                     self.kill_outcomes.pop_front().unwrap_or(Ok(()))
+                }
+
+                fn confirm_group_stopped(
+                    &mut self,
+                ) -> std::io::Result<super::super::super::GroupStopState> {
+                    self.group_checks
+                        .pop_front()
+                        .unwrap_or(Ok(super::super::super::GroupStopState::NoLiveMembers))
                 }
             }
 
@@ -3464,7 +3655,8 @@ mod tests {
             #[test]
             fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
                 use super::super::super::{
-                    parse_proc_status_is_waitable_zombie, parse_ps_group_has_only_zombies,
+                    GroupStopState, parse_proc_stat_pgid, parse_proc_status_is_waitable_zombie,
+                    parse_ps_group_has_only_zombies, parse_ps_group_stop_state,
                     parse_ps_leader_is_zombie, parse_ps_linux_is_waitable_zombie,
                 };
 
@@ -3525,6 +3717,119 @@ mod tests {
                 assert_eq!(parse_ps_linux_is_waitable_zombie("Z 0\n"), None);
                 assert_eq!(parse_ps_linux_is_waitable_zombie("Z\n"), None);
                 assert_eq!(parse_ps_linux_is_waitable_zombie(""), None);
+
+                // Post-kill group member parsers reject live descendants and malformed rows.
+                assert_eq!(
+                    parse_ps_group_stop_state("42 42 Z\n", 42),
+                    Some(GroupStopState::NoLiveMembers)
+                );
+                assert_eq!(
+                    parse_ps_group_stop_state("42 42 Z\n43 42 Z\n", 42),
+                    Some(GroupStopState::NoLiveMembers)
+                );
+                assert_eq!(
+                    parse_ps_group_stop_state("42 42 Z\n43 42 S\n", 42),
+                    Some(GroupStopState::LiveMembersRemain)
+                );
+                assert_eq!(parse_ps_group_stop_state("", 42), None);
+                assert_eq!(parse_ps_group_stop_state("42 99 Z\n", 42), None);
+                assert_eq!(parse_proc_stat_pgid("42 (my (cmd)) Z 1 42 42"), Some(42));
+                assert_eq!(parse_proc_stat_pgid("malformed"), None);
+            }
+
+            #[test]
+            fn reap_after_group_kill_refuses_to_reap_while_live_group_members_or_inconclusive_probe_remain()
+             {
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{
+                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupStopState, LeaderPoll, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                };
+
+                // Case 1: send_kill succeeds (mixed-permission group), but live descendant remains
+                // throughout the bounded window -> fails without reaping leader or clearing lifecycle.
+                let reaps_live = Arc::new(AtomicUsize::new(0));
+                let live_child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Ok(())],
+                    Arc::clone(&reaps_live),
+                )
+                .with_group_checks(
+                    (0..BOUNDED_REAP_ATTEMPTS)
+                        .map(|_| Ok(GroupStopState::LiveMembersRemain))
+                        .collect(),
+                );
+                let mut live_managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(live_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert!(matches!(
+                    live_managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("live process group members")
+                ));
+                assert!(live_managed.is_active());
+                assert_eq!(reaps_live.load(Ordering::Acquire), 0);
+
+                // Case 2: inconclusive group inspection fails conservatively without reaping.
+                let reaps_inc = Arc::new(AtomicUsize::new(0));
+                let inc_child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Ok(())],
+                    Arc::clone(&reaps_inc),
+                )
+                .with_group_checks(vec![Err(io::Error::other("inconclusive ps"))]);
+                let mut inc_managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(inc_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert!(matches!(
+                    inc_managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("inconclusive ps")
+                ));
+                assert!(inc_managed.is_active());
+                assert_eq!(reaps_inc.load(Ordering::Acquire), 0);
+
+                // Case 3: transient live descendant exits on second check -> reaps and clears.
+                let reaps_ok = Arc::new(AtomicUsize::new(0));
+                let ok_child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Ok(())],
+                    Arc::clone(&reaps_ok),
+                )
+                .with_group_checks(vec![
+                    Ok(GroupStopState::LiveMembersRemain),
+                    Ok(GroupStopState::NoLiveMembers),
+                ]);
+                let mut ok_managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(ok_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(ok_managed.kill(), Ok(()));
+                assert!(!ok_managed.is_active());
+                assert_eq!(reaps_ok.load(Ordering::Acquire), 1);
             }
 
             #[test]
