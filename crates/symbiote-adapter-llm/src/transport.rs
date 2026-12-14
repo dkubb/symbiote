@@ -21,7 +21,7 @@ use std::thread;
 use symbiote_adapter_cli::{
     CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_CLI_TIMEOUT_SECS,
     MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProgramName, SpawnedProcess,
+    ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -627,6 +627,20 @@ pub trait HttpTransport {
     }
 }
 
+/// Non-destructive termination confirmation status reported by [`SpawnedHttpRequest::poll_stop_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpStopStatus {
+    /// Exchange is confirmed stopped with a captured HTTP response.
+    ConfirmedWithResponse(HttpResponse),
+    /// Exchange is confirmed stopped without a usable HTTP response
+    /// (for example, subprocess timed out, exited nonzero, or background thread exited).
+    ConfirmedStopped,
+    /// Exchange is still running.
+    StillRunning,
+    /// Termination state could not be confirmed; callers must retain capacity conservatively.
+    Inconclusive,
+}
+
 /// Injectable handle to an active HTTP POST JSON exchange supporting
 /// non-blocking completion polling and cooperative cancellation.
 pub trait SpawnedHttpRequest: Send {
@@ -648,6 +662,17 @@ pub trait SpawnedHttpRequest: Send {
     /// Returns [`TransportError`] if terminating or aborting the active
     /// exchange fails unexpectedly.
     fn cancel(&mut self) -> Result<(), TransportError>;
+
+    /// Non-destructively probe whether this handle's underlying exchange has
+    /// confirmed termination, without issuing additional cancellation attempts.
+    #[must_use]
+    fn poll_stop_status(&mut self) -> HttpStopStatus {
+        match self.try_poll() {
+            Ok(Some(response)) => HttpStopStatus::ConfirmedWithResponse(response),
+            Ok(None) => HttpStopStatus::StillRunning,
+            Err(_) => HttpStopStatus::Inconclusive,
+        }
+    }
 }
 
 /// Injectable non-blocking seam for spawning concurrent HTTP POST JSON exchanges.
@@ -960,6 +985,16 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
 
     fn cancel(&mut self) -> Result<(), TransportError> {
         self.handle.kill().map_err(|err| map_process_error(&err))
+    }
+
+    fn poll_stop_status(&mut self) -> HttpStopStatus {
+        match self.handle.poll_stop_status() {
+            ProcessStopStatus::ConfirmedWithOutput(output) => interpret_curl_output(&output)
+                .map_or(HttpStopStatus::ConfirmedStopped, HttpStopStatus::ConfirmedWithResponse),
+            ProcessStopStatus::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
+            ProcessStopStatus::StillRunning => HttpStopStatus::StillRunning,
+            ProcessStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
+        }
     }
 }
 
@@ -2409,6 +2444,71 @@ mod tests {
                 }
                 assert_eq!(spawner.transport().runner().recorded().len(), 2);
                 assert_eq!(spawner.transport().runner().remaining(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn curl_spawned_request_poll_stop_status_confirms_nonzero_exits_and_stops() {
+            use symbiote_adapter_cli::{ExitCode, ProcessStopStatus};
+
+            use super::super::HttpStopStatus;
+
+            struct ScriptedStopProcess(VecDeque<ProcessStopStatus>);
+            impl SpawnedProcess for ScriptedStopProcess {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Err(ProcessError::IoFailed("try_wait should not be called".to_owned()))
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Err(ProcessError::IoFailed("kill should not be called".to_owned()))
+                }
+                fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                    self.0.pop_front().unwrap_or(ProcessStopStatus::Inconclusive)
+                }
+            }
+            struct ScriptedStopSpawner(Option<ScriptedStopProcess>);
+            impl ProcessSpawner for ScriptedStopSpawner {
+                type Handle = ScriptedStopProcess;
+                fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let checked = sample_request(Vec::new(), r#"{"ok":true}"#).map(|request| {
+                let proc_handle = ScriptedStopProcess(VecDeque::from([
+                    ProcessStopStatus::StillRunning,
+                    ProcessStopStatus::Inconclusive,
+                    // Nonzero curl exit (e.g. exit 7) is a confirmed stopped process.
+                    ProcessStopStatus::ConfirmedWithOutput(ProcessOutput {
+                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
+                        stdout: String::new(),
+                        stderr: "connect failed".to_owned(),
+                    }),
+                    // Already-reaped process (e.g. TimedOut) is confirmed stopped.
+                    ProcessStopStatus::ConfirmedStopped,
+                    // Valid 200 response preserves response interpretation.
+                    ProcessStopStatus::ConfirmedWithOutput(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "{}\n200".to_owned(),
+                        stderr: String::new(),
+                    }),
+                ]));
+                let mut transport = CurlHttpTransport::new(ScriptedStopSpawner(Some(proc_handle)));
+                let spawned = transport.spawn_post_json(&request);
+                assert!(spawned.is_ok());
+                if let Ok(mut handle) = spawned {
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::StillRunning);
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::ConfirmedStopped);
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::ConfirmedStopped);
+                    assert_eq!(
+                        handle.poll_stop_status(),
+                        HttpStopStatus::ConfirmedWithResponse(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: "{}".to_owned(),
+                        })
+                    );
+                }
             });
             assert_eq!(checked, Some(()));
         }

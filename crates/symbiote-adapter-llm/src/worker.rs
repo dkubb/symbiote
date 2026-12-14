@@ -18,8 +18,8 @@ use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
 use crate::transport::{
-    HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpTransport, HttpTransportSpawner,
-    SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
+    HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus, HttpTransport,
+    HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
 };
 
 fn build_open_responses_http_request(
@@ -400,14 +400,25 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             return Some(reason.into_confirmed_completion(job_id));
         }
 
-        if let Ok(Some(response)) = self.handle.try_poll() {
-            return Some(Self::complete_after_confirmed_exit(
-                job_id,
-                *reason,
-                &response,
-                now,
-                self.deadline,
-            ));
+        match self.handle.poll_stop_status() {
+            HttpStopStatus::ConfirmedWithResponse(response) => {
+                return Some(Self::complete_after_confirmed_exit(
+                    job_id,
+                    *reason,
+                    &response,
+                    now,
+                    self.deadline,
+                ));
+            }
+            HttpStopStatus::ConfirmedStopped => {
+                return Some(Self::complete_after_confirmed_stop(
+                    job_id,
+                    *reason,
+                    now,
+                    self.deadline,
+                ));
+            }
+            HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => {}
         }
 
         *attempts_remaining = attempts_remaining.saturating_sub(1);
@@ -427,16 +438,35 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             return None;
         };
 
-        if let Ok(Some(response)) = self.handle.try_poll() {
-            return Some(Self::complete_after_confirmed_exit(
-                job_id,
-                reason,
-                &response,
-                now,
-                self.deadline,
-            ));
+        match self.handle.poll_stop_status() {
+            HttpStopStatus::ConfirmedWithResponse(response) => Some(
+                Self::complete_after_confirmed_exit(job_id, reason, &response, now, self.deadline),
+            ),
+            HttpStopStatus::ConfirmedStopped => {
+                Some(Self::complete_after_confirmed_stop(job_id, reason, now, self.deadline))
+            }
+            HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => None,
         }
-        None
+    }
+
+    fn complete_after_confirmed_stop(
+        job_id: JobId,
+        reason: HttpStopReason,
+        now: MonotonicInstant,
+        deadline: MonotonicInstant,
+    ) -> CompletedHttpJob {
+        match reason {
+            HttpStopReason::Cancelled => {
+                if now.has_reached(deadline) {
+                    HttpStopReason::TimedOut.into_confirmed_completion(job_id)
+                } else {
+                    HttpStopReason::Cancelled.into_confirmed_completion(job_id)
+                }
+            }
+            HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
+                reason.into_confirmed_completion(job_id)
+            }
+        }
     }
 
     fn complete_after_confirmed_exit(
@@ -2111,6 +2141,102 @@ mod tests {
                 assert_eq!(port.in_flight_count(), 0);
                 assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
                 assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn unconfirmed_stop_uses_poll_stop_status_to_release_capacity_without_extra_cancels() {
+            use crate::config::TimeoutSecs;
+            use crate::transport::HttpStopStatus;
+
+            #[derive(Clone)]
+            struct StopStatusHttpHandle {
+                cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+                try_poll_calls: Arc<std::sync::atomic::AtomicUsize>,
+                status: Arc<Mutex<HttpStopStatus>>,
+            }
+            impl SpawnedHttpRequest for StopStatusHttpHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    let _ = self.try_poll_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Err(TransportError::IoFailed("curl exited nonzero".to_owned()))
+                }
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    let _ = self.cancel_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Err(TransportError::IoFailed("EPERM".to_owned()))
+                }
+                fn poll_stop_status(&mut self) -> HttpStopStatus {
+                    self.status.lock().map_or(HttpStopStatus::Inconclusive, |guard| guard.clone())
+                }
+            }
+            struct StopStatusHttpSpawner(Option<StopStatusHttpHandle>);
+            impl HttpTransportSpawner for StopStatusHttpSpawner {
+                type Handle = StopStatusHttpHandle;
+                fn spawn_post_json(
+                    &mut self,
+                    _: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or(TransportError::NoScriptedResponse)
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<2>());
+                let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let try_poll_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let status = Arc::new(Mutex::new(HttpStopStatus::StillRunning));
+                let clock = Arc::new(ManualClock::new());
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    StopStatusHttpSpawner(Some(StopStatusHttpHandle {
+                        cancel_calls: Arc::clone(&cancel_calls),
+                        try_poll_calls: Arc::clone(&try_poll_calls),
+                        status: Arc::clone(&status),
+                    })),
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
+                let job = JobId::const_new::<192>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                port.send_cancel(job);
+                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 6 {
+                    assert_eq!(port.poll_report(), None);
+                }
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+                assert_eq!(try_poll_calls.load(AtomicOrdering::Acquire), 0);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Inconclusive keeps capacity held without extra cancels.
+                if let Ok(mut guard) = status.lock() {
+                    *guard = HttpStopStatus::Inconclusive;
+                }
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // ConfirmedStopped after deadline emits TimedOut and frees capacity.
+                assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+                if let Ok(mut guard) = status.lock() {
+                    *guard = HttpStopStatus::ConfirmedStopped;
+                }
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+                assert_eq!(try_poll_calls.load(AtomicOrdering::Acquire), 0);
             });
             assert_eq!(checked, Some(()));
         }

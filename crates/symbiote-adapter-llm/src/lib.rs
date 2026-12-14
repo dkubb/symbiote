@@ -24,7 +24,7 @@ pub use crate::gateway::{
 pub use crate::transport::{
     CurlHttpTransport, CurlSpawnedRequest, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
     HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue, HttpHeaderValueError, HttpHeaders,
-    HttpHeadersError, HttpRequest, HttpResponse, HttpStatusCode, HttpTransport,
+    HttpHeadersError, HttpRequest, HttpResponse, HttpStatusCode, HttpStopStatus, HttpTransport,
     HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest, ThreadedHttpHandle,
     ThreadedHttpTransportSpawner, TransportError,
 };
