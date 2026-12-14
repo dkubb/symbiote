@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute, CommandSpec,
-    ConcurrentCliWorkerPort, ExitCode, ProcessError, ProcessExit, ProcessSpawner, PromptText,
-    SyntheticOutcome, TaskRoute, TaskRouteKey, UnroutedJobPolicy, WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute, CliTimeoutSecs,
+    CommandSpec, ConcurrentCliWorkerPort, ExitCode, ProcessError, ProcessExit, ProcessSpawner,
+    PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey, UnroutedJobPolicy, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
@@ -535,40 +535,54 @@ struct PinnedWorktreeSpawner<S> {
     inner: S,
 }
 
+fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
+    if let Some(dir) = spec.working_dir.as_ref() {
+        let expected = Path::new(dir.as_str());
+        if !expected.is_dir() {
+            return Err(ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: format!(
+                    "pinned working directory `{}` no longer exists or is not a directory",
+                    expected.display()
+                ),
+            });
+        }
+        let actual = fs::canonicalize(expected).map_err(|err| ProcessError::SpawnFailed {
+            program: spec.program.as_str().to_owned(),
+            detail: format!(
+                "failed to re-canonicalize pinned working directory `{}` at dispatch: {err}",
+                expected.display()
+            ),
+        })?;
+        if actual != expected {
+            return Err(ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: format!(
+                    "pinned working directory `{}` drifted to `{}` before dispatch",
+                    expected.display(),
+                    actual.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
     type Handle = S::Handle;
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        if let Some(dir) = spec.working_dir.as_ref() {
-            let expected = Path::new(dir.as_str());
-            if !expected.is_dir() {
-                return Err(ProcessError::SpawnFailed {
-                    program: spec.program.as_str().to_owned(),
-                    detail: format!(
-                        "pinned working directory `{}` no longer exists or is not a directory",
-                        expected.display()
-                    ),
-                });
-            }
-            let actual = fs::canonicalize(expected).map_err(|err| ProcessError::SpawnFailed {
-                program: spec.program.as_str().to_owned(),
-                detail: format!(
-                    "failed to re-canonicalize pinned working directory `{}` at dispatch: {err}",
-                    expected.display()
-                ),
-            })?;
-            if actual != expected {
-                return Err(ProcessError::SpawnFailed {
-                    program: spec.program.as_str().to_owned(),
-                    detail: format!(
-                        "pinned working directory `{}` drifted to `{}` before dispatch",
-                        expected.display(),
-                        actual.display()
-                    ),
-                });
-            }
-        }
+        verify_pinned_working_dir(spec)?;
         self.inner.spawn(spec)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        verify_pinned_working_dir(spec)?;
+        self.inner.spawn_with_timeout(spec, timeout)
     }
 }
 
@@ -3762,6 +3776,120 @@ tasks:
                         Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("drifted")
                     ));
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Clone, Default)]
+        struct TimeoutRecordingRunner {
+            plain: Arc<Mutex<usize>>,
+            timed: Arc<Mutex<Vec<symbiote_adapter_cli::CliTimeoutSecs>>>,
+            cancellable_timed: Arc<Mutex<Vec<symbiote_adapter_cli::CliTimeoutSecs>>>,
+        }
+
+        impl ProcessRunner for TimeoutRecordingRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                if let Ok(mut count) = self.plain.lock() {
+                    *count += 1;
+                }
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: agy_ok("plain"),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_with_timeout(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: symbiote_adapter_cli::CliTimeoutSecs,
+            ) -> Result<ProcessOutput, ProcessError> {
+                if let Ok(mut calls) = self.timed.lock() {
+                    calls.push(timeout);
+                }
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: agy_ok("timed"),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_cancellable_with_timeout(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: symbiote_adapter_cli::CliTimeoutSecs,
+                _cancelled: &std::sync::atomic::AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                if let Ok(mut calls) = self.cancellable_timed.lock() {
+                    calls.push(timeout);
+                }
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: agy_ok("cancellable-timed"),
+                    stderr: String::new(),
+                }))
+            }
+        }
+
+        #[test]
+        fn pinned_worktree_spawner_delegates_spawn_with_timeout_through_plan_execution() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("pinned-timeout").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let opts = base_options(plan_path);
+
+                // 1. ThreadedProcessSpawner receives run_cancellable_with_timeout via PinnedWorktreeSpawner.
+                let runner = TimeoutRecordingRunner::default();
+                let output = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(runner.clone()),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(output, PlanExecutionOutput::Executed(_)));
+                assert_eq!(*runner.plain.lock().ok()?, 0);
+                assert_eq!(runner.cancellable_timed.lock().ok()?.len(), 1);
+
+                // 2. SyncRunnerSpawner via execute_command_with receives run_with_timeout (not plain run).
+                let sync_runner = TimeoutRecordingRunner::default();
+                let cmd = crate::CliCommand::RunPlan(opts);
+                let rendered =
+                    crate::execute_command_with(&cmd, sync_runner.clone(), |_| None).ok()?;
+                assert!(rendered.contains("timed"));
+                assert_eq!(*sync_runner.plain.lock().ok()?, 0);
+                assert_eq!(sync_runner.timed.lock().ok()?.len(), 1);
+
+                // 3. PinnedWorktreeSpawner::spawn_with_timeout rejects a missing worktree before calling inner.
+                let missing_dir = tmp.path.join("vanished");
+                fs::create_dir(&missing_dir).ok()?;
+                let canon_missing = fs::canonicalize(&missing_dir).ok()?;
+                fs::remove_dir(&missing_dir).ok()?;
+                let mut pinned = super::super::PinnedWorktreeSpawner {
+                    inner: ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                };
+                let bad_spec = CommandSpec {
+                    program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
+                    args: symbiote_adapter_cli::CommandArgs::empty(),
+                    stdin: symbiote_adapter_cli::CommandStdin::try_new(String::new()).ok()?,
+                    working_dir: Some(
+                        symbiote_adapter_cli::WorkingDir::try_new(
+                            canon_missing.to_str()?.to_owned(),
+                        )
+                        .ok()?,
+                    ),
+                };
+                assert!(matches!(
+                    pinned.spawn_with_timeout(
+                        &bad_spec,
+                        symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>(),
+                    ),
+                    Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("no longer exists")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
