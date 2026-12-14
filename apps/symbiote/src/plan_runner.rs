@@ -1721,7 +1721,7 @@ impl PlanDirAnchor {
     fn check_path(&self, dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
         plan_path_identity_check(
             (self.dev, self.ino),
-            fs::metadata(dir),
+            fs::symlink_metadata(dir),
             dir,
             "verify plan state directory",
         )
@@ -1794,7 +1794,7 @@ impl PlanFileIdentity {
     fn check_path(self, path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
         plan_path_identity_check(
             (self.dev, self.ino),
-            fs::metadata(path),
+            fs::symlink_metadata(path),
             path,
             "verify plan bindings file",
         )
@@ -6542,6 +6542,65 @@ tasks:
                 );
                 assert_eq!(res, Ok(()));
                 assert_eq!(sync_calls, 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_plan_bindings_preserves_replaced_symlink_on_rollback() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-symlink-write-swap").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+                // 1. Pass 54 P1 #4: replacing plan_bindings.json with a symlink pointing to the
+                //    renamed original inode MUST fail identity check and preserve the symlink!
+                let dir5 = tmp.path.join("swap-symlink-rb");
+                fs::create_dir(&dir5).ok()?;
+                let anchor5 = super::super::PlanDirAnchor::open(&dir5).ok()?;
+                let target5 = dir5.join("plan_bindings.json");
+                let moved5 = dir5.join("plan_bindings.orig");
+                let res5 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir5,
+                    &anchor5,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: |_: &super::super::PlanDirAnchor, _: &Path| {
+                            drop(fs::rename(&target5, &moved5));
+                            drop(std::os::unix::fs::symlink(&moved5, &target5));
+                            Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: "sync failed after symlink swap".to_owned(),
+                            })
+                        },
+                        remove: super::super::remove_plan_path,
+                    },
+                );
+                assert!(matches!(
+                    res5,
+                    Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                        if detail.contains("refused to unlink replaced")
+                ));
+                assert!(fs::symlink_metadata(&target5).ok()?.file_type().is_symlink());
+                assert!(moved5.is_file());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
