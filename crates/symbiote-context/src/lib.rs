@@ -1113,6 +1113,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    #[cfg(feature = "proptest")]
     use proptest::prelude::*;
 
     use super::{
@@ -1783,6 +1784,128 @@ mod tests {
             .new_tree(&mut runner)
             .map(|tree| tree.current().context().len() <= MAX_CONTEXT_ITEMS);
         assert_eq!(sampled_key, Ok(true));
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use proptest::prelude::*;
+
+    use super::{
+        Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
+        MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, common_prefix_len,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct PropSyntheticBytes(usize);
+
+    impl ContextItemBytes for PropSyntheticBytes {
+        fn context_item_bytes(&self) -> usize {
+            self.0
+        }
+    }
+
+    mod context {
+        use super::*;
+
+        mod total_payload_bytes {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_saturating_sum_of_item_bytes(
+                    sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES, 0..=16),
+                ) {
+                    let expected = sizes.iter().copied().fold(0usize, usize::saturating_add);
+                    let items: Vec<PropSyntheticBytes> =
+                        sizes.into_iter().map(PropSyntheticBytes).collect();
+                    let ctx = Context::try_new(items);
+                    prop_assert!(ctx.is_ok());
+                    if let Ok(ctx) = ctx {
+                        prop_assert_eq!(ctx.total_payload_bytes(), expected);
+                    }
+                }
+            }
+        }
+
+        mod check_byte_limit {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn accepts_iff_exact_sum_within_max_context_total_bytes(
+                    sizes in prop::collection::vec(
+                        prop_oneof![
+                            0usize..=4_096,
+                            (MAX_CONTEXT_TOTAL_BYTES / 2 - 4)..=(MAX_CONTEXT_TOTAL_BYTES / 2 + 4),
+                            (MAX_CONTEXT_TOTAL_BYTES - 2)..=(MAX_CONTEXT_TOTAL_BYTES + 2),
+                        ],
+                        0..=8,
+                    ),
+                ) {
+                    let exact_sum: u128 = sizes.iter().map(|&n| u128::try_from(n).unwrap_or(0)).sum();
+                    let items: Vec<PropSyntheticBytes> =
+                        sizes.into_iter().map(PropSyntheticBytes).collect();
+                    let ctx = Context::try_new(items);
+                    prop_assert!(ctx.is_ok());
+                    if let Ok(ctx) = ctx {
+                        let max_u128 = u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0);
+                        if exact_sum <= max_u128 {
+                            prop_assert_eq!(
+                                ctx.check_byte_limit(),
+                                Ok(usize::try_from(exact_sum).unwrap_or(0))
+                            );
+                        } else {
+                            prop_assert_eq!(
+                                ctx.check_byte_limit(),
+                                Err(ContextError::ByteLimitExceeded)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod context_store {
+        use super::*;
+
+        mod intern {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_byte_limit_and_deduplicates_across_rehash_sizes(
+                    sizes in prop::collection::vec(
+                        prop_oneof![
+                            0usize..=1024,
+                            (MAX_CONTEXT_TOTAL_BYTES - 2)..=(MAX_CONTEXT_TOTAL_BYTES + 2),
+                        ],
+                        0..=32,
+                    ),
+                ) {
+                    let mut store = ContextStore::new();
+                    for size in sizes {
+                        let ctx = Context::try_new(vec![PropSyntheticBytes(size)]);
+                        prop_assert!(ctx.is_ok());
+                        if let Ok(ctx) = ctx {
+                            let res = store.intern(ctx.clone());
+                            if size <= MAX_CONTEXT_TOTAL_BYTES {
+                                prop_assert!(res.is_ok());
+                                prop_assert_eq!(store.intern(ctx.clone()), res);
+                                prop_assert_eq!(store.find_id(&ctx), res.ok());
+                            } else {
+                                prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
+                                prop_assert_eq!(store.find_id(&ctx), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     proptest! {
