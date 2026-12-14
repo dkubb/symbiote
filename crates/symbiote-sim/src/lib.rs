@@ -113,7 +113,7 @@ pub use crate::ports::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, 
 #[cfg(feature = "adapters")]
 pub use crate::ports::{
     SimCgroupV2Fs, SimChildScript, SimHttpTransport, SimManagedChild, SimOutputPlan,
-    SimProcessControlPort, SimProcessRunner, SimStdinPlan,
+    SimProcessControlPort, SimProcessRunner, SimSetsidBehavior, SimStdinPlan,
 };
 #[cfg(feature = "adapters")]
 pub use crate::process_control_chaos::{

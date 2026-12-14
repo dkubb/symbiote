@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "adapters")]
 use symbiote_adapter_cli::{
     CgroupControlFile, CgroupV2Fs, ChildEnvPolicy, ChildOutputStream, ChildStdinStream,
-    CommandSpec, CommandStdin, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
-    LeaderPollStatus, ManagedChildPort, ProcessControlPort, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner,
+    CommandSpec, CommandStdin, ContainmentTier, FakeProcessRunner, GroupKillOutcome,
+    GroupProbeStatus, LeaderPollStatus, ManagedChildPort, ProcessControlPort, ProcessError,
+    ProcessExit, ProcessOutput, ProcessRunner, SessionEscapeStatus,
 };
 #[cfg(feature = "adapters")]
 use symbiote_adapter_llm::{
@@ -394,6 +394,18 @@ pub enum SimOutputPlan {
     InitError(String),
 }
 
+/// Closed simulation model of descendant `setsid()` behavior under
+/// [`SimChildScript`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SimSetsidBehavior {
+    /// Descendants stay within the spawned child process group.
+    #[default]
+    SameProcessGroup,
+    /// A descendant invokes `setsid()` to leave the original process group.
+    EscapesViaSetsid,
+}
+
 /// Deterministic fault-injection script for one simulated child process under
 /// [`SimProcessControlPort`].
 #[cfg(feature = "adapters")]
@@ -413,12 +425,18 @@ pub struct SimChildScript {
     pub group_probe_outcomes: VecDeque<Result<GroupProbeStatus, String>>,
     /// Queued [`ManagedChildPort::probe_reaped_group_absent`] responses.
     pub reaped_absent_outcomes: VecDeque<Result<bool, String>>,
+    /// Queued [`ManagedChildPort::finalize_containment`] responses.
+    pub finalize_outcomes: VecDeque<Result<(), String>>,
     /// Scripted standard-input setup and delivery behavior.
     pub stdin_plan: SimStdinPlan,
     /// Scripted standard-output setup and capture behavior.
     pub stdout_plan: SimOutputPlan,
     /// Scripted standard-error setup and capture behavior.
     pub stderr_plan: SimOutputPlan,
+    /// Enforced [`ContainmentTier`] for this simulated child.
+    pub containment_tier: ContainmentTier,
+    /// Descendant `setsid()` escape behavior modeled by this child.
+    pub setsid_behavior: SimSetsidBehavior,
 }
 
 #[cfg(feature = "adapters")]
@@ -439,9 +457,12 @@ impl SimChildScript {
             zombie_probe_outcomes: VecDeque::new(),
             group_probe_outcomes: VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
             reaped_absent_outcomes: VecDeque::from([Ok(true)]),
+            finalize_outcomes: VecDeque::new(),
             stdin_plan: SimStdinPlan::FromSpec,
             stdout_plan: SimOutputPlan::Bytes(stdout.into()),
             stderr_plan: SimOutputPlan::Bytes(stderr.into()),
+            containment_tier: ContainmentTier::ProcessGroupOnly,
+            setsid_behavior: SimSetsidBehavior::SameProcessGroup,
         }
     }
 
@@ -457,10 +478,29 @@ impl SimChildScript {
             zombie_probe_outcomes: VecDeque::new(),
             group_probe_outcomes: VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
             reaped_absent_outcomes: VecDeque::from([Ok(true)]),
+            finalize_outcomes: VecDeque::new(),
             stdin_plan: SimStdinPlan::FromSpec,
             stdout_plan: SimOutputPlan::Bytes(Vec::new()),
             stderr_plan: SimOutputPlan::Bytes(Vec::new()),
+            containment_tier: ContainmentTier::ProcessGroupOnly,
+            setsid_behavior: SimSetsidBehavior::SameProcessGroup,
         }
+    }
+
+    /// Override the [`ContainmentTier`] enforced for this simulated child.
+    #[inline]
+    #[must_use]
+    pub const fn with_containment_tier(mut self, containment_tier: ContainmentTier) -> Self {
+        self.containment_tier = containment_tier;
+        self
+    }
+
+    /// Configure this simulated child to spawn a `setsid()`-escaping descendant.
+    #[inline]
+    #[must_use]
+    pub const fn with_setsid_escapee(mut self) -> Self {
+        self.setsid_behavior = SimSetsidBehavior::EscapesViaSetsid;
+        self
     }
 }
 
@@ -473,18 +513,25 @@ struct SimProcessControlCounters {
     zombie_probe_calls: AtomicUsize,
     group_probe_calls: AtomicUsize,
     reaped_absent_probe_calls: AtomicUsize,
+    finalize_calls: AtomicUsize,
+    full_containment_kills: AtomicUsize,
+    surviving_escaped_descendants: AtomicUsize,
 }
 
 /// Deterministic [`ManagedChildPort`] simulator handle spawned by
 /// [`SimProcessControlPort`].
 ///
 /// Overrides [`ManagedChildPort::adopt_orphan_on_drop`] to `false` so dropping
-/// unconfirmed simulated handles never spawns real-clock background threads.
+/// unconfirmed simulated handles never spawns real-clock background threads, and
+/// tracks whether a `setsid()`-escaping descendant survives process-group-only
+/// termination versus being terminated cleanly under
+/// [`ContainmentTier::FullContainment`].
 #[cfg(feature = "adapters")]
 #[derive(Debug)]
 pub struct SimManagedChild {
     script: SimChildScript,
     counters: Arc<SimProcessControlCounters>,
+    escaped_descendant_alive: bool,
 }
 
 #[cfg(feature = "adapters")]
@@ -503,11 +550,22 @@ impl ManagedChildPort for SimManagedChild {
 
     fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
         let _ = self.counters.group_kill_calls.fetch_add(1, AtomicOrdering::AcqRel);
-        self.script
+        let outcome = self
+            .script
             .group_kill_outcomes
             .pop_front()
             .unwrap_or(Ok(GroupKillOutcome::Signaled))
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        if outcome == GroupKillOutcome::Signaled
+            && self.script.containment_tier == ContainmentTier::FullContainment
+            && self.escaped_descendant_alive
+        {
+            self.escaped_descendant_alive = false;
+            let _ = self.counters.full_containment_kills.fetch_add(1, AtomicOrdering::AcqRel);
+            let _ =
+                self.counters.surviving_escaped_descendants.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+        Ok(outcome)
     }
 
     fn kill_direct_child(&mut self) -> io::Result<()> {
@@ -537,11 +595,39 @@ impl ManagedChildPort for SimManagedChild {
     fn adopt_orphan_on_drop(&self) -> bool {
         false
     }
+
+    fn containment_tier(&self) -> ContainmentTier {
+        self.script.containment_tier
+    }
+
+    fn session_escape_status(&self) -> SessionEscapeStatus {
+        match self.script.containment_tier {
+            ContainmentTier::FullContainment => {
+                if self.escaped_descendant_alive {
+                    SessionEscapeStatus::EscapeDetected
+                } else {
+                    SessionEscapeStatus::Contained
+                }
+            }
+            ContainmentTier::ProcessGroupOnly => {
+                if self.escaped_descendant_alive {
+                    SessionEscapeStatus::EscapeDetected
+                } else {
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly
+                }
+            }
+        }
+    }
+
+    fn finalize_containment(&mut self) -> io::Result<()> {
+        let _ = self.counters.finalize_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script.finalize_outcomes.pop_front().unwrap_or(Ok(())).map_err(io::Error::other)
+    }
 }
 
 /// Deterministic [`ProcessControlPort`] simulator for injecting child spawn,
-/// signal, permission, probe, reap, and stream-init faults into
-/// [`symbiote_adapter_cli::StdProcessRunner`].
+/// signal, permission, probe, reap, containment-tier, `setsid()` escape, and
+/// stream-init faults into [`symbiote_adapter_cli::StdProcessRunner`].
 #[cfg(feature = "adapters")]
 #[derive(Debug, Default, Clone)]
 pub struct SimProcessControlPort {
@@ -549,15 +635,25 @@ pub struct SimProcessControlPort {
     recorded_specs: Vec<CommandSpec>,
     recorded_env_policies: Vec<ChildEnvPolicy>,
     counters: Arc<SimProcessControlCounters>,
+    containment_tier: ContainmentTier,
 }
 
 #[cfg(feature = "adapters")]
 impl SimProcessControlPort {
-    /// Construct an empty [`SimProcessControlPort`] with zero scripted children.
+    /// Construct an empty [`SimProcessControlPort`] with zero scripted children
+    /// defaulting to [`ContainmentTier::ProcessGroupOnly`].
     #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the [`ContainmentTier`] advertised by this port.
+    #[inline]
+    #[must_use]
+    pub const fn with_containment_tier(mut self, containment_tier: ContainmentTier) -> Self {
+        self.containment_tier = containment_tier;
+        self
     }
 
     /// Enqueue one scripted [`SimChildScript`] to return from the next
@@ -627,6 +723,28 @@ impl SimProcessControlPort {
     pub fn reaped_absent_probe_calls(&self) -> usize {
         self.counters.reaped_absent_probe_calls.load(AtomicOrdering::Acquire)
     }
+
+    /// Return the total number of [`ManagedChildPort::finalize_containment`] calls.
+    #[inline]
+    #[must_use]
+    pub fn finalize_calls(&self) -> usize {
+        self.counters.finalize_calls.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the count of `setsid()`-escaping descendants terminated by
+    /// [`ContainmentTier::FullContainment`].
+    #[inline]
+    #[must_use]
+    pub fn full_containment_kills(&self) -> usize {
+        self.counters.full_containment_kills.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the number of `setsid()`-escaping descendants still surviving.
+    #[inline]
+    #[must_use]
+    pub fn surviving_escaped_descendants(&self) -> usize {
+        self.counters.surviving_escaped_descendants.load(AtomicOrdering::Acquire)
+    }
 }
 
 #[cfg(feature = "adapters")]
@@ -642,6 +760,10 @@ fn start_sim_output(plan: &SimOutputPlan) -> io::Result<Option<ChildOutputStream
 impl ProcessControlPort for SimProcessControlPort {
     type Child = SimManagedChild;
 
+    fn containment_tier(&self) -> ContainmentTier {
+        self.containment_tier
+    }
+
     fn spawn_child(
         &mut self,
         spec: &CommandSpec,
@@ -655,7 +777,17 @@ impl ProcessControlPort for SimProcessControlPort {
             .pop_front()
             .ok_or_else(|| io::Error::other("no scripted child remaining"))?;
         let script = next.map_err(io::Error::other)?;
-        Ok(SimManagedChild { script, counters: Arc::clone(&self.counters) })
+        let escaped_descendant_alive =
+            matches!(script.setsid_behavior, SimSetsidBehavior::EscapesViaSetsid);
+        if escaped_descendant_alive {
+            let _ =
+                self.counters.surviving_escaped_descendants.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        Ok(SimManagedChild {
+            script,
+            counters: Arc::clone(&self.counters),
+            escaped_descendant_alive,
+        })
     }
 
     fn start_stdin(
@@ -1974,6 +2106,118 @@ mod tests {
             );
             Ok(())
         }
+
+        #[test]
+        fn models_setsid_escape_under_full_containment_and_process_group_only() -> Result<(), String>
+        {
+            use std::collections::VecDeque;
+
+            use symbiote_adapter_cli::{
+                ConfirmedTermination, ContainmentTier, ManagedChildPort as _,
+                ProcessControlPort as _, ProcessSpawner as _, SessionEscapeStatus,
+                SpawnedProcess as _, TerminationProofBasis,
+            };
+
+            use super::super::SimSetsidBehavior;
+
+            let program = ProgramName::try_new("codex".to_owned()).map_err(|e| e.to_string())?;
+            let spec = CommandSpec {
+                program,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+
+            // 1. FullContainment terminates setsid escapee -> CgroupV2Empty + Contained + 0 survivors.
+            let mut full_ctrl = SimProcessControlPort::new()
+                .with_containment_tier(ContainmentTier::FullContainment);
+            assert_eq!(full_ctrl.containment_tier(), ContainmentTier::FullContainment);
+            let mut full_script = SimChildScript::running()
+                .with_containment_tier(ContainmentTier::FullContainment)
+                .with_setsid_escapee();
+            assert_eq!(full_script.setsid_behavior, SimSetsidBehavior::EscapesViaSetsid);
+            full_script.finalize_outcomes =
+                VecDeque::from([Err("transient leaf busy".to_owned()), Ok(())]);
+            full_ctrl.push_child(full_script);
+
+            // Also test direct ManagedChildPort observation before kill under FullContainment.
+            let mut direct_full = SimProcessControlPort::new()
+                .with_containment_tier(ContainmentTier::FullContainment);
+            direct_full.push_child(
+                SimChildScript::running()
+                    .with_containment_tier(ContainmentTier::FullContainment)
+                    .with_setsid_escapee(),
+            );
+            let raw_full = direct_full
+                .spawn_child(&spec, &ChildEnvPolicy::minimal())
+                .map_err(|e| e.to_string())?;
+            assert_eq!(raw_full.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(raw_full.session_escape_status(), SessionEscapeStatus::EscapeDetected);
+            assert_eq!(direct_full.surviving_escaped_descendants(), 1);
+
+            let mut full_runner =
+                StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), full_ctrl);
+            let mut h_full = full_runner.spawn(&spec).map_err(|e| e.to_string())?;
+            assert_eq!(full_runner.control().surviving_escaped_descendants(), 1);
+            assert!(h_full.kill().is_err());
+            assert_eq!(h_full.kill(), Ok(()));
+            let w_full = h_full.poll_stop_status().termination();
+            assert_eq!(
+                w_full.map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::CgroupV2Empty)
+            );
+            assert_eq!(
+                w_full.map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::FullContainment)
+            );
+            assert_eq!(
+                w_full.map(ConfirmedTermination::escape_status),
+                Some(SessionEscapeStatus::Contained)
+            );
+            assert_eq!(full_runner.control().full_containment_kills(), 1);
+            assert_eq!(full_runner.control().surviving_escaped_descendants(), 0);
+            assert_eq!(full_runner.control().finalize_calls(), 2);
+
+            // 2. ProcessGroupOnly leaves setsid escapee alive -> EscapeDetected (never Contained)
+            //    and reports UnverifiedProcessGroupOnly for same-group children.
+            let mut pg_ctrl = SimProcessControlPort::new();
+            assert_eq!(pg_ctrl.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            pg_ctrl.push_child(SimChildScript::running().with_setsid_escapee());
+            pg_ctrl.push_child(SimChildScript::running());
+            let mut pg_runner =
+                StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), pg_ctrl);
+
+            let mut h_esc = pg_runner.spawn(&spec).map_err(|e| e.to_string())?;
+            assert_eq!(h_esc.kill(), Ok(()));
+            let w_esc = h_esc.poll_stop_status().termination();
+            assert_eq!(
+                w_esc.map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderAndGroupReaped)
+            );
+            assert_eq!(
+                w_esc.map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::ProcessGroupOnly)
+            );
+            assert_eq!(
+                w_esc.map(ConfirmedTermination::escape_status),
+                Some(SessionEscapeStatus::EscapeDetected)
+            );
+            assert_eq!(pg_runner.control().surviving_escaped_descendants(), 1);
+            assert_eq!(pg_runner.control().full_containment_kills(), 0);
+
+            let mut h_same = pg_runner.spawn(&spec).map_err(|e| e.to_string())?;
+            assert_eq!(h_same.kill(), Ok(()));
+            let w_same = h_same.poll_stop_status().termination();
+            assert_eq!(
+                w_same.map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::ProcessGroupOnly)
+            );
+            assert_eq!(
+                w_same.map(ConfirmedTermination::escape_status),
+                Some(SessionEscapeStatus::UnverifiedProcessGroupOnly)
+            );
+            Ok(())
+        }
     }
 
     #[cfg(feature = "adapters")]
@@ -3153,6 +3397,65 @@ mod proptests {
                     }
                     prop_assert_eq!(runner.control().spawn_count(), payloads.len());
                     prop_assert_eq!(runner.control().recorded_specs().len(), payloads.len());
+                }
+            }
+
+            #[test]
+            fn setsid_escape_survivors_drop_to_zero_only_under_full_containment(
+                full in any::<bool>(),
+                escapes in any::<bool>(),
+            ) {
+                use symbiote_adapter_cli::{
+                    ConfirmedTermination, ContainmentTier, ProcessSpawner as _,
+                    SessionEscapeStatus, SpawnedProcess as _,
+                };
+
+                let tier = if full {
+                    ContainmentTier::FullContainment
+                } else {
+                    ContainmentTier::ProcessGroupOnly
+                };
+                let mut script = SimChildScript::running().with_containment_tier(tier);
+                if escapes {
+                    script = script.with_setsid_escapee();
+                }
+                let mut control = SimProcessControlPort::new().with_containment_tier(tier);
+                control.push_child(script);
+                let mut runner =
+                    StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), control);
+                if let Ok(program) = ProgramName::try_new("codex".to_owned()) {
+                    let spec = CommandSpec {
+                        program,
+                        args: CommandArgs::empty(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    if let Ok(mut handle) = runner.spawn(&spec) {
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                        let witness = handle.poll_stop_status().termination();
+                        prop_assert_eq!(witness.map(ConfirmedTermination::containment_tier), Some(tier));
+                        if full {
+                            prop_assert_eq!(runner.control().surviving_escaped_descendants(), 0);
+                            prop_assert_eq!(
+                                witness.map(ConfirmedTermination::escape_status),
+                                Some(SessionEscapeStatus::Contained)
+                            );
+                        } else {
+                            let expected_escape = if escapes {
+                                SessionEscapeStatus::EscapeDetected
+                            } else {
+                                SessionEscapeStatus::UnverifiedProcessGroupOnly
+                            };
+                            prop_assert_eq!(
+                                witness.map(ConfirmedTermination::escape_status),
+                                Some(expected_escape)
+                            );
+                            prop_assert_eq!(
+                                runner.control().surviving_escaped_descendants(),
+                                usize::from(escapes)
+                            );
+                        }
+                    }
                 }
             }
         }
