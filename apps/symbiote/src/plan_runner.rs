@@ -8,7 +8,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
@@ -1540,10 +1540,11 @@ where
             detail: format!("`{}`: {err}", tmp_path.display()),
         });
     }
-    if let Err(err) = fs::rename(&tmp_path, &target_path) {
-        drop(fs::remove_file(&tmp_path));
+    let link_res = fs::hard_link(&tmp_path, &target_path);
+    drop(fs::remove_file(&tmp_path));
+    if let Err(err) = link_res {
         return Err(AppError::Io {
-            operation: "atomically rename plan bindings file",
+            operation: "atomically publish plan bindings file",
             detail: format!("`{}`: {err}", target_path.display()),
         });
     }
@@ -1739,11 +1740,32 @@ fn verify_snapshot_contexts_present(
     Ok(())
 }
 
-fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppError> {
-    let dir = Path::new(state_dir.as_str());
-    if !dir.exists() {
-        return Ok(());
+fn reject_parent_traversal_through_missing_dir(
+    state_dir: &StateDirPath,
+    dir: &Path,
+) -> Result<(), AppError> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            let parent_check =
+                if prefix.as_os_str().is_empty() { Path::new(".") } else { prefix.as_path() };
+            if !parent_check.exists() {
+                return Err(AppError::InvalidConfig {
+                    field: "state_dir",
+                    detail: format!(
+                        "state directory `{}` traverses parent `..` through missing path `{}`",
+                        state_dir.as_str(),
+                        parent_check.display()
+                    ),
+                });
+            }
+        }
+        prefix.push(component.as_os_str());
     }
+    Ok(())
+}
+
+fn validate_fresh_dir_empty(state_dir: &StateDirPath, dir: &Path) -> Result<(), AppError> {
     if !dir.is_dir() {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
@@ -1781,6 +1803,40 @@ fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppErro
             state_dir.as_str()
         ),
     })
+}
+
+fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppError> {
+    let dir = Path::new(state_dir.as_str());
+    reject_parent_traversal_through_missing_dir(state_dir, dir)?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    validate_fresh_dir_empty(state_dir, dir)
+}
+
+fn validate_fresh_state_under_guard(
+    state_dir: &StateDirPath,
+    persistence_dir: &Path,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &ContextStore<String>,
+    initial_context: &Context<String>,
+) -> Result<PathBuf, AppError> {
+    if !snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` already contains an event log; pass --resume to recover",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let canonical_dir = fs::canonicalize(persistence_dir).map_err(|err| AppError::Io {
+        operation: "canonicalize state directory",
+        detail: format!("`{}`: {err}", persistence_dir.display()),
+    })?;
+    validate_fresh_dir_empty(state_dir, &canonical_dir)?;
+    validate_initial_context_for_store(contexts, initial_context)?;
+    Ok(canonical_dir)
 }
 
 fn validate_resume_state_readonly(
@@ -1916,23 +1972,21 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
         .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let mut canonical_dir = PathBuf::new();
     let (store, context_log, contexts) = persistence
         .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
-            if !snapshot.is_empty() {
-                return Err(LockedOpenError(AppError::InvalidConfig {
-                    field: "state_dir",
-                    detail: format!(
-                        "state directory `{}` already contains an event log; pass --resume to recover",
-                        state_dir.as_str()
-                    ),
-                }));
-            }
-            validate_initial_context_for_store(contexts, &initial_context)?;
+            canonical_dir = validate_fresh_state_under_guard(
+                state_dir,
+                persistence.dir(),
+                snapshot,
+                contexts,
+                &initial_context,
+            )?;
             Ok(())
         })
         .map_err(|err| err.0)?;
     save_plan_bindings_bytes_with_dir_sync(
-        Path::new(state_dir.as_str()),
+        &canonical_dir,
         &encoded_bindings,
         sync_plan_bindings_dir,
     )?;
@@ -4436,6 +4490,91 @@ tasks:
                 )
                 .ok()?;
                 assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fresh_startup_rejects_parent_traversal_and_guard_revalidates_dir_emptiness() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("fresh-traversal-and-guard").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let existing_dir = tmp.path.join("existing");
+                fs::create_dir(&existing_dir).ok()?;
+                let sentinel = br#"{"sentinel":"do-not-overwrite"}"#;
+                let sentinel_path = existing_dir.join("plan_bindings.json");
+                fs::write(&sentinel_path, sentinel).ok()?;
+                let before_existing = snapshot_dir_contents(&existing_dir)?;
+
+                // 1. Fresh run with `--state-dir D/missing/..` fails closed and leaves
+                //    `D/plan_bindings.json` byte-for-byte intact with zero stray dirs or logs.
+                let sneaky_str = existing_dir.join("missing").join("..").to_str()?.to_owned();
+                let sneaky_state = StateDirPath::try_new(sneaky_str).ok()?;
+                let mut opts = base_options(plan_path.clone());
+                opts.state_dir = Some(sneaky_state.clone());
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("traverses parent")
+                ));
+                assert_eq!(fs::read(&sentinel_path).ok().as_deref(), Some(&sentinel[..]));
+                assert_eq!(snapshot_dir_contents(&existing_dir)?, before_existing);
+                assert!(!existing_dir.join("missing").exists());
+
+                // 2. Even after `create_dir_all` resolves `D/missing/..` (or another process
+                //    populates `D` after prevalidation), the fresh-start guard inside
+                //    `open_session_logs_with_guard` canonicalizes and revalidates emptiness
+                //    before creating logs or writing bindings.
+                let persistence =
+                    symbiote_runtime::SessionPersistence::open(sneaky_state.as_str()).ok()?;
+                let init_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
+                let guard_res = persistence
+                    .open_session_logs_with_guard::<String, super::super::LockedOpenError, _>(
+                        |snapshot, contexts| {
+                            drop(super::super::validate_fresh_state_under_guard(
+                                &sneaky_state,
+                                persistence.dir(),
+                                snapshot,
+                                contexts,
+                                &init_ctx,
+                            )?);
+                            Ok(())
+                        },
+                    );
+                assert!(matches!(
+                    guard_res.err().map(|e| e.0),
+                    Some(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("not empty")
+                ));
+                assert_eq!(fs::read(&sentinel_path).ok().as_deref(), Some(&sentinel[..]));
+                assert!(!existing_dir.join("event_log.jsonl").exists());
+                assert!(!existing_dir.join("contexts.jsonl").exists());
+
+                // 3. `save_plan_bindings` never overwrites an existing `plan_bindings.json`.
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                assert!(matches!(
+                    super::super::save_plan_bindings(&existing_dir, &bindings),
+                    Err(AppError::Io { operation: "atomically publish plan bindings file", .. })
+                ));
+                assert_eq!(fs::read(&sentinel_path).ok().as_deref(), Some(&sentinel[..]));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
