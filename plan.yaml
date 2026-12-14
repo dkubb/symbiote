@@ -1394,11 +1394,13 @@ tasks:
 - id: T-TEST-ATLAS-RTI-PASS57
   title: Fix Atlas proptest ToString scope, malformed JSON deserialize properties, and duplicate-version control
   description: 'Follow-up from Codex Pass 57 on T-TEST-ATLAS-RTI-HARDENING (0 production bugs; test-only hardening in crates/symbiote-atlas): (1) move ToString import out of root proptests in catalog.rs into catalog_error::fmt::display::fmt so RTI does not select unrelated catalog functions; (2) add malformed JSON proptests (duplicate fields, missing required fields, unknown field names) under WorkflowAction::serde::deserialize (action.rs) and ActionExecutionPlan::serde::deserialize (routing.rs); (3) add same-ID/different-version control to PatternCatalog::register_batch duplicate property (catalog.rs), expand generated model-name length from 32 to 128 in routing.rs serializer proptest, and deduplicate BatchOnlyCatalog double in sdlc.rs.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-TEST-ATLAS-RTI-HARDENING
   git_branch: dkubb/fix/atlas-rti-pass57
+  git_base_revision: 99317c492d7e33ae698ae415361747aa5365c32f
+  git_head_revision: 0b6fe1ddbe22654e98e81c57a843c6b01563bf67
 - id: T-BUG-ADAPTER-PASS58
   title: Fix restricted /proc kill retry, live stop-handle retention, immutable shared ceilings, Curl grace separation, and RTI paths
   description: 'Follow-up from Codex Pass 58 on T-BUG-ADAPTER-PASS48 (2 P1, 6 P2, 1 P3): (1) P1: preserve exited leader under Linux restricted /proc until group kill signal succeeds so Failed kill -> poll_stop_status cannot reap leader and permanently disable kill retries; (2) P1: never discard a live stop handle attached to ordinary non-UnconfirmedTermination errors in CLI and HTTP worker ports (prioritize handle presence or make invalid error+handle states unrepresentable by construction); (3) P2: preserve cleanup ownership in legacy CLI runner execution methods instead of dropping retained child on failure.error; (4) P2: anchor budget before filesystem checks in PinnedWorktreeSpawner, deduct elapsed time, and reject exhausted budgets before dispatch; (5) P2: make advertised shared timeout ceiling an immutable invariant on shared runner/transport wrappers (and prevent Arc<Mutex<_>> from inheriting None); (6) P2: forward budget_ms in CLI trait default stop-handle methods when timeout is None, and separate Curl request expiry from process cleanup grace rejecting exhausted budgets before delegation; (7) P2+P3: synchronize scheduler-dependent barriers with state/injected clocks, fix RTI module paths (worker_port::next_job_deadline::item, worker_port::current_epoch_millis::item, wrapper_forwarding, execute_plan_with_spawner, shared runner/transport unit+proptests, run_concurrent_llm_adapter_chaos), and remove undersleep tolerance in SystemClock::sleep tests.'
@@ -1410,7 +1412,8 @@ tasks:
 - id: T-BUG-DST-COV-PASS59
   title: Fix dst-cov post-separator lone hyphens and reject unsupported --build-dir-remap locally
   description: 'Follow-up from Codex Pass 59 on T-BUG-DST-COV-PASS55 (0 P1, 1 P2, 1 P3 in xtask/src/main.rs): (1) P2: collect lone hyphens (-) appearing between the first and second -- separators under --exact into trailing_literal_filters (--exact -- - -> -- --exact -- -, --exact -- - -- foo -> -- --exact -- - foo); (2) P3: reject --build-dir-remap locally with an actionable diagnostic because nextest 0.9.152 requires prohibited --binaries-metadata.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-COV-PASS55
+  git_branch: dkubb/fix/dst-cov-pass59
