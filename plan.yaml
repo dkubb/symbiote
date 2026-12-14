@@ -1078,6 +1078,13 @@ tasks:
   git_branch: dkubb/fix/context-and-plan-bounds
   git_base_revision: f3a74327839cb8128b89b7a5caeea9b5378b4240
   git_head_revision: 165497ecb1bfff5bdaeac3d515652ad939165486
+- id: T-BUG-CONTEXT-PLAN-PASS38
+  title: Harden provenance cache validation, byte-overflow terminal handling, and multiline YAML flow
+  description: 'Follow-up from Codex Pass 38 on T-BUG-CONTEXT-AND-PLAN-BOUNDS (2 P1, 6+ P2, P3): (1) P1: validate or key VerifiedContributions memoization against the supplied ContextStore (including missing ancestor checks) so checked and unchecked replay stay 100% confluent under @KERNEL-16, and retain the checked replay state in Coordinator replay_store so recovery preserves memoization; (2) P1: handle permanent MAX_CONTEXT_TOTAL_BYTES overflows on worker reports and atomic fan-in deterministically without stranding Coordinator pending_report or blocking cancellation/sibling progress; (3) P2: accumulate borrowed contribution payload bytes before cloning on fan-in (preventing 128 MiB pre-check clones), establish shared raw vs escaped serialized byte parity between in-memory and FileContextLog, support next-line indented flow-sequence opener and multiline quoted scalar continuation in symbiote-plan parser (preserving physical line numbers and cap order), reject explicit JSON null catalog in plan_bindings.json, validate catalog/worker-mode conflicts on programmatic dry-run, tighten @RT-25 exact-count and @APP-17 post-resume PatternRef tests, and check PlanJoin wiring order in plan_chaos.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-CONTEXT-AND-PLAN-BOUNDS
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
