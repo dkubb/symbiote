@@ -3517,7 +3517,7 @@ mod proptests {
                         op_idx in 0usize..NativeOperation::members().len(),
                         cap_idx in 0usize..CapabilityClass::members().len(),
                         prov_idx in 0usize..ProviderFamily::members().len(),
-                        raw_model in "[a-zA-Z0-9._:/-]{1,32}",
+                        raw_model in "[a-zA-Z0-9._:/-]{1,128}",
                         raw_budget in 1u32..=MAX_TOKEN_BUDGET,
                     ) {
                         if is_native {
