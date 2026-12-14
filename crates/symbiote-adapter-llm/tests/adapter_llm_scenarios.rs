@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use symbiote_adapter_cli::FakeProcessRunner;
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliProviderConfig, CliWorkerPort, FakeProcessRunner, ProgramName,
+    SecretEnvVarName, SharedProcessRunner, StdProcessRunner,
+};
 use symbiote_adapter_llm::{
     BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
     FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse,
@@ -1323,4 +1326,216 @@ fn allm_11_workers_embed_openai_strict_schema_matching_text_format() {
         }
     });
     assert_eq!(checked, Some(()));
+}
+
+#[cfg(unix)]
+struct Allm12TempDirGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Allm12TempDirGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+#[cfg(unix)]
+fn assert_allm_12_curl_error_clean(
+    fail_curl_bin: &std::path::Path,
+    shared_runner: SharedProcessRunner<StdProcessRunner>,
+    proxy_cred_canary: &str,
+    bearer_canary: &str,
+    openai_canary: &str,
+) {
+    let setup = ProgramName::from_str(&fail_curl_bin.to_string_lossy())
+        .ok()
+        .zip(EndpointUrl::from_str("https://api.example.com/v1/responses").ok())
+        .zip(BearerToken::from_str(bearer_canary).ok())
+        .zip(HttpBody::from_str("{\"ok\":true}").ok());
+    assert!(setup.is_some());
+    if let Some((((prog, url), token), body)) = setup {
+        let mut transport = CurlHttpTransport::with_program(prog, shared_runner);
+        let req = HttpRequest {
+            url,
+            headers: HttpHeaders::for_json_request(Some(token)),
+            body,
+            timeout_secs: TimeoutSecs::const_new::<5>(),
+        };
+        let err = transport.post_json(&req);
+        assert!(err.is_err());
+        if let Err(transport_err) = err {
+            let dbg = format!("{transport_err:?}");
+            let disp = transport_err.to_string();
+            for surface in [&dbg, &disp] {
+                assert!(!surface.contains(proxy_cred_canary));
+                assert!(!surface.contains(bearer_canary));
+                assert!(!surface.contains(openai_canary));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_allm_12_captured_envs(
+    curl_env_path: &std::path::Path,
+    codex_env_path: &std::path::Path,
+    proxy_cred_canary: &str,
+    openai_canary: &str,
+    aws_canary: &str,
+) {
+    let curl_env = std::fs::read_to_string(curl_env_path).unwrap_or_default();
+    assert!(curl_env.contains(&format!("HTTPS_PROXY={proxy_cred_canary}")));
+    assert!(curl_env.contains(&format!("https_proxy={proxy_cred_canary}")));
+    assert!(curl_env.contains("NO_PROXY=localhost,127.0.0.1"));
+    assert!(curl_env.contains("SSL_CERT_FILE=/etc/ssl/corp-allm12.pem"));
+    assert!(curl_env.contains("CURL_CA_BUNDLE=/etc/ssl/curl-allm12.pem"));
+    assert!(!curl_env.contains("CODEX_HOME="));
+    assert!(!curl_env.contains("OPENAI_API_KEY="));
+    assert!(!curl_env.contains("AWS_SECRET_ACCESS_KEY="));
+    assert!(!curl_env.contains(openai_canary));
+    assert!(!curl_env.contains(aws_canary));
+
+    let codex_env = std::fs::read_to_string(codex_env_path).unwrap_or_default();
+    assert!(codex_env.contains(&format!("OPENAI_API_KEY={openai_canary}")));
+    assert!(codex_env.contains("CODEX_HOME=/tmp/codex-allm12-home"));
+    assert!(!codex_env.contains(aws_canary));
+}
+
+#[cfg(unix)]
+fn run_allm_12_child(
+    proxy_cred_canary: &str,
+    bearer_canary: &str,
+    openai_canary: &str,
+    aws_canary: &str,
+) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use symbiote_context::EffectiveInput;
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{DispatchedJob, WorkerPort as _, WorkerReport};
+
+    let dir = std::env::temp_dir().join(format!("symbiote-allm12-{}", std::process::id()));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    let _guard = Allm12TempDirGuard(dir.clone());
+
+    let curl_env_path = dir.join("curl.env");
+    let codex_env_path = dir.join("codex.env");
+    let curl_bin = dir.join("curl-probe.sh");
+    let codex_bin = dir.join("codex-probe.sh");
+    let fail_curl_bin = dir.join("curl-fail.sh");
+
+    let curl_script = format!(
+        "#!/bin/sh\ncat >/dev/null\nprintenv > '{}'\nprintf '{{\"id\":\"resp_1\",\"status\":\"completed\"}}\\n200'\n",
+        curl_env_path.display()
+    );
+    let codex_script = format!(
+        "#!/bin/sh\ncat >/dev/null\nprintenv > '{}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"codex-ok\\\"]}}\"}}}}'\n",
+        codex_env_path.display()
+    );
+    let fail_curl_script = "#!/bin/sh\ncat >/dev/null\nprintf 'curl err %s %s\\n' \"$HTTPS_PROXY\" \"$OPENAI_API_KEY\" >&2\nexit 56\n";
+
+    for (path, body) in [
+        (&curl_bin, curl_script.as_str()),
+        (&codex_bin, codex_script.as_str()),
+        (&fail_curl_bin, fail_curl_script),
+    ] {
+        assert!(fs::write(path, body).is_ok());
+        assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+    }
+
+    let shared_runner = SharedProcessRunner::new(StdProcessRunner::new());
+
+    let codex_cfg = SecretEnvVarName::try_new("OPENAI_API_KEY")
+        .ok()
+        .zip(ProgramName::from_str(&codex_bin.to_string_lossy()).ok())
+        .and_then(|(sec, prog)| {
+            let mut cfg = CliProviderConfig::codex().try_with_secret_env_var(sec).ok()?;
+            cfg.program = prog;
+            Some(cfg)
+        });
+    assert!(codex_cfg.is_some());
+    if let Some(cfg) = codex_cfg {
+        let mut port = CliWorkerPort::new(cfg, shared_runner.clone(), Vec::new());
+        let job = DispatchedJob {
+            job_id: JobId::const_new::<1>(),
+            scope: symbiote_kernel::ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+            deadline_epoch_ms: None,
+        };
+        assert_eq!(port.dispatch(job), Ok(()));
+        drop(port.poll_report());
+        assert!(matches!(port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+    }
+
+    let curl_setup = ProgramName::from_str(&curl_bin.to_string_lossy())
+        .ok()
+        .zip(EndpointUrl::from_str("https://api.example.com/v1/responses").ok())
+        .zip(BearerToken::from_str(bearer_canary).ok())
+        .zip(HttpBody::from_str("{\"ok\":true}").ok());
+    assert!(curl_setup.is_some());
+    if let Some((((prog, url), token), body)) = curl_setup {
+        let mut transport = CurlHttpTransport::with_program(prog, shared_runner.clone());
+        assert_eq!(transport.env_policy(), ChildEnvPolicy::network_proxy_and_ca());
+        let req = HttpRequest {
+            url,
+            headers: HttpHeaders::for_json_request(Some(token)),
+            body,
+            timeout_secs: TimeoutSecs::const_new::<5>(),
+        };
+        assert!(transport.post_json(&req).is_ok());
+    }
+
+    assert_allm_12_captured_envs(
+        &curl_env_path,
+        &codex_env_path,
+        proxy_cred_canary,
+        openai_canary,
+        aws_canary,
+    );
+    assert_allm_12_curl_error_clean(
+        &fail_curl_bin,
+        shared_runner,
+        proxy_cred_canary,
+        bearer_canary,
+        openai_canary,
+    );
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-12`).
+#[cfg(unix)]
+#[test]
+fn allm_12_curl_transport_forwards_proxy_and_ca_while_isolating_provider_secrets() {
+    use std::process::Command;
+
+    const PROXY_CRED_CANARY: &str = "http://corp:allm12-pxy-canary-6161@proxy.local:8443";
+    const BEARER_CANARY: &str = "sk-allm12-bearer-canary-9090";
+    const OPENAI_CANARY: &str = "sk-allm12-openai-canary-2424";
+    const AWS_CANARY: &str = "aws-allm12-secret-canary-7878";
+
+    if std::env::var_os("SYMBIOTE_ALLM12_CHILD").is_some() {
+        run_allm_12_child(PROXY_CRED_CANARY, BEARER_CANARY, OPENAI_CANARY, AWS_CANARY);
+        return;
+    }
+
+    let exe = std::env::current_exe();
+    assert!(exe.is_ok());
+    if let Ok(exe_path) = exe {
+        let status = Command::new(exe_path)
+            .args([
+                "--exact",
+                "allm_12_curl_transport_forwards_proxy_and_ca_while_isolating_provider_secrets",
+            ])
+            .env("SYMBIOTE_ALLM12_CHILD", "1")
+            .env("HTTPS_PROXY", PROXY_CRED_CANARY)
+            .env("https_proxy", PROXY_CRED_CANARY)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .env("SSL_CERT_FILE", "/etc/ssl/corp-allm12.pem")
+            .env("CURL_CA_BUNDLE", "/etc/ssl/curl-allm12.pem")
+            .env("CODEX_HOME", "/tmp/codex-allm12-home")
+            .env("OPENAI_API_KEY", OPENAI_CANARY)
+            .env("AWS_SECRET_ACCESS_KEY", AWS_CANARY)
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+    }
 }

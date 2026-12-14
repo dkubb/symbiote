@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
-    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessFailure, ProcessOutput,
-    ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
+    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode,
+    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessFailure,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -1263,6 +1263,16 @@ impl<R> CurlHttpTransport<R> {
     pub const fn runner_mut(&mut self) -> &mut R {
         &mut self.runner
     }
+
+    /// Return the fixed non-secret operational [`ChildEnvPolicy`] enforced on
+    /// every `curl` child process (`NetworkProxy` and `CaBundle` profiles only,
+    /// `0` provider secrets).
+    #[inline]
+    #[must_use]
+    pub fn env_policy(&self) -> ChildEnvPolicy {
+        let _ = &self.program;
+        ChildEnvPolicy::network_proxy_and_ca()
+    }
 }
 
 fn request_carries_auth_credential(request: &HttpRequest) -> bool {
@@ -1458,19 +1468,29 @@ fn prepare_curl_dispatch(
     prepare_curl_dispatch_with_anchor(program, request, runner_cap, budget_ms, &anchor, || {})
 }
 
+impl<R: ProcessRunner> CurlHttpTransport<R> {
+    fn run_sync_with_proxy_env(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+    ) -> Result<HttpResponse, TransportError> {
+        self.post_json_with_stop_handle(request, budget_ms, None)
+            .map_err(adopt_transport_failure_stop_handle)?
+            .ok_or_else(|| {
+                TransportError::IoFailed(
+                    "curl process completed without captured output".to_owned(),
+                )
+            })
+    }
+}
+
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
         clamp_cli_timeout_to_http(self.runner.max_timeout())
     }
 
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let (spec, timeout, process_budget_ms) =
-            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
-        let output = self
-            .runner
-            .run_with_budget(&spec, timeout, process_budget_ms)
-            .map_err(|err| map_process_error(&err))?;
-        interpret_curl_output(&output)
+        self.run_sync_with_proxy_env(request, None)
     }
 
     fn post_json_with_budget(
@@ -1478,17 +1498,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<HttpResponse, TransportError> {
-        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
-            &self.program,
-            request,
-            self.runner.max_timeout(),
-            Some(budget_ms),
-        )?;
-        let output = self
-            .runner
-            .run_with_budget(&spec, timeout, process_budget_ms)
-            .map_err(|err| map_process_error(&err))?;
-        interpret_curl_output(&output)
+        self.run_sync_with_proxy_env(request, Some(budget_ms))
     }
 
     fn prepare_threaded(&mut self, request: &HttpRequest) -> Self
@@ -1512,19 +1522,8 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         request: &HttpRequest,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let (spec, timeout, process_budget_ms) =
-            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
-        let Some(output) = self
-            .runner
-            .run_cancellable_with_budget(&spec, timeout, process_budget_ms, cancelled)
-            .map_err(|err| map_process_error(&err))?
-        else {
-            return Ok(None);
-        };
-        interpret_curl_output(&output).map(Some)
+        self.post_json_with_stop_handle(request, None, Some(cancelled))
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1533,23 +1532,8 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         budget_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
-            &self.program,
-            request,
-            self.runner.max_timeout(),
-            Some(budget_ms),
-        )?;
-        let Some(output) = self
-            .runner
-            .run_cancellable_with_budget(&spec, timeout, process_budget_ms, cancelled)
-            .map_err(|err| map_process_error(&err))?
-        else {
-            return Ok(None);
-        };
-        interpret_curl_output(&output).map(Some)
+        self.post_json_with_stop_handle(request, Some(budget_ms), Some(cancelled))
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn post_json_with_stop_handle(
@@ -1564,9 +1548,16 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         let (spec, timeout, process_budget_ms) =
             prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
                 .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
         let Some(output) = self
             .runner
-            .run_with_stop_handle(&spec, Some(timeout), Some(process_budget_ms), cancelled)
+            .run_with_env_policy(
+                &spec,
+                &env_policy,
+                Some(timeout),
+                Some(process_budget_ms),
+                cancelled,
+            )
             .map_err(map_process_failure)?
         else {
             return Ok(None);
@@ -1612,13 +1603,8 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
     }
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
-        let (spec, timeout, process_budget_ms) =
-            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), None)?;
-        let handle = self
-            .runner
-            .spawn_with_budget(&spec, timeout, process_budget_ms)
-            .map_err(|err| map_process_error(&err))?;
-        Ok(CurlSpawnedRequest { handle })
+        self.spawn_post_json_with_stop_handle(request, None)
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn spawn_post_json_with_budget(
@@ -1626,17 +1612,8 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<Self::Handle, TransportError> {
-        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch(
-            &self.program,
-            request,
-            self.runner.max_timeout(),
-            Some(budget_ms),
-        )?;
-        let handle = self
-            .runner
-            .spawn_with_budget(&spec, timeout, process_budget_ms)
-            .map_err(|err| map_process_error(&err))?;
-        Ok(CurlSpawnedRequest { handle })
+        self.spawn_post_json_with_stop_handle(request, Some(budget_ms))
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn spawn_post_json_with_stop_handle(
@@ -1647,9 +1624,10 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         let (spec, timeout, process_budget_ms) =
             prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
                 .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
         let handle = self
             .runner
-            .spawn_with_stop_handle(&spec, Some(timeout), Some(process_budget_ms))
+            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), Some(process_budget_ms))
             .map_err(map_process_failure)?;
         Ok(CurlSpawnedRequest { handle })
     }
@@ -2308,11 +2286,115 @@ mod tests {
             assert_eq!(custom.as_ref().map(|t| t.program().as_str()), Some("curl-custom"));
         }
 
+        mod env_policy {
+            use symbiote_adapter_cli::ChildEnvPolicy;
+
+            use super::*;
+
+            #[test]
+            fn enforces_network_proxy_and_ca_without_secrets() {
+                let transport = CurlHttpTransport::new(FakeProcessRunner::new());
+                let policy = transport.env_policy();
+                assert_eq!(policy, ChildEnvPolicy::network_proxy_and_ca());
+                assert!(!policy.allows_any_secret());
+            }
+        }
+
         mod http_transport {
             use super::*;
 
             mod post_json {
+                use symbiote_adapter_cli::{
+                    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandStdin, ProcessFailure,
+                    ProcessRunner,
+                };
+
                 use super::*;
+
+                #[test]
+                fn records_network_proxy_and_ca_policy_and_handles_empty_output() {
+                    struct NoneOutputRunner;
+                    impl ProcessRunner for NoneOutputRunner {
+                        fn run(
+                            &mut self,
+                            _spec: &CommandSpec,
+                        ) -> Result<ProcessOutput, ProcessError> {
+                            Ok(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                            })
+                        }
+
+                        fn run_with_env_policy(
+                            &mut self,
+                            _spec: &CommandSpec,
+                            _env_policy: &ChildEnvPolicy,
+                            _timeout: Option<CliTimeoutSecs>,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                            Ok(None)
+                        }
+                    }
+
+                    let mut runner = FakeProcessRunner::new();
+                    for _ in 0..4 {
+                        runner.push_stdout("{\"id\":\"resp_env\",\"status\":\"completed\"}\n200");
+                    }
+                    let shared = symbiote_adapter_cli::SharedProcessRunner::new(runner);
+                    let mut transport = CurlHttpTransport::new(shared.clone());
+
+                    let checked = sample_request(vec![], "{\"ok\":true}").map(|req| {
+                        let cancel = AtomicBool::new(false);
+                        assert!(transport.post_json(&req).is_ok());
+                        assert!(transport.post_json_with_budget(&req, 5_000).is_ok());
+                        assert!(
+                            transport
+                                .post_json_cancellable_with_budget(&req, 5_000, &cancel)
+                                .is_ok()
+                        );
+
+                        let mut spawner_transport = CurlHttpTransport::new(
+                            symbiote_adapter_cli::ThreadedProcessSpawner::new(shared.clone()),
+                        );
+                        assert_eq!(spawner_transport.max_timeout_secs(), None);
+                        let spawned = spawner_transport.spawn_post_json_with_budget(&req, 5_000);
+                        assert!(spawned.is_ok());
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        if let Ok(mut handle) = spawned {
+                            loop {
+                                if let Ok(Some(_)) = handle.try_poll() {
+                                    break;
+                                }
+                                assert!(std::time::Instant::now() < deadline);
+                                std::thread::yield_now();
+                            }
+                        }
+
+                        let recorded =
+                            shared.inspect(|inner| inner.recorded_env_policies().to_vec()).ok();
+                        assert_eq!(
+                            recorded,
+                            Some(vec![ChildEnvPolicy::network_proxy_and_ca(); 4])
+                        );
+
+                        let mut none_runner = NoneOutputRunner;
+                        let dummy_spec = CommandSpec {
+                            program: ProgramName::CURL,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        assert!(none_runner.run(&dummy_spec).is_ok());
+                        let mut none_transport = CurlHttpTransport::new(none_runner);
+                        assert!(matches!(
+                            none_transport.post_json(&req),
+                            Err(TransportError::IoFailed(msg)) if msg.contains("without captured output")
+                        ));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
 
                 #[test]
                 fn passes_headers_and_body_via_stdin_config_never_argv() {
@@ -5155,6 +5237,8 @@ mod proptests {
     }
 
     mod curl_http_transport {
+        use symbiote_adapter_cli::ChildEnvPolicy;
+
         use super::*;
 
         proptest! {
@@ -5187,6 +5271,14 @@ mod proptests {
                     let spec = &transport.runner().recorded()[0];
                     prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
                     prop_assert!(spec.stdin.contains(&secret));
+                    prop_assert_eq!(
+                        transport.runner().recorded_env_policies(),
+                        &[ChildEnvPolicy::network_proxy_and_ca()]
+                    );
+                    let dbg_transport = format!("{transport:?}");
+                    let dbg_req = format!("{req:?}");
+                    prop_assert!(!dbg_transport.contains(&secret));
+                    prop_assert!(!dbg_req.contains(&secret));
                 }
             }
         }

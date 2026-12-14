@@ -108,3 +108,13 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
       Then the schema embedded in request input equals text.format.schema
       And both schemas equal provider_response_openai_strict_schema
       And InputPort requires guard with a nullable anyOf schema
+
+  Rule: CurlHttpTransport forwards proxy and CA without provider secrets
+
+    @ALLM-12
+    Scenario: CurlHttpTransport forwards proxy and CA while isolating secrets
+      Given a shared StdProcessRunner with proxy, CA, and provider secrets
+      When CurlHttpTransport and a codex worker share the runner
+      Then curl receives proxy and CA bundle environment variables
+      And curl does not receive CODEX_HOME or declared provider secrets
+      And transport errors never leak proxy credentials or bearer tokens
