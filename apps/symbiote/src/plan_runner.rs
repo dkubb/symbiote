@@ -4470,19 +4470,19 @@ tasks:
                     Err(AppError::InvalidConfig { field: "catalog", .. })
                 ));
 
-                // 5. Restoring original "starter" bindings lets matching --catalog starter finish.
-                fs::write(&bindings_path, &original_bytes).ok()?;
+                // 4. Omitted catalog key resumes cleanly to completion with --catalog none
+                //    without restoring starter bindings.
                 let mut resume_fake = FakeProcessRunner::new();
                 resume_fake.push_stdout(agy_ok("b-done"));
-                assert!(
+                assert!(matches!(
                     execute_plan_with_spawner(
-                        &resume_starter,
+                        &resume_none,
                         ThreadedProcessSpawner::new(resume_fake),
                         std::thread::sleep,
                         |_| {},
-                    )
-                    .is_ok()
-                );
+                    ),
+                    Ok(PlanExecutionOutput::Executed(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
