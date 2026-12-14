@@ -318,6 +318,73 @@ pub fn register_builtin_sdlc_patterns(
 }
 
 #[cfg(test)]
+mod test_support {
+    use alloc::vec::Vec;
+
+    use symbiote_petri::GuardTag;
+
+    use crate::action::WorkflowAction;
+    use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
+    use crate::id::{PatternId, PatternVersion};
+    use crate::pattern::Pattern;
+
+    pub(super) struct BatchOnlyCatalog {
+        pub(super) inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+        pub(super) batches: Vec<Vec<PatternId>>,
+        pub(super) direct_register_calls: usize,
+    }
+
+    impl BatchOnlyCatalog {
+        pub(super) const fn new() -> Self {
+            Self {
+                inner: InMemoryPatternCatalog::new(),
+                batches: Vec::new(),
+                direct_register_calls: 0,
+            }
+        }
+    }
+
+    impl PatternCatalog<WorkflowAction, GuardTag> for BatchOnlyCatalog {
+        fn register(
+            &mut self,
+            pattern: Pattern<WorkflowAction, GuardTag>,
+        ) -> Result<(), CatalogError> {
+            self.direct_register_calls += 1;
+            Err(CatalogError::DuplicateVersion {
+                id: pattern.id().clone(),
+                version: pattern.version(),
+            })
+        }
+
+        fn register_batch<I>(&mut self, patterns: I) -> Result<(), CatalogError>
+        where
+            Self: Sized,
+            I: IntoIterator<Item = Pattern<WorkflowAction, GuardTag>>,
+        {
+            let batch: Vec<Pattern<WorkflowAction, GuardTag>> = patterns.into_iter().collect();
+            self.batches.push(batch.iter().map(|pat| pat.id().clone()).collect());
+            self.inner.register_batch(batch)
+        }
+
+        fn get(
+            &self,
+            id: &PatternId,
+            version: PatternVersion,
+        ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+            self.inner.get(id, version)
+        }
+
+        fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+            self.inner.latest(id)
+        }
+
+        fn list_ids(&self) -> Vec<PatternId> {
+            self.inner.list_ids()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use alloc::borrow::ToOwned;
     use alloc::vec::Vec;
@@ -646,6 +713,7 @@ mod tests {
     }
 
     mod register_builtin_sdlc_patterns {
+        use super::super::test_support::BatchOnlyCatalog;
         use super::*;
         use crate::action::WorkflowAction;
         use crate::pattern::Pattern;
@@ -773,61 +841,6 @@ mod tests {
                 rejecting.registered_order,
                 alloc::vec![sdlc_full_pipeline_pattern().id().clone()]
             );
-        }
-
-        struct BatchOnlyCatalog {
-            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
-            batches: Vec<Vec<PatternId>>,
-            direct_register_calls: usize,
-        }
-
-        impl BatchOnlyCatalog {
-            const fn new() -> Self {
-                Self {
-                    inner: InMemoryPatternCatalog::new(),
-                    batches: Vec::new(),
-                    direct_register_calls: 0,
-                }
-            }
-        }
-
-        impl PatternCatalog<WorkflowAction, GuardTag> for BatchOnlyCatalog {
-            fn register(
-                &mut self,
-                pattern: Pattern<WorkflowAction, GuardTag>,
-            ) -> Result<(), CatalogError> {
-                self.direct_register_calls += 1;
-                Err(CatalogError::DuplicateVersion {
-                    id: pattern.id().clone(),
-                    version: pattern.version(),
-                })
-            }
-
-            fn register_batch<I>(&mut self, patterns: I) -> Result<(), CatalogError>
-            where
-                Self: Sized,
-                I: IntoIterator<Item = Pattern<WorkflowAction, GuardTag>>,
-            {
-                let batch: Vec<Pattern<WorkflowAction, GuardTag>> = patterns.into_iter().collect();
-                self.batches.push(batch.iter().map(|pat| pat.id().clone()).collect());
-                self.inner.register_batch(batch)
-            }
-
-            fn get(
-                &self,
-                id: &PatternId,
-                version: PatternVersion,
-            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                self.inner.get(id, version)
-            }
-
-            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                self.inner.latest(id)
-            }
-
-            fn list_ids(&self) -> Vec<PatternId> {
-                self.inner.list_ids()
-            }
         }
 
         #[test]
@@ -1122,6 +1135,7 @@ mod proptests {
     }
 
     mod register_builtin_sdlc_patterns {
+        use super::super::test_support::BatchOnlyCatalog;
         use super::*;
 
         struct PropRecordingCatalog {
@@ -1234,61 +1248,6 @@ mod proptests {
             }
         }
 
-        struct PropBatchOnlyCatalog {
-            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
-            batches: Vec<Vec<PatternId>>,
-            direct_register_calls: usize,
-        }
-
-        impl PropBatchOnlyCatalog {
-            const fn new() -> Self {
-                Self {
-                    inner: InMemoryPatternCatalog::new(),
-                    batches: Vec::new(),
-                    direct_register_calls: 0,
-                }
-            }
-        }
-
-        impl PatternCatalog<WorkflowAction, GuardTag> for PropBatchOnlyCatalog {
-            fn register(
-                &mut self,
-                pattern: Pattern<WorkflowAction, GuardTag>,
-            ) -> Result<(), CatalogError> {
-                self.direct_register_calls += 1;
-                Err(CatalogError::DuplicateVersion {
-                    id: pattern.id().clone(),
-                    version: pattern.version(),
-                })
-            }
-
-            fn register_batch<I>(&mut self, patterns: I) -> Result<(), CatalogError>
-            where
-                Self: Sized,
-                I: IntoIterator<Item = Pattern<WorkflowAction, GuardTag>>,
-            {
-                let batch: Vec<Pattern<WorkflowAction, GuardTag>> = patterns.into_iter().collect();
-                self.batches.push(batch.iter().map(|pat| pat.id().clone()).collect());
-                self.inner.register_batch(batch)
-            }
-
-            fn get(
-                &self,
-                id: &PatternId,
-                version: PatternVersion,
-            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                self.inner.get(id, version)
-            }
-
-            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                self.inner.latest(id)
-            }
-
-            fn list_ids(&self) -> Vec<PatternId> {
-                self.inner.list_ids()
-            }
-        }
-
         proptest! {
             #[test]
             fn delegates_directly_to_register_batch_and_propagates_batch_rejection(
@@ -1299,7 +1258,7 @@ mod proptests {
                     builtins.iter().map(|pat| pat.id().clone()).collect();
                 let target = builtins[pre_idx].clone();
 
-                let mut fresh = PropBatchOnlyCatalog::new();
+                let mut fresh = BatchOnlyCatalog::new();
                 prop_assert_eq!(register_builtin_sdlc_patterns(&mut fresh), Ok(()));
                 prop_assert_eq!(fresh.direct_register_calls, 0);
                 prop_assert_eq!(&fresh.batches, &alloc::vec![expected.clone()]);
@@ -1307,7 +1266,7 @@ mod proptests {
                 prop_assert_eq!(fresh.get(target.id(), target.version()), Some(&target));
                 prop_assert_eq!(fresh.latest(target.id()), Some(&target));
 
-                let mut seeded = PropBatchOnlyCatalog::new();
+                let mut seeded = BatchOnlyCatalog::new();
                 prop_assert_eq!(seeded.inner.register(target.clone()), Ok(()));
                 prop_assert_eq!(
                     register_builtin_sdlc_patterns(&mut seeded),
