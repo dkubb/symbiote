@@ -31,7 +31,8 @@ use symbiote_plan::{
 };
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
-    InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence, TickOutcome,
+    FileEventLogStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence,
+    TickOutcome,
 };
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
@@ -1899,11 +1900,11 @@ fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppErro
 
 fn validate_fresh_state_under_guard(
     state_dir: &StateDirPath,
-    persistence_dir: &Path,
+    canonical_dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &ContextStore<String>,
     initial_context: &Context<String>,
-) -> Result<PathBuf, AppError> {
+) -> Result<(), AppError> {
     if !snapshot.is_empty() {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
@@ -1913,13 +1914,9 @@ fn validate_fresh_state_under_guard(
             ),
         });
     }
-    let canonical_dir = fs::canonicalize(persistence_dir).map_err(|err| AppError::Io {
-        operation: "canonicalize state directory",
-        detail: format!("`{}`: {err}", persistence_dir.display()),
-    })?;
-    validate_fresh_dir_empty(state_dir, &canonical_dir)?;
+    validate_fresh_dir_empty(state_dir, canonical_dir)?;
     validate_initial_context_for_store(contexts, initial_context)?;
-    Ok(canonical_dir)
+    Ok(())
 }
 
 fn validate_resume_state_readonly(
@@ -1997,6 +1994,12 @@ fn persist_bindings_if_initial_context_fits(
 
 struct LockedOpenError(AppError);
 
+impl fmt::Display for LockedOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl From<symbiote_runtime::StoreError> for LockedOpenError {
     fn from(err: symbiote_runtime::StoreError) -> Self {
         Self(AppError::Runtime(RuntimeError::Store(err)))
@@ -2011,6 +2014,7 @@ impl From<AppError> for LockedOpenError {
 
 fn validate_resume_snapshot_and_plan(
     state_dir: &StateDirPath,
+    canonical_dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &ContextStore<String>,
     compiled: &CompiledPlan,
@@ -2031,13 +2035,55 @@ fn validate_resume_snapshot_and_plan(
             return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
         }
     }
-    verify_resumed_plan(Path::new(state_dir.as_str()), state.view(), compiled, expected_bindings)?;
+    verify_resumed_plan(canonical_dir, state.view(), compiled, expected_bindings)?;
     verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
     drop(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
             .map_err(RuntimeError::Kernel)?,
     );
     Ok(())
+}
+
+fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
+    state_dir: &StateDirPath,
+    encoded_bindings: &SerializedPlanBindings,
+    initial_context: &Context<String>,
+    after_guard: G,
+    before_commit: C,
+) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
+where
+    G: FnOnce(&Path) -> Result<(), AppError>,
+    C: FnOnce(&Path) -> Result<(), AppError>,
+{
+    initial_context
+        .check_byte_limit()
+        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
+    validate_fresh_state_readonly(state_dir)?;
+    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    persistence
+        .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
+            |canonical_dir, snapshot, contexts| {
+                validate_fresh_state_under_guard(
+                    state_dir,
+                    canonical_dir,
+                    snapshot,
+                    contexts,
+                    initial_context,
+                )?;
+                after_guard(canonical_dir)?;
+                Ok(())
+            },
+            |canonical_dir| {
+                before_commit(canonical_dir)?;
+                save_plan_bindings_bytes_with_dir_sync(
+                    canonical_dir,
+                    encoded_bindings,
+                    sync_plan_bindings_dir,
+                )?;
+                Ok(())
+            },
+        )
+        .map_err(|err| err.0)
 }
 
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
@@ -2050,28 +2096,12 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
 ) -> Result<PlanRunSummary, AppError> {
     let encoded_bindings = SerializedPlanBindings::try_encode(bindings)?;
     let initial_context = initial_plan_context(params.options)?;
-    initial_context
-        .check_byte_limit()
-        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
-    validate_fresh_state_readonly(state_dir)?;
-    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let mut canonical_dir = PathBuf::new();
-    let (store, context_log, contexts) = persistence
-        .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
-            canonical_dir = validate_fresh_state_under_guard(
-                state_dir,
-                persistence.dir(),
-                snapshot,
-                contexts,
-                &initial_context,
-            )?;
-            Ok(())
-        })
-        .map_err(|err| err.0)?;
-    save_plan_bindings_bytes_with_dir_sync(
-        &canonical_dir,
+    let (store, context_log, contexts) = open_fresh_persistent_logs_and_bindings_with_hooks(
+        state_dir,
         &encoded_bindings,
-        sync_plan_bindings_dir,
+        &initial_context,
+        |_| Ok(()),
+        |_| Ok(()),
     )?;
     let mut coord = Coordinator::with_context_sink(
         store,
@@ -2103,17 +2133,22 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
     let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let (store, context_log, contexts) = persistence
-        .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
-            validate_resume_snapshot_and_plan(
-                state_dir,
-                snapshot,
-                contexts,
-                params.compiled,
-                expected_bindings,
-            )?;
-            Ok(())
-        })
+        .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
+            |canonical_dir, snapshot, contexts| {
+                validate_resume_snapshot_and_plan(
+                    state_dir,
+                    canonical_dir,
+                    snapshot,
+                    contexts,
+                    params.compiled,
+                    expected_bindings,
+                )?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
         .map_err(|err| err.0)?;
+    let canonical_dir = store.dir().to_path_buf();
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         catalog_for_mode(params.options.catalog),
@@ -2123,12 +2158,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
         contexts,
         context_log,
     )?;
-    verify_resumed_plan(
-        Path::new(state_dir.as_str()),
-        coord.view(),
-        params.compiled,
-        expected_bindings,
-    )?;
+    verify_resumed_plan(&canonical_dir, coord.view(), params.compiled, expected_bindings)?;
     let recovered_session = coord.view().session_id().unwrap_or(SessionId::const_new::<1>());
     let recovered_count = coord.view().event_log().accepted().len();
     progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
@@ -4804,17 +4834,18 @@ tasks:
                     symbiote_runtime::SessionPersistence::open(sneaky_state.as_str()).ok()?;
                 let init_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
                 let guard_res = persistence
-                    .open_session_logs_with_guard::<String, super::super::LockedOpenError, _>(
-                        |snapshot, contexts| {
-                            drop(super::super::validate_fresh_state_under_guard(
+                    .open_session_logs_with_commit::<String, super::super::LockedOpenError, _, _>(
+                        |canonical_dir, snapshot, contexts| {
+                            super::super::validate_fresh_state_under_guard(
                                 &sneaky_state,
-                                persistence.dir(),
+                                canonical_dir,
                                 snapshot,
                                 contexts,
                                 &init_ctx,
-                            )?);
+                            )?;
                             Ok(())
                         },
+                        |_| Ok(()),
                     );
                 assert!(matches!(
                     guard_res.err().map(|e| e.0),
@@ -4841,6 +4872,171 @@ tasks:
                     Err(AppError::Io { operation: "atomically publish plan bindings file", .. })
                 ));
                 assert_eq!(fs::read(&sentinel_path).ok().as_deref(), Some(&sentinel[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlink_state_dir_redirect_mid_init_never_splits_logs_and_bindings() {
+            use std::os::unix::fs::symlink;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("symlink-no-split").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+                let dir_a = tmp.path.join("dir-a");
+                let dir_b = tmp.path.join("dir-b");
+                let link = tmp.path.join("current");
+                fs::create_dir(&dir_a).ok()?;
+                fs::create_dir(&dir_b).ok()?;
+                symlink(&dir_a, &link).ok()?;
+                let link_state = StateDirPath::try_new(link.to_str()?.to_owned()).ok()?;
+
+                let (store, ctx_log, _) =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                        &link_state,
+                        &encoded,
+                        &init_ctx,
+                        |_| {
+                            fs::remove_file(&link).and_then(|()| symlink(&dir_b, &link)).map_err(
+                                |err| AppError::Io {
+                                    operation: "redirect test symlink",
+                                    detail: err.to_string(),
+                                },
+                            )
+                        },
+                        |_| Ok(()),
+                    )
+                    .ok()?;
+
+                let canonical_a = fs::canonicalize(&dir_a).ok()?;
+                assert_eq!(store.dir(), canonical_a);
+                assert_eq!(ctx_log.dir(), canonical_a);
+                assert!(dir_a.join("event_log.jsonl").is_file());
+                assert!(dir_a.join("contexts.jsonl").is_file());
+                assert!(dir_a.join("plan_bindings.json").is_file());
+                assert!(!dir_b.join("event_log.jsonl").exists());
+                assert!(!dir_b.join("contexts.jsonl").exists());
+                assert!(!dir_b.join("plan_bindings.json").exists());
+                drop((store, ctx_log));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn failed_binding_publication_rolls_back_empty_logs_so_fresh_startup_recovers() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-fail-rollback-logs").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+                // 1. Competing plan_bindings.json injected before hard_link fails publication and
+                //    rolls back BOTH newly created empty logs while holding their exclusive locks.
+                let competed_dir = tmp.path.join("competed-state");
+                fs::create_dir(&competed_dir).ok()?;
+                let competed_state = tmp.state_dir("competed-state")?;
+                let sentinel = br#"{"competing":true}"#;
+                let res_competed = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &competed_state,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |canonical_dir| {
+                        fs::write(canonical_dir.join("plan_bindings.json"), sentinel).map_err(
+                            |err| AppError::Io {
+                                operation: "inject competing bindings",
+                                detail: err.to_string(),
+                            },
+                        )
+                    },
+                );
+                assert!(matches!(
+                    res_competed,
+                    Err(AppError::Io { operation: "atomically publish plan bindings file", .. })
+                ));
+                assert!(!competed_dir.join("event_log.jsonl").exists());
+                assert!(!competed_dir.join("contexts.jsonl").exists());
+                assert_eq!(
+                    fs::read(competed_dir.join("plan_bindings.json")).ok().as_deref(),
+                    Some(&sentinel[..])
+                );
+
+                // 2. Transient binding publication I/O failure leaves fresh dir completely empty
+                //    so a subsequent fresh execute_plan_with_spawner succeeds cleanly.
+                let fresh_dir = tmp.path.join("recoverable-state");
+                fs::create_dir(&fresh_dir).ok()?;
+                let fresh_state = tmp.state_dir("recoverable-state")?;
+                let res_io = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &fresh_state,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |_| {
+                        Err(AppError::Io {
+                            operation: "write temporary plan bindings file",
+                            detail: "simulated transient disk full".to_owned(),
+                        })
+                    },
+                );
+                assert!(matches!(
+                    res_io,
+                    Err(AppError::Io { operation: "write temporary plan bindings file", .. })
+                ));
+                assert_eq!(snapshot_dir_contents(&fresh_dir)?, std::collections::BTreeMap::new());
+
+                // Verify Display on LockedOpenError is exercised cleanly.
+                let wrapped = super::super::LockedOpenError::from(AppError::Io {
+                    operation: "display check",
+                    detail: "ok".to_owned(),
+                });
+                assert_ne!(wrapped.to_string(), "");
+
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("recovered"));
+                let mut run_opts = base_options(plan_path);
+                run_opts.state_dir = Some(fresh_state);
+                let out = execute_plan_with_spawner(
+                    &run_opts,
+                    ThreadedProcessSpawner::new(fake),
+                    |_| {},
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(out, PlanExecutionOutput::Executed(_)));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -5330,6 +5526,104 @@ tasks:
                             prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
                         }
                     }
+                }
+            }
+
+            #[test]
+            fn failed_fresh_binding_commit_rolls_back_empty_logs_for_any_task_count(
+                count in 1usize..=4,
+                fail_commit in any::<bool>(),
+            ) {
+                let Ok(tmp) = PropPlanDir::new() else {
+                    return Err(TestCaseError::fail("failed to create PropPlanDir"));
+                };
+                let mut yaml = String::from("tasks:\n");
+                for idx in 1..=count {
+                    let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
+                }
+                let file_path = tmp.0.join("plan.yaml");
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                let Some(raw) = file_path.to_str() else {
+                    return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                };
+                let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                    return Err(TestCaseError::fail("invalid PlanPath"));
+                };
+                let state_path = tmp.0.join("state");
+                prop_assert!(fs::create_dir(&state_path).is_ok());
+                let Some(state_raw) = state_path.to_str() else {
+                    return Err(TestCaseError::fail("non-UTF-8 state path"));
+                };
+                let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
+                    return Err(TestCaseError::fail("invalid StateDirPath"));
+                };
+                let opts = RunPlanOptions {
+                    plan_path: plan_path.clone(),
+                    provider: CliProviderChoice::Agy,
+                    worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                    model: None,
+                    capacity: Capacity::const_new::<1>(),
+                    filter: PlanFilterMode::Runnable,
+                    catalog: crate::cli::CatalogMode::None,
+                    state_dir: Some(state_dir.clone()),
+                    resume: ResumeMode::Fresh,
+                    execution_mode: ExecutionMode::Execute,
+                    max_ticks: MaxTicks::const_new::<256>(),
+                    poll_ms: PollIntervalMs::const_new::<1>(),
+                    max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                    format: OutputFormat::Json,
+                };
+                let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                else {
+                    return Err(TestCaseError::fail("failed to compile plan"));
+                };
+                let Ok((_, steps, base_dir)) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                ) else {
+                    return Err(TestCaseError::fail("failed to build plan router"));
+                };
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let Ok(encoded) = super::super::SerializedPlanBindings::try_encode(&bindings)
+                else {
+                    return Err(TestCaseError::fail("failed to encode bindings"));
+                };
+                let Ok(init_ctx) = super::super::initial_plan_context(&opts) else {
+                    return Err(TestCaseError::fail("failed to build initial context"));
+                };
+
+                let res = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                    &state_dir,
+                    &encoded,
+                    &init_ctx,
+                    |_| Ok(()),
+                    |_| {
+                        if fail_commit {
+                            Err(crate::session::AppError::Io {
+                                operation: "simulated commit",
+                                detail: "injected failure".to_owned(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                if fail_commit {
+                    prop_assert!(res.is_err());
+                    prop_assert!(!state_path.join("event_log.jsonl").exists());
+                    prop_assert!(!state_path.join("contexts.jsonl").exists());
+                    prop_assert!(!state_path.join("plan_bindings.json").exists());
+                } else {
+                    let Ok((store, ctx_log, _)) = res else {
+                        return Err(TestCaseError::fail("expected fresh open to succeed"));
+                    };
+                    prop_assert!(state_path.join("event_log.jsonl").is_file());
+                    prop_assert!(state_path.join("contexts.jsonl").is_file());
+                    prop_assert!(state_path.join("plan_bindings.json").is_file());
+                    drop((store, ctx_log));
                 }
             }
         }
