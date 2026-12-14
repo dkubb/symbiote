@@ -335,6 +335,16 @@ impl HttpTransport for SimHttpTransport {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         self.inner.post_json(request)
     }
+
+    #[inline]
+    fn prepare_threaded(&mut self, request: &HttpRequest) -> Self {
+        Self { inner: self.inner.prepare_threaded(request) }
+    }
+
+    #[inline]
+    fn prepare_threaded_with(&mut self, request: &HttpRequest, fallback: Self) -> Self {
+        Self { inner: self.inner.prepare_threaded_with(request, fallback.inner) }
+    }
 }
 
 #[cfg(test)]
@@ -585,6 +595,41 @@ mod tests {
             assert_eq!(transport.recorded(), &[req.clone(), req]);
             Ok(())
         }
+
+        #[test]
+        fn prepare_threaded_advances_shared_queue_and_records_on_parent() -> Result<(), String> {
+            let url = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned())
+                .map_err(|err| format!("valid url: {err}"))?;
+            let body_a = HttpBody::try_new("{\"req\":1}".to_owned())
+                .map_err(|err| format!("valid body a: {err}"))?;
+            let body_b = HttpBody::try_new("{\"req\":2}".to_owned())
+                .map_err(|err| format!("valid body b: {err}"))?;
+            let req_a = HttpRequest {
+                url: url.clone(),
+                headers: HttpHeaders::empty(),
+                body: body_a,
+                timeout_secs: TimeoutSecs::const_new::<30>(),
+            };
+            let req_b = HttpRequest {
+                url,
+                headers: HttpHeaders::empty(),
+                body: body_b,
+                timeout_secs: TimeoutSecs::const_new::<30>(),
+            };
+            let resp = HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
+            let err = TransportError::IoFailed("second".to_owned());
+
+            let mut parent = SimHttpTransport::new();
+            parent.push_result(Ok(resp.clone()));
+            parent.push_result(Err(err.clone()));
+
+            let mut worker_a = parent.prepare_threaded(&req_a);
+            let mut worker_b = parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
+            assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+            assert_eq!(worker_a.post_json(&req_a), Ok(resp));
+            assert_eq!(worker_b.post_json(&req_b), Err(err));
+            Ok(())
+        }
     }
 }
 
@@ -773,6 +818,59 @@ mod proptests {
                 prop_assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
                 prop_assert_eq!(worker_a.run(&spec_a), Ok(expected_out));
                 prop_assert_eq!(worker_b.run(&spec_b), Err(expected_err));
+            }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_http_transport {
+        use symbiote_adapter_llm::{
+            EndpointUrl, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode,
+            HttpTransport as _, TimeoutSecs, TransportError,
+        };
+
+        use super::super::SimHttpTransport;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn prepare_threaded_dispatches_distinct_queued_outcomes_in_order(
+                body_out in "[a-z0-9]{1,16}",
+                err_msg in "[a-z0-9]{1,16}",
+            ) {
+                let Ok(url) = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned()) else {
+                    return Err(TestCaseError::fail("valid url"));
+                };
+                let Ok(body_a) = HttpBody::try_new("{\"req\":1}".to_owned()) else {
+                    return Err(TestCaseError::fail("valid body a"));
+                };
+                let Ok(body_b) = HttpBody::try_new("{\"req\":2}".to_owned()) else {
+                    return Err(TestCaseError::fail("valid body b"));
+                };
+                let req_a = HttpRequest {
+                    url: url.clone(),
+                    headers: HttpHeaders::empty(),
+                    body: body_a,
+                    timeout_secs: TimeoutSecs::const_new::<30>(),
+                };
+                let req_b = HttpRequest {
+                    url,
+                    headers: HttpHeaders::empty(),
+                    body: body_b,
+                    timeout_secs: TimeoutSecs::const_new::<30>(),
+                };
+                let expected_resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                let expected_err = TransportError::IoFailed(err_msg);
+
+                let mut parent = SimHttpTransport::new();
+                parent.push_result(Ok(expected_resp.clone()));
+                parent.push_result(Err(expected_err.clone()));
+
+                let mut worker_a = parent.prepare_threaded(&req_a);
+                let mut worker_b = parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
+                prop_assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+                prop_assert_eq!(worker_a.post_json(&req_a), Ok(expected_resp));
+                prop_assert_eq!(worker_b.post_json(&req_b), Err(expected_err));
             }
         }
     }
