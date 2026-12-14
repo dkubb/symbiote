@@ -1147,6 +1147,14 @@ tasks:
   - T-BUG-CONTEXT-AND-PLAN-BOUNDS
   git_branch: dkubb/fix/context-plan-pass38
   git_base_revision: 4c84b5d4a8f56eb87fbfd4fb191c331bc42622f1
+- id: T-BUG-COORD-RECOVERY-PASS46
+  title: Fix coordinator recovery pending-report capture, cancel/retry fencing, sequence cursor persistence, and digest collision safety
+  description: 'Follow-up from Codex Pass 46 on T-BUG-COORD-RECOVERY-PASS36 (7 P1, 5 P2): (1) P1: capture unresolved unacknowledged worker report into pending_report during recovery so replacing the worker before the first tick never drops the success; (2) P1: register orphaned CancelObserved jobs into recovered_jobs when a buffered CancelAcknowledged commits after worker replacement; (3) P1: fence retired Failed-after-CancelObserved and superseded Retried jobs against reattached queued workers before polling; (4) P1: persist consumed OrderedWorkerPort sequence cursors (including permanently refused and capped/dropped reports) and retire consumed sequences across ready + unacknowledged queues inside PerJobReportOrderer::restore_job; (5) P1: persist original report expansion identity atomically with accepted events in FileEventLogStore (not no-op defaults) AND always enforce exact context/outcome equality alongside digest equality (never trust hash equality alone against hash-colliding items); (6) P2: align OrderedWorkerPort dirty-state preflight with bind_session, share completion check when drop-budget exhaustion sees Waiting on an already-completed session, use an immediately-rejecting DeserializeSeed in EventLogIdSnapshot visitor to avoid consuming excess values, and close mirrored RTI unit+proptest gaps in worker.rs, coordinator.rs, event_store.rs, log.rs, and sim/worker.rs.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-COORD-RECOVERY-PASS36
+  - T-BUG-CONTEXT-PLAN-PASS38
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
