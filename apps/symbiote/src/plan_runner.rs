@@ -572,6 +572,10 @@ fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
 impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
     type Handle = S::Handle;
 
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        self.inner.max_timeout()
+    }
+
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         verify_pinned_working_dir(spec)?;
         self.inner.spawn(spec)
@@ -584,6 +588,27 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
     ) -> Result<Self::Handle, ProcessError> {
         verify_pinned_working_dir(spec)?;
         self.inner.spawn_with_timeout(spec, timeout)
+    }
+
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        verify_pinned_working_dir(spec)?;
+        self.inner.spawn_with_budget(spec, timeout, budget_ms)
+    }
+
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+        verify_pinned_working_dir(spec)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?;
+        self.inner.spawn_with_stop_handle(spec, timeout, budget_ms)
     }
 }
 
@@ -4780,6 +4805,132 @@ tasks:
                         symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>(),
                     ),
                     Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("no longer exists")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        struct StubPinnedProc;
+
+        impl symbiote_adapter_cli::SpawnedProcess for StubPinnedProc {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "pinned-ok".to_owned(),
+                    stderr: String::new(),
+                }))
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct ForwardingPinnedSpySpawner {
+            ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            last_budget_ms: Option<u64>,
+            fail_with_stop_handle: bool,
+        }
+
+        impl symbiote_adapter_cli::ProcessSpawner for ForwardingPinnedSpySpawner {
+            type Handle = StubPinnedProc;
+
+            fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                Ok(StubPinnedProc)
+            }
+
+            fn spawn_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: symbiote_adapter_cli::CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<Self::Handle, ProcessError> {
+                self.last_budget_ms = Some(budget_ms);
+                Ok(StubPinnedProc)
+            }
+
+            fn spawn_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+                budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+                self.last_budget_ms = budget_ms;
+                if self.fail_with_stop_handle {
+                    Err(symbiote_adapter_cli::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("pinned still alive".to_owned()),
+                        symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(StubPinnedProc)),
+                    ))
+                } else {
+                    Ok(StubPinnedProc)
+                }
+            }
+        }
+
+        #[test]
+        fn pinned_worktree_spawner_forwards_ceiling_budget_and_stop_handle() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("pinned-forward").ok()?;
+                let canon_dir = fs::canonicalize(&tmp.path).ok()?;
+                let ceiling = symbiote_adapter_cli::CliTimeoutSecs::const_new::<15>();
+                let limit = symbiote_adapter_cli::CliTimeoutSecs::const_new::<9>();
+                let valid_spec = CommandSpec {
+                    program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
+                    args: symbiote_adapter_cli::CommandArgs::empty(),
+                    stdin: symbiote_adapter_cli::CommandStdin::try_new(String::new()).ok()?,
+                    working_dir: Some(
+                        symbiote_adapter_cli::WorkingDir::try_new(canon_dir.to_str()?.to_owned())
+                            .ok()?,
+                    ),
+                };
+
+                let mut pinned = super::super::PinnedWorktreeSpawner {
+                    inner: ForwardingPinnedSpySpawner {
+                        ceiling: Some(ceiling),
+                        ..Default::default()
+                    },
+                };
+                assert_eq!(pinned.max_timeout(), Some(ceiling));
+                assert!(pinned.spawn_with_budget(&valid_spec, limit, 456).is_ok());
+                assert_eq!(pinned.inner.last_budget_ms, Some(456));
+                assert!(pinned.spawn_with_stop_handle(&valid_spec, Some(limit), Some(789)).is_ok());
+                assert_eq!(pinned.inner.last_budget_ms, Some(789));
+
+                pinned.inner.fail_with_stop_handle = true;
+                assert!(matches!(
+                    pinned.spawn_with_stop_handle(&valid_spec, Some(limit), Some(321)),
+                    Err(symbiote_adapter_cli::ProcessFailure {
+                        error: ProcessError::UnconfirmedTermination(_),
+                        unconfirmed_stop: Some(_)
+                    })
+                ));
+
+                // Missing directory fails before reaching inner spawner for both budget & stop paths.
+                let missing = tmp.path.join("gone");
+                fs::create_dir(&missing).ok()?;
+                let canon_missing = fs::canonicalize(&missing).ok()?;
+                fs::remove_dir(&missing).ok()?;
+                let bad_spec = CommandSpec {
+                    working_dir: Some(
+                        symbiote_adapter_cli::WorkingDir::try_new(
+                            canon_missing.to_str()?.to_owned(),
+                        )
+                        .ok()?,
+                    ),
+                    ..valid_spec
+                };
+                assert!(pinned.spawn_with_budget(&bad_spec, limit, 100).is_err());
+                assert!(matches!(
+                    pinned.spawn_with_stop_handle(&bad_spec, Some(limit), Some(100)),
+                    Err(symbiote_adapter_cli::ProcessFailure {
+                        error: ProcessError::SpawnFailed { .. },
+                        unconfirmed_stop: None
+                    })
                 ));
                 Some(())
             })();
