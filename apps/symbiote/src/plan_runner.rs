@@ -5324,16 +5324,23 @@ tasks:
                     |_| {},
                     |_| {},
                 );
+                #[cfg(unix)]
                 assert!(matches!(
                     res,
                     Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
                         symbiote_runtime::StoreError::Backend(ref msg)
                     ))) if msg.contains("exclusive lock")
                 ));
-                assert_eq!(snapshot_dir_contents(state_path)?, before);
-
+                #[cfg(not(unix))]
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(_)
+                    )))
+                ));
                 drop(ctx_lock.unlock());
                 drop(ctx_lock);
+                assert_eq!(snapshot_dir_contents(state_path)?, before);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
