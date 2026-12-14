@@ -10737,83 +10737,13 @@ fn contains_nonempty_planned_paren(text: &str) -> bool {
 const PLAN_BROKEN_OID_ALLOWLIST: &[&str] = &[];
 
 /// Shrinking allow-list of pre-v3 completed `plan.yaml` tasks that predate the
-/// `evidence:` / `evidence_waived:` requirement.
+/// `evidence:` / `evidence_waived:` requirement (emptied once all 69 historical
+/// tasks received explicit waiver records under
+/// `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY`).
 ///
 /// Origin task: `T-VERIFY-GATE-AND-DOC-HONESTY`.
-/// Revisit when: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` backfills `evidence:`
-/// or `evidence_waived:` records; stale entries fail `cargo xtask verify` until
-/// removed. No new completed task may omit evidence.
-const PLAN_MISSING_EVIDENCE_ALLOWLIST: &[&str] = &[
-    "T-ADAPTER-CLI-EXEC-MODE",
-    "T-BACKFILL-GHERKIN-PARITY",
-    "T-BUG-ADAPTER-ASYNC-HARDEN",
-    "T-BUG-ADAPTER-BOUNDS-AND-CLOCK",
-    "T-BUG-ADAPTER-CLOCK-CODEX",
-    "T-BUG-ADAPTER-KILL-CODEX",
-    "T-BUG-ADAPTER-PASS41",
-    "T-BUG-ADAPTER-PASS48",
-    "T-BUG-ADAPTER-PASS58",
-    "T-BUG-ADAPTER-TERM-AND-DEADLINE",
-    "T-BUG-ATLAS-VERUS-SCHEMARS",
-    "T-BUG-BUDGET-STATUS-AND-FLOOD",
-    "T-BUG-CHILD-ENV-PASSTHROUGH",
-    "T-BUG-COMPOSITE-ENTRY-AUTH",
-    "T-BUG-CONTEXT-AND-PLAN-BOUNDS",
-    "T-BUG-CONTEXT-MONOTONE-CODEX",
-    "T-BUG-CONTEXT-PLAN-PASS38",
-    "T-BUG-CONTEXT-PLAN-PASS52",
-    "T-BUG-COORD-RECOVERY-HARDENING",
-    "T-BUG-COORD-RECOVERY-PASS36",
-    "T-BUG-COORD-RECOVERY-PASS46",
-    "T-BUG-DST-COV-ARGS",
-    "T-BUG-DST-COV-PASS50",
-    "T-BUG-DST-COV-PASS55",
-    "T-BUG-DST-COV-PASS59",
-    "T-BUG-FLOCK-FORK-UNLOCK",
-    "T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE",
-    "T-BUG-LINUX-CLIPPY-RUNNER",
-    "T-BUG-MADO-CI-CONFIG",
-    "T-BUG-PLAN-PARSER-CODEX",
-    "T-BUG-PLAN-PARSER-W2",
-    "T-BUG-PLAN-RUNNER-SCOPE-LOOKUP",
-    "T-BUG-PROCESS-GROUP-AND-ENV",
-    "T-BUG-RECONCILE-PASS39",
-    "T-BUG-RECONCILE-PASS43",
-    "T-BUG-RECONCILE-PASS47",
-    "T-BUG-RECONCILE-PASS54",
-    "T-BUG-RECOVERY-CANCEL-CODEX",
-    "T-BUG-RECOVERY-RECONCILE-AND-TRUNCATION",
-    "T-BUG-RECOVERY-RECONCILE-CODEX",
-    "T-BUG-REPORT-ACK-RECOVERY",
-    "T-BUG-SETSID-BOUNDARY",
-    "T-BUG-SPLICE-PASS40",
-    "T-BUG-SPLICE-WORKFLOW-VALIDITY",
-    "T-BUG-STATUS-DISPOSITION-ORDER",
-    "T-BUG-STORE-DURABLE-CODEX",
-    "T-BUG-VERIFY-PORT-PARITY-PASS51",
-    "T-BUG-VERIFY-PORT-PARITY-PASS56",
-    "T-BUG-VERIFY-PORT-PARITY-PASS63",
-    "T-BUG-VERIN-PROPTEST-UNIFY",
-    "T-DEPS-VERIN-PORTABLE-PIN",
-    "T-EFF-ATLAS-CODEX",
-    "T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS",
-    "T-EFF-ATLAS-PASS42",
-    "T-EFF-CONTEXT-JOIN-SCALE",
-    "T-MODEL-STATE-SPACE-CODEX",
-    "T-RUN-PLAN-CLI",
-    "T-SEAM-CLOCK-AND-PROCESS-CONTROL",
-    "T-STORE-DURABLE",
-    "T-TEST-ATLAS-RTI-HARDENING",
-    "T-TEST-ATLAS-RTI-PASS57",
-    "T-TEST-SPLICE-ORACLE-PASS53",
-    "T-TEST-SPLICE-RTI-HARDENING",
-    "T-VERIFY-GATE-HARDENING-CODEX",
-    "T-VERIFY-GATE-HARDENING-R3",
-    "T-VERIFY-PORT-PARITY",
-    "T-VERIFY-SYN-CODEX",
-    "T-VERIFY-VERIN-PIN-CODEX",
-    "T-XTASK-NEXTEST",
-];
+/// Revisit when: keep permanently empty; no completed task may omit evidence.
+const PLAN_MISSING_EVIDENCE_ALLOWLIST: &[&str] = &[];
 
 struct CompletedPlanTask {
     id: String,
