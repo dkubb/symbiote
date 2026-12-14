@@ -19,37 +19,25 @@ Every crate in `crates/` and `apps/` enforces:
 ## 2. Verus Proof Surface by Crate
 
 Every Verus-enabled crate declares `[package.metadata.verus] verify = true` and
-an optional `verus` feature wired to `verin/verus` and `vstd`.
+an optional `verus` feature wired to `verin/verus` and `vstd`. Each crate
+records how its Verus proofs bind to executable code using three canonical
+linkage tiers: `exec ensures` (postconditions verified directly on the
+executable function), `verified helper call` (executable code invokes verified
+helpers from `proofs.rs`), and `model + tests/DST` (proof over a formal model
+or specialized mirror, bridged to runtime code via tests and DST).
 
-- **`symbiote-petri`:** Bounded IDs, `ConflictsResolved` type invariant on
-    `PetriNet`, `WorkflowNet` entry/exit/reachability invariants, exact receipt
-    marking preservation on `fire`, input-disjoint commutation, and `splice`
-    preservation of `ConflictsResolved`.
-- **`symbiote-event-log`:** Bounded `EventId`, disjointness of accepted and
-    rejected IDs, permanent rejected-ID consumption, causal closure,
-    same-producer causal monotonicity, and view-independent `causal_depth`.
-- **`symbiote-context`:** Bounded `Context`, longest-common-prefix
-    deduplication, declared port-order preservation, and join bound safety.
-- **`symbiote-atlas`:** Bounded normalized `PatternId`, overflow-safe
-    `PatternVersion`, combinator place and transition capacity bounds,
-    zero-token `NativeTransition` bounds, `NonZeroU32`-backed `TokenBudget`,
-    total per-capability `RoutingPolicy` dispatch and `ActionExecutionPlan`
-    resolution, `WorkflowCostSummary` count and static per-transition
-    token-budget invariants, recursive `ActionTreeNode` summarization
-    equivalence to flattened `Seq<WorkflowAction>` accounting, zero-budget pure
-    native workflows, and monotonic budget reduction when converting or
-    removing LLM transitions (with the mechanical projection from
-    `WorkflowNet<WorkflowAction, G>` to `ActionTreeNode` verified by unit,
-    property, and mutation tests).
-- **`symbiote-kernel`:** Lowering safety (only `Succeed` emits data tokens),
-    `ObservedNoSuccess` after cancellation acknowledgment, `RetryAfterEvidence`
-    requirement, and revision-transport preservation of open jobs.
-- **`symbiote-scheduler`:** Selected batch size within remaining capacity and
-    deterministic `(rank, causal_depth, job_id)` ordering stability.
-- **`symbiote-runtime`:** Bounded `ArtifactDigest`, closed-set `ArtifactStatus`
-    (`is_available`, `is_retryable`), and `TickKind` (`made_progress`,
-    `is_terminal`).
-- **`symbiote-sim`:** Bounded `Percent` fault-profile domain (`0..=100`).
+| Crate | Verified Proof Surface | Bound to executable by |
+| --- | --- | --- |
+| `symbiote-petri` | Bounded IDs (`PlaceId`, `TransitionId`, `ExitOutputFanout`, `WorkflowEndpoints`), `PortKind`, `InputArc`, `ConflictsResolved` conflict-pair check, `WorkflowNet` place-occurrence counts, fresh ID allocation, and model laws for `fire` marking preservation, input-disjoint commutation, and `splice` invariant preservation. | `exec ensures` (`id.rs`); `verified helper call` (`net.rs`, `workflow.rs`, `splice.rs`); `model + tests/DST` (`fire`, commutation, full `splice` model). |
+| `symbiote-event-log` | Bounded `EventId`, `ProducerId`, `LocalSeq`, `CausalDepth`, `compute_next_depth`, `can_record_rejected`, and `SpecEventLog` model laws for accepted/rejected disjointness, permanent rejected-ID consumption, causal closure, same-producer causal monotonicity, and view-independent `causal_depth`. | `exec ensures` (`lib.rs`, `log.rs`); `model + tests/DST` (`proofs.rs` `SpecEventLog` invariants). |
+| `symbiote-context` | Bounded `Context` constructors and queries, `EffectiveInput::into_parts`, checked byte-limit summation (`sum_bytes_checked`), and `u64`-specialized/spec proofs for longest-common-prefix deduplication, declared port-order preservation, and join bound safety. | `exec ensures` (`lib.rs`); `model + tests/DST` (`verus_proofs.rs` `u64`/spec `extend`, LCP, and `join`). |
+| `symbiote-atlas` | Bounded normalized `PatternId`, overflow-safe `PatternVersion`, combinator place and transition capacity bounds, zero-token `NativeTransition`, `NonZeroU32`-backed `TokenBudget`, total per-capability `RoutingPolicy` dispatch and `ActionExecutionPlan` resolution, `WorkflowCostSummary` accounting, recursive `ActionTreeNode` summarization equivalence, zero-budget pure native workflows, and monotonic budget reduction. | `exec ensures` (`id.rs`, `action.rs`, `combinators.rs`, `routing.rs`); `model + tests/DST` (`WorkflowNet` to `ActionTreeNode` projection). |
+| `symbiote-kernel` | Bounded kernel domains and closed sets (`domain.rs`), lifecycle/scope/expansion/splice/retry/revision decision helpers (`proofs.rs`), and model laws for lowering safety, `ObservedNoSuccess`, `RetryAfterEvidence`, and revision-transport preservation of open jobs. | `exec ensures` (`domain.rs`); `verified helper call` (`state.rs` calling `proofs.rs` checkers); `model + tests/DST` (end-to-end `ExecutionState` replay, lowering, and splice laws). |
+| `symbiote-scheduler` | Bounded scheduler capacity and policy domains (`domain.rs`), selected batch-size limit helpers (`selected_batch_limit`, `selected_count`), and model proof of deterministic `(rank, causal_depth, job_id)` ordering stability. | `exec ensures` (`domain.rs`); `verified helper call` (`plan.rs` calling `proofs.rs` batch limits); `model + tests/DST` (ordering stability proof). |
+| `symbiote-runtime` | Bounded `ArtifactDigest`, closed-set `ArtifactStatus` (`is_available`, `is_retryable`), `TickKind` (`made_progress`, `is_terminal`), single-bind `SessionBinding` transitions (`bind_or_verify`, `bind_or_verify_with_state`), and `MonotonicInstant` clock domains. | `exec ensures` (`domain.rs`, `clock.rs`). |
+| `symbiote-plan` | Bounded plan domains and closed sets (`PlanYaml`, `TaskId`, `TaskTitle`, `TaskDescription`, `TaskStatus`, `TaskOrigin`), `PlanTopology`/`CompiledBudget` models, `compiled_net_budget`, `is_topologically_ordered`, `task_capability_raw`, `classify_dependency_ports`, and transitive-reduction reachability and dependency-port preservation lemmas. | `exec ensures` (`domain.rs`, `PlanTopology`, `CompiledBudget`); `verified helper call` (`graph.rs`, `compile.rs` calling `proofs.rs`); `model + tests/DST` (YAML parsing and full DAG compilation). |
+| `symbiote-adapter-cli` | Bounded CLI timeout, output, command, argument, and cgroup domains and closed sets, `ChildEnvPolicy` allowlist/denylist and per-provider secret isolation invariants, `CgroupPath`/`CgroupPolicy` path and cleanup invariants, and process-group/session termination witness transitions. | `exec ensures` (`runner.rs`, `env_policy.rs`, `provider.rs`, `cgroup.rs`, `routing.rs`, `envelope.rs`, `worker.rs`). |
+| `symbiote-sim` | Bounded `Percent` fault-profile domain (`0..=100`) and `FaultProfile` constructors and predicates. | `exec ensures` (`fault.rs`). |
 
 ## 3. TCB Boundaries
 
