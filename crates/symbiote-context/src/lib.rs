@@ -698,10 +698,18 @@ impl HashBucketTable {
 
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "low bits of 64-bit hash are immediately masked by power-of-two table capacity"
+        reason = "mixed 64-bit hash is immediately masked by power-of-two table capacity"
     )]
     const fn bucket_index(hash: u64, bucket_count: usize) -> usize {
-        (hash as usize) & (bucket_count - 1)
+        // SplitMix64 finalizer spreads high FNV-1a bits into the low index bits so
+        // uniform repeated-byte payloads do not collapse into a single bucket.
+        let mut mixed = hash;
+        mixed ^= mixed >> 30;
+        mixed = mixed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed ^= mixed >> 27;
+        mixed = mixed.wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        (mixed as usize) & (bucket_count - 1)
     }
 
     fn bucket(&self, hash: u64) -> &[usize] {
@@ -889,7 +897,7 @@ impl<Item> ContextStore<Item> {
         let hash = hash_context(context);
         self.by_hash.bucket(hash).iter().copied().find_map(|slot| {
             let entry = &self.storage[slot];
-            (entry.context == *context).then_some(entry.id)
+            (entry.hash == hash && entry.context == *context).then_some(entry.id)
         })
     }
 
@@ -955,7 +963,7 @@ impl<Item> ContextStore<Item> {
         let hash = hash_context(&context);
         if let Some(existing) = self.by_hash.bucket(hash).iter().copied().find_map(|slot| {
             let entry = &self.storage[slot];
-            (entry.context == context).then_some(entry.id)
+            (entry.hash == hash && entry.context == context).then_some(entry.id)
         }) {
             return Ok(Ok(existing));
         }
@@ -1083,7 +1091,7 @@ fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
         let hash = hash_context(&ctx);
         if let Some(existing) = by_hash.bucket(hash).iter().copied().find_map(|slot| {
             let entry = &storage[slot];
-            (entry.context == ctx).then_some(entry.id)
+            (entry.hash == hash && entry.context == ctx).then_some(entry.id)
         }) {
             return Err(ContextStoreError::DuplicateContext { existing, duplicate: id });
         }
@@ -1697,6 +1705,95 @@ mod tests {
             )
             .ok()?;
             assert_ne!(diff_key, same_next);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn context_store_hash_mixing_spreads_uniform_byte_family_without_spurious_eq() {
+        use core::hash::{Hash, Hasher};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct EqCountedByte {
+            byte: u8,
+            eq_calls: alloc::sync::Arc<AtomicUsize>,
+        }
+
+        impl Clone for EqCountedByte {
+            fn clone(&self) -> Self {
+                Self { byte: self.byte, eq_calls: alloc::sync::Arc::clone(&self.eq_calls) }
+            }
+        }
+
+        impl PartialEq for EqCountedByte {
+            fn eq(&self, other: &Self) -> bool {
+                let _ = self.eq_calls.fetch_add(1, Ordering::Relaxed);
+                self.byte == other.byte
+            }
+        }
+
+        impl Eq for EqCountedByte {}
+
+        impl Hash for EqCountedByte {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.byte.hash(state);
+            }
+        }
+
+        impl ContextItemBytes for EqCountedByte {
+            fn context_item_bytes(&self) -> usize {
+                1
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let eq_calls = alloc::sync::Arc::new(AtomicUsize::new(0));
+            let make_ctx = |byte: u8| {
+                let items: Vec<EqCountedByte> = (0..256)
+                    .map(|_| EqCountedByte { byte, eq_calls: alloc::sync::Arc::clone(&eq_calls) })
+                    .collect();
+                Context::try_new(items).ok()
+            };
+
+            let mut store: ContextStore<EqCountedByte> = ContextStore::new();
+            let mut entries = Vec::with_capacity(192);
+            for i in 0u8..192 {
+                let ctx = make_ctx(i)?;
+                let id = store.intern(ctx.clone()).ok()?;
+                entries.push((id, ctx));
+            }
+
+            // 192 distinct repeated-byte contexts must spread across many buckets and
+            // require zero full-context equality comparisons during insertion.
+            assert_eq!(store.by_hash.buckets.len(), 256);
+            let non_empty_buckets =
+                store.by_hash.buckets.iter().filter(|bucket| !bucket.is_empty()).count();
+            let max_bucket_len = store.by_hash.buckets.iter().map(Vec::len).max().unwrap_or(0);
+            assert!(
+                non_empty_buckets >= 100,
+                "expected well-spread buckets, got only {non_empty_buckets} non-empty"
+            );
+            assert!(max_bucket_len <= 8, "expected small max bucket depth, got {max_bucket_len}");
+            assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+            // Absent 193rd repeated-byte context compares hashes only (0 eq calls).
+            let absent = make_ctx(192)?;
+            assert_eq!(store.find_id(&absent), None);
+            assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+            // Reconstructing via from_entries also avoids spurious equality comparisons.
+            let rebuilt = ContextStore::from_entries(entries).ok()?;
+            assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(rebuilt.len(), 192);
+            assert_eq!(rebuilt.find_id(&absent), None);
+            assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+            // Looking up one present entry checks equality only against its own matching slot.
+            let present = make_ctx(7)?;
+            assert_eq!(store.find_id(&present), Some(ContextId::const_new::<8>()));
+            assert_eq!(eq_calls.load(Ordering::Relaxed), 256);
             Some(())
         })();
         assert_eq!(checked, Some(()));
