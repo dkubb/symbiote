@@ -235,25 +235,55 @@ fn probe_writer_lock_state(path: &std::path::Path) -> WriterLockState {
     }
 }
 
-fn classify_status_disposition(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapacityProgressState {
+    NotStarted,
+    CanProgress,
+    BlockedByAdmitted,
+    Stuck,
+    Completed,
+    Idle,
+}
+
+pub(crate) fn classify_capacity_progress(
     view: ExecutionView<'_>,
-    jobs: &[JobStatusSummary],
-    writer_lock: WriterLockState,
-) -> StatusDisposition {
+    capacity: Capacity,
+) -> CapacityProgressState {
     if view.session_id().is_none() {
-        return StatusDisposition::NotStarted;
+        return CapacityProgressState::NotStarted;
     }
     let has_ready_work = !view.ready_atomic_transitions().is_empty()
         || !view.ready_composite_entries().is_empty()
         || !view.ready_composite_exits().is_empty()
         || !view.pending_expansions().is_empty();
     if has_ready_work {
-        return StatusDisposition::Active;
+        return CapacityProgressState::CanProgress;
     }
-    let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+    let policy = SchedulerPolicy::new(capacity, CausalFifoRanker);
     match plan_submissions(&view, &policy) {
-        SessionDisposition::Selected(_) => StatusDisposition::Active,
-        SessionDisposition::Blocked(_) => {
+        SessionDisposition::Selected(_) => CapacityProgressState::CanProgress,
+        SessionDisposition::Blocked(_) => CapacityProgressState::BlockedByAdmitted,
+        SessionDisposition::Stuck(_) => CapacityProgressState::Stuck,
+        SessionDisposition::Waiting => {
+            if view.is_root_exited() && view.is_all_scopes_drained() {
+                CapacityProgressState::Completed
+            } else {
+                CapacityProgressState::Idle
+            }
+        }
+    }
+}
+
+fn classify_status_disposition(
+    view: ExecutionView<'_>,
+    jobs: &[JobStatusSummary],
+    writer_lock: WriterLockState,
+    capacity: Capacity,
+) -> StatusDisposition {
+    match classify_capacity_progress(view, capacity) {
+        CapacityProgressState::NotStarted => StatusDisposition::NotStarted,
+        CapacityProgressState::CanProgress => StatusDisposition::Active,
+        CapacityProgressState::BlockedByAdmitted => {
             let has_in_doubt = jobs.iter().any(|job| job.phase == JobPhase::InDoubt);
             let has_orphanable_in_flight =
                 jobs.iter().any(|job| matches!(job.phase, JobPhase::Submitted | JobPhase::Running));
@@ -266,22 +296,19 @@ fn classify_status_disposition(
                 StatusDisposition::Active
             }
         }
-        SessionDisposition::Stuck(_) => StatusDisposition::Stuck,
-        SessionDisposition::Waiting => {
-            if view.is_root_exited() && view.is_all_scopes_drained() {
-                StatusDisposition::Completed
-            } else {
-                StatusDisposition::Idle
-            }
-        }
+        CapacityProgressState::Stuck => StatusDisposition::Stuck,
+        CapacityProgressState::Completed => StatusDisposition::Completed,
+        CapacityProgressState::Idle => StatusDisposition::Idle,
     }
 }
 
 pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
+    capacity: Capacity,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
     let jobs = collect_job_summaries(view.event_log().accepted(), view)?;
-    let disposition = classify_status_disposition(view, jobs.as_slice(), WriterLockState::Inactive);
+    let disposition =
+        classify_status_disposition(view, jobs.as_slice(), WriterLockState::Inactive, capacity);
     Ok((jobs, disposition))
 }
 
@@ -386,7 +413,9 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
 
     let view = state.view();
     let jobs = collect_job_summaries(&snapshot.accepted, view)?;
-    let disposition = classify_status_disposition(view, jobs.as_slice(), writer_lock);
+    let capacity =
+        crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()));
+    let disposition = classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity);
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
@@ -510,6 +539,74 @@ mod tests {
         .ok()?;
         let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
         WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    pub(super) fn build_two_in_doubt_one_created_session(state_dir: &StateDirPath) -> Option<()> {
+        let wf = symbiote_atlas::fan_out_join(
+            CapabilityId::const_new::<1000>(),
+            vec![
+                CapabilityId::const_new::<1001>(),
+                CapabilityId::const_new::<1002>(),
+                CapabilityId::const_new::<1003>(),
+            ],
+            CapabilityId::const_new::<1004>(),
+        )
+        .ok()?;
+        let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+        let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+        let mut coord = Coordinator::with_context_sink(
+            store,
+            InMemoryPatternCatalog::new(),
+            ScriptedStatusWorker::new(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<3>(), CausalFifoRanker),
+            ctxs,
+            ctx_log,
+        );
+        let tag = GuardTag::const_new::<1>();
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf,
+                    Context::try_new(vec!["root".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+        );
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: JobId::const_new::<1>(),
+            outcome: tag,
+            context_delta: vec!["forked".to_owned()],
+            expansion: None,
+        });
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
+        drop(coord.mark_in_doubt(JobId::const_new::<3>()).ok()?);
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::InDoubt)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::InDoubt)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<4>()).map(|r| r.phase),
+            Some(JobPhase::Created)
+        );
+        drop(coord);
+        Some(())
     }
 
     fn exit_and_guarded_branch_workflow(
@@ -1054,6 +1151,47 @@ mod tests {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn uses_persisted_plan_capacity_to_distinguish_active_from_in_doubt() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("capacity-aware").ok()?;
+                let state_dir = tmp.state_dir()?;
+                build_two_in_doubt_one_created_session(&state_dir)?;
+
+                // Without plan_bindings.json, falls back to capacity 1 -> InDoubt.
+                assert_eq!(
+                    inspect_session_status(&state_dir).ok()?.disposition,
+                    StatusDisposition::InDoubt
+                );
+
+                // With plan_bindings.json capacity 3 -> 2 InDoubt + 1 Created can still progress -> Active!
+                let bindings_path = tmp.path.join("plan_bindings.json");
+                fs::write(&bindings_path, r#"{"filter":"runnable","capacity":3,"bindings":[]}"#)
+                    .ok()?;
+                assert_eq!(
+                    inspect_session_status(&state_dir).ok()?.disposition,
+                    StatusDisposition::Active
+                );
+
+                // With plan_bindings.json capacity 2 -> 2 InDoubt fills capacity -> InDoubt.
+                fs::write(&bindings_path, r#"{"filter":"runnable","capacity":2,"bindings":[]}"#)
+                    .ok()?;
+                assert_eq!(
+                    inspect_session_status(&state_dir).ok()?.disposition,
+                    StatusDisposition::InDoubt
+                );
+
+                // Legacy plan_bindings.json omitting capacity defaults to 1 -> InDoubt.
+                fs::write(&bindings_path, r#"{"filter":"runnable","bindings":[]}"#).ok()?;
+                assert_eq!(
+                    inspect_session_status(&state_dir).ok()?.disposition,
+                    StatusDisposition::InDoubt
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -1213,6 +1351,40 @@ mod proptests {
                     prop_assert_eq!(summary.final_context, None);
                 }
                 drop(holder);
+            }
+
+            #[test]
+            fn classifies_two_in_doubt_plus_one_created_by_persisted_capacity(
+                cap in 1usize..=6,
+            ) {
+                let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-cap-status") else {
+                    return Err(TestCaseError::fail("failed to create TempStatusDir"));
+                };
+                let Some(state_dir) = tmp.state_dir() else {
+                    return Err(TestCaseError::fail("failed to construct StateDirPath"));
+                };
+                if super::super::tests::build_two_in_doubt_one_created_session(&state_dir)
+                    .is_none()
+                {
+                    return Err(TestCaseError::fail("failed to seed session"));
+                }
+                let json = format!(r#"{{"filter":"runnable","capacity":{cap},"bindings":[]}}"#);
+                prop_assert!(
+                    std::fs::write(
+                        std::path::Path::new(state_dir.as_str()).join("plan_bindings.json"),
+                        json,
+                    )
+                    .is_ok()
+                );
+                let Ok(summary) = inspect_session_status(&state_dir) else {
+                    return Err(TestCaseError::fail("inspect_session_status failed"));
+                };
+                let expected = if cap > 2 {
+                    StatusDisposition::Active
+                } else {
+                    StatusDisposition::InDoubt
+                };
+                prop_assert_eq!(summary.disposition, expected);
             }
         }
     }

@@ -168,3 +168,12 @@ Feature: Symbiote thin composition root CLI binary
       Then symbiote exits with code 0 on valid subcommands and reports sym
       And symbiote emits identical schema JSON output to sym
       And symbiote exits with code 2 on unknown flags and secret flags
+
+  Rule: Durable run-plan persists scheduler Capacity and status evaluates disposition with it
+
+    @APP-20
+    Scenario: sym status uses persisted plan_bindings.json Capacity to distinguish Active from InDoubt
+      Given a durable run-plan Session with three parallel Tasks where two Jobs are InDoubt and one Job is Created
+      When plan_bindings.json persists capacity 3
+      Then sym status reports disposition active because plain --resume can still submit the Created Job
+      And when plan_bindings.json persists capacity 2 or omits capacity in a legacy file, sym status reports disposition in_doubt

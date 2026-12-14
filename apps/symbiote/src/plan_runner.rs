@@ -34,9 +34,7 @@ use symbiote_runtime::{
     FileEventLogStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence,
     TickOutcome,
 };
-use symbiote_scheduler::{
-    Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
-};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{
     CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, PlanFilterMode,
@@ -72,6 +70,10 @@ struct PersistedPlanBinding {
     working_dir: Option<String>,
 }
 
+const fn default_legacy_plan_capacity() -> Capacity {
+    Capacity::const_new::<1>()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedPlanBindings {
@@ -86,6 +88,8 @@ struct PersistedPlanBindings {
     model: Option<String>,
     #[serde(default)]
     base_dir: Option<String>,
+    #[serde(default = "default_legacy_plan_capacity")]
+    capacity: Capacity,
     bindings: Vec<PersistedPlanBinding>,
 }
 
@@ -1259,11 +1263,9 @@ fn unrecoverable_in_doubt_at_budget(
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
 ) -> Result<Option<InDoubtJobList>, AppError> {
-    let has_kernel_step = !view.pending_expansions().is_empty()
-        || !view.ready_composite_exits().is_empty()
-        || !view.ready_composite_entries().is_empty()
-        || !view.ready_atomic_transitions().is_empty();
-    if has_kernel_step {
+    if crate::status::classify_capacity_progress(view, policy.capacity())
+        != crate::status::CapacityProgressState::BlockedByAdmitted
+    {
         return Ok(None);
     }
     let admitted = classify_admitted_jobs(view, compiled);
@@ -1273,10 +1275,7 @@ fn unrecoverable_in_doubt_at_budget(
     {
         return Ok(None);
     }
-    if matches!(plan_submissions(&view, &policy), SessionDisposition::Blocked(_)) {
-        return bounded_in_doubt_list(admitted.external_in_doubt).map(Some);
-    }
-    Ok(None)
+    bounded_in_doubt_list(admitted.external_in_doubt).map(Some)
 }
 
 fn step_synthetic_in_doubt_recovery<S, C, W>(
@@ -1628,6 +1627,7 @@ fn build_persisted_plan_bindings(
         provider: Some(options.provider.as_str().to_owned()),
         model: options.model.as_ref().map(|m| m.as_str().to_owned()),
         base_dir: Some(base_dir.as_str().to_owned()),
+        capacity: options.capacity,
         bindings,
     }
 }
@@ -2545,6 +2545,11 @@ fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppErro
         field: "state_dir",
         detail: format!("corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}", path.display()),
     })
+}
+
+pub(crate) fn load_persisted_plan_capacity(state_dir: &Path) -> Capacity {
+    load_plan_bindings(state_dir)
+        .map_or_else(|_| default_legacy_plan_capacity(), |bindings| bindings.capacity)
 }
 
 fn verify_resumed_plan(
@@ -7519,6 +7524,81 @@ tasks:
                     )
                     .is_err()
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+        #[test]
+        fn persists_and_validates_capacity_in_plan_bindings_with_legacy_default() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("capacity-bindings").ok()?;
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut opts = base_options(plan_path);
+                opts.capacity = Capacity::const_new::<4>();
+                opts.state_dir = Some(state_dir.clone());
+                opts.max_ticks = MaxTicks::const_new::<1>();
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<1>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
+                );
+
+                let state_path = Path::new(state_dir.as_str());
+                assert_eq!(
+                    super::super::load_persisted_plan_capacity(state_path),
+                    Capacity::const_new::<4>()
+                );
+                let bindings_path = state_path.join("plan_bindings.json");
+                let mut raw_val =
+                    serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?)
+                        .ok()?;
+                assert_eq!(raw_val["capacity"], 4);
+
+                // Omitting capacity (legacy file) defaults to Capacity(1).
+                if let Some(obj) = raw_val.as_object_mut() {
+                    drop(obj.remove("capacity"));
+                }
+                fs::write(&bindings_path, serde_json::to_vec(&raw_val).ok()?).ok()?;
+                assert_eq!(
+                    super::super::load_persisted_plan_capacity(state_path),
+                    Capacity::const_new::<1>()
+                );
+
+                // Invalid capacity values fail closed on --resume and fall back safely in status loader.
+                let mut resume_opts = opts;
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                for bad in [Value::Null, serde_json::json!(0), serde_json::json!(2048)] {
+                    let mut bad_val = raw_val.clone();
+                    if let Some(obj) = bad_val.as_object_mut() {
+                        drop(obj.insert("capacity".to_owned(), bad));
+                    }
+                    fs::write(&bindings_path, serde_json::to_vec(&bad_val).ok()?).ok()?;
+                    assert!(matches!(
+                        execute_plan_with_spawner(
+                            &resume_opts,
+                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                            |_| {},
+                            |_| {},
+                        ),
+                        Err(AppError::InvalidConfig { field: "state_dir", .. })
+                    ));
+                    assert_eq!(
+                        super::super::load_persisted_plan_capacity(state_path),
+                        Capacity::const_new::<1>()
+                    );
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));

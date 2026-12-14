@@ -1162,6 +1162,58 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
     assert_eq!(checked, Some(()));
 }
 
+struct ScriptedCrashWorker {
+    emit_started_on_dispatch: bool,
+    reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+}
+
+impl symbiote_runtime::WorkerPort<String> for ScriptedCrashWorker {
+    fn dispatch(
+        &mut self,
+        job: symbiote_runtime::DispatchedJob<String>,
+    ) -> Result<(), symbiote_runtime::WorkerError> {
+        if self.emit_started_on_dispatch {
+            self.reports.push_back(symbiote_runtime::WorkerReport::Started { job: job.job_id });
+        }
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+        self.reports.pop_front()
+    }
+}
+
+fn simulate_mid_flight_crash(
+    state_dir: &StateDirPath,
+    capacity: Capacity,
+    emit_started_on_dispatch: bool,
+    ticks: usize,
+) -> Option<()> {
+    let persistence = symbiote_runtime::SessionPersistence::open(state_dir.as_str()).ok()?;
+    let store = persistence.open_event_log().ok()?;
+    let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+    let mut coord = symbiote_runtime::Coordinator::recover_with_context_sink(
+        store,
+        symbiote_atlas::InMemoryPatternCatalog::new(),
+        ScriptedCrashWorker {
+            emit_started_on_dispatch,
+            reports: std::collections::VecDeque::new(),
+        },
+        symbiote_runtime::DeterministicEnv::new(),
+        symbiote_scheduler::SchedulerPolicy::new(capacity, symbiote_scheduler::CausalFifoRanker),
+        contexts,
+        context_log,
+    )
+    .ok()?;
+    for _ in 0..ticks {
+        drop(coord.tick().ok()?);
+    }
+    drop(coord);
+    Some(())
+}
+
 #[test]
 fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() {
     let checked = (|| -> Option<()> {
@@ -2179,4 +2231,113 @@ fn app_18_symbiote_binary_alias_matches_sym_cli_behavior() {
         assert!(stderr.contains("secret flag `--api-key` is forbidden"));
         assert!(!stderr.contains("sk-alias-secret-marker"));
     }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-20`).
+#[test]
+fn app_20_status_uses_persisted_plan_capacity_for_active_vs_in_doubt_disposition() {
+    const THREE_PARALLEL_YAML: &str = "\
+tasks:
+- id: T-1
+  title: Parallel branch one
+  status: pending
+- id: T-2
+  title: Parallel branch two
+  status: pending
+- id: T-3
+  title: Parallel branch three
+  status: pending
+";
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app20-capacity-status").ok()?;
+        let plan_file = tmp.0.join("three.yaml");
+        fs::write(&plan_file, THREE_PARALLEL_YAML).ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+        // Start durable run-plan with --capacity 3 and stop right after PlanFork + 3 CreateJobs (7 ticks).
+        let opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<3>(),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<7>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        assert_eq!(
+            execute_plan_with_spawner(
+                &opts,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                std::thread::sleep,
+                |_| {},
+            ),
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<7>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+
+        // Simulate two jobs crashing to InDoubt while the third remains Created.
+        simulate_mid_flight_crash(&state_dir, Capacity::const_new::<3>(), false, 2)?;
+        let persistence = symbiote_runtime::SessionPersistence::open(state_dir.as_str()).ok()?;
+        let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+        let mut coord = symbiote_runtime::Coordinator::recover_with_context_sink(
+            store,
+            symbiote_atlas::InMemoryPatternCatalog::new(),
+            ScriptedCrashWorker {
+                emit_started_on_dispatch: false,
+                reports: std::collections::VecDeque::new(),
+            },
+            symbiote_runtime::DeterministicEnv::new(),
+            symbiote_scheduler::SchedulerPolicy::new(
+                Capacity::const_new::<3>(),
+                symbiote_scheduler::CausalFifoRanker,
+            ),
+            ctxs,
+            ctx_log,
+        )
+        .ok()?;
+        drop(coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
+        drop(coord.mark_in_doubt(JobId::const_new::<3>()).ok()?);
+        drop(coord);
+
+        // At persisted capacity 3, 2 InDoubt + 1 Created -> sym status reports Active!
+        let active = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(active.disposition, StatusDisposition::Active);
+        assert_eq!(active.jobs.iter().filter(|j| j.phase == JobPhase::InDoubt).count(), 2);
+        assert_eq!(active.jobs.iter().filter(|j| j.phase == JobPhase::Created).count(), 1);
+
+        // At capacity 2 (or legacy bindings omitting capacity), 2 InDoubt + 1 Created -> InDoubt!
+        let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+        let mut bindings_val =
+            serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?).ok()?;
+        assert_eq!(bindings_val["capacity"], 3);
+        if let Some(obj) = bindings_val.as_object_mut() {
+            drop(obj.insert("capacity".to_owned(), json!(2)));
+        }
+        fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
+        assert_eq!(
+            inspect_session_status(&state_dir).ok()?.disposition,
+            StatusDisposition::InDoubt
+        );
+
+        if let Some(obj) = bindings_val.as_object_mut() {
+            drop(obj.remove("capacity"));
+        }
+        fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
+        assert_eq!(
+            inspect_session_status(&state_dir).ok()?.disposition,
+            StatusDisposition::InDoubt
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

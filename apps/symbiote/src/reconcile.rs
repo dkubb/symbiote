@@ -23,7 +23,7 @@ use symbiote_runtime::{
     RuntimeEnv as _, RuntimeError, SessionBinding, SessionPersistence, WorkerError,
     WorkerJobOwnership, WorkerPort, WorkerReport, WorkerSessionError,
 };
-use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
 use crate::plan_runner::BoundedListError;
@@ -508,12 +508,14 @@ fn reconcile_session_jobs_with_max_events(
             Ok(())
         })
         .map_err(|err| err.0)?;
+    let capacity =
+        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()));
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
         ReconcileWorker::default(),
         DeterministicEnv::new(),
-        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        SchedulerPolicy::new(capacity, CausalFifoRanker),
         contexts,
         context_log,
     )?;
@@ -569,7 +571,7 @@ fn reconcile_session_jobs_with_max_events(
         reconciled.push(ReconciledJobEntry { original_job: job_id, resolution });
     }
 
-    let (post_jobs, disposition) = classify_offline_status_disposition(coord.view())?;
+    let (post_jobs, disposition) = classify_offline_status_disposition(coord.view(), capacity)?;
     let remaining_count = post_jobs.iter().filter(|job| is_reconcilable_phase(job.phase)).count();
     let reconciled_jobs = ReconciledJobList::try_new(reconciled).map_err(|err| {
         AppError::InvalidConfig { field: "reconciled_jobs", detail: err.to_string() }
