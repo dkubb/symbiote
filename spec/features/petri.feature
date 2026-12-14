@@ -17,7 +17,7 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       And transition T1 reads P1 with Dependency port and no guard and writes P2
       And transition T2 reads P1 with Dependency port and guard G2 and writes P3
       When PetriNet construction runs
-      Then PetriNet construction fails with UnguardedConflict on P1
+      Then PetriNet construction fails with an unguarded-conflict rejection on P1
 
     @PETRI-03
     Scenario: PetriNet rejects conflicting transitions with identical guards
@@ -25,7 +25,7 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       And transition T1 reads P1 with Dependency port and guard G1 and writes P2
       And transition T2 reads P1 with Dependency port and guard G1 and writes P3
       When PetriNet construction runs
-      Then PetriNet construction fails with DuplicateConflictGuard on P1
+      Then PetriNet construction fails with a duplicate-conflict-guard rejection on P1
 
     @PETRI-04
     Scenario: PetriNet rejects undeclared places, duplicate identifiers, and bound violations
@@ -48,7 +48,7 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
     Scenario: WorkflowNet rejects invalid entry, exit, Terminal, and reachability structures
       Given PetriNet inputs that violate endpoint uniqueness, unwritten entry, unread exit, Terminal degree, or path reachability
       When WorkflowNet construction runs
-      Then construction returns the matching WorkflowNetError for each violation
+      Then construction returns the matching typed WorkflowNet rejection for each violation
 
     @PETRI-07
     Scenario: Composite Transition nests a validated child WorkflowNet
@@ -72,7 +72,7 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
     Scenario: Enablement and firing reject unknown transitions, wrong arity, invalid indices, duplicates, and guard mismatch
       Given a valid PetriNet and a Marking
       When enablement checks and firing run with each invalid selection
-      Then enablement returns false and firing returns the matching FireError
+      Then enablement returns false and firing returns the matching typed firing rejection
 
     @PETRI-10
     Scenario: Independent transitions commute with fixed indices and input-disjoint transitions commute by token value
@@ -100,34 +100,32 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
     Scenario: Splice rejects unknown targets, bound overflows, and Terminal in-degree violations
       Given parent and child WorkflowNets that trigger unknown target, place limit, transition limit, output limit, or Terminal in-degree violations
       When Splice runs on each invalid case
-      Then Splice returns the matching SpliceError
+      Then Splice returns the matching typed Splice rejection
 
     @PETRI-13
     Scenario: Isolated continuation splice preserves parent and continuation WorkflowNet invariants across repeated and Terminal-target splices
-      Given a validated parent WorkflowNet with target Transition T outputting to P_out or a Terminal Place and two child WorkflowNets C1 and C2
-      When WorkflowNet::splice_isolated prepares C1 for target T and then prepares C2 for target T with C1's identifiers reserved
+      Given a validated parent WorkflowNet with target Transition T outputting to an output Place or a Terminal Place and two child WorkflowNets C1 and C2
+      When isolated continuation Splice prepares C1 for target T and then prepares C2 for target T with C1's identifiers reserved
       Then the parent WorkflowNet remains unchanged with T outputting to its original outputs and every Terminal at exact in-degree 1
-      And C1 and C2 each return an independently validated IsolatedSplice continuation WorkflowNet with disjoint fresh PlaceIds and TransitionIds targeting T's declared outputs
-      And both parent and continuation WorkflowNets pass WorkflowNet::try_new and serde round-trip validation while invalid bounds or Terminal in-degree violations return matching SpliceError variants
+      And C1 and C2 each return an independently validated continuation WorkflowNet with disjoint fresh PlaceIds and TransitionIds targeting T's declared outputs
+      And both parent and continuation WorkflowNets pass WorkflowNet validation and JSON round-trip validation while invalid bounds or Terminal in-degree violations return matching typed Splice rejections
 
-  Rule: Generic Petri JsonSchema IDs prevent parameter delimiter collisions
+  Rule: Generic Petri JSON Schema identifiers prevent parameter delimiter collisions
 
     @PETRI-14
-    Scenario: Length-prefixed schema_id stays disjoint for delimiter types
-      Given generic Petri types with comma-bearing and colon-bearing type IDs
-      When JsonSchema::schema_id runs on PetriNet, WorkflowNet, and Token types
-      Then each parameter schema_id uses the <len>:<id> length-prefixed form
-      And distinct parameter combinations produce distinct schema_id values
+    Scenario: Length-prefixed schema identifier stays disjoint for delimiter types
+      Given generic Petri types with comma-bearing and colon-bearing type identifiers
+      When JSON Schema identifier generation runs on PetriNet, WorkflowNet, and Token types
+      Then each parameter schema identifier uses the <len>:<id> length-prefixed form
+      And distinct parameter combinations produce distinct schema identifier values
       And combined tuple schemas keep separate definitions that validate
 
-  Rule: ColoredToken JsonSchema matches serde required keys for Option types
+  Rule: Colored Token JSON Schema matches JSON deserialization required keys for optional fields
 
     @PETRI-15
-    Scenario: ColoredToken JsonSchema requires origin, data, and tag keys
-      Given ColoredToken with Option origin, data, and tag type parameters
-      When JsonSchema and serde deserialization validate JSON objects
-      Then the schema requires origin, data, and tag and rejects extra keys
-      And explicit null values for all three keys pass schema and serde
-      And missing keys or unknown keys fail both schema and serde
-
-
+    Scenario: Colored Token JSON Schema requires origin, data, and tag keys
+      Given a colored Token with optional "origin", "data", and "tag" fields
+      When JSON Schema validation and JSON deserialization validate JSON objects
+      Then the schema requires "origin", "data", and "tag" and rejects extra keys
+      And explicit null values for all three keys pass schema validation and JSON deserialization
+      And missing keys or unknown keys fail both schema validation and JSON deserialization
