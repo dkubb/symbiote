@@ -7,6 +7,14 @@ tasks:
   git_branch: dkubb/add/gherkin-parity-backfill
   git_base_revision: d8a26f363ea189ccb324045f9e95a294e71f0337
   git_head_revision: f30822f8bd980e97f187e3ade10620946f782826
+- id: T-BUG-MADO-CI-CONFIG
+  title: Fix .mado.toml respect-gitignore incompatibility between mado 0.3.1 and CI mado 0.4.0
+  description: Remove the explicit respect-gitignore boolean override from .mado.toml so both local mado 0.3.1 and CI-pinned mado 0.4.0 respect .gitignore via their compatible default.
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: main
+  git_base_revision: 9fa5961f277e282ef8bd88a82304691813bf88a9
+  git_head_revision: 267fc0d0352f1b3390385e1bdd010483919620f4
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
