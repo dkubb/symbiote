@@ -997,21 +997,84 @@ mod tests {
         ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
     };
 
-    #[test]
-    fn epoch_millis_enforces_saturating_addition_and_deadline_ordering() {
-        let start = EpochMillis::from_millis(1_700_000_000_000);
-        assert_eq!(EpochMillis::ZERO.as_millis(), 0);
-        assert_eq!(start.as_millis(), 1_700_000_000_000);
-        let deadline = start.saturating_add_millis(5_000);
-        assert_eq!(deadline.as_millis(), 1_700_000_005_000);
-        assert!(!start.has_reached(deadline));
-        assert!(!EpochMillis::from_millis(1_700_000_004_999).has_reached(deadline));
-        assert!(deadline.has_reached(deadline));
-        assert!(EpochMillis::from_millis(1_700_000_005_001).has_reached(deadline));
-        assert_eq!(
-            EpochMillis::from_millis(u64::MAX - 5).saturating_add_millis(10),
-            EpochMillis::from_millis(u64::MAX)
-        );
+    mod epoch_millis {
+        use super::EpochMillis;
+
+        mod from_millis {
+            use super::EpochMillis;
+
+            #[test]
+            fn constructs_zero_and_arbitrary_timestamps() {
+                assert_eq!(EpochMillis::ZERO, EpochMillis::from_millis(0));
+                assert_eq!(
+                    EpochMillis::from_millis(1_700_000_000_000).as_millis(),
+                    1_700_000_000_000
+                );
+                assert_eq!(EpochMillis::from_millis(u64::MAX).as_millis(), u64::MAX);
+            }
+        }
+
+        mod as_millis {
+            use super::EpochMillis;
+
+            #[test]
+            fn returns_underlying_millisecond_count() {
+                assert_eq!(EpochMillis::ZERO.as_millis(), 0);
+                assert_eq!(EpochMillis::from_millis(42).as_millis(), 42);
+            }
+        }
+
+        mod saturating_add_millis {
+            use super::EpochMillis;
+
+            #[test]
+            fn advances_timestamp_within_bounds() {
+                let start = EpochMillis::from_millis(1_700_000_000_000);
+                assert_eq!(
+                    start.saturating_add_millis(5_000),
+                    EpochMillis::from_millis(1_700_000_005_000)
+                );
+            }
+
+            #[test]
+            fn saturates_at_u64_max_on_overflow() {
+                assert_eq!(
+                    EpochMillis::from_millis(u64::MAX - 5).saturating_add_millis(10),
+                    EpochMillis::from_millis(u64::MAX)
+                );
+            }
+        }
+
+        mod has_reached {
+            use super::EpochMillis;
+
+            #[test]
+            fn returns_false_strictly_before_deadline() {
+                let deadline = EpochMillis::from_millis(1_700_000_005_000);
+                assert!(!EpochMillis::from_millis(1_700_000_004_999).has_reached(deadline));
+            }
+
+            #[test]
+            fn returns_true_at_and_after_deadline() {
+                let deadline = EpochMillis::from_millis(1_700_000_005_000);
+                assert!(deadline.has_reached(deadline));
+                assert!(EpochMillis::from_millis(1_700_000_005_001).has_reached(deadline));
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod serde {
+            use super::EpochMillis;
+
+            #[test]
+            fn roundtrips_as_json_u64() {
+                let ts = EpochMillis::from_millis(1_700_000_005_000);
+                let json = serde_json::to_string(&ts).ok();
+                assert_eq!(json.as_deref(), Some("1700000005000"));
+                let decoded: Result<EpochMillis, _> = serde_json::from_str("1700000005000");
+                assert_eq!(decoded.ok(), Some(ts));
+            }
+        }
     }
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -1726,6 +1789,58 @@ mod proptests {
                         count.increment().map(SessionLateNotificationCount::as_u16),
                         (raw < 512).then_some(raw + 1)
                     );
+                }
+            }
+        }
+    }
+
+    mod epoch_millis {
+        use proptest::prelude::*;
+
+        use super::super::EpochMillis;
+
+        mod saturating_add_millis {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_u64_saturating_add(base in any::<u64>(), delta in any::<u64>()) {
+                    let ts = EpochMillis::from_millis(base);
+                    let out = ts.saturating_add_millis(delta);
+                    prop_assert_eq!(out.as_millis(), base.saturating_add(delta));
+                    prop_assert!(out.has_reached(ts));
+                }
+            }
+        }
+
+        mod has_reached {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_total_order_on_millis(lhs in any::<u64>(), rhs in any::<u64>()) {
+                    let a = EpochMillis::from_millis(lhs);
+                    let b = EpochMillis::from_millis(rhs);
+                    prop_assert_eq!(a.has_reached(b), lhs >= rhs);
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod serde {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn roundtrips_any_u64_epoch_millis(raw in any::<u64>()) {
+                    let ts = EpochMillis::from_millis(raw);
+                    let expected = raw.to_string();
+                    let encoded = serde_json::to_string(&ts).ok();
+                    prop_assert_eq!(encoded.as_deref(), Some(expected.as_str()));
+                    if let Some(json) = encoded {
+                        let decoded: Result<EpochMillis, _> = serde_json::from_str(&json);
+                        prop_assert_eq!(decoded.ok(), Some(ts));
+                    }
                 }
             }
         }
