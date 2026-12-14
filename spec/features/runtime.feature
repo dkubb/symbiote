@@ -275,3 +275,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator admits worker reports and structural transitions for the in-flight Job without submitting or dispatching the queued Created Job
       And once zero in-flight Jobs remain, tick_drain_only reports Blocked with zero admitted Jobs and one queued Job rather than submitting new work
       And on a single-step Session whose final Running Job succeeds during drain, tick_drain_only returns TickOutcome::Completed with the root exit Token
+
+  Rule: A completed Session draining a capped LateNotification flood never emits TickOutcome::Idle
+
+    @RT-27
+    Scenario: Completed Session drains more than 2000 capped LateNotifications without emitting TickOutcome::Idle
+      Given a completed fan-out Session whose failed side-branch Job already saturated MAX_LATE_NOTIFICATIONS_PER_JOB
+      When more than 2000 excess WorkerReport::LateNotification messages arrive and Coordinator drains them across multiple ticks using tick and tick_drain_only
+      Then Coordinator emits zero TickOutcome::Idle outcomes and returns TickOutcome::Completed with the root exit Token on every tick until the worker queue is empty
+      And EventLog accepted and rejected counts stay unchanged with replay parity

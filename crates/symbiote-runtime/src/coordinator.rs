@@ -11114,6 +11114,95 @@ mod tests {
             }
 
             #[test]
+            fn finished_session_late_notification_flood_drains_without_idle() {
+                use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+                use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+                let checked = (|| -> Option<()> {
+                    let tag = GuardTag::const_new::<1>();
+                    let (j1, j2, j3) =
+                        (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+                    let mut coord = make_coordinator(4);
+                    drop(
+                        coord
+                            .start_session(
+                                SessionId::const_new::<93>(),
+                                make_flood_split_wf()?,
+                                Context::empty(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["split".to_owned()],
+                        expansion: None,
+                    });
+                    for _ in 0..6 {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Failed { job: j3, reason: FailureKind::TimedOut });
+                    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("cap-{idx}"),
+                        });
+                    }
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j2,
+                        outcome: tag,
+                        context_delta: vec!["main-ok".to_owned()],
+                        expansion: None,
+                    });
+                    for _ in 0..(4 + MAX_LATE_NOTIFICATIONS_PER_JOB) {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    assert!(coord.view().is_root_exited());
+                    assert!(coord.view().is_all_scopes_drained());
+
+                    let accepted_before = coord.store().accepted().len();
+                    let rejected_before = coord.store().load_snapshot().ok()?.rejected.len();
+                    let expected_tokens = coord.view().root_exit_tokens();
+                    let flood_count = 2 * MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + 100;
+                    assert!(flood_count > 2_000);
+                    for idx in 0..flood_count {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("flood-{idx}"),
+                        });
+                    }
+
+                    let mut ticks = 0usize;
+                    let mut idle_outcomes = 0usize;
+                    while !coord.worker().reports.is_empty() {
+                        let outcome = coord.tick().ok()?;
+                        ticks += 1;
+                        if outcome == TickOutcome::Idle {
+                            idle_outcomes += 1;
+                        }
+                        assert_eq!(outcome, TickOutcome::Completed(expected_tokens.clone()));
+                    }
+                    assert_eq!(ticks, 3);
+                    assert_eq!(idle_outcomes, 0);
+                    assert_eq!(coord.tick(), Ok(TickOutcome::Completed(expected_tokens)));
+                    assert_eq!(coord.store().accepted().len(), accepted_before);
+                    assert_eq!(coord.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn flood_drop_ceiling_does_not_mark_recovered_running_job_in_doubt() {
                 use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
 
@@ -14919,6 +15008,82 @@ mod proptests {
                         coord.tick(),
                         Ok(TickOutcome::Completed(coord.view().root_exit_tokens()))
                     );
+                }
+
+                #[test]
+                fn finished_session_multi_tick_flood_never_emits_idle(
+                    raw_sid in 1u64..=1_000,
+                    extra_flood in 1usize..=64,
+                    use_drain_only in any::<bool>(),
+                ) {
+                    use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+                    use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+                    use crate::coordinator::tests::coordinator::tick::make_flood_split_wf;
+
+                    let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                        return Err(TestCaseError::fail("invalid SessionId"));
+                    };
+                    let Some(wf) = make_flood_split_wf() else {
+                        return Err(TestCaseError::fail("invalid split workflow"));
+                    };
+                    let tag = GuardTag::const_new::<1>();
+                    let j3 = JobId::const_new::<3>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(coord.start_session(session_id, wf, Context::empty(), tag).is_ok());
+                    for _ in 0..10 {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    coord.worker_mut().reports.clear();
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j3,
+                        reason: FailureKind::TimedOut,
+                    });
+                    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("cap-{idx}"),
+                        });
+                    }
+                    for _ in 0..(2 + MAX_LATE_NOTIFICATIONS_PER_JOB) {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    prop_assert!(coord.view().is_root_exited());
+                    prop_assert!(coord.view().is_all_scopes_drained());
+
+                    let expected_tokens = coord.view().root_exit_tokens();
+                    let flood_count =
+                        2 * MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + extra_flood;
+                    for idx in 0..flood_count {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job: j3,
+                            detail: format!("flood-{idx}"),
+                        });
+                    }
+                    let mut idle_count = 0usize;
+                    let mut ticks = 0usize;
+                    while !coord.worker().reports.is_empty() {
+                        let outcome = if use_drain_only {
+                            coord.tick_drain_only()
+                        } else {
+                            coord.tick()
+                        };
+                        ticks += 1;
+                        if outcome == Ok(TickOutcome::Idle) {
+                            idle_count += 1;
+                        }
+                        prop_assert_eq!(outcome, Ok(TickOutcome::Completed(expected_tokens.clone())));
+                    }
+                    prop_assert_eq!(idle_count, 0);
+                    prop_assert_eq!(ticks, 3);
                 }
 
                 #[test]

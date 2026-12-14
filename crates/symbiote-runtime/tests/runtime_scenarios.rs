@@ -6180,3 +6180,137 @@ fn rt_26_drain_only_tick_mode_finishes_in_flight_jobs_without_submitting_new_job
     })();
     assert_eq!(checked, Some(()));
 }
+
+type DurableScenarioCoordinator = Coordinator<
+    String,
+    InMemoryEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    DurableAckWorker,
+    DeterministicEnv,
+    CausalFifoRanker,
+>;
+
+fn build_completed_split_session_for_late_flood(
+    session_id: SessionId,
+    tag: GuardTag,
+) -> Option<DurableScenarioCoordinator> {
+    use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+    let wf = fan_out_terminal_branch_workflow(
+        CapabilityId::const_new::<1>(),
+        CapabilityId::const_new::<2>(),
+        CapabilityId::const_new::<3>(),
+    )?;
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        DurableAckWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+        ContextStore::<String>::new(),
+    );
+    coord.start_session(session_id, wf, Context::empty(), tag).ok()?;
+    let (j1, j2, j3) = (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+    for _ in 0..2 {
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+        job: j1,
+        outcome: tag,
+        context_delta: vec!["split".to_owned()],
+        expansion: None,
+    });
+    for _ in 0..6 {
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+    coord
+        .worker_mut()
+        .reports
+        .push_back(WorkerReport::Failed { job: j3, reason: FailureKind::TimedOut });
+    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::LateNotification { job: j3, detail: format!("cap-{idx}") });
+    }
+    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+        job: j2,
+        outcome: tag,
+        context_delta: vec!["main-ok".to_owned()],
+        expansion: None,
+    });
+    for _ in 0..(4 + MAX_LATE_NOTIFICATIONS_PER_JOB) {
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    assert!(coord.view().is_root_exited());
+    assert!(coord.view().is_all_scopes_drained());
+    Some(coord)
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-27`).
+#[test]
+fn rt_27_completed_session_drains_late_notification_flood_without_idle() {
+    use symbiote_runtime::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let j3 = JobId::const_new::<3>();
+        let flood_count = 2 * MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + 152;
+        assert!(flood_count > 2_000);
+
+        for use_drain_only in [false, true] {
+            let sid = if use_drain_only {
+                SessionId::const_new::<272>()
+            } else {
+                SessionId::const_new::<271>()
+            };
+            let mut coord = build_completed_split_session_for_late_flood(sid, tag)?;
+            let accepted_before = coord.store().accepted().len();
+            let rejected_before = coord.store().load_snapshot().ok()?.rejected.len();
+            let expected_tokens = coord.view().root_exit_tokens();
+
+            for idx in 0..flood_count {
+                coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                    job: j3,
+                    detail: format!("flood-{idx}"),
+                });
+            }
+
+            let mut ticks = 0usize;
+            let mut idle_outcomes = 0usize;
+            while !coord.worker().reports.is_empty() {
+                let outcome = if use_drain_only {
+                    coord.tick_drain_only().ok()?
+                } else {
+                    coord.tick().ok()?
+                };
+                ticks += 1;
+                if outcome == TickOutcome::Idle {
+                    idle_outcomes += 1;
+                }
+                assert_eq!(outcome, TickOutcome::Completed(expected_tokens.clone()));
+            }
+            assert_eq!(ticks, 3);
+            assert_eq!(idle_outcomes, 0);
+            assert_eq!(
+                if use_drain_only { coord.tick_drain_only() } else { coord.tick() },
+                Ok(TickOutcome::Completed(expected_tokens))
+            );
+            assert_eq!(coord.store().accepted().len(), accepted_before);
+            assert_eq!(coord.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+            assert_eq!(
+                ExecutionState::replay(coord.store().accepted()).map(|st| st
+                    .view()
+                    .event_log()
+                    .accepted()
+                    .to_vec()),
+                Ok(coord.view().event_log().accepted().to_vec())
+            );
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
