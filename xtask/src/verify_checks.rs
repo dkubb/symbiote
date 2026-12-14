@@ -6334,6 +6334,7 @@ fn collect_pub_traits_in_item_macro(
 #[derive(Debug, Clone)]
 struct ImportScope {
     crate_ident: String,
+    parent: Option<Box<Self>>,
     aliases: BTreeMap<String, Vec<String>>,
     local_defs: BTreeMap<String, Vec<String>>,
     super_glob_aliases: BTreeMap<String, Vec<String>>,
@@ -6352,6 +6353,7 @@ impl ImportScope {
         } else {
             Self {
                 crate_ident: crate_ident.to_owned(),
+                parent: parent.cloned().map(Box::new),
                 aliases: BTreeMap::new(),
                 local_defs: BTreeMap::new(),
                 super_glob_aliases: BTreeMap::new(),
@@ -6509,6 +6511,52 @@ impl ImportScope {
         }
     }
 
+    fn resolve_segments(&self, segs: &[String]) -> Vec<Vec<String>> {
+        let Some((first, tail)) = segs.split_first() else {
+            return Vec::new();
+        };
+        if first == "crate" {
+            let mut out = Vec::with_capacity(segs.len());
+            out.push(self.crate_ident.clone());
+            out.extend(tail.iter().cloned());
+            return vec![out];
+        }
+        if first == "self" {
+            return self.resolve_segments(tail);
+        }
+        if first == "super" {
+            if let Some(parent_scope) = &self.parent {
+                return parent_scope.resolve_segments(tail);
+            }
+            return if tail.is_empty() { Vec::new() } else { vec![tail.to_vec()] };
+        }
+        if let Some(alias_target) = self.aliases.get(first) {
+            let mut out = alias_target.clone();
+            out.extend(tail.iter().cloned());
+            return vec![out];
+        }
+        if let Some(local_target) = self.local_defs.get(first) {
+            let mut out = local_target.clone();
+            out.extend(tail.iter().cloned());
+            return vec![out];
+        }
+        if let Some(super_target) = self.super_glob_aliases.get(first) {
+            let mut out = super_target.clone();
+            out.extend(tail.iter().cloned());
+            return vec![out];
+        }
+        let mut candidates = Vec::new();
+        if segs.len() >= 2 {
+            candidates.push(segs.to_vec());
+        }
+        for glob in &self.globs {
+            let mut candidate = glob.clone();
+            candidate.extend(segs.iter().cloned());
+            candidates.push(candidate);
+        }
+        candidates
+    }
+
     fn resolve_path(&self, path: &syn::Path) -> Vec<Vec<String>> {
         let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
         if segs.is_empty() {
@@ -6517,37 +6565,7 @@ impl ImportScope {
         if path.leading_colon.is_some() {
             return vec![segs];
         }
-        if segs[0] == "crate" {
-            let mut out = Vec::with_capacity(segs.len());
-            out.push(self.crate_ident.clone());
-            out.extend(segs.into_iter().skip(1));
-            return vec![out];
-        }
-        if let Some(alias_target) = self.aliases.get(&segs[0]) {
-            let mut out = alias_target.clone();
-            out.extend(segs.into_iter().skip(1));
-            return vec![out];
-        }
-        if let Some(local_target) = self.local_defs.get(&segs[0]) {
-            let mut out = local_target.clone();
-            out.extend(segs.into_iter().skip(1));
-            return vec![out];
-        }
-        if let Some(super_target) = self.super_glob_aliases.get(&segs[0]) {
-            let mut out = super_target.clone();
-            out.extend(segs.into_iter().skip(1));
-            return vec![out];
-        }
-        if segs.len() == 1 {
-            let mut candidates = Vec::new();
-            for glob in &self.globs {
-                let mut candidate = glob.clone();
-                candidate.push(segs[0].clone());
-                candidates.push(candidate);
-            }
-            return candidates;
-        }
-        vec![segs]
+        self.resolve_segments(&segs)
     }
 }
 
@@ -10769,6 +10787,16 @@ runs:
             (
                 "qualified self trait default",
                 "use demo_rt::SystemClock;\npub fn bad() { let _ = <SystemClock as Default>::default(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "glob multi-segment associated constructor",
+                "use demo_rt::*;\npub fn bad() { let _ = SystemClock::new(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "direct super path expression",
+                "use demo_rt::SystemClock as Real;\nmod child { pub fn bad() { let _ = super::Real::new(); } }\n",
                 "demo-rt::SystemClock",
             ),
             (
