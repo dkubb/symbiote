@@ -1406,10 +1406,10 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
                 }
                 Err(err) => return Err(err),
             };
-            let Some(member_pgid) = parse_proc_stat_pgid(&stat) else {
+            let Some(group_id) = parse_proc_stat_pgid(&stat) else {
                 return Err(io::Error::other("malformed /proc stat during group inspection"));
             };
-            if member_pgid != pgid {
+            if group_id != pgid {
                 continue;
             }
             let status_bytes = match std::fs::read(format!("/proc/{member_pid}/status")) {
@@ -1505,8 +1505,8 @@ fn probe_leader_is_zombie(pid: u32) -> io::Result<bool> {
             return Err(io::Error::other("failed to inspect child process state"));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        return parse_ps_linux_is_waitable_zombie(&stdout)
-            .ok_or_else(|| io::Error::other("malformed ps output while probing child state"));
+        parse_ps_linux_is_waitable_zombie(&stdout)
+            .ok_or_else(|| io::Error::other("malformed ps output while probing child state"))
     }
     #[cfg(not(target_os = "linux"))]
     {
