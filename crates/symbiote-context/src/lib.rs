@@ -2223,6 +2223,15 @@ mod tests {
                     let full = Context::try_new(vec![0u8; MAX_CONTEXT_ITEMS]).ok()?;
                     assert_eq!(full.extend_checked_bytes(&[1u8]), Err(ContextError::LimitExceeded));
 
+                    // Exact MAX_CONTEXT_ITEMS boundary (255 + 1 = 256 succeeds; 255 + 2 fails).
+                    let almost_full = Context::try_new(vec![0u8; MAX_CONTEXT_ITEMS - 1]).ok()?;
+                    let exact_full = almost_full.extend_checked_bytes(&[1u8]).ok()?;
+                    assert_eq!(exact_full.len(), MAX_CONTEXT_ITEMS);
+                    assert_eq!(
+                        almost_full.extend_checked_bytes(&[1u8, 2u8]),
+                        Err(ContextError::LimitExceeded)
+                    );
+
                     let fits = [make(3, MAX_CONTEXT_TOTAL_BYTES / 2 - 1)];
                     let extended = base.extend_checked_bytes(&fits).ok()?;
                     assert_eq!(extended.len(), 2);
@@ -2266,6 +2275,22 @@ mod tests {
                     let big_b = Context::try_new((1000..1200u16).collect()).ok()?;
                     assert_eq!(
                         Context::join_checked_bytes(&[&big_a, &big_b]),
+                        Err(ContextError::LimitExceeded)
+                    );
+
+                    // Exact MAX_CONTEXT_ITEMS disjoint join boundary (128 + 128 = 256; 128 + 129 fails).
+                    let half = MAX_CONTEXT_ITEMS / 2;
+                    let half_a = Context::try_new((0..u16::try_from(half).ok()?).collect()).ok()?;
+                    let half_b =
+                        Context::try_new((1000..1000 + u16::try_from(half).ok()?).collect())
+                            .ok()?;
+                    let exact_join = Context::join_checked_bytes(&[&half_a, &half_b]).ok()?;
+                    assert_eq!(exact_join.len(), MAX_CONTEXT_ITEMS);
+                    let over_b =
+                        Context::try_new((1000..1000 + u16::try_from(half + 1).ok()?).collect())
+                            .ok()?;
+                    assert_eq!(
+                        Context::join_checked_bytes(&[&half_a, &over_b]),
                         Err(ContextError::LimitExceeded)
                     );
 
@@ -2456,6 +2481,24 @@ mod proptests {
                         }
                     }
                 }
+
+                #[test]
+                fn enforces_exact_item_count_boundary_at_max_context_items(
+                    base_len in (MAX_CONTEXT_ITEMS - 2)..=MAX_CONTEXT_ITEMS,
+                    suffix_len in 0usize..=3,
+                ) {
+                    let base = Context::try_new(vec![1u8; base_len]);
+                    prop_assert!(base.is_ok());
+                    if let Ok(base) = base {
+                        let suffix = vec![2u8; suffix_len];
+                        let res = base.extend_checked_bytes(&suffix);
+                        if base_len + suffix_len <= MAX_CONTEXT_ITEMS {
+                            prop_assert_eq!(res.map(|c| c.len()), Ok(base_len + suffix_len));
+                        } else {
+                            prop_assert_eq!(res, Err(ContextError::LimitExceeded));
+                        }
+                    }
+                }
             }
         }
 
@@ -2492,6 +2535,26 @@ mod proptests {
                         Ok(ctx) if ctx.check_byte_limit().is_ok() => prop_assert_eq!(checked, Ok(ctx)),
                         Ok(_) => prop_assert_eq!(checked, Err(ContextError::ByteLimitExceeded)),
                         Err(err) => prop_assert_eq!(checked, Err(err)),
+                    }
+                }
+
+                #[test]
+                fn enforces_exact_disjoint_join_count_boundary_at_max_context_items(
+                    left_len in (MAX_CONTEXT_ITEMS / 2 - 2)..=(MAX_CONTEXT_ITEMS / 2 + 2),
+                    right_len in (MAX_CONTEXT_ITEMS / 2 - 2)..=(MAX_CONTEXT_ITEMS / 2 + 2),
+                ) {
+                    let left = Context::try_new((0..u16::try_from(left_len).unwrap_or(0)).collect());
+                    let right = Context::try_new(
+                        (1000..1000 + u16::try_from(right_len).unwrap_or(0)).collect(),
+                    );
+                    prop_assert!(left.is_ok() && right.is_ok());
+                    if let (Ok(left), Ok(right)) = (left, right) {
+                        let res = Context::join_checked_bytes(&[&left, &right]);
+                        if left_len + right_len <= MAX_CONTEXT_ITEMS {
+                            prop_assert_eq!(res.map(|c| c.len()), Ok(left_len + right_len));
+                        } else {
+                            prop_assert_eq!(res, Err(ContextError::LimitExceeded));
+                        }
                     }
                 }
             }
