@@ -1314,45 +1314,84 @@ fn parse_proc_stat_pgid(stat: &[u8]) -> Option<u32> {
 
 #[cfg(any(target_os = "linux", test))]
 fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> bool {
-    let mut proc_unrestricted: Option<bool> = None;
+    let mut mounts: std::collections::BTreeMap<u64, (u64, bool)> =
+        std::collections::BTreeMap::new();
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
         let mut left_fields = left.split_whitespace();
-        let _mount_id = left_fields.next();
-        let _parent_id = left_fields.next();
+        let Some(mount_id_raw) = left_fields.next() else {
+            continue;
+        };
+        let Some(parent_id_raw) = left_fields.next() else {
+            continue;
+        };
         let _major_minor = left_fields.next();
         let _root = left_fields.next();
         let Some(mount_point) = left_fields.next() else {
             continue;
         };
-        let Some(mount_opts) = left_fields.next() else {
-            continue;
-        };
         if mount_point != "/proc" {
             continue;
         }
+        let Ok(mount_id) = mount_id_raw.parse::<u64>() else {
+            return false;
+        };
+        let Ok(parent_id) = parent_id_raw.parse::<u64>() else {
+            return false;
+        };
+        let Some(mount_opts) = left_fields.next() else {
+            return false;
+        };
         let mut right_fields = right.split_whitespace();
         let Some(fstype) = right_fields.next() else {
-            continue;
+            return false;
         };
-        if fstype != "proc" {
-            continue;
-        }
         let _source = right_fields.next();
-        let Some(super_opts) = right_fields.next() else {
-            proc_unrestricted = Some(false);
-            continue;
+        let unrestricted = if fstype == "proc" {
+            right_fields.next().is_some_and(|super_opts| {
+                mount_opts
+                    .split(',')
+                    .chain(super_opts.split(','))
+                    .filter_map(|opt| opt.strip_prefix("hidepid="))
+                    .all(|value| matches!(value, "0" | "off"))
+            })
+        } else {
+            false
         };
-        let unrestricted = mount_opts
-            .split(',')
-            .chain(super_opts.split(','))
-            .filter_map(|opt| opt.strip_prefix("hidepid="))
-            .all(|value| matches!(value, "0" | "off"));
-        proc_unrestricted = Some(unrestricted);
+        if mounts.insert(mount_id, (parent_id, unrestricted)).is_some() {
+            return false;
+        }
     }
-    proc_unrestricted.unwrap_or(false)
+    if mounts.is_empty() {
+        return false;
+    }
+
+    let parent_ids: std::collections::BTreeSet<u64> =
+        mounts.values().map(|&(parent_id, _)| parent_id).collect();
+    let mut active: Option<(u64, bool)> = None;
+    for (&mount_id, &(parent_id, unrestricted)) in &mounts {
+        if !parent_ids.contains(&mount_id) {
+            if active.is_some() {
+                return false;
+            }
+            active = Some((parent_id, unrestricted));
+        }
+    }
+    let Some((mut cursor, active_unrestricted)) = active else {
+        return false;
+    };
+
+    let mut visited = 1usize;
+    while let Some(&(next_parent, _)) = mounts.get(&cursor) {
+        visited += 1;
+        if visited > mounts.len() {
+            return false;
+        }
+        cursor = next_parent;
+    }
+    visited == mounts.len() && active_unrestricted
 }
 
 #[cfg(unix)]
@@ -4379,20 +4418,65 @@ mod tests {
                     let mount_line = format!("24 22 0:21 / /proc rw,{restricted} - proc proc rw\n");
                     assert!(!proc_mountinfo_has_unrestricted_visibility(&mount_line));
                 }
-                // Stacked overmount takes precedence.
+                // Stacked overmount takes precedence by parent_id regardless of row order.
                 assert!(!proc_mountinfo_has_unrestricted_visibility(
                     "24 22 0:21 / /proc rw - proc proc rw\n\
                      25 24 0:22 / /proc rw - proc proc rw,hidepid=2\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "25 24 0:22 / /proc rw - proc proc rw,hidepid=2\n\
+                     24 22 0:21 / /proc rw - proc proc rw\n"
                 ));
                 assert!(proc_mountinfo_has_unrestricted_visibility(
                     "24 22 0:21 / /proc rw - proc proc rw,hidepid=2\n\
                      25 24 0:22 / /proc rw - proc proc rw,hidepid=0\n"
                 ));
+                assert!(proc_mountinfo_has_unrestricted_visibility(
+                    "25 24 0:22 / /proc rw - proc proc rw,hidepid=0\n\
+                     24 22 0:21 / /proc rw - proc proc rw,hidepid=2\n"
+                ));
+                // Non-proc overmount stacked on /proc fails closed regardless of row order.
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "25 24 0:22 / /proc rw - tmpfs tmpfs rw\n\
+                     24 22 0:21 / /proc rw - proc proc rw\n"
+                ));
+                // Ambiguous stacks, duplicate mount IDs, and cycles fail closed.
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - proc proc rw\n\
+                     25 23 0:22 / /proc rw - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - proc proc rw\n\
+                     24 22 0:22 / /proc rw - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 25 0:21 / /proc rw - proc proc rw\n\
+                     25 24 0:22 / /proc rw - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "25 24 0:22 / /proc rw - proc proc rw\n\
+                     24 26 0:21 / /proc rw - proc proc rw\n\
+                     26 24 0:23 / /proc rw - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "25 24 0:22 / /proc rw - proc proc rw\n\
+                     24 22 0:21 / /proc rw - proc proc rw\n\
+                     30 31 0:23 / /proc rw - proc proc rw\n\
+                     31 30 0:24 / /proc rw - proc proc rw\n"
+                ));
                 // Missing, malformed, or non-proc mounts fail closed.
                 assert!(!proc_mountinfo_has_unrestricted_visibility(""));
                 assert!(!proc_mountinfo_has_unrestricted_visibility("no-separator\n"));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(" - proc proc rw\n"));
+                assert!(!proc_mountinfo_has_unrestricted_visibility("24 - proc proc rw\n"));
                 assert!(!proc_mountinfo_has_unrestricted_visibility(
                     "24 22 0:21 / - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "bad 22 0:21 / /proc rw - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 bad 0:21 / /proc rw - proc proc rw\n"
                 ));
                 assert!(!proc_mountinfo_has_unrestricted_visibility(
                     "24 22 0:21 / /proc - proc proc rw\n"
