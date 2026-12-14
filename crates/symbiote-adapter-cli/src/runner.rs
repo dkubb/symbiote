@@ -21,6 +21,9 @@ use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View};
+
 use crate::env_policy::ChildEnvPolicy;
 
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
@@ -91,11 +94,27 @@ impl Default for CliTimeoutSecs {
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
 
-/// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
-///
-/// Sized strictly above the worst-case escaped `curl -K -` stdin config
-/// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
-pub const MAX_COMMAND_STDIN_BYTES: usize = 4_194_304;
+verin::verus! {
+    /// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
+    ///
+    /// Sized strictly above the worst-case escaped `curl -K -` stdin config
+    /// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
+    pub const MAX_COMMAND_STDIN_BYTES: usize = 4_194_304;
+
+    /// Formal proof that every valid [`crate::provider::PromptText`] byte bound
+    /// fits within [`MAX_COMMAND_STDIN_BYTES`] so prompt-to-stdin conversion is
+    /// total and infallible.
+    pub proof fn lemma_prompt_bytes_fit_in_command_stdin()
+        ensures
+            crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+    {
+    }
+}
+
+const _: () = assert!(
+    crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+    "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
+);
 
 /// Maximum captured byte length permitted per child output stream (`4 MiB`).
 ///
@@ -396,14 +415,87 @@ impl fmt::Display for CommandStdinError {
 
 impl core::error::Error for CommandStdinError {}
 
-/// Bounded UTF-8 payload written to child process standard input (`0..=4_194_304` bytes).
-///
-/// Redacts raw payload bytes in [`fmt::Debug`] and [`fmt::Display`] so stdin
-/// secrets (such as `curl -K -` `Authorization` headers or prompt contents)
-/// never leak into diagnostic formatting.
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandStdin {
-    inner: String,
+verin::verus! {
+    /// Bounded UTF-8 payload written to child process standard input (`0..=4_194_304` bytes).
+    ///
+    /// Redacts raw payload bytes in [`fmt::Debug`] and [`fmt::Display`] so stdin
+    /// secrets (such as `curl -K -` `Authorization` headers or prompt contents)
+    /// never leak into diagnostic formatting.
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CommandStdin {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandStdin {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl CommandStdin {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            vstd::utf8::encode_utf8(self.inner@).len() <= MAX_COMMAND_STDIN_BYTES
+        }
+
+        /// Construct a [`CommandStdin`] from a validated [`ValidCommandStdin`].
+        fn from_valid(valid: ValidCommandStdin) -> (out: Self)
+            ensures
+                out@ == valid@,
+                out@.len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            let inner = valid.into_inner();
+            Self { inner }
+        }
+
+        /// Construct a [`CommandStdin`] infallibly from an owned validated
+        /// [`crate::provider::PromptText`].
+        #[inline]
+        #[must_use]
+        pub fn from_owned_prompt(prompt: crate::provider::PromptText) -> (out: Self)
+            ensures
+                out@ == prompt@,
+                1 <= out@.len() && out@.len() <= crate::provider::MAX_PROMPT_BYTES,
+                out@.len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            proof {
+                lemma_prompt_bytes_fit_in_command_stdin();
+            }
+            let inner = prompt.into_inner();
+            Self { inner }
+        }
+
+        /// Borrow the underlying UTF-8 payload as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                vstd::utf8::encode_utf8(out@).len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+    }
+}
+
+impl Clone for CommandStdin {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl Default for CommandStdin {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl CommandStdin {
@@ -421,15 +513,16 @@ impl CommandStdin {
     /// Returns [`CommandStdinError`] if `raw.len() > MAX_COMMAND_STDIN_BYTES`.
     pub fn try_new(raw: impl Into<String>) -> Result<Self, CommandStdinError> {
         ValidCommandStdin::try_new(raw.into())
-            .map(|validated| Self { inner: validated.into_inner() })
+            .map(Self::from_valid)
             .map_err(|err| CommandStdinError(err.to_string()))
     }
 
-    /// Borrow the underlying UTF-8 payload as `&str`.
+    /// Construct a [`CommandStdin`] infallibly by borrowing a validated
+    /// [`crate::provider::PromptText`].
     #[inline]
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.inner
+    pub fn from_prompt(prompt: &crate::provider::PromptText) -> Self {
+        Self::from_owned_prompt(prompt.clone())
     }
 }
 
@@ -438,7 +531,7 @@ impl Deref for CommandStdin {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.inner
+        self.as_str()
     }
 }
 
@@ -462,15 +555,17 @@ impl FromStr for CommandStdin {
     }
 }
 
+impl From<crate::provider::PromptText> for CommandStdin {
+    #[inline]
+    fn from(prompt: crate::provider::PromptText) -> Self {
+        Self::from_owned_prompt(prompt)
+    }
+}
+
 impl From<&crate::provider::PromptText> for CommandStdin {
+    #[inline]
     fn from(prompt: &crate::provider::PromptText) -> Self {
-        const {
-            assert!(
-                crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
-                "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
-            );
-        }
-        Self { inner: prompt.as_str().to_owned() }
+        Self::from_prompt(prompt)
     }
 }
 
@@ -4004,6 +4099,38 @@ mod tests {
             if let Err(err) = too_big {
                 let dyn_err: &dyn core::error::Error = &err;
                 assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+        }
+
+        mod from_owned_prompt {
+            use super::*;
+
+            #[test]
+            fn converts_owned_prompt_infallibly_and_preserves_contents() {
+                let prompt = crate::provider::PromptText::try_new("bounded prompt".to_owned());
+                assert!(prompt.is_ok());
+                if let Ok(prompt) = prompt {
+                    let stdin = CommandStdin::from_owned_prompt(prompt);
+                    assert_eq!(stdin.as_str(), "bounded prompt");
+                }
+            }
+        }
+
+        mod from_prompt {
+            use super::*;
+
+            #[test]
+            fn converts_borrowed_prompt_infallibly_and_matches_from_impls() {
+                let prompt = crate::provider::PromptText::try_new("borrowed prompt".to_owned());
+                assert!(prompt.is_ok());
+                if let Ok(prompt) = prompt {
+                    let from_ref = CommandStdin::from_prompt(&prompt);
+                    let via_from_ref = CommandStdin::from(&prompt);
+                    let via_from_owned = CommandStdin::from(prompt);
+                    assert_eq!(from_ref.as_str(), "borrowed prompt");
+                    assert_eq!(via_from_ref, from_ref);
+                    assert_eq!(via_from_owned, from_ref);
+                }
             }
         }
     }
@@ -9085,6 +9212,42 @@ mod proptests {
         CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner,
         MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
     };
+
+    mod command_stdin {
+        use super::*;
+
+        mod from_owned_prompt {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_prompt_payload_infallibly(raw in "[a-zA-Z0-9 _\\n-]{1,64}") {
+                    if let Ok(prompt) = crate::provider::PromptText::try_new(raw.clone()) {
+                        let stdin = CommandStdin::from_owned_prompt(prompt);
+                        prop_assert_eq!(stdin.as_str(), raw.as_str());
+                    }
+                }
+            }
+        }
+
+        mod from_prompt {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_owned_and_borrowed_from_conversions(raw in "[a-zA-Z0-9 _\\n-]{1,64}") {
+                    if let Ok(prompt) = crate::provider::PromptText::try_new(raw.clone()) {
+                        let via_ref = CommandStdin::from_prompt(&prompt);
+                        let via_from_ref = CommandStdin::from(&prompt);
+                        let via_from_owned = CommandStdin::from(prompt);
+                        prop_assert_eq!(via_ref.as_str(), raw.as_str());
+                        prop_assert_eq!(via_from_ref, via_ref.clone());
+                        prop_assert_eq!(via_from_owned, via_ref);
+                    }
+                }
+            }
+        }
+    }
 
     mod cli_timeout_secs {
         use core::num::NonZeroU16;

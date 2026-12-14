@@ -150,13 +150,27 @@ impl schemars::JsonSchema for ExtraCliArgs {
     }
 }
 
-/// Maximum UTF-8 byte length permitted in [`PromptText`] (`128 KiB`).
-pub const MAX_PROMPT_BYTES: usize = 131_072;
+verin::verus! {
+    /// Maximum UTF-8 byte length permitted in [`PromptText`] (`128 KiB`).
+    pub const MAX_PROMPT_BYTES: usize = 131_072;
+}
 
 /// Validated non-empty instruction payload sent to a CLI or HTTP provider (`1..=131_072` bytes).
 #[verin::domain(bytes(1..=131_072))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PromptText(String);
+
+impl PromptText {
+    /// Convert this validated [`PromptText`] infallibly into a [`CommandStdin`].
+    ///
+    /// Verified by Verus via `MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES` so
+    /// prompt-to-stdin conversion cannot fail with an oversize error.
+    #[inline]
+    #[must_use]
+    pub fn into_command_stdin(self) -> CommandStdin {
+        CommandStdin::from_owned_prompt(self)
+    }
+}
 
 /// Closed set of supported local agent CLI providers.
 #[verin::closed_set]
@@ -814,6 +828,24 @@ mod tests {
             assert!(PromptText::try_new(String::new()).is_err());
             assert!(PromptText::try_new("a".repeat(131_073)).is_err());
             assert!(schemars::schema_for!(PromptText).as_object().is_some());
+        }
+
+        mod into_command_stdin {
+            use super::*;
+
+            #[test]
+            fn converts_any_valid_prompt_infallibly_preserving_bytes() {
+                let prompt = PromptText::from_str("Execute bounded prompt\nline 2");
+                assert!(prompt.is_ok());
+                if let Ok(prompt) = prompt {
+                    let borrowed = crate::runner::CommandStdin::from(&prompt);
+                    let owned = crate::runner::CommandStdin::from(prompt.clone());
+                    let via_method = prompt.into_command_stdin();
+                    assert_eq!(borrowed.as_str(), "Execute bounded prompt\nline 2");
+                    assert_eq!(owned, borrowed);
+                    assert_eq!(via_method, borrowed);
+                }
+            }
         }
     }
 
@@ -1608,6 +1640,24 @@ mod proptests {
         CliExecutionMode, CliProviderConfig, CliProviderKind, ModelName, PromptText,
         build_command_spec, extract_cli_assistant_text,
     };
+
+    mod prompt_text {
+        use super::*;
+
+        mod into_command_stdin {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_all_valid_prompt_bytes_infallibly(raw in "[^\\x00]{1,128}") {
+                    if let Ok(prompt) = PromptText::try_new(raw.clone()) {
+                        let stdin = prompt.into_command_stdin();
+                        prop_assert_eq!(stdin.as_str(), raw.as_str());
+                    }
+                }
+            }
+        }
+    }
 
     mod cli_execution_mode {
         use super::*;
