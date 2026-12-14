@@ -8563,170 +8563,80 @@ mod proptests {
                         }
                     }
                 }
+            }
+        }
 
+        mod derive_effective_input {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+
+            proptest! {
                 #[test]
                 fn checked_state_matches_unchecked_replay_under_swapped_or_partial_stores(
                     root_empty in any::<bool>(),
                     swap_longer in any::<bool>(),
                     omit_root in any::<bool>(),
                 ) {
-                    let tag = GuardTag::const_new::<1>();
-                    let p_entry = PlaceId::const_new::<1>();
-                    let p_left = PlaceId::const_new::<2>();
-                    let p_right = PlaceId::const_new::<3>();
-                    let p_left_done = PlaceId::const_new::<4>();
-                    let p_right_done = PlaceId::const_new::<5>();
-                    let p_exit = PlaceId::const_new::<6>();
-                    let wf = PetriNet::try_new(
-                        vec![p_entry, p_left, p_right, p_left_done, p_right_done, p_exit],
-                        vec![
-                            Transition::try_atomic(
-                                TransitionId::const_new::<1>(),
-                                vec![InputPort::dependency(p_entry, None)],
-                                vec![p_left, p_right],
-                                CapabilityId::const_new::<1>(),
-                            )
-                            .ok(),
-                            Transition::try_atomic(
-                                TransitionId::const_new::<2>(),
-                                vec![InputPort::dependency(p_left, None)],
-                                vec![p_left_done],
-                                CapabilityId::const_new::<2>(),
-                            )
-                            .ok(),
-                            Transition::try_atomic(
-                                TransitionId::const_new::<3>(),
-                                vec![InputPort::dependency(p_right, None)],
-                                vec![p_right_done],
-                                CapabilityId::const_new::<3>(),
-                            )
-                            .ok(),
-                            Transition::try_atomic(
-                                TransitionId::const_new::<4>(),
-                                vec![
-                                    InputPort::dependency(p_left_done, None),
-                                    InputPort::dependency(p_right_done, None),
-                                ],
-                                vec![p_exit],
-                                CapabilityId::const_new::<4>(),
-                            )
-                            .ok(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                    )
-                    .ok()
-                    .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok());
-                    if let Some(wf) = wf {
-                        let c1 = ContextId::const_new::<1>();
-                        let c2 = ContextId::const_new::<2>();
-                        let root_items: Vec<u8> = if root_empty { vec![] } else { vec![1] };
-                        let mut orig_sib = root_items.clone();
-                        orig_sib.push(2);
-                        let mut alt_sib = orig_sib.clone();
-                        if swap_longer {
-                            alt_sib.push(3);
-                        }
-                        if let (Ok(ctx_root), Ok(ctx_orig), Ok(ctx_alt)) = (
-                            Context::try_new(root_items),
-                            Context::try_new(orig_sib),
-                            Context::try_new(alt_sib),
-                        ) && let Ok(orig_store) =
-                            ContextStore::from_entries([(c1, ctx_root.clone()), (c2, ctx_orig)])
-                        {
-                            let mut checked_state = ExecutionState::new();
-                            let cmds = [
-                                Command::StartSession {
-                                    session: SessionId::const_new::<1>(),
-                                    workflow: wf,
-                                    initial_context_id: c1,
-                                    entry_outcome: tag,
-                                    run_salt: None,
-                                },
-                                Command::CreateJob {
-                                    scope: ROOT_SCOPE_ID,
-                                    job: JobId::const_new::<1>(),
-                                    transition: TransitionId::const_new::<1>(),
-                                    selected_indices: vec![0],
-                                },
-                                Command::SubmitJob {
-                                    job: JobId::const_new::<1>(),
-                                    deadline_epoch_ms: None,
-                                },
-                                Command::MarkRunning { job: JobId::const_new::<1>() },
-                                Command::ReportSuccess {
-                                    job: JobId::const_new::<1>(),
-                                    outcome: tag,
-                                    output_context_id: c1,
-                                    proposed_expansion: None,
-                                },
-                                Command::CreateJob {
-                                    scope: ROOT_SCOPE_ID,
-                                    job: JobId::const_new::<2>(),
-                                    transition: TransitionId::const_new::<2>(),
-                                    selected_indices: vec![0],
-                                },
-                                Command::SubmitJob {
-                                    job: JobId::const_new::<2>(),
-                                    deadline_epoch_ms: None,
-                                },
-                                Command::MarkRunning { job: JobId::const_new::<2>() },
-                                Command::ReportSuccess {
-                                    job: JobId::const_new::<2>(),
-                                    outcome: tag,
-                                    output_context_id: c2,
-                                    proposed_expansion: None,
-                                },
-                                Command::CreateJob {
-                                    scope: ROOT_SCOPE_ID,
-                                    job: JobId::const_new::<3>(),
-                                    transition: TransitionId::const_new::<3>(),
-                                    selected_indices: vec![0],
-                                },
-                                Command::SubmitJob {
-                                    job: JobId::const_new::<3>(),
-                                    deadline_epoch_ms: None,
-                                },
-                                Command::MarkRunning { job: JobId::const_new::<3>() },
-                                Command::ReportSuccess {
-                                    job: JobId::const_new::<3>(),
-                                    outcome: tag,
-                                    output_context_id: c2,
-                                    proposed_expansion: None,
-                                },
-                                Command::CreateJob {
-                                    scope: ROOT_SCOPE_ID,
-                                    job: JobId::const_new::<4>(),
-                                    transition: TransitionId::const_new::<4>(),
-                                    selected_indices: vec![0, 0],
-                                },
-                            ];
-                            for (idx, cmd) in cmds.into_iter().enumerate() {
-                                if let Ok(eid) = EventId::try_new(1, (idx + 1) as u64) {
-                                    drop(
-                                        checked_state
-                                            .apply_with_contexts(Proposal::new(eid, cmd), &orig_store),
-                                    );
-                                }
-                            }
-                            let alt_entries = if omit_root {
-                                vec![(c2, ctx_alt)]
-                            } else {
-                                vec![(c1, ctx_root), (c2, ctx_alt)]
-                            };
-                            if let (Ok(alt_store), Ok(unchecked_state)) = (
-                                ContextStore::from_entries(alt_entries),
-                                ExecutionState::replay(checked_state.event_log().accepted()),
-                            ) {
-                                prop_assert_eq!(
-                                    checked_state
-                                        .derive_effective_input(JobId::const_new::<4>(), &alt_store),
-                                    unchecked_state
-                                        .derive_effective_input(JobId::const_new::<4>(), &alt_store)
-                                );
-                            }
-                        }
+                    let c1 = ContextId::const_new::<1>();
+                    let c2 = ContextId::const_new::<2>();
+                    let root_items: Vec<u8> = if root_empty { vec![] } else { vec![1] };
+                    let mut orig_sib = root_items.clone();
+                    orig_sib.push(2);
+                    let mut alt_sib = orig_sib.clone();
+                    if swap_longer {
+                        alt_sib.push(3);
+                    }
+                    let Ok(ctx_root) = Context::try_new(root_items.clone()) else {
+                        return Err(TestCaseError::fail("failed to build root context"));
+                    };
+                    let Ok(ctx_orig) = Context::try_new(orig_sib) else {
+                        return Err(TestCaseError::fail("failed to build original sibling context"));
+                    };
+                    let Ok(ctx_alt) = Context::try_new(alt_sib.clone()) else {
+                        return Err(TestCaseError::fail("failed to build alternate sibling context"));
+                    };
+                    let Ok(orig_store) =
+                        ContextStore::from_entries([(c1, ctx_root.clone()), (c2, ctx_orig)])
+                    else {
+                        return Err(TestCaseError::fail("failed to build original store"));
+                    };
+                    let Some(checked_state) =
+                        crate::state::tests::execution_state::apply_with_contexts::build_two_branch_join_state(
+                            &orig_store, c1, c2,
+                        )
+                    else {
+                        return Err(TestCaseError::fail("failed to build two-branch join state"));
+                    };
+                    let alt_entries = if omit_root {
+                        vec![(c2, ctx_alt)]
+                    } else {
+                        vec![(c1, ctx_root), (c2, ctx_alt)]
+                    };
+                    let Ok(alt_store) = ContextStore::from_entries(alt_entries) else {
+                        return Err(TestCaseError::fail("failed to build alternate store"));
+                    };
+                    let Ok(unchecked_state) =
+                        ExecutionState::replay(checked_state.event_log().accepted())
+                    else {
+                        return Err(TestCaseError::fail("failed to replay accepted history"));
+                    };
+                    let checked_res =
+                        checked_state.derive_effective_input(JobId::const_new::<4>(), &alt_store);
+                    let unchecked_res =
+                        unchecked_state.derive_effective_input(JobId::const_new::<4>(), &alt_store);
+                    prop_assert_eq!(&checked_res, &unchecked_res);
+                    if omit_root {
+                        prop_assert_eq!(checked_res, Err(KernelError::MissingContext(c1)));
+                    } else {
+                        let mut expected = root_items.clone();
+                        let delta = &alt_sib[root_items.len()..];
+                        expected.extend_from_slice(delta);
+                        expected.extend_from_slice(delta);
+                        prop_assert_eq!(
+                            checked_res.as_ref().map(|e| e.context().items()),
+                            Ok(expected.as_slice())
+                        );
                     }
                 }
 
@@ -8779,35 +8689,38 @@ mod proptests {
 
                     let clones = Arc::new(AtomicUsize::new(0));
                     let mut store = ContextStore::<PropCounted>::new();
-                    if let (Ok(c1), Ok(c2)) = (
-                        store.intern(Context::empty()),
-                        store.intern(
-                            Context::try_new(vec![PropCounted {
-                                bytes: branch_bytes,
-                                clones: Arc::clone(&clones),
-                            }])
-                            .ok()
-                            .unwrap_or_else(Context::empty),
-                        ),
-                    ) && let Some(state) =
+                    let Ok(c1) = store.intern(Context::empty()) else {
+                        return Err(TestCaseError::fail("failed to intern empty context"));
+                    };
+                    let Ok(branch_ctx) = Context::try_new(vec![PropCounted {
+                        bytes: branch_bytes,
+                        clones: Arc::clone(&clones),
+                    }]) else {
+                        return Err(TestCaseError::fail("failed to construct branch context"));
+                    };
+                    let Ok(c2) = store.intern(branch_ctx) else {
+                        return Err(TestCaseError::fail("failed to intern branch context"));
+                    };
+                    let Some(state) =
                         crate::state::tests::execution_state::apply_with_contexts::build_two_branch_join_state(
                             &store, c1, c2,
                         )
-                    {
-                        clones.store(0, Ordering::Relaxed);
-                        let res = state.derive_effective_input(JobId::const_new::<4>(), &store);
-                        if branch_bytes * 2 > MAX_CONTEXT_TOTAL_BYTES {
-                            prop_assert_eq!(
-                                res,
-                                Err(KernelError::Context(
-                                    symbiote_context::ContextError::ByteLimitExceeded
-                                ))
-                            );
-                            prop_assert_eq!(clones.load(Ordering::Relaxed), 0);
-                        } else {
-                            prop_assert!(res.is_ok());
-                            prop_assert_eq!(res.ok().map(|e| e.context().len()), Some(2));
-                        }
+                    else {
+                        return Err(TestCaseError::fail("failed to build two-branch join state"));
+                    };
+                    clones.store(0, Ordering::Relaxed);
+                    let res = state.derive_effective_input(JobId::const_new::<4>(), &store);
+                    if branch_bytes * 2 > MAX_CONTEXT_TOTAL_BYTES {
+                        prop_assert_eq!(
+                            res,
+                            Err(KernelError::Context(
+                                symbiote_context::ContextError::ByteLimitExceeded
+                            ))
+                        );
+                        prop_assert_eq!(clones.load(Ordering::Relaxed), 0);
+                    } else {
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(res.ok().map(|e| e.context().len()), Some(2));
                     }
                 }
             }
