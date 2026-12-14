@@ -4988,7 +4988,7 @@ fn assert_concurrent_sibling_splices_isolated() -> TestResult {
         d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
     exit_ctxs.sort();
     assert_eq!(exit_ctxs, vec![ContextId::const_new::<12>(), ContextId::const_new::<22>()]);
-    assert_eq!(ExecutionState::replay(d.state.event_log().accepted())?, d.state);
+    assert_alternate_causal_replay(&d.state)?;
     Ok(())
 }
 
@@ -5221,11 +5221,7 @@ fn assert_terminal_sibling_splices_and_continuation_composite() -> TestResult {
     );
     d.ok(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: bad_grand_ev })?;
     assert_all_scope_workflows_valid(d.state.view())?;
-    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
-    for &rej in d.state.event_log().rejected() {
-        replayed.restore_rejected(rej)?;
-    }
-    assert_eq!(replayed, d.state);
+    assert_alternate_causal_replay(&d.state)?;
     Ok(())
 }
 
@@ -5290,7 +5286,32 @@ fn assert_continuation_unmatched_guarded_tokens() -> TestResult {
         u.state.view().scope_continuation_marking(ROOT_SCOPE_ID, RevisionId::const_new::<2>()),
         None
     );
-    assert_eq!(ExecutionState::replay(u.state.event_log().accepted())?, u.state);
+
+    // Drain branch A completely so zero ready transitions, open jobs, or pending expansions remain;
+    // the unmatched token inside isolated continuation rev 3 alone must keep ROOT_SCOPE_ID Active.
+    let ready_a =
+        u.state.view().ready_atomic_transitions().into_iter().next().ok_or("missing branch A")?;
+    u.run_atomic(
+        ready_a.scope,
+        JobId::const_new::<6>(),
+        ready_a.transition,
+        ready_a.selected_indices,
+        g1,
+        ContextId::const_new::<11>(),
+    )?;
+    let view = u.state.view();
+    assert_eq!(view.ready_atomic_transitions(), Vec::new());
+    assert_eq!(view.ready_composite_entries(), Vec::new());
+    assert_eq!(view.ready_composite_exits(), Vec::new());
+    assert_eq!(view.pending_expansions(), Vec::new());
+    assert_eq!(view.unmatched_guarded_tokens().len(), 1);
+    assert!(!view.is_all_scopes_drained());
+    let rollup = view.scope_rollup();
+    assert_eq!(rollup.len(), 1);
+    assert_eq!(rollup[0].open_jobs, 0);
+    assert_eq!(rollup[0].drain_state, ScopeDrainState::Active);
+
+    assert_alternate_causal_replay(&u.state)?;
     Ok(())
 }
 
@@ -5425,11 +5446,565 @@ fn assert_nested_continuation_enforces_transitive_output_port_limit() -> TestRes
         d.ok(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: ev })?;
     }
     assert_all_scope_workflows_valid(d.state.view())?;
-    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
-    for &rej in d.state.event_log().rejected() {
-        replayed.restore_rejected(rej)?;
+    assert_alternate_causal_replay(&d.state)?;
+    Ok(())
+}
+
+fn alternate_causal_linearization(accepted: &[Accepted<Fact>]) -> Vec<Accepted<Fact>> {
+    use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+    let n = accepted.len();
+    let mut id_to_idx: BTreeMap<EventId, usize> = BTreeMap::new();
+    for (idx, ev) in accepted.iter().enumerate() {
+        let _ = id_to_idx.insert(ev.id(), idx);
     }
-    assert_eq!(replayed, d.state);
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut in_deg: Vec<usize> = vec![0; n];
+    for (idx, ev) in accepted.iter().enumerate() {
+        for cause in ev.payload().causes() {
+            if let Some(&c_idx) = id_to_idx.get(cause)
+                && adj[c_idx].insert(idx)
+            {
+                in_deg[idx] += 1;
+            }
+        }
+    }
+    let mut heap: BinaryHeap<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut out = Vec::with_capacity(n);
+    while let Some(node) = heap.pop() {
+        out.push(accepted[node].clone());
+        for &next in &adj[node] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                heap.push(next);
+            }
+        }
+    }
+    out
+}
+
+fn assert_alternate_causal_replay(state: &ExecutionState) -> TestResult {
+    let accepted = state.event_log().accepted();
+    let mut same_order = ExecutionState::replay(accepted)?;
+    for &rej in state.event_log().rejected() {
+        same_order.restore_rejected(rej)?;
+    }
+    assert_eq!(same_order, *state);
+
+    let alt = alternate_causal_linearization(accepted);
+    assert_eq!(alt.len(), accepted.len());
+    assert_ne!(alt, accepted, "scenario must admit an alternate valid causal linearization");
+    let mut alt_state = ExecutionState::replay(&alt)?;
+    for &rej in state.event_log().rejected() {
+        alt_state.restore_rejected(rej)?;
+    }
+    assert_eq!(alt_state.view().root_exit_tokens(), state.view().root_exit_tokens());
+    assert_eq!(alt_state.view().scope_rollup(), state.view().scope_rollup());
+    assert_eq!(
+        alt_state.view().scope_continuations(ROOT_SCOPE_ID),
+        state.view().scope_continuations(ROOT_SCOPE_ID)
+    );
+    for (rev, _) in state.view().scope_continuations(ROOT_SCOPE_ID) {
+        assert_eq!(
+            alt_state.view().scope_continuation_marking(ROOT_SCOPE_ID, rev),
+            state.view().scope_continuation_marking(ROOT_SCOPE_ID, rev)
+        );
+    }
+    assert_eq!(
+        alt_state.view().scope_marking(ROOT_SCOPE_ID),
+        state.view().scope_marking(ROOT_SCOPE_ID)
+    );
+    assert_eq!(
+        alt_state.view().scope_workflow(ROOT_SCOPE_ID),
+        state.view().scope_workflow(ROOT_SCOPE_ID)
+    );
+    assert_eq!(
+        alt_state.view().unmatched_guarded_tokens(),
+        state.view().unmatched_guarded_tokens()
+    );
+    Ok(())
+}
+
+fn build_two_token_subworkflow(cap_base: u16) -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::try_new(cap_base)?,
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::try_new(cap_base + 1)?,
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CapabilityId::try_new(cap_base + 2)?,
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p5],
+                CapabilityId::try_new(cap_base + 3)?,
+            )?,
+        ],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p5, Vec::new())?)
+}
+
+fn seed_nested_isolated_grandchild_driver(
+    cap_a: CapabilityId,
+    cap_g1: CapabilityId,
+    cap_g2: CapabilityId,
+) -> TestResult<(Driver, EventId, u64)> {
+    let g1 = GuardTag::const_new::<1>();
+    let mut d = Driver::new();
+    seed_two_tokens_at_shared_transition(&mut d)?;
+    let (ja, jb) = seed_two_running_sibling_jobs(&mut d, TransitionId::const_new::<4>())?;
+    let res_a = d
+        .ok(Command::ReportSuccess {
+            job: ja,
+            outcome: g1,
+            output_context_id: ContextId::const_new::<10>(),
+            proposed_expansion: Some(single_atomic_workflow(cap_a, None)?),
+        })?
+        .id();
+    let res_b = d
+        .ok(Command::ReportSuccess {
+            job: jb,
+            outcome: g1,
+            output_context_id: ContextId::const_new::<20>(),
+            proposed_expansion: Some(build_two_token_subworkflow(200)?),
+        })?
+        .id();
+    for (src, rev) in [(res_a, RevisionId::const_new::<2>()), (res_b, RevisionId::const_new::<3>())]
+    {
+        d.ok(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: src,
+            new_revision: rev,
+        })?;
+    }
+    assert_all_scope_workflows_valid(d.state.view())?;
+
+    let rev3 = RevisionId::const_new::<3>();
+    let rev3_wf = d
+        .state
+        .view()
+        .scope_continuations(ROOT_SCOPE_ID)
+        .into_iter()
+        .find(|(rev, _)| *rev == rev3)
+        .map(|(_, wf)| wf.clone())
+        .ok_or("missing continuation rev 3")?;
+    let rev3_tr_for_cap = |target_cap: u16| -> TestResult<TransitionId> {
+        let cap = CapabilityId::try_new(target_cap)?;
+        rev3_wf
+            .net()
+            .transitions()
+            .iter()
+            .find(|tr| matches!(tr.body(), symbiote_petri::TransitionBody::Atomic(c) if *c == cap))
+            .map(Transition::id)
+            .ok_or_else(|| "missing continuation transition for cap".into())
+    };
+    let mut next_job = 6u64;
+    for (cap_num, step_ctx) in [(200u16, 21u64), (201, 22), (202, 23)] {
+        let tr_id = rev3_tr_for_cap(cap_num)?;
+        let job = JobId::try_new(next_job)?;
+        next_job += 1;
+        d.run_atomic(ROOT_SCOPE_ID, job, tr_id, vec![0], g1, ContextId::try_new(step_ctx)?)?;
+    }
+
+    let shared_inner_tr = rev3_tr_for_cap(203)?;
+    let jg1 = JobId::try_new(next_job)?;
+    let jg2 = JobId::try_new(next_job + 1)?;
+    next_job += 2;
+    for job in [jg1, jg2] {
+        d.ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job,
+            transition: shared_inner_tr,
+            selected_indices: vec![0],
+        })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::MarkRunning { job })?;
+    }
+    let res_g1 = d
+        .ok(Command::ReportSuccess {
+            job: jg1,
+            outcome: g1,
+            output_context_id: ContextId::const_new::<31>(),
+            proposed_expansion: Some(single_atomic_workflow(cap_g1, None)?),
+        })?
+        .id();
+    let res_g2 = d
+        .ok(Command::ReportSuccess {
+            job: jg2,
+            outcome: g1,
+            output_context_id: ContextId::const_new::<32>(),
+            proposed_expansion: Some(single_atomic_workflow(cap_g2, None)?),
+        })?
+        .id();
+    for (src, rev) in
+        [(res_g1, RevisionId::const_new::<4>()), (res_g2, RevisionId::const_new::<5>())]
+    {
+        d.ok(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: src,
+            new_revision: rev,
+        })?;
+    }
+    Ok((d, res_g2, next_job))
+}
+
+fn assert_nested_isolated_grandchild_inside_continuation() -> TestResult {
+    // Exercises SplicePlan::Isolated { owner: Some(rev 3) } by firing a shared transition
+    // inside isolated continuation rev 3 twice and admitting two distinct grandchild splices.
+    let g1 = GuardTag::const_new::<1>();
+    let cap_a = CapabilityId::const_new::<101>();
+    let cap_g1 = CapabilityId::const_new::<301>();
+    let cap_g2 = CapabilityId::const_new::<302>();
+    let (mut d, res_g2, mut next_job) =
+        seed_nested_isolated_grandchild_driver(cap_a, cap_g1, cap_g2)?;
+    assert_all_scope_workflows_valid(d.state.view())?;
+
+    let rev3 = RevisionId::const_new::<3>();
+    let rev5 = RevisionId::const_new::<5>();
+    let conts = d.state.view().scope_continuations(ROOT_SCOPE_ID);
+    assert_eq!(conts.len(), 2);
+    assert_eq!(conts[0].0, rev3);
+    assert_eq!(conts[1].0, rev5);
+    assert_eq!(
+        d.state
+            .view()
+            .scope_continuation_marking(ROOT_SCOPE_ID, rev5)
+            .map(|m| m.tokens_at(conts[1].1.entry())),
+        Some(&[KernelToken::new(res_g2, ContextId::const_new::<32>(), g1)][..])
+    );
+
+    let mut saw_caps = Vec::new();
+    while let Some(ready) = d.state.view().ready_atomic_transitions().into_iter().next() {
+        let job = JobId::try_new(next_job)?;
+        next_job += 1;
+        d.ok(Command::CreateJob {
+            scope: ready.scope,
+            job,
+            transition: ready.transition,
+            selected_indices: ready.selected_indices,
+        })?;
+        let rec = d.state.view().job(job).cloned().ok_or("missing drain job")?;
+        saw_caps.push(rec.capability);
+        let out_ctx = if rec.capability == cap_a {
+            ContextId::const_new::<110>()
+        } else if rec.capability == cap_g1 {
+            ContextId::const_new::<131>()
+        } else {
+            assert_eq!(rec.capability, cap_g2);
+            ContextId::const_new::<132>()
+        };
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::MarkRunning { job })?;
+        d.ok(Command::ReportSuccess {
+            job,
+            outcome: g1,
+            output_context_id: out_ctx,
+            proposed_expansion: None,
+        })?;
+    }
+    saw_caps.sort();
+    assert_eq!(saw_caps, vec![cap_a, cap_g1, cap_g2]);
+    let mut exit_ctxs: Vec<ContextId> =
+        d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
+    exit_ctxs.sort();
+    assert_eq!(
+        exit_ctxs,
+        vec![
+            ContextId::const_new::<110>(),
+            ContextId::const_new::<131>(),
+            ContextId::const_new::<132>(),
+        ]
+    );
+    assert!(d.state.view().is_all_scopes_drained());
+    assert_alternate_causal_replay(&d.state)?;
+    Ok(())
+}
+
+fn build_continuation_exit_join_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let inner_comp = single_atomic_workflow(CapabilityId::const_new::<400>(), None)?;
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5, p6, p7],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3, p6],
+                CapabilityId::const_new::<1>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CapabilityId::const_new::<3>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p5],
+                CapabilityId::const_new::<4>(),
+            )?,
+            Transition::try_composite(
+                TransitionId::const_new::<5>(),
+                vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
+                vec![p7],
+                inner_comp,
+            )?,
+        ],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p7, Vec::new())?)
+}
+
+fn apply_checked_ctx(
+    state: &mut ExecutionState,
+    seq: &mut u64,
+    contexts: &ContextStore<String>,
+    cmd: Command,
+) -> TestResult<Accepted<Fact>> {
+    let id = EventId::try_new(1, *seq)?;
+    *seq += 1;
+    Ok(state.apply_with_contexts(Proposal::new(id, cmd), contexts)?)
+}
+
+fn run_checked_atomic(
+    state: &mut ExecutionState,
+    seq: &mut u64,
+    contexts: &ContextStore<String>,
+    scope: ScopeInstanceId,
+    job: JobId,
+    transition: TransitionId,
+    out_ctx: ContextId,
+) -> TestResult<Accepted<Fact>> {
+    let g1 = GuardTag::const_new::<1>();
+    apply_checked_ctx(
+        state,
+        seq,
+        contexts,
+        Command::CreateJob { scope, job, transition, selected_indices: vec![0] },
+    )?;
+    apply_checked_ctx(state, seq, contexts, Command::SubmitJob { job, deadline_epoch_ms: None })?;
+    apply_checked_ctx(state, seq, contexts, Command::MarkRunning { job })?;
+    apply_checked_ctx(
+        state,
+        seq,
+        contexts,
+        Command::ReportSuccess {
+            job,
+            outcome: g1,
+            output_context_id: out_ctx,
+            proposed_expansion: None,
+        },
+    )
+}
+
+fn seed_checked_context_continuation_join()
+-> TestResult<(ExecutionState, u64, ContextStore<String>, ContextId)> {
+    let g1 = GuardTag::const_new::<1>();
+    let mut contexts: ContextStore<String> = ContextStore::new();
+    let intern = |store: &mut ContextStore<String>, items: &[&str]| -> TestResult<ContextId> {
+        let vec_items: Vec<String> = items.iter().map(|&s| s.to_owned()).collect();
+        Ok(store.intern(Context::try_new(vec_items)?)?)
+    };
+    let ctx_root = intern(&mut contexts, &["seed"])?;
+    let ctx_t1 = intern(&mut contexts, &["seed", "t1"])?;
+    let ctx_t2 = intern(&mut contexts, &["seed", "t1", "t2"])?;
+    let ctx_t3 = intern(&mut contexts, &["seed", "t1", "t3"])?;
+    let ctx_a = intern(&mut contexts, &["seed", "t1", "t2", "a"])?;
+    let ctx_b = intern(&mut contexts, &["seed", "t1", "t3", "b"])?;
+    let ctx_cont_b = intern(&mut contexts, &["seed", "t1", "t3", "b", "cont_b"])?;
+
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    apply_checked_ctx(
+        &mut state,
+        &mut seq,
+        &contexts,
+        Command::StartSession {
+            session: SessionId::const_new::<42>(),
+            workflow: build_continuation_exit_join_workflow()?,
+            initial_context_id: ctx_root,
+            entry_outcome: g1,
+            run_salt: None,
+        },
+    )?;
+    for (job, tr, out_ctx) in [
+        (JobId::const_new::<1>(), TransitionId::const_new::<1>(), ctx_t1),
+        (JobId::const_new::<2>(), TransitionId::const_new::<2>(), ctx_t2),
+        (JobId::const_new::<3>(), TransitionId::const_new::<3>(), ctx_t3),
+    ] {
+        run_checked_atomic(&mut state, &mut seq, &contexts, ROOT_SCOPE_ID, job, tr, out_ctx)?;
+    }
+    let ja = JobId::const_new::<4>();
+    let jb = JobId::const_new::<5>();
+    for job in [ja, jb] {
+        apply_checked_ctx(
+            &mut state,
+            &mut seq,
+            &contexts,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job,
+                transition: TransitionId::const_new::<4>(),
+                selected_indices: vec![0],
+            },
+        )?;
+        apply_checked_ctx(
+            &mut state,
+            &mut seq,
+            &contexts,
+            Command::SubmitJob { job, deadline_epoch_ms: None },
+        )?;
+        apply_checked_ctx(&mut state, &mut seq, &contexts, Command::MarkRunning { job })?;
+    }
+    let res_a = apply_checked_ctx(
+        &mut state,
+        &mut seq,
+        &contexts,
+        Command::ReportSuccess {
+            job: ja,
+            outcome: g1,
+            output_context_id: ctx_a,
+            proposed_expansion: Some(single_atomic_workflow(
+                CapabilityId::const_new::<501>(),
+                None,
+            )?),
+        },
+    )?
+    .id();
+    let res_b = apply_checked_ctx(
+        &mut state,
+        &mut seq,
+        &contexts,
+        Command::ReportSuccess {
+            job: jb,
+            outcome: g1,
+            output_context_id: ctx_b,
+            proposed_expansion: Some(single_atomic_workflow(
+                CapabilityId::const_new::<502>(),
+                None,
+            )?),
+        },
+    )?
+    .id();
+    for (src, rev) in [(res_a, RevisionId::const_new::<2>()), (res_b, RevisionId::const_new::<3>())]
+    {
+        apply_checked_ctx(
+            &mut state,
+            &mut seq,
+            &contexts,
+            Command::AdmitSplice {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: src,
+                new_revision: rev,
+            },
+        )?;
+    }
+    Ok((state, seq, contexts, ctx_cont_b))
+}
+
+fn assert_checked_context_replay_across_continuation_exit_join() -> TestResult {
+    let (mut state, mut seq, mut contexts, ctx_cont_b) = seed_checked_context_continuation_join()?;
+
+    let cont_b_tr = state
+        .view()
+        .scope_continuations(ROOT_SCOPE_ID)
+        .into_iter()
+        .find(|(rev, _)| *rev == RevisionId::const_new::<3>())
+        .and_then(|(_, wf)| wf.net().transitions().first().map(Transition::id))
+        .ok_or("missing isolated continuation B transition")?;
+    run_checked_atomic(
+        &mut state,
+        &mut seq,
+        &contexts,
+        ROOT_SCOPE_ID,
+        JobId::const_new::<6>(),
+        cont_b_tr,
+        ctx_cont_b,
+    )?;
+
+    let ready_join = state
+        .view()
+        .ready_composite_entries()
+        .into_iter()
+        .next()
+        .ok_or("missing continuation-exit join composite")?;
+    let derived = state.view().derive_composite_entry_input(&ready_join, &contexts)?;
+    let joined_ctx_id = contexts.intern(derived.context)?;
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    apply_checked_ctx(
+        &mut state,
+        &mut seq,
+        &contexts,
+        Command::EnterComposite {
+            parent_scope: ready_join.scope,
+            child_scope,
+            transition: ready_join.transition,
+            selected_indices: ready_join.selected_indices,
+            entry_context_id: joined_ctx_id,
+        },
+    )?;
+    let mut joined_items =
+        contexts.get(joined_ctx_id).ok_or("missing joined ctx")?.items().to_vec();
+    joined_items.push("joined_done".to_owned());
+    let joined_done_id = contexts.intern(Context::try_new(joined_items)?)?;
+    run_checked_atomic(
+        &mut state,
+        &mut seq,
+        &contexts,
+        child_scope,
+        JobId::const_new::<7>(),
+        TransitionId::const_new::<1>(),
+        joined_done_id,
+    )?;
+    apply_checked_ctx(
+        &mut state,
+        &mut seq,
+        &contexts,
+        Command::ExitComposite { child_scope, exit_token_index: 0 },
+    )?;
+
+    let accepted = state.event_log().accepted();
+    assert_eq!(ExecutionState::replay_with_contexts(accepted, &contexts)?, state);
+    let alt = alternate_causal_linearization(accepted);
+    assert_ne!(alt, accepted);
+    let alt_replayed = ExecutionState::replay_with_contexts(&alt, &contexts)?;
+    assert_eq!(alt_replayed.view().root_exit_tokens(), state.view().root_exit_tokens());
+    assert_eq!(alt_replayed.view().scope_rollup(), state.view().scope_rollup());
+    assert_eq!(
+        alt_replayed.view().scope_continuations(ROOT_SCOPE_ID),
+        state.view().scope_continuations(ROOT_SCOPE_ID)
+    );
     Ok(())
 }
 
@@ -5437,6 +6012,8 @@ fn assert_nested_continuation_enforces_transitive_output_port_limit() -> TestRes
 #[test]
 fn kernel_20_same_transition_sibling_splices_remain_isolated() -> TestResult {
     assert_concurrent_sibling_splices_isolated()?;
+    assert_nested_isolated_grandchild_inside_continuation()?;
+    assert_checked_context_replay_across_continuation_exit_join()?;
     assert_terminal_sibling_splices_and_continuation_composite()?;
     assert_continuation_unmatched_guarded_tokens()?;
     assert_nested_continuation_enforces_transitive_output_port_limit()?;
@@ -5491,7 +6068,7 @@ fn kernel_20_same_transition_sibling_splices_remain_isolated() -> TestResult {
     seq_exit = seq_d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
     seq_exit.sort();
     assert_eq!(seq_exit, vec![ContextId::const_new::<31>(), ContextId::const_new::<40>()]);
-    assert_eq!(ExecutionState::replay(seq_d.state.event_log().accepted())?, seq_d.state);
+    assert_alternate_causal_replay(&seq_d.state)?;
     Ok(())
 }
 
