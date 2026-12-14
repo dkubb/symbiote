@@ -5309,20 +5309,43 @@ fn check_port_parity_with(
 
     let crates_dir = repo_root.join("crates");
     let packages = discover_package_dirs(&crates_dir)?;
-    let mut discovered_traits: BTreeMap<(String, String), (PathBuf, usize)> = BTreeMap::new();
+    let mut discovered_traits: BTreeMap<(String, String), DiscoveredPubTrait> = BTreeMap::new();
+    let mut crate_reexports: BTreeMap<String, CrateRootReexports> = BTreeMap::new();
     for (pkg_name, pkg_dir) in &packages {
         let mut crate_traits = Vec::new();
-        collect_crate_pub_traits(pkg_dir, &mut crate_traits)?;
-        for (trait_name, file_path, line_no) in crate_traits {
-            discovered_traits.entry((pkg_name.clone(), trait_name)).or_insert((file_path, line_no));
+        let mut reexports = CrateRootReexports::default();
+        collect_crate_pub_traits(pkg_dir, &mut crate_traits, &mut reexports)?;
+        crate_reexports.insert(pkg_name.clone(), reexports);
+        for trait_info in crate_traits {
+            let key = (pkg_name.clone(), trait_info.trait_name.clone());
+            if let Some(existing) = discovered_traits.get(&key) {
+                if existing.canonical_file == trait_info.canonical_file
+                    && existing.line == trait_info.line
+                    && existing.mod_path == trait_info.mod_path
+                {
+                    continue;
+                }
+                let first_mod = format_mod_path(pkg_name, &existing.mod_path);
+                let second_mod = format_mod_path(pkg_name, &trait_info.mod_path);
+                return Err(format!(
+                    "ambiguous duplicate `pub trait {}` in `{pkg_name}`: declared at `{}:{}` (module `{first_mod}`) and `{}:{}` (module `{second_mod}`)",
+                    trait_info.trait_name,
+                    existing.file.display(),
+                    existing.line,
+                    trait_info.file.display(),
+                    trait_info.line,
+                ));
+            }
+            discovered_traits.insert(key, trait_info);
         }
     }
 
-    for ((crate_name, trait_name), (file_path, line_no)) in &discovered_traits {
+    for ((crate_name, trait_name), trait_info) in &discovered_traits {
         if !manifest_map.contains_key(&(crate_name.as_str(), trait_name.as_str())) {
             return Err(format!(
-                "unclassified `pub trait {trait_name}` in `{crate_name}` (`{}:{line_no}`): classify it as `Port` or `DomainTrait` in `PUBLIC_TRAIT_MANIFEST`",
-                file_path.display(),
+                "unclassified `pub trait {trait_name}` in `{crate_name}` (`{}:{}`): classify it as `Port` or `DomainTrait` in `PUBLIC_TRAIT_MANIFEST`",
+                trait_info.file.display(),
+                trait_info.line,
             ));
         }
     }
@@ -5353,6 +5376,9 @@ fn check_port_parity_with(
         return Ok(());
     }
 
+    let expected_port_paths =
+        build_expected_port_paths(&expected_ports, &discovered_traits, &crate_reexports);
+
     let sim_dir = repo_root.join("crates/symbiote-sim");
     if !sim_dir.join("src").is_dir() {
         return Err(format!(
@@ -5360,7 +5386,7 @@ fn check_port_parity_with(
             sim_dir.join("src").display()
         ));
     }
-    let implemented_ports = collect_sim_implemented_ports(&sim_dir, &expected_ports)?;
+    let implemented_ports = collect_sim_implemented_ports(&sim_dir, &expected_port_paths)?;
     let mut missing: Vec<String> = Vec::new();
     for (key, (crate_name, trait_name)) in &expected_ports {
         if !implemented_ports.contains(key) {
@@ -5375,6 +5401,36 @@ fn check_port_parity_with(
     }
 
     Ok(())
+}
+
+fn build_expected_port_paths(
+    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,
+    crate_reexports: &BTreeMap<String, CrateRootReexports>,
+) -> BTreeMap<Vec<String>, (String, String)> {
+    let mut expected_port_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+    for (key, &(crate_name, trait_name)) in expected_ports {
+        let Some(trait_info) =
+            discovered_traits.get(&(crate_name.to_owned(), trait_name.to_owned()))
+        else {
+            continue;
+        };
+        let crate_ident = &key.0;
+        let mut defining_path = Vec::with_capacity(2 + trait_info.mod_path.len());
+        defining_path.push(crate_ident.clone());
+        defining_path.extend(trait_info.mod_path.iter().cloned());
+        defining_path.push(trait_name.to_owned());
+        expected_port_paths.insert(defining_path, key.clone());
+
+        if let Some(reexports) = crate_reexports.get(crate_name) {
+            let mut rel_target = trait_info.mod_path.clone();
+            rel_target.push(trait_name.to_owned());
+            for exported_name in reexports.exported_root_names_for(&rel_target) {
+                expected_port_paths.insert(vec![crate_ident.clone(), exported_name], key.clone());
+            }
+        }
+    }
+    expected_port_paths
 }
 
 fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
@@ -5965,128 +6021,161 @@ fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
+#[derive(Debug, Clone)]
+struct DiscoveredPubTrait {
+    mod_path: Vec<String>,
+    trait_name: String,
+    file: PathBuf,
+    canonical_file: PathBuf,
+    line: usize,
+}
+
 #[derive(Debug, Default)]
-struct CrateSourceFiles {
-    files: Vec<(PathBuf, bool)>,
-    visited: BTreeSet<PathBuf>,
+struct CrateRootReexports {
+    explicit: Vec<(Vec<String>, String)>,
+    globs: Vec<Vec<String>>,
 }
 
-fn collect_crate_non_test_files(pkg_dir: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
-    let mut state = CrateSourceFiles::default();
-    for entry in collect_crate_entry_files(pkg_dir)? {
-        visit_crate_source_file(pkg_dir, &entry, false, &mut state)?;
-    }
-    Ok(state.files)
-}
-
-fn visit_crate_source_file(
-    pkg_dir: &Path,
-    file: &Path,
-    is_path_attr_mod: bool,
-    state: &mut CrateSourceFiles,
-) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    if !state.visited.insert(canonical) {
-        return Ok(());
-    }
-    let content = fs::read_to_string(file)
-        .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-    let parsed = syn::parse_file(&content)
-        .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-    if has_cfg_test_attr(&parsed.attrs) {
-        return Ok(());
-    }
-    state.files.push((file.to_path_buf(), is_path_attr_mod));
-
-    let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-    let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
-    discover_nested_module_files(
-        pkg_dir,
-        file,
-        file_dir,
-        &path_attr_dir,
-        &submod_dir,
-        &parsed.items,
-        state,
-    )
-}
-
-fn discover_nested_module_files(
-    pkg_dir: &Path,
-    source_file: &Path,
-    file_dir: &Path,
-    path_attr_dir: &Path,
-    submod_dir: &Path,
-    items: &[syn::Item],
-    state: &mut CrateSourceFiles,
-) -> Result<(), String> {
-    for item in items {
-        if item_is_cfg_test(item) {
-            continue;
-        }
-        match item {
-            syn::Item::Mod(item_mod) => {
-                if let Some((_, mod_items)) = &item_mod.content {
-                    for inner_dir in
-                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file)?
-                    {
-                        discover_nested_module_files(
-                            pkg_dir,
-                            source_file,
-                            file_dir,
-                            &inner_dir,
-                            &inner_dir,
-                            mod_items,
-                            state,
-                        )?;
-                    }
-                } else {
-                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
-                        item_mod,
-                        path_attr_dir,
-                        submod_dir,
-                        source_file,
-                    )? {
-                        visit_crate_source_file(pkg_dir, &mod_file, is_path_attr, state)?;
+impl CrateRootReexports {
+    fn record_from_root_items(&mut self, items: &[syn::Item]) {
+        for binding in
+            collect_item_use_bindings(items.iter().filter(|item| !item_is_cfg_test(item)))
+        {
+            if !binding.is_exported || binding.leading_colon {
+                continue;
+            }
+            let stripped: Vec<String> = match binding.path.first().map(String::as_str) {
+                Some("crate" | "self") => binding.path.iter().skip(1).cloned().collect(),
+                _ => binding.path.clone(),
+            };
+            if stripped.is_empty() {
+                continue;
+            }
+            match binding.local_name {
+                Some(local) => self.explicit.push((stripped, local)),
+                None => {
+                    if !self.globs.contains(&stripped) {
+                        self.globs.push(stripped);
                     }
                 }
             }
-            syn::Item::Macro(item_macro) => {
-                if let Some(inc_file) = resolve_include_macro_file_strict(
-                    &item_macro.mac,
-                    file_dir,
-                    pkg_dir,
-                    source_file,
-                )? {
-                    visit_crate_source_file(pkg_dir, &inc_file, false, state)?;
-                }
-            }
-            _ => {}
         }
     }
-    Ok(())
+
+    fn exported_root_names_for(&self, rel_target: &[String]) -> Vec<String> {
+        let mut names = Vec::new();
+        for (target, exported_name) in &self.explicit {
+            if target.as_slice() == rel_target && !names.contains(exported_name) {
+                names.push(exported_name.clone());
+            }
+        }
+        if let Some((trait_name, mod_prefix)) = rel_target.split_last()
+            && self.globs.iter().any(|glob| glob.as_slice() == mod_prefix)
+            && !names.contains(trait_name)
+        {
+            names.push(trait_name.clone());
+        }
+        names
+    }
+}
+
+fn format_mod_path(pkg_name: &str, mod_path: &[String]) -> String {
+    if mod_path.is_empty() {
+        pkg_name.to_owned()
+    } else {
+        format!("{pkg_name}::{}", mod_path.join("::"))
+    }
 }
 
 fn collect_crate_pub_traits(
     pkg_dir: &Path,
-    out: &mut Vec<(String, PathBuf, usize)>,
+    out: &mut Vec<DiscoveredPubTrait>,
+    reexports: &mut CrateRootReexports,
 ) -> Result<(), String> {
     let mut safe_macro_rules = BTreeSet::new();
-    for (file, _) in collect_crate_non_test_files(pkg_dir)? {
-        let content = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        collect_pub_traits_in_items(&parsed.items, &file, &mut safe_macro_rules, out)?;
+    let mut active_stack = BTreeSet::new();
+    for entry in collect_crate_entry_files(pkg_dir)? {
+        collect_pub_traits_in_file(
+            pkg_dir,
+            &entry,
+            false,
+            &[],
+            &mut safe_macro_rules,
+            &mut active_stack,
+            reexports,
+            out,
+        )?;
     }
     Ok(())
 }
 
-fn collect_pub_traits_in_items(
-    items: &[syn::Item],
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-tree trait discovery threads explicit crate, module path, macro set, and cycle guard"
+)]
+fn collect_pub_traits_in_file(
+    pkg_dir: &Path,
     file: &Path,
+    is_path_attr_mod: bool,
+    mod_path: &[String],
     safe_macro_rules: &mut BTreeSet<String>,
-    out: &mut Vec<(String, PathBuf, usize)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateRootReexports,
+    out: &mut Vec<DiscoveredPubTrait>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let result = (|| {
+        let content = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        if has_cfg_test_attr(&parsed.attrs) {
+            return Ok(());
+        }
+        if mod_path.is_empty() {
+            reexports.record_from_root_items(&parsed.items);
+        }
+        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+        collect_pub_traits_in_items(
+            pkg_dir,
+            file,
+            &canonical,
+            file_dir,
+            &path_attr_dir,
+            &submod_dir,
+            mod_path,
+            &parsed.items,
+            safe_macro_rules,
+            active_stack,
+            reexports,
+            out,
+        )
+    })();
+    active_stack.remove(&canonical);
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-tree trait discovery threads explicit module path, directories, macro set, and cycle guard"
+)]
+fn collect_pub_traits_in_items(
+    pkg_dir: &Path,
+    file: &Path,
+    canonical_file: &Path,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    mod_path: &[String],
+    items: &[syn::Item],
+    safe_macro_rules: &mut BTreeSet<String>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateRootReexports,
+    out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<(), String> {
     for item in items {
         if item_is_cfg_test(item) {
@@ -6096,75 +6185,150 @@ fn collect_pub_traits_in_items(
             syn::Item::Trait(item_trait) => {
                 if matches!(item_trait.vis, syn::Visibility::Public(_)) {
                     let line = item_trait.ident.span().start().line;
-                    out.push((unraw_ident(&item_trait.ident), file.to_path_buf(), line));
+                    out.push(DiscoveredPubTrait {
+                        mod_path: mod_path.to_vec(),
+                        trait_name: unraw_ident(&item_trait.ident),
+                        file: file.to_path_buf(),
+                        canonical_file: canonical_file.to_path_buf(),
+                        line,
+                    });
                 }
             }
             syn::Item::Mod(item_mod) => {
+                let mut child_mod_path = mod_path.to_vec();
+                child_mod_path.push(unraw_ident(&item_mod.ident));
                 if let Some((_, mod_items)) = &item_mod.content {
-                    collect_pub_traits_in_items(mod_items, file, safe_macro_rules, out)?;
+                    for inner_dir in
+                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, file)?
+                    {
+                        collect_pub_traits_in_items(
+                            pkg_dir,
+                            file,
+                            canonical_file,
+                            file_dir,
+                            &inner_dir,
+                            &inner_dir,
+                            &child_mod_path,
+                            mod_items,
+                            safe_macro_rules,
+                            active_stack,
+                            reexports,
+                            out,
+                        )?;
+                    }
+                } else {
+                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        file,
+                    )? {
+                        collect_pub_traits_in_file(
+                            pkg_dir,
+                            &mod_file,
+                            is_path_attr,
+                            &child_mod_path,
+                            safe_macro_rules,
+                            active_stack,
+                            reexports,
+                            out,
+                        )?;
+                    }
                 }
             }
             syn::Item::Macro(item_macro) => {
-                if is_macro_rules_path(&item_macro.mac.path) {
-                    if let Some(name) = &item_macro.ident {
-                        let bodies =
-                            extract_macro_rules_expansion_bodies(item_macro.mac.tokens.clone());
-                        if !bodies.is_empty()
-                            && bodies
-                                .into_iter()
-                                .all(|body| !token_stream_may_emit_trait_or_mod(body))
-                        {
-                            safe_macro_rules.insert(unraw_ident(name));
-                        }
-                    }
-                    continue;
-                }
-                if is_include_macro_path(&item_macro.mac.path)
-                    || is_compile_error_macro_path(&item_macro.mac.path)
-                {
-                    continue;
-                }
-                if is_verus_item_macro_path(&item_macro.mac.path) {
-                    if token_stream_has_pub_trait_or_mod_or_include(item_macro.mac.tokens.clone()) {
-                        let line = item_macro
-                            .mac
-                            .path
-                            .segments
-                            .first()
-                            .map_or(1, |s| s.ident.span().start().line);
-                        return Err(format!(
-                            "unsupported `verus!` block containing `pub trait`, `mod`, or `include!` in `{}:{line}`",
-                            file.display()
-                        ));
-                    }
-                    continue;
-                }
-                if item_macro.mac.path.leading_colon.is_none()
-                    && item_macro.mac.path.segments.len() == 1
-                    && let Some(first) = item_macro.mac.path.segments.first()
-                    && safe_macro_rules.contains(&unraw_ident(&first.ident))
-                {
-                    continue;
-                }
-                let macro_name = item_macro
-                    .mac
-                    .path
-                    .segments
-                    .iter()
-                    .map(|seg| unraw_ident(&seg.ident))
-                    .collect::<Vec<_>>()
-                    .join("::");
-                let line =
-                    item_macro.mac.path.segments.first().map_or(1, |s| s.ident.span().start().line);
-                return Err(format!(
-                    "unsupported item macro invocation `{macro_name}!` in `{}:{line}` could hide `pub trait` or `mod` declarations",
-                    file.display()
-                ));
+                collect_pub_traits_in_item_macro(
+                    pkg_dir,
+                    file,
+                    file_dir,
+                    mod_path,
+                    item_macro,
+                    safe_macro_rules,
+                    active_stack,
+                    reexports,
+                    out,
+                )?;
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "item-macro trait discovery threads explicit crate, module path, macro set, and cycle guard"
+)]
+fn collect_pub_traits_in_item_macro(
+    pkg_dir: &Path,
+    file: &Path,
+    file_dir: &Path,
+    mod_path: &[String],
+    item_macro: &syn::ItemMacro,
+    safe_macro_rules: &mut BTreeSet<String>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateRootReexports,
+    out: &mut Vec<DiscoveredPubTrait>,
+) -> Result<(), String> {
+    if is_macro_rules_path(&item_macro.mac.path) {
+        if let Some(name) = &item_macro.ident {
+            let bodies = extract_macro_rules_expansion_bodies(item_macro.mac.tokens.clone());
+            if !bodies.is_empty()
+                && bodies.into_iter().all(|body| !token_stream_may_emit_trait_or_mod(body))
+            {
+                safe_macro_rules.insert(unraw_ident(name));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(inc_file) =
+        resolve_include_macro_file_strict(&item_macro.mac, file_dir, pkg_dir, file)?
+    {
+        return collect_pub_traits_in_file(
+            pkg_dir,
+            &inc_file,
+            false,
+            mod_path,
+            safe_macro_rules,
+            active_stack,
+            reexports,
+            out,
+        );
+    }
+    if is_compile_error_macro_path(&item_macro.mac.path) {
+        return Ok(());
+    }
+    if is_verus_item_macro_path(&item_macro.mac.path) {
+        if token_stream_has_pub_trait_or_mod_or_include(item_macro.mac.tokens.clone()) {
+            let line =
+                item_macro.mac.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+            return Err(format!(
+                "unsupported `verus!` block containing `pub trait`, `mod`, or `include!` in `{}:{line}`",
+                file.display()
+            ));
+        }
+        return Ok(());
+    }
+    if item_macro.mac.path.leading_colon.is_none()
+        && item_macro.mac.path.segments.len() == 1
+        && let Some(first) = item_macro.mac.path.segments.first()
+        && safe_macro_rules.contains(&unraw_ident(&first.ident))
+    {
+        return Ok(());
+    }
+    let macro_name = item_macro
+        .mac
+        .path
+        .segments
+        .iter()
+        .map(|seg| unraw_ident(&seg.ident))
+        .collect::<Vec<_>>()
+        .join("::");
+    let line = item_macro.mac.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+    Err(format!(
+        "unsupported item macro invocation `{macro_name}!` in `{}:{line}` could hide `pub trait` or `mod` declarations",
+        file.display()
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -6389,7 +6553,7 @@ impl ImportScope {
 
 fn collect_sim_implemented_ports(
     sim_dir: &Path,
-    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
 ) -> Result<BTreeSet<(String, String)>, String> {
     let mut implemented = BTreeSet::new();
     let mut active_stack = BTreeSet::new();
@@ -6400,7 +6564,7 @@ fn collect_sim_implemented_ports(
             false,
             None,
             false,
-            expected_ports,
+            expected_port_paths,
             &mut active_stack,
             &mut implemented,
         )?;
@@ -6418,7 +6582,7 @@ fn collect_sim_impls_in_file(
     is_path_attr_mod: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
-    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
@@ -6450,7 +6614,7 @@ fn collect_sim_impls_in_file(
             &submod_dir,
             &parsed.items,
             &scope,
-            expected_ports,
+            expected_port_paths,
             active_stack,
             implemented,
         )
@@ -6471,7 +6635,7 @@ fn collect_sim_impls_in_items(
     submod_dir: &Path,
     items: &[syn::Item],
     scope: &ImportScope,
-    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
@@ -6483,14 +6647,8 @@ fn collect_sim_impls_in_items(
             syn::Item::Impl(item_impl) => {
                 if let Some((trait_path, _)) = &item_impl.trait_ {
                     for candidate in scope.resolve_path(trait_path) {
-                        if let (Some(crate_seg), Some(trait_seg)) =
-                            (candidate.first(), candidate.last())
-                            && candidate.len() >= 2
-                        {
-                            let key = (crate_seg.clone(), trait_seg.clone());
-                            if expected_ports.contains_key(&key) {
-                                implemented.insert(key);
-                            }
+                        if let Some(key) = expected_port_paths.get(&candidate) {
+                            implemented.insert(key.clone());
                         }
                     }
                 }
@@ -6510,7 +6668,7 @@ fn collect_sim_impls_in_items(
                             &inner_dir,
                             mod_items,
                             &child_scope,
-                            expected_ports,
+                            expected_port_paths,
                             active_stack,
                             implemented,
                         )?;
@@ -6528,7 +6686,7 @@ fn collect_sim_impls_in_items(
                             is_path_attr,
                             Some(scope),
                             false,
-                            expected_ports,
+                            expected_port_paths,
                             active_stack,
                             implemented,
                         )?;
@@ -6548,7 +6706,7 @@ fn collect_sim_impls_in_items(
                         false,
                         Some(scope),
                         true,
-                        expected_ports,
+                        expected_port_paths,
                         active_stack,
                         implemented,
                     )?;
@@ -10419,6 +10577,57 @@ runs:
             mac_err.contains("unsupported item macro invocation `mk_port!`"),
             "unexpected error: {mac_err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn port_parity_rejects_duplicate_pub_trait_names_and_requires_exact_module_path()
+    -> Result<(), String> {
+        let dir = TempDir::new("port-parity-module-identity")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // Two distinct `pub trait ClockPort` declarations across modules must NOT collapse.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub mod v2 {\n    pub trait ClockPort {}\n}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct SimClock;\nimpl demo_rt::ClockPort for SimClock {}\n",
+        )?;
+        let dup_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected duplicate pub trait in separate modules to fail".to_owned())?;
+        assert!(
+            dup_err.contains("ambiguous duplicate `pub trait ClockPort`")
+                && dup_err.contains("demo-rt::v2"),
+            "unexpected error: {dup_err}"
+        );
+
+        // Single module-scoped trait without root re-export must reject wrong module path impls.
+        dir.write("crates/demo-rt/src/lib.rs", "pub mod v2 {\n    pub trait ClockPort {}\n}\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct SimClock;\nimpl demo_rt::v1::ClockPort for SimClock {}\n",
+        )?;
+        let wrong_mod_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected wrong module path impl to fail parity".to_owned())?;
+        assert!(wrong_mod_err.contains("demo-rt::ClockPort"), "unexpected error: {wrong_mod_err}");
+
+        // Exact defining module path satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct SimClock;\nimpl demo_rt::v2::ClockPort for SimClock {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
