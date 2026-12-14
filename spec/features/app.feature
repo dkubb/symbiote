@@ -1,62 +1,62 @@
 Feature: Symbiote thin composition root CLI binary
   The apps/symbiote package composes symbiote-runtime, symbiote-sim,
   symbiote-atlas, symbiote-adapter-cli, and symbiote-adapter-llm into a thin
-  CLI binary with fail-closed verin argument parsing and zero domain logic.
+  CLI binary with fail-closed argument parsing and zero domain logic.
 
   Rule: The demo subcommand executes the clean hierarchical Splice simulation
 
     @APP-01
-    Scenario: Clean demo emits human-readable metrics, ScopeRollup, and canonical Context
-      Given the symbiote CLI invoked with the demo subcommand and default options
-      When run_cli executes symbiote_sim::run_hierarchical_splice_demo with seed 1 and FaultProfile::clean
+    Scenario: Clean demo emits human-readable metrics, scope rollup, and canonical Context
+      Given the sym CLI invoked with the demo subcommand and default options
+      When the CLI runs the hierarchical Splice demo with seed 1 and zero faults
       Then the output reports seed 1, two admitted Splices, zero crashes recovered, and twelve passed replay-confluence trials
-      And the output displays hierarchical ScopeRollup lines for both root and child ScopeInstances
+      And the output displays hierarchical scope rollup lines for both root and child ScopeInstances
       And the output lists the exact canonical Context sequence at root exit
 
   Rule: The demo subcommand supports chaos injection and JSON output
 
     @APP-02
-    Scenario: Chaos JSON demo emits structured metrics, ScopeRollup, and canonical Context
-      Given the symbiote CLI invoked with demo --seed 7 --chaos --json
-      When run_cli executes symbiote_sim::run_hierarchical_splice_demo under FaultProfile::chaos
-      Then the output decodes as valid JSON containing seed, ticks, accepted_events, rejected_events, splices_admitted, retries_executed, crashes_recovered, and confluence_trials_passed
-      And the scope_rollup array lists both Returned and Drained ScopeInstances with zero open Jobs
-      And the final_context array equals the exact canonical Context sequence
+    Scenario: Chaos JSON demo emits structured metrics, scope rollup, and canonical Context
+      Given the sym CLI invoked with demo --seed 7 --chaos --json
+      When the CLI runs the hierarchical Splice demo under chaos faults
+      Then the output decodes as valid JSON containing "seed", "ticks", "accepted_events", "rejected_events", "splices_admitted", "retries_executed", "crashes_recovered", and "confluence_trials_passed"
+      And the "scope_rollup" array lists both Returned and Drained ScopeInstances with zero open Jobs
+      And the "final_context" array equals the exact canonical Context sequence
 
   Rule: The dst subcommand executes a multi-seed chaos sweep with zero oracle failures
 
     @APP-03
     Scenario: Multi-seed chaos sweep verifies replay confluence across all seeds in text and JSON
-      Given the symbiote CLI invoked with dst --start-seed 1 --seeds 5 in text and JSON modes
-      When run_cli executes symbiote_sim::run_seed_sweep under FaultProfile::chaos
-      Then both outputs report five executed seeds, zero oracle_failures, and ten total admitted Splices
-      And the JSON reports array contains one complete report per seed
+      Given the sym CLI invoked with dst --start-seed 1 --seeds 5 in text and JSON modes
+      When the CLI runs the multi-seed chaos sweep
+      Then both outputs report five executed seeds, zero "oracle_failures", and ten total admitted Splices
+      And the JSON "reports" array contains one complete report per seed
 
   Rule: The schema subcommand emits the structured provider response JSON Schema
 
     @APP-04
     Scenario: Schema output provides pretty JSON for structured-output provider integration
-      Given the symbiote CLI invoked with the schema subcommand
-      When run_cli formats symbiote_adapter_cli::provider_response_json_schema
-      Then the output decodes as a pretty-printed JSON object schema with root type object
-      And the schema exposes outcome, context_delta, expansion, and WorkflowNet definitions
+      Given the sym CLI invoked with the schema subcommand
+      When the CLI formats the provider response JSON Schema
+      Then the output decodes as a pretty-printed JSON object schema with root type "object"
+      And the schema exposes "outcome", "context_delta", "expansion", and WorkflowNet definitions
 
-  Rule: The run subcommand wires agy and codex through CliWorkerPort and starter PatternCatalog
+  Rule: The run subcommand wires agy and codex through CLI workers and starter PatternCatalog
 
     @APP-05
-    Scenario: Injectable FakeProcessRunner executes agy and codex Sessions with dynamic PatternRef Splices
+    Scenario: Injectable process runner executes agy and codex Sessions with dynamic pattern-reference Splices
       Given run invocations for agy and codex with a valid goal and pre-registered remediation and fan-out-implement Patterns
-      When execute_command_with drives Coordinator through Plan, a spliced PatternRef Transition, and Verify over FakeProcessRunner
-      Then Coordinator admits the dynamic PatternRef Splice under a strictly greater RevisionId
-      And both providers complete with the accumulated Context and Returned, Drained root ScopeRollup
+      When the CLI drives Coordinator through Plan, a spliced pattern-reference Transition, and Verify over an injectable process runner
+      Then Coordinator admits the dynamic pattern-reference Splice under a strictly greater Revision
+      And both providers complete with the accumulated Context and Returned, Drained root scope rollup
 
   Rule: The run subcommand wires openresponses with environment-resolved credentials
 
     @APP-06
-    Scenario: Injectable FakeHttpTransport and CurlHttpTransport execute openresponses Sessions without exposing secrets
+    Scenario: Injectable HTTP and curl transports execute openresponses Sessions without exposing secrets
       Given a run invocation for openresponses with OPENRESPONSES_BASE_URL, OPENRESPONSES_MODEL, and OPENRESPONSES_API_KEY
-      When execute_session_with_worker and execute_command_with drive Coordinator over FakeHttpTransport and CurlHttpTransport
-      Then the Session completes with the accumulated Context and Returned, Drained root ScopeRollup
+      When the CLI drives Coordinator over an injectable HTTP transport and curl HTTP transport
+      Then the Session completes with the accumulated Context and Returned, Drained root scope rollup
       And the bearer credential never appears in CLI flags, curl argv, or rendered output
 
   Rule: CLI argument parsing fails closed on invalid or secret flags
@@ -64,8 +64,8 @@ Feature: Symbiote thin composition root CLI binary
     @APP-07
     Scenario: Invalid subcommands, out-of-bounds values, secret CLI flags, and mismatched provider flags fail closed
       Given malformed CLI argument vectors containing missing subcommands, unknown flags, zero seeds, secret flags, or base-url on a CLI provider
-      When parse_cli_args validates each invocation
-      Then parse_cli_args returns the matching typed CliParseError without starting any Session
+      When CLI argument parsing validates each invocation
+      Then argument parsing returns the matching typed CLI parse error without starting any Session
 
   Rule: The compiled sym binary executes CLI subcommands end-to-end
 
@@ -76,86 +76,86 @@ Feature: Symbiote thin composition root CLI binary
       Then valid subcommands, --help, and --version exit with code 0 and emit valid output
       And CLI usage, unknown flag, and secret flag errors exit with code 2 while permanent errors exit with code 1, resumable budget stops exit with code 3, and in-doubt halts exit with code 4
 
-  Rule: Session execution polls through Blocked ticks until completion, terminal halt, or MaxTicks exhaustion
+  Rule: Session execution polls through Blocked ticks until completion, terminal halt, or tick budget exhaustion
 
     @APP-09
-    Scenario: Asynchronous WorkerPort with empty polls completes or fails closed on MaxTicks, Stuck, or Idle
-      Given an asynchronous WorkerPort that returns empty poll_report results while a Job is Running
-      When execute_session_with_worker ticks Coordinator through Blocked outcomes
-      Then the Session completes with the accumulated Context and Returned, Drained root ScopeRollup once the Job succeeds
-      And a WorkerPort that remains Blocked past MaxTicks returns AppError::TickBudgetExceeded
-      And unmatched guarded Tokens or quiescent failure return AppError::SessionHalted with HaltKind::Stuck or HaltKind::Idle
+    Scenario: Asynchronous WorkerPort with empty polls completes or fails closed on tick budget, Stuck, or Idle
+      Given an asynchronous WorkerPort that returns empty poll results while a Job is Running
+      When Session execution ticks Coordinator through Blocked outcomes
+      Then the Session completes with the accumulated Context and Returned, Drained root scope rollup once the Job succeeds
+      And a WorkerPort that remains Blocked past the tick budget fails with tick-budget exhaustion
+      And unmatched guarded Tokens or quiescent failure fail with a Session halt classified as Stuck or Idle
 
   Rule: Completed Sessions join every root exit Token Context in canonical order
 
     @APP-10
-    Scenario: Multi-exit inline fork joins both branch Contexts into SessionSummary without dropping Tokens
+    Scenario: Multi-exit inline fork joins both branch Contexts into Session summary without dropping Tokens
       Given a WorkerPort whose Verify Job proposes an inline fork with two parallel branches emitting distinct Contexts directly to exit
-      When execute_session_with_worker runs the Session to TickOutcome::Completed
-      Then SessionSummary::final_context joins both root exit Token Contexts in canonical order with the shared prefix preserved once
+      When Session execution runs the Session to Completed
+      Then the Session summary final Context joins both root exit Token Contexts in canonical order with the shared prefix preserved once
 
   Rule: The run-plan subcommand compiles plan.yaml in dry-run mode without spawning workers
 
     @APP-11
     Scenario: Dry-run compiles live plan.yaml and emits validated TaskBinding summaries in text and JSON
       Given the workspace plan.yaml file passed to sym run-plan --dry-run
-      When run_cli and the compiled sym executable compile the filtered TaskGraph into a CompiledPlan
+      When the CLI and compiled sym executable compile the filtered TaskGraph into a CompiledPlan
       Then both text and JSON outputs report the compiled WorkflowNet counts and ordered TaskBinding entries
       And zero child processes are spawned and zero Session state files are created
 
   Rule: The run-plan and status subcommands execute concurrent plans, resume across restarts, and inspect live state
 
     @APP-12
-    Scenario: Diamond TaskGraph runs concurrently via ConcurrentCliWorkerPort, recovers with --resume, and reports status read-only
+    Scenario: Diamond TaskGraph runs concurrently via concurrent CLI workers, recovers with --resume, and reports status read-only
       Given a diamond plan.yaml with two parallel PlanTasks joining into a downstream PlanTask and a durable state directory
-      When execute_plan_with_spawner drives ConcurrentCliWorkerPort with synthetic PlanFork routing, interrupts mid-plan, and resumes with --resume
+      When plan execution drives concurrent CLI workers with synthetic PlanFork routing, interrupts mid-plan, and resumes with --resume
       Then the parallel PlanTasks execute concurrently, synthetic PlanFork spawns zero subprocesses, and live NDJSON Fact lines record every transition
-      And sym status inspects the durable state directory read-only in text and JSON with SessionId, StatusDisposition, ScopeRollup, per-Job summaries, and final Context
+      And sym status inspects the durable state directory read-only in text and JSON with SessionId, disposition, scope rollup, per-Job summaries, and final Context
 
   Rule: Local CLI workers default to read-only sandbox mode with explicit workspace-write opt-in
 
     @APP-13
     Scenario: --worker-mode forwards workspace-write sandbox flags, persists mode in plan_bindings.json, and fails closed on mismatched resume or openresponses
       Given run and run-plan invocations with explicit --worker-mode workspace-write and a durable state directory
-      When execute_plan_with_spawner executes with agy in workspace-write mode, interrupts, and resumes with mismatched then matched --worker-mode
-      Then run --provider openresponses --worker-mode fails closed with CliParseError::UnsupportedFlagForProvider
-      And agy subprocess invocations include --sandbox --output-format json --mode auto while plan_bindings.json persists worker_mode
+      When plan execution runs agy in workspace-write mode, interrupts, and resumes with mismatched then matched --worker-mode
+      Then run --provider openresponses --worker-mode fails closed as an unsupported flag for the provider
+      And agy subprocess invocations include --sandbox --output-format json --mode auto while plan_bindings.json persists "worker_mode"
       And resuming with a mismatched --worker-mode fails closed while resuming with the persisted mode completes the Session
 
-  Rule: Compiled TaskBinding lookups in run-plan require ROOT_SCOPE_ID and matching CapabilityId
+  Rule: Compiled TaskBinding lookups in run-plan require the root ScopeInstance and matching CapabilityId
 
     @APP-14
     Scenario: Resuming a crashed spliced child ScopeInstance Job fails closed without forging RetrySafetyEvidence
       Given a diamond plan.yaml with a root PlanFork Transition at TransitionId 1 and a PlanTask Transition at TransitionId 2
-      When a PlanTask admits a composite InlineWorkflow Splice whose child ScopeInstance interrupts an external Job at TransitionId 1 or 2 and resumes with --resume
-      Then JobCreated NDJSON omits root PlanStepKind and TaskId metadata for child ScopeInstance Jobs
-      And --resume halts fail-closed with AppError::JobsInDoubt carrying ScopeInstanceId without forging RetrySafetyEvidence or spawning subprocesses
+      When a PlanTask admits a composite inline WorkflowNet Splice whose child ScopeInstance interrupts an external Job at TransitionId 1 or 2 and resumes with --resume
+      Then Job-created NDJSON omits root PlanStepKind and TaskId metadata for child ScopeInstance Jobs
+      And --resume halts fail-closed with in-doubt Jobs carrying their ScopeInstanceId without forging RetrySafetyEvidence or spawning subprocesses
 
-  Rule: Live run-plan NDJSON progress surfaces structured JobFailed diagnostics
+  Rule: Live run-plan NDJSON progress surfaces structured Job-failed diagnostics
 
     @APP-15
-    Scenario: Live run-plan stderr NDJSON reports failure_class, diagnostic summary, and exit_code on JobFailed
-      Given a plan.yaml executed through execute_plan_with_spawner with a failing CLI subprocess
+    Scenario: Live run-plan stderr NDJSON reports failure class, diagnostic summary, and exit code on Job failure
+      Given a plan.yaml executed through plan execution with a failing CLI subprocess
       When a PlanTask fails with a non-zero exit code or schema validation rejection
-      Then the live job_failed NDJSON line includes reason, failure_class, diagnostic, and exit_code
+      Then the live "job_failed" NDJSON line includes "reason", "failure_class", "diagnostic", and "exit_code"
       And operators can identify the exact failure cause without inspecting raw EventLog files
 
   Rule: The reconcile subcommand unstrands in-doubt Sessions with explicit operator evidence
 
     @APP-16
     Scenario: Reconciling a mid-flight budget-interrupted Session with torn log tail unstrands InDoubt Jobs and resumes cleanly
-      Given a durable run-plan Session interrupted mid-flight so --resume halts with JobsInDoubt and status reports in_doubt
+      Given a durable run-plan Session interrupted mid-flight so --resume halts with in-doubt Jobs and status reports "in_doubt"
       When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs sym reconcile --state-dir <DIR> --all --evidence <REASON>
       Then sym reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
-      And sym status transitions from in_doubt to active and run-plan --resume completes the Session to Completed
+      And sym status transitions from "in_doubt" to "active" and run-plan --resume completes the Session to Completed
 
   Rule: The run-plan subcommand supports opt-in starter PatternCatalog dynamic Splice expansion
 
     @APP-17
-    Scenario: run-plan --catalog starter admits PatternRef dynamic Splices, persists catalog mode, and rejects workspace-write conflicts
+    Scenario: run-plan --catalog starter admits pattern-reference dynamic Splices, persists catalog mode, and rejects workspace-write conflicts
       Given a single-task plan.yaml and sym run-plan configured with --catalog starter
-      When the PlanTask worker proposes PatternRef remediation version 1 in fresh in-memory and durable --state-dir runs
-      Then ConcurrentCliWorkerPort advertises the starter catalog patterns and Coordinator admits the dynamic Splice and completes the remediation child Job
+      When the PlanTask worker proposes pattern-reference remediation version 1 in fresh non-persistent and durable --state-dir runs
+      Then concurrent CLI workers advertise the starter catalog patterns and Coordinator admits the dynamic Splice and completes the remediation child Job
       And plan_bindings.json persists catalog=starter so --resume with mismatched --catalog none fails closed while --resume with --catalog starter completes
       And combining --catalog starter with --worker-mode workspace-write fails closed before execution
 
@@ -175,34 +175,34 @@ Feature: Symbiote thin composition root CLI binary
     Scenario: Mid-flight budget exhaustion drains healthy in-flight Jobs to resumable exit code 3 and halts hung workers with exit code 4
       Given a parallel plan.yaml running with --capacity 4 and a durable --state-dir
       When --max-ticks expires while multiple Tasks are in flight with healthy workers
-      Then run-plan stops submitting new Jobs, drains the in-flight Jobs via tick_drain_only, and exits with code 3 while sym status reports active
+      Then run-plan stops submitting new Jobs, drains the in-flight Jobs in DrainOnly TickMode, and exits with code 3 while sym status reports "active"
       And plain run-plan --resume completes with code 0 with every Task dispatched exactly once
       And when a single-Task Session finishes during drain, run-plan returns Completed with code 0
-      And when an in-flight worker hangs past the bounded quiesce limit, run-plan never returns code 3 and halts honestly with JobsInDoubt and code 4
+      And when an in-flight worker hangs past the bounded quiesce limit, run-plan never returns code 3 and halts honestly with in-doubt Jobs and code 4
 
-  Rule: Durable run-plan persists scheduler Capacity and status evaluates disposition with it
+  Rule: Durable run-plan persists Scheduler capacity and status evaluates disposition with it
 
     @APP-20
-    Scenario: sym status uses persisted plan_bindings.json Capacity to distinguish Active from InDoubt
+    Scenario: sym status uses persisted plan_bindings.json capacity to distinguish active from in-doubt
       Given a durable run-plan Session with three parallel Tasks where two Jobs are InDoubt and one Job is Created
       When plan_bindings.json persists capacity 3
-      Then sym status reports disposition active because plain --resume can still submit the Created Job
-      And when plan_bindings.json persists capacity 2 or omits capacity in a legacy file, sym status reports disposition in_doubt
+      Then sym status reports disposition "active" because plain --resume can still submit the Created Job
+      And when plan_bindings.json persists capacity 2 or omits capacity in a legacy file, sym status reports disposition "in_doubt"
 
-  Rule: sym status reports Corrupt instead of Active when persisted Context records are missing or corrupt
+  Rule: sym status reports corrupt instead of active when persisted Context records are missing or corrupt
 
     @APP-21
     Scenario: Deleted, truncated, or torn contexts.jsonl cutting off referenced ContextIds reports disposition corrupt
       Given a durable run-plan Session with accepted Facts referencing persisted ContextIds
       When contexts.jsonl is deleted, truncated past a referenced ContextId, or ends with a torn trailing line cutting off a referenced ContextId
-      Then sym status reports disposition corrupt and context_status unavailable instead of active
-      And deleted contexts.jsonl reports context_log_tail_health missing instead of clean
+      Then sym status reports disposition "corrupt" and "context_status" "unavailable" instead of "active"
+      And deleted contexts.jsonl reports "context_log_tail_health" "missing" instead of "clean"
 
-  Rule: run-plan injects ClockPort from the CLI composition root for deterministic timing
+  Rule: run-plan injects a clock from the CLI composition root for deterministic timing
 
     @APP-22
-    Scenario: execute_plan_with_spawner_and_clock drives per-job timeouts and durable deadline recovery with virtual clocks
-      Given a plan.yaml executed via execute_plan_with_spawner_and_clock with an injected ManualClock or SimClock and zero real-time sleeps
+    Scenario: Plan execution drives per-job timeouts and durable deadline recovery with injectable virtual clocks
+      Given a plan.yaml executed through plan execution with an injectable virtual clock and zero real-time sleeps
       When a hanging Job advances virtual time past its per-job timeout ceiling
-      Then ConcurrentCliWorkerPort enforces the timeout deterministically without real wall-clock waiting
-      And when a durable Session halts mid-flight with a persisted JobSubmitted deadline_epoch_ms and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable deadline_epoch_ms
+      Then concurrent CLI workers enforce the timeout deterministically without real wall-clock waiting
+      And when a durable Session halts mid-flight with a persisted Job-submitted "deadline_epoch_ms" and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable "deadline_epoch_ms"
