@@ -659,6 +659,23 @@ mod tests {
                     faulty.persist_context(ContextId::const_new::<1>(), &ctx),
                     Err(StoreError::Backend(_))
                 ));
+                let half =
+                    Percent::try_new(50).map_err(|err| format!("valid 50% fault rate: {err}"))?;
+                let mut seeded = SimContextStoreSink::new(SimSeed::new(19), half);
+                let mut expected_rng = SimRng::new(SimSeed::new(19));
+                let mut expected_count = 0usize;
+                for offset in 1u64..=8 {
+                    let id =
+                        ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
+                    let item_ctx = Context::try_new(vec![format!("new-{offset}")])
+                        .map_err(|err| format!("valid ctx: {err}"))?;
+                    let should_fail = expected_rng.chance_percent(50);
+                    assert_eq!(seeded.persist_context(id, &item_ctx).is_err(), should_fail);
+                    if !should_fail {
+                        expected_count += 1;
+                    }
+                }
+                assert_eq!(seeded.persisted_count(), expected_count);
                 Ok(())
             }
         }
@@ -1587,15 +1604,31 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn initializes_empty_for_any_seed_and_fault_rate(
+                fn initializes_empty_with_configured_seed_and_fault_schedule(
                     seed in any::<u64>(),
                     pct_raw in 0u8..=100,
                 ) {
                     let Ok(pct) = Percent::try_new(pct_raw) else {
                         return Err(TestCaseError::fail("valid percent"));
                     };
-                    let sink = SimContextStoreSink::<String>::new(SimSeed::new(seed), pct);
+                    let mut sink = SimContextStoreSink::<String>::new(SimSeed::new(seed), pct);
                     prop_assert_eq!(sink.persisted_count(), 0);
+                    let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                    let mut expected_count = 0usize;
+                    for offset in 1u64..=8 {
+                        let Ok(id) = ContextId::try_new(offset) else {
+                            return Err(TestCaseError::fail("valid context id"));
+                        };
+                        let Ok(ctx) = Context::try_new(vec![format!("init-{offset}")]) else {
+                            return Err(TestCaseError::fail("valid context"));
+                        };
+                        let should_fail = expected_rng.chance_percent(pct.as_u8());
+                        prop_assert_eq!(sink.persist_context(id, &ctx).is_err(), should_fail);
+                        if !should_fail {
+                            expected_count += 1;
+                        }
+                    }
+                    prop_assert_eq!(sink.persisted_count(), expected_count);
                 }
             }
         }
