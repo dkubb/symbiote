@@ -1,8 +1,8 @@
 //! Durable on-disk persistence implementations for `Session` crash recovery.
 
 use core::hash::{BuildHasher as _, Hash};
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1489,7 +1489,7 @@ pub struct FileContextLog<Item = String> {
     max_entries: usize,
     max_lines: usize,
     hash_builder: RandomState,
-    persisted_entries: BTreeMap<ContextId, Context<Item>>,
+    persisted_entries: HashMap<ContextId, Context<Item>>,
     persisted_index: HashMap<u64, Vec<ContextId>>,
 }
 
@@ -1716,7 +1716,7 @@ impl<Item> FileContextLog<Item> {
 
 struct ReplayedContextLog<Item> {
     store: ContextStore<Item>,
-    persisted_entries: BTreeMap<ContextId, Context<Item>>,
+    persisted_entries: HashMap<ContextId, Context<Item>>,
     committed_len: u64,
     line_count: usize,
     tail_health: LogTailHealth,
@@ -1726,7 +1726,7 @@ impl<Item> ReplayedContextLog<Item> {
     fn empty() -> Self {
         Self {
             store: ContextStore::new(),
-            persisted_entries: BTreeMap::new(),
+            persisted_entries: HashMap::new(),
             committed_len: 0,
             line_count: 0,
             tail_health: LogTailHealth::Clean,
@@ -1920,7 +1920,7 @@ fn parse_context_log_reader_with_policy<
         StoreError::Backend(format!("invalid context log `{}`: {err}", path.display()))
     })?;
 
-    let persisted_entries: BTreeMap<ContextId, Context<Item>> =
+    let persisted_entries: HashMap<ContextId, Context<Item>> =
         store.entries().into_iter().collect();
 
     Ok(ReplayedContextLog {
