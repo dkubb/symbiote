@@ -2690,6 +2690,16 @@ struct ThreadedProcessOutcome {
     unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
 }
 
+fn reap_joined_worker(
+    handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
+    exited_tx: &mpsc::SyncSender<()>,
+) {
+    if let Ok(worker) = handle_rx.recv() {
+        drop(worker.join());
+        let _ = exited_tx.send(());
+    }
+}
+
 /// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
 ///
 /// [`SpawnedProcess::kill`] marks the handle cancelled so work that has not yet
@@ -2701,7 +2711,7 @@ struct ThreadedProcessOutcome {
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
     unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
-    join_handle: Option<thread::JoinHandle<()>>,
+    exited_rx: Option<mpsc::Receiver<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
@@ -2726,14 +2736,16 @@ impl ThreadedProcessHandle {
     }
 
     fn check_thread_exited(&mut self) -> bool {
-        if self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return false;
+        let Some(exited_rx) = self.exited_rx.as_ref() else {
+            return true;
+        };
+        if exited_rx.try_recv().is_ok() {
+            self.exited_rx = None;
+            self.resource_tx = None;
+            true
+        } else {
+            false
         }
-        if let Some(finished) = self.join_handle.take() {
-            drop(finished.join());
-        }
-        self.resource_tx = None;
-        true
     }
 
     fn absorb_unconfirmed_stop_from_receiver(&mut self) {
@@ -2921,8 +2933,17 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<ThreadedProcessOutcome>(1);
         let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
+        let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
+        let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
-        let join_handle = thread::Builder::new()
+        let _reaper = thread::Builder::new()
+            .spawn(move || reap_joined_worker(&handle_rx, &exited_tx))
+            .map_err(|err| ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: err.to_string(),
+            })?;
+
+        let worker_handle = thread::Builder::new()
             .spawn(move || {
                 let _retained_resources = resource_rx;
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
@@ -2977,11 +2998,12 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 program: spec.program.as_str().to_owned(),
                 detail: err.to_string(),
             })?;
+        drop(handle_tx.send(worker_handle));
 
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
             unconfirmed_stop: None,
-            join_handle: Some(join_handle),
+            exited_rx: Some(exited_rx),
             resource_tx: Some(resource_tx),
             cancelled,
             completed: false,
@@ -6361,6 +6383,77 @@ mod tests {
                     let _ = release_tx.send(());
                     let result = poll_until_done(&mut h, Duration::from_secs(5));
                     assert_eq!(result, Ok(expected));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_handle_poll_stays_nonblocking_during_tls_teardown() {
+            use std::cell::RefCell;
+            use std::sync::mpsc;
+
+            thread_local! {
+                static TLS_DROP_GATE: RefCell<Option<DropGate>> = const { RefCell::new(None) };
+            }
+
+            #[derive(Clone)]
+            struct TlsDropBlockingRunner {
+                pending_gate: Arc<Mutex<Option<DropGate>>>,
+                output: ProcessOutput,
+            }
+
+            impl ProcessRunner for TlsDropBlockingRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if let Some(gate) = self.pending_gate.lock().ok().and_then(|mut s| s.take()) {
+                        TLS_DROP_GATE.with(|slot| {
+                            *slot.borrow_mut() = Some(gate);
+                        });
+                    }
+                    Ok(self.output.clone())
+                }
+            }
+
+            // Also cover reaper early-exit path when the worker-handle channel closes unsent.
+            let (dropped_tx, closed_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
+            let (unused_exited_tx, unused_exited_rx) = mpsc::sync_channel::<()>(1);
+            drop(dropped_tx);
+            super::super::reap_joined_worker(&closed_rx, &unused_exited_tx);
+            assert!(unused_exited_rx.try_recv().is_err());
+
+            let checked = sample_spec("cli-tls-drop", &[], "").map(|spec| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "after-tls-drop".to_owned(),
+                    stderr: String::new(),
+                };
+                let runner = TlsDropBlockingRunner {
+                    pending_gate: Arc::new(Mutex::new(Some(DropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                    output: expected.clone(),
+                };
+                let mut spawner = ThreadedProcessSpawner::new(runner);
+                let handle = spawner.spawn(&spec);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    // Wait until the worker closure has already returned and entered TLS teardown.
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    // Polling from the same thread that owns release_tx MUST stay nonblocking.
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::StillRunning);
+                    assert_eq!(h.try_wait(), Ok(None));
+                    assert!(h.kill().is_err());
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != super::super::ProcessStopStatus::ConfirmedStopped
+                    {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(h.kill(), Ok(()));
                 }
             });
             assert_eq!(checked, Some(()));
