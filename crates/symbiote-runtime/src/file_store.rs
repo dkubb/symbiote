@@ -532,6 +532,120 @@ where
     remove_owned_locked_file_for_check(locked_file_path_identity(file, path), path, remove_fn)
 }
 
+fn ensure_locked_file_still_at_path_for_check(
+    check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+) -> Result<(), StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(()),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
+            format!("session log `{}` was unlinked or replaced", path.display()),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn ensure_locked_file_still_at_path(file: &File, path: &Path) -> Result<(), StoreError> {
+    ensure_locked_file_still_at_path_for_check(locked_file_path_identity(file, path), path)
+}
+
+fn ensure_dir_identity_matches(
+    check: Result<PathIdentityCheck, StoreError>,
+    dir: &Path,
+) -> Result<(), StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(()),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
+            format!("session directory `{}` was removed or replaced", dir.display()),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn dir_identity_check(
+    expected: (u64, u64),
+    path_meta: io::Result<fs::Metadata>,
+    dir: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match path_meta {
+        Ok(meta) if (meta.dev(), meta.ino()) == expected => Ok(PathIdentityCheck::Matches),
+        Ok(_) => Ok(PathIdentityCheck::Mismatch),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
+        Err(err) => Err(io_backend_error("verify session directory", dir, &err)),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct DirAnchor {
+    _handle: File,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl DirAnchor {
+    fn open_with<'a, O, M>(dir: &'a Path, open_fn: O, meta_fn: M) -> Result<Self, StoreError>
+    where
+        O: FnOnce(&'a Path) -> io::Result<File>,
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let handle =
+            open_fn(dir).map_err(|err| io_backend_error("open session directory", dir, &err))?;
+        let meta = meta_fn(&handle)
+            .map_err(|err| io_backend_error("inspect session directory", dir, &err))?;
+        Ok(Self { _handle: handle, dev: meta.dev(), ino: meta.ino() })
+    }
+
+    fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with(dir, File::open, File::metadata)
+    }
+
+    fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
+        ensure_dir_identity_matches(
+            dir_identity_check((self.dev, self.ino), fs::metadata(dir), dir),
+            dir,
+        )
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct DirAnchor;
+
+#[cfg(not(unix))]
+impl DirAnchor {
+    const fn open(_dir: &Path) -> Result<Self, StoreError> {
+        Ok(Self)
+    }
+
+    const fn ensure_matches(&self, _dir: &Path) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+fn canonicalize_and_anchor_dir_with<A>(
+    dir: &Path,
+    anchor_fn: A,
+) -> Result<(PathBuf, DirAnchor), StoreError>
+where
+    A: FnOnce(&Path) -> Result<DirAnchor, StoreError>,
+{
+    let canonical_dir = fs::canonicalize(dir)
+        .map_err(|err| io_backend_error("canonicalize session directory", dir, &err))?;
+    let dir_anchor = anchor_fn(&canonical_dir)?;
+    Ok((canonical_dir, dir_anchor))
+}
+
+fn canonicalize_and_anchor_dir(dir: &Path) -> Result<(PathBuf, DirAnchor), StoreError> {
+    canonicalize_and_anchor_dir_with(dir, DirAnchor::open)
+}
+
 fn remove_path(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
@@ -566,6 +680,7 @@ struct MaterializedLogPair {
 impl MaterializedLogPair {
     fn rollback_created_with<R, S>(
         &self,
+        dir_anchor: &DirAnchor,
         dir: &Path,
         event_path: &Path,
         context_path: &Path,
@@ -576,18 +691,32 @@ impl MaterializedLogPair {
         R: FnMut(&Path) -> io::Result<()>,
         S: FnMut(&Path) -> Result<(), StoreError>,
     {
+        if !self.created_event && !self.created_context {
+            return Ok(());
+        }
+        if let Err(err) = dir_anchor.ensure_matches(dir) {
+            return Err(format!("{err}; refused to unlink logs"));
+        }
         let mut failures = Vec::new();
         let mut unlinked_any = false;
         if self.created_event {
-            match remove_file_ignoring_not_found_with(event_path, &mut remove_fn) {
-                Ok(()) => unlinked_any = true,
-                Err(err) => failures.push(format!("`{}`: {err}", event_path.display())),
+            match remove_owned_locked_file_with(
+                self.event_file.as_file(),
+                event_path,
+                &mut remove_fn,
+            ) {
+                Ok(removed) => unlinked_any |= removed,
+                Err(err) => failures.push(err.to_string()),
             }
         }
         if self.created_context {
-            match remove_file_ignoring_not_found_with(context_path, &mut remove_fn) {
-                Ok(()) => unlinked_any = true,
-                Err(err) => failures.push(format!("`{}`: {err}", context_path.display())),
+            match remove_owned_locked_file_with(
+                self.context_file.as_file(),
+                context_path,
+                &mut remove_fn,
+            ) {
+                Ok(removed) => unlinked_any |= removed,
+                Err(err) => failures.push(err.to_string()),
             }
         }
         if unlinked_any && let Err(err) = sync_dir_fn(dir) {
@@ -599,9 +728,8 @@ impl MaterializedLogPair {
 
 fn rollback_pair_error<R, S>(
     pair: &MaterializedLogPair,
-    dir: &Path,
-    event_path: &Path,
-    context_path: &Path,
+    dir_anchor: &DirAnchor,
+    spec: &PairMaterializeSpec<'_>,
     primary: StoreError,
     remove_fn: R,
     sync_dir_fn: S,
@@ -610,7 +738,14 @@ where
     R: FnMut(&Path) -> io::Result<()>,
     S: FnMut(&Path) -> Result<(), StoreError>,
 {
-    match pair.rollback_created_with(dir, event_path, context_path, remove_fn, sync_dir_fn) {
+    match pair.rollback_created_with(
+        dir_anchor,
+        spec.dir,
+        spec.event_path,
+        spec.context_path,
+        remove_fn,
+        sync_dir_fn,
+    ) {
         Ok(()) => primary,
         Err(cleanup_err) => {
             StoreError::Backend(format!("{primary}; failed to roll back logs: {cleanup_err}"))
@@ -619,7 +754,9 @@ where
 }
 
 fn rollback_single_event_error<R, S>(
+    dir_anchor: &DirAnchor,
     dir: &Path,
+    event_file: &File,
     event_path: &Path,
     primary: StoreError,
     remove_fn: &mut R,
@@ -629,20 +766,25 @@ where
     R: FnMut(&Path) -> io::Result<()>,
     S: FnMut(&Path) -> Result<(), StoreError>,
 {
-    match remove_file_ignoring_not_found_with(event_path, remove_fn) {
-        Ok(()) => match sync_dir_fn(dir) {
+    if let Err(err) = dir_anchor.ensure_matches(dir) {
+        return StoreError::Backend(format!(
+            "{primary}; failed to roll back newly created event log `{}`: {err}",
+            event_path.display()
+        ));
+    }
+    match remove_owned_locked_file_with(event_file, event_path, remove_fn) {
+        Ok(true) => match sync_dir_fn(dir) {
             Ok(()) => primary,
             Err(sync_err) => StoreError::Backend(format!(
                 "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
                 event_path.display()
             )),
         },
-        Err(cleanup_err) => attach_cleanup_error(
-            &primary,
-            "roll back newly created event log",
-            event_path,
-            &cleanup_err,
-        ),
+        Ok(false) => primary,
+        Err(cleanup_err) => StoreError::Backend(format!(
+            "{primary}; failed to roll back newly created event log `{}`: {cleanup_err}",
+            event_path.display()
+        )),
     }
 }
 
@@ -893,6 +1035,7 @@ impl LockedFile {
 
     fn materialize_and_repair_pair_with_ops<S, T, R>(
         spec: &PairMaterializeSpec<'_>,
+        dir_anchor: &DirAnchor,
         event_existing: Option<Self>,
         context_existing: Option<Self>,
         ops: &mut PairMaterializeOps<S, T, R>,
@@ -915,7 +1058,9 @@ impl LockedFile {
                 Err(err) => {
                     return Err(if created_event {
                         rollback_single_event_error(
+                            dir_anchor,
                             spec.dir,
+                            event_file.as_file(),
                             spec.event_path,
                             err,
                             &mut ops.remove,
@@ -932,9 +1077,8 @@ impl LockedFile {
         if let Err(err) = (ops.sync_dir)(spec.dir) {
             return Err(rollback_pair_error(
                 &pair,
-                spec.dir,
-                spec.event_path,
-                spec.context_path,
+                dir_anchor,
+                spec,
                 err,
                 &mut ops.remove,
                 &mut ops.sync_dir,
@@ -950,9 +1094,8 @@ impl LockedFile {
             );
             return Err(rollback_pair_error(
                 &pair,
-                spec.dir,
-                spec.event_path,
-                spec.context_path,
+                dir_anchor,
+                spec,
                 primary,
                 &mut ops.remove,
                 &mut ops.sync_dir,
@@ -968,9 +1111,8 @@ impl LockedFile {
             );
             return Err(rollback_pair_error(
                 &pair,
-                spec.dir,
-                spec.event_path,
-                spec.context_path,
+                dir_anchor,
+                spec,
                 primary,
                 &mut ops.remove,
                 &mut ops.sync_dir,
@@ -2226,11 +2368,21 @@ impl<Item> DurableContextStore<Item> {
 
 struct PreparedSessionLogs<Item> {
     canonical_dir: PathBuf,
+    dir_anchor: DirAnchor,
     event_path: PathBuf,
     context_path: PathBuf,
     pair: MaterializedLogPair,
     replayed_events: ReplayedLog,
     replayed_contexts: ReplayedContextLog<Item>,
+}
+
+impl<Item> PreparedSessionLogs<Item> {
+    fn verify_identities(&self) -> Result<(), StoreError> {
+        self.dir_anchor.ensure_matches(&self.canonical_dir)?;
+        ensure_locked_file_still_at_path(self.pair.event_file.as_file(), &self.event_path)?;
+        ensure_locked_file_still_at_path(self.pair.context_file.as_file(), &self.context_path)?;
+        Ok(())
+    }
 }
 
 impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
@@ -2436,9 +2588,12 @@ impl SessionPersistence {
         CR: FnMut(&Path) -> io::Result<()>,
     {
         let prepared = self.prepare_session_logs_with_ops(guard, &mut ops)?;
-        if let Err(err) = commit(&prepared.canonical_dir) {
+        let commit_res = commit(&prepared.canonical_dir)
+            .and_then(|()| prepared.verify_identities().map_err(E::from));
+        if let Err(err) = commit_res {
             return Err(
                 match prepared.pair.rollback_created_with(
+                    &prepared.dir_anchor,
                     &prepared.canonical_dir,
                     &prepared.event_path,
                     &prepared.context_path,
@@ -2485,9 +2640,8 @@ impl SessionPersistence {
         R: FnMut(&Path) -> io::Result<()>,
     {
         ensure_session_dir(&self.dir).map_err(E::from)?;
-        let canonical_dir = fs::canonicalize(&self.dir).map_err(|err| {
-            E::from(io_backend_error("canonicalize session directory", &self.dir, &err))
-        })?;
+        let (canonical_dir, dir_anchor) =
+            canonicalize_and_anchor_dir(&self.dir).map_err(E::from)?;
         let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
         let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
 
@@ -2529,6 +2683,7 @@ impl SessionPersistence {
             rejected: replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
         };
         guard(&canonical_dir, &snapshot, &replayed_contexts.store)?;
+        dir_anchor.ensure_matches(&canonical_dir).map_err(E::from)?;
 
         let spec = PairMaterializeSpec {
             dir: &canonical_dir,
@@ -2545,6 +2700,7 @@ impl SessionPersistence {
         };
         let pair = LockedFile::materialize_and_repair_pair_with_ops(
             &spec,
+            &dir_anchor,
             event_existing,
             context_existing,
             ops,
@@ -2553,6 +2709,7 @@ impl SessionPersistence {
 
         Ok(PreparedSessionLogs {
             canonical_dir,
+            dir_anchor,
             event_path,
             context_path,
             pair,
@@ -5060,6 +5217,256 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            #[cfg(unix)]
+            #[test]
+            fn refuses_split_and_preserves_replacement_logs_when_directory_is_replaced() {
+                let checked = (|| -> Option<()> {
+                    // 1. Populated replacement + failing commit -> replacement logs stay intact!
+                    let root = TempSessionDir::new("dir-replace-populated").ok()?;
+                    let state = root.parent_path().join("state");
+                    let old = root.parent_path().join("old");
+                    let other = root.parent_path().join("other");
+                    fs::create_dir_all(&state).ok()?;
+                    fs::create_dir_all(&other).ok()?;
+                    let other_ev = b"{\"kind\":\"other-ev\"}\n";
+                    let other_ctx = b"{\"kind\":\"other-ctx\"}\n";
+                    fs::write(other.join(EVENT_LOG_FILE_NAME), other_ev).ok()?;
+                    fs::write(other.join(CONTEXT_LOG_FILE_NAME), other_ctx).ok()?;
+
+                    let bundle = SessionPersistence::open(&state).ok()?;
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |canonical_dir| {
+                            fs::rename(canonical_dir, &old)
+                                .and_then(|()| fs::rename(&other, canonical_dir))
+                                .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            Err(StoreError::Backend("bindings exist".to_owned()))
+                        },
+                    );
+                    assert!(matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("bindings exist")
+                                && msg.contains("removed or replaced")
+                                && msg.contains("refused to unlink logs")
+                    ));
+                    assert_eq!(
+                        fs::read(state.join(EVENT_LOG_FILE_NAME)).ok().as_deref(),
+                        Some(&other_ev[..])
+                    );
+                    assert_eq!(
+                        fs::read(state.join(CONTEXT_LOG_FILE_NAME)).ok().as_deref(),
+                        Some(&other_ctx[..])
+                    );
+                    assert!(old.join(EVENT_LOG_FILE_NAME).is_file());
+
+                    // 2. Empty replacement + succeeding commit -> fails closed, no split session!
+                    let root2 = TempSessionDir::new("dir-replace-empty").ok()?;
+                    let state2 = root2.parent_path().join("state2");
+                    let old2 = root2.parent_path().join("old2");
+                    let empty2 = root2.parent_path().join("empty2");
+                    fs::create_dir_all(&state2).ok()?;
+                    fs::create_dir_all(&empty2).ok()?;
+                    let bundle2 = SessionPersistence::open(&state2).ok()?;
+                    let res2 = bundle2.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |canonical_dir| {
+                            fs::rename(canonical_dir, &old2)
+                                .and_then(|()| fs::rename(&empty2, canonical_dir))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        },
+                    );
+                    assert!(matches!(
+                        res2,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    ));
+                    assert!(!state2.join(EVENT_LOG_FILE_NAME).exists());
+                    assert!(!state2.join(CONTEXT_LOG_FILE_NAME).exists());
+
+                    // 3. Directory replaced during guard -> fails closed before creating logs!
+                    let root3 = TempSessionDir::new("dir-replace-guard").ok()?;
+                    let state3 = root3.parent_path().join("state3");
+                    let old3 = root3.parent_path().join("old3");
+                    let empty3 = root3.parent_path().join("empty3");
+                    fs::create_dir_all(&state3).ok()?;
+                    fs::create_dir_all(&empty3).ok()?;
+                    let bundle3 = SessionPersistence::open(&state3).ok()?;
+                    let res3 = bundle3.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |canonical_dir, _, _| {
+                            fs::rename(canonical_dir, &old3)
+                                .and_then(|()| fs::rename(&empty3, canonical_dir))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        },
+                        |_| Ok(()),
+                    );
+                    assert!(matches!(
+                        res3,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    ));
+                    assert!(!state3.join(EVENT_LOG_FILE_NAME).exists());
+                    assert!(!state3.join(CONTEXT_LOG_FILE_NAME).exists());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn preserves_replaced_log_files_during_commit_rollback() {
+                let checked = (|| -> Option<()> {
+                    // 1. Replacing event_log.jsonl inside the same dir during commit fails closed
+                    //    and preserves the replacement event_log while rolling back contexts.jsonl.
+                    let d1 = TempSessionDir::new("replace-ev-file").ok()?;
+                    let b1 = SessionPersistence::open(d1.path()).ok()?;
+                    let rep_ev = b"{\"replaced\":\"ev\"}\n";
+                    let r1 = b1.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |dir| {
+                            fs::remove_file(dir.join(EVENT_LOG_FILE_NAME))
+                                .and_then(|()| fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        },
+                    );
+                    assert!(matches!(
+                        r1,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("unlinked or replaced")
+                                && msg.contains("refused to roll back replaced log")
+                    ));
+                    assert_eq!(fs::read(b1.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
+                    assert!(!b1.context_log_path().exists());
+
+                    // 2. Replacing contexts.jsonl inside the same dir during commit fails closed
+                    //    and preserves the replacement contexts.jsonl while rolling back event_log.
+                    let d2 = TempSessionDir::new("replace-ctx-file").ok()?;
+                    let b2 = SessionPersistence::open(d2.path()).ok()?;
+                    let rep_ctx = b"{\"replaced\":\"ctx\"}\n";
+                    let r2 = b2.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |dir| {
+                            fs::remove_file(dir.join(CONTEXT_LOG_FILE_NAME))
+                                .and_then(|()| fs::write(dir.join(CONTEXT_LOG_FILE_NAME), rep_ctx))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        },
+                    );
+                    assert!(matches!(
+                        r2,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("unlinked or replaced")
+                                && msg.contains("refused to roll back replaced log")
+                    ));
+                    assert_eq!(fs::read(b2.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
+                    assert!(!b2.event_log_path().exists());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn covers_dir_anchor_and_single_event_rollback_identity_guards() {
+                use super::super::super::{
+                    DirAnchor, PathIdentityCheck, canonicalize_and_anchor_dir_with,
+                    dir_identity_check, ensure_dir_identity_matches,
+                    ensure_locked_file_still_at_path_for_check, remove_path,
+                    rollback_single_event_error,
+                };
+
+                let checked = (|| -> Option<()> {
+                    let d3 = TempSessionDir::new("dir-anchor-helpers").ok()?;
+                    fs::create_dir_all(d3.path()).ok()?;
+                    let anchor = DirAnchor::open(d3.path()).ok()?;
+                    let meta_ok = fs::metadata(d3.path()).ok()?;
+                    assert_eq!(
+                        dir_identity_check((0, 0), Ok(meta_ok), d3.path()),
+                        Ok(PathIdentityCheck::Mismatch)
+                    );
+                    assert_eq!(
+                        dir_identity_check(
+                            (0, 0),
+                            Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+                            d3.path(),
+                        ),
+                        Ok(PathIdentityCheck::Missing)
+                    );
+                    assert!(matches!(
+                        dir_identity_check(
+                            (0, 0),
+                            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+                            d3.path(),
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("verify session directory")
+                    ));
+                    assert!(matches!(
+                        ensure_dir_identity_matches(
+                            Err(StoreError::Backend("dir err".into())),
+                            d3.path(),
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "dir err"
+                    ));
+                    assert!(matches!(
+                        ensure_locked_file_still_at_path_for_check(
+                            Err(StoreError::Backend("file err".into())),
+                            d3.path(),
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg == "file err"
+                    ));
+                    assert!(DirAnchor::open(&d3.path().join("missing")).is_err());
+                    assert!(
+                        DirAnchor::open_with(d3.path(), File::open, |_| {
+                            Err(io::Error::other("meta err"))
+                        })
+                        .is_err()
+                    );
+                    assert!(
+                        canonicalize_and_anchor_dir_with(
+                            &d3.path().join("missing"),
+                            DirAnchor::open,
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        canonicalize_and_anchor_dir_with(d3.path(), |_| {
+                            Err(StoreError::Backend("anchor err".into()))
+                        })
+                        .is_err()
+                    );
+
+                    let ev_path = d3.path().join(EVENT_LOG_FILE_NAME);
+                    let ev_file = File::create(&ev_path).ok()?;
+                    fs::remove_file(&ev_path).ok()?;
+                    let mut rm = remove_path;
+                    let mut sd = sync_dir;
+                    let res_missing = rollback_single_event_error(
+                        &anchor,
+                        d3.path(),
+                        &ev_file,
+                        &ev_path,
+                        StoreError::Backend("primary".into()),
+                        &mut rm,
+                        &mut sd,
+                    );
+                    assert_eq!(res_missing, StoreError::Backend("primary".into()));
+                    let other_dir = d3.parent_path().join("other-anchor");
+                    fs::create_dir_all(&other_dir).ok()?;
+                    let res_wrong_dir = rollback_single_event_error(
+                        &anchor,
+                        &other_dir,
+                        &ev_file,
+                        &other_dir.join(EVENT_LOG_FILE_NAME),
+                        StoreError::Backend("primary".into()),
+                        &mut rm,
+                        &mut sd,
+                    );
+                    assert!(matches!(
+                        res_wrong_dir,
+                        StoreError::Backend(ref msg) if msg.contains("removed or replaced")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 
@@ -6831,6 +7238,52 @@ mod proptests {
                         );
                         prop_assert!(primary_only);
                     }
+                }
+
+                #[cfg(unix)]
+                #[test]
+                fn preserves_replacement_session_logs_across_directory_replacement(
+                    ev_payload in prop::collection::vec(any::<u8>(), 0..=48),
+                    ctx_payload in prop::collection::vec(any::<u8>(), 0..=48),
+                    commit_ok in any::<bool>(),
+                ) {
+                    let Ok(root) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    let state = root.parent_path().join("state");
+                    let old = root.parent_path().join("old");
+                    let other = root.parent_path().join("other");
+                    prop_assert!(fs::create_dir_all(&state).is_ok());
+                    prop_assert!(fs::create_dir_all(&other).is_ok());
+                    prop_assert!(fs::write(other.join(EVENT_LOG_FILE_NAME), &ev_payload).is_ok());
+                    prop_assert!(fs::write(other.join(CONTEXT_LOG_FILE_NAME), &ctx_payload).is_ok());
+
+                    let Ok(bundle) = SessionPersistence::open(&state) else {
+                        return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                    };
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |canonical_dir| {
+                            fs::rename(canonical_dir, &old)
+                                .and_then(|()| fs::rename(&other, canonical_dir))
+                                .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            if commit_ok {
+                                Ok(())
+                            } else {
+                                Err(StoreError::Backend("commit failed".to_owned()))
+                            }
+                        },
+                    );
+                    let failed_closed = matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    );
+                    prop_assert!(failed_closed);
+                    prop_assert_eq!(fs::read(state.join(EVENT_LOG_FILE_NAME)).ok(), Some(ev_payload));
+                    prop_assert_eq!(
+                        fs::read(state.join(CONTEXT_LOG_FILE_NAME)).ok(),
+                        Some(ctx_payload)
+                    );
                 }
             }
         }
