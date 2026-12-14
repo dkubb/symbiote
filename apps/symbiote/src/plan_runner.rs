@@ -5584,6 +5584,110 @@ tasks:
         }
 
         #[test]
+        fn full_fresh_startup_observes_exclusive_lock_contention() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("full-startup-lock-contention").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
+
+                // 1. A live writer holding event_log.jsonl lock after readonly preflight causes
+                //    lock contention (proving the guard acquires the OS lock rather than
+                //    performing a second read-only validation).
+                let contended_dir = tmp.path.join("raced-contended-lock");
+                fs::create_dir(&contended_dir).ok()?;
+                let contended_state = tmp.state_dir("raced-contended-lock")?;
+                let mut live_holder: Option<symbiote_runtime::FileEventLogStore> = None;
+                let mut contended_after_guard = false;
+                let contended_res =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_race_hooks(
+                        &contended_state,
+                        &encoded,
+                        &small_ctx,
+                        || {
+                            live_holder =
+                                symbiote_runtime::FileEventLogStore::open(&contended_dir).ok();
+                        },
+                        |_| {
+                            contended_after_guard = true;
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    );
+                assert!(live_holder.is_some());
+                assert!(matches!(
+                    contended_res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("exclusive lock")
+                ));
+                assert!(!contended_after_guard);
+                assert!(!contended_dir.join("contexts.jsonl").exists());
+                assert!(!contended_dir.join("plan_bindings.json").exists());
+                drop(live_holder);
+
+                // 2. Inside the guarded commit operation, probing either session log with a second
+                //    handle observes active exclusive lock contention (WouldBlock).
+                let locked_dir = tmp.path.join("observe-held-locks");
+                fs::create_dir(&locked_dir).ok()?;
+                let locked_state = tmp.state_dir("observe-held-locks")?;
+                let mut observed_event_lock = false;
+                let mut observed_context_lock = false;
+                let (ev_store, ctx_log, _) =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_race_hooks(
+                        &locked_state,
+                        &encoded,
+                        &small_ctx,
+                        || {},
+                        |_| Ok(()),
+                        |canonical_dir| {
+                            let ev_probe = fs::OpenOptions::new()
+                                .read(true)
+                                .append(true)
+                                .open(canonical_dir.join("event_log.jsonl"))
+                                .map_err(|err| AppError::Io {
+                                    operation: "probe event log lock",
+                                    detail: err.to_string(),
+                                })?;
+                            observed_event_lock =
+                                matches!(ev_probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+                            let ctx_probe = fs::OpenOptions::new()
+                                .read(true)
+                                .append(true)
+                                .open(canonical_dir.join("contexts.jsonl"))
+                                .map_err(|err| AppError::Io {
+                                    operation: "probe context log lock",
+                                    detail: err.to_string(),
+                                })?;
+                            observed_context_lock =
+                                matches!(ctx_probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+                            Ok(())
+                        },
+                    )
+                    .ok()?;
+                assert!(observed_event_lock);
+                assert!(observed_context_lock);
+                drop((ev_store, ctx_log));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn refused_resume_on_locked_context_log_preserves_torn_event_log_bytes() {
             use std::io::Write as _;
 
