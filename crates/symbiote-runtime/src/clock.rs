@@ -659,7 +659,7 @@ mod proptests {
     use std::sync::Arc;
     use symbiote_kernel::EpochMillis;
 
-    use super::{ClockPort, ManualClock, MonotonicInstant};
+    use super::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 
     mod monotonic_instant {
         use super::*;
@@ -752,6 +752,81 @@ mod proptests {
                             origin.saturating_add_millis(next.as_millis())
                         );
                         prev = next;
+                    }
+                }
+            }
+        }
+    }
+
+    mod system_clock {
+        use super::*;
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn always_returns_unit_system_clock(_seed in any::<u8>()) {
+                    prop_assert_eq!(SystemClock::new(), SystemClock);
+                }
+            }
+        }
+
+        mod clock_port {
+            use super::*;
+
+            mod now {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(8))]
+
+                    #[test]
+                    fn repeated_samples_never_move_backwards(samples in 1usize..=8) {
+                        let clock = SystemClock::new();
+                        let mut prev = clock.now();
+                        for _ in 0..samples {
+                            let next = clock.now();
+                            prop_assert!(next >= prev);
+                            prev = next;
+                        }
+                    }
+                }
+            }
+
+            mod now_epoch_millis {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(8))]
+
+                    #[test]
+                    fn always_reports_positive_unix_epoch_millis(samples in 1usize..=4) {
+                        let clock = SystemClock::new();
+                        for _ in 0..samples {
+                            prop_assert!(clock.now_epoch_millis().as_millis() > 0);
+                        }
+                    }
+                }
+            }
+
+            mod sleep {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(4))]
+
+                    #[test]
+                    fn sleeps_for_small_durations_without_reversing_monotonic_clock(
+                        millis in 0u64..=1,
+                    ) {
+                        let clock = SystemClock::new();
+                        let before = clock.now();
+                        clock.sleep(Duration::from_millis(millis));
+                        let after = clock.now();
+                        prop_assert!(after >= before);
                     }
                 }
             }
