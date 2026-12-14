@@ -496,8 +496,56 @@ impl JsonSchema for PlainZ {
     }
 }
 
+struct FramedActionLeft;
+impl JsonSchema for FramedActionLeft {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FramedActionLeft")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("1:X, 1:Y")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+struct FramedGuardRight;
+impl JsonSchema for FramedGuardRight {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FramedGuardRight")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("1:Y, 1:Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        bool::json_schema(generator)
+    }
+}
+
+/// Bound to `spec/features/petri.feature` (`@PETRI-14`).
 #[test]
 fn comma_bearing_parameter_schema_ids_stay_disjoint_across_all_petri_types() {
+    assert_eq!(
+        <TransitionBody<CommaActionLeft, PlainZ> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_petri::net::TransitionBody<4:X, Y, 1:Z>"
+    );
+    assert_eq!(
+        <Transition<CommaActionLeft, PlainZ> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_petri::net::Transition<4:X, Y, 1:Z>"
+    );
+    assert_eq!(
+        <PetriNet<CommaActionLeft, PlainZ> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_petri::net::PetriNet<4:X, Y, 1:Z>"
+    );
+    assert_eq!(
+        <WorkflowNet<CommaActionLeft, PlainZ> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_petri::workflow::WorkflowNet<4:X, Y, 1:Z>"
+    );
+    assert_eq!(
+        <ColoredToken<CommaActionLeft, PlainZ, bool> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_petri::token::ColoredToken<4:X, Y, 1:Z, 7:boolean>"
+    );
+
     assert_ne!(
         <TransitionBody<CommaActionLeft, PlainZ> as JsonSchema>::schema_id(),
         <TransitionBody<PlainX, CommaGuardRight> as JsonSchema>::schema_id()
@@ -519,6 +567,27 @@ fn comma_bearing_parameter_schema_ids_stay_disjoint_across_all_petri_types() {
         <ColoredToken<PlainX, CommaGuardRight, bool> as JsonSchema>::schema_id()
     );
 
+    assert_ne!(
+        <TransitionBody<FramedActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <TransitionBody<PlainX, FramedGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Transition<FramedActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <Transition<PlainX, FramedGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <PetriNet<FramedActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <PetriNet<PlainX, FramedGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <WorkflowNet<FramedActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <WorkflowNet<PlainX, FramedGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <ColoredToken<FramedActionLeft, PlainZ, bool> as JsonSchema>::schema_id(),
+        <ColoredToken<PlainX, FramedGuardRight, bool> as JsonSchema>::schema_id()
+    );
+
     let wf_pair = schemars::schema_for!((
         WorkflowNet<CommaActionLeft, PlainZ>,
         WorkflowNet<PlainX, CommaGuardRight>
@@ -528,6 +597,14 @@ fn comma_bearing_parameter_schema_ids_stay_disjoint_across_all_petri_types() {
     assert!(validate_schema(&wf_pair, &json!([first_wf, second_wf])));
     assert!(!validate_schema(&wf_pair, &json!([first_wf, first_wf])));
     assert!(!validate_schema(&wf_pair, &json!([second_wf, second_wf])));
+
+    let framed_pair = schemars::schema_for!((
+        WorkflowNet<FramedActionLeft, PlainZ>,
+        WorkflowNet<PlainX, FramedGuardRight>
+    ));
+    assert!(validate_schema(&framed_pair, &json!([first_wf, second_wf])));
+    assert!(!validate_schema(&framed_pair, &json!([first_wf, first_wf])));
+    assert!(!validate_schema(&framed_pair, &json!([second_wf, second_wf])));
 }
 
 #[test]

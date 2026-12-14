@@ -111,4 +111,14 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       And C1 and C2 never chain through each other's spliced entry places
       And the resulting PetriNet satisfies PetriNet::try_new and ConflictsResolved while invalid bounds return the same SpliceError variants as splice
 
+  Rule: Generic Petri JsonSchema IDs prevent parameter delimiter collisions
+
+    @PETRI-14
+    Scenario: Length-prefixed schema_id stays disjoint for delimiter types
+      Given generic Petri types with comma-bearing and colon-bearing type IDs
+      When JsonSchema::schema_id runs on PetriNet, WorkflowNet, and Token types
+      Then each parameter schema_id uses the <len>:<id> length-prefixed form
+      And distinct parameter combinations produce distinct schema_id values
+      And combined tuple schemas keep separate definitions that validate
+
 
