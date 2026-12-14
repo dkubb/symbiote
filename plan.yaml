@@ -948,12 +948,13 @@ tasks:
 - id: T-BUG-ADAPTER-PASS41
   title: Fix adapter Linux build, termination ownership, JoinHandle exit, lock-free deadlines, and sim determinism
   description: 'Follow-up from Codex Pass 41 on T-BUG-ADAPTER-TERM-AND-DEADLINE (6 P1, 8 P2, 1 P3): (1) P1: fix Linux unused-fn build failure on process_group_is_absent_via_kill_zero AND P1 #6 Linux /proc hidepid=2 group-stop visibility gap (use kill(-pgid, 0) / mountinfo hidepid detection so invisible same-group descendants cannot be falsely confirmed stopped); (2) P1: preserve explicit unconfirmed-termination ownership across exhausted synchronous process/curl cleanup and initialization errors instead of dropping ManagedChild and releasing scheduler capacity; (3) P1: retain JoinHandle in threaded CLI and HTTP handles so confirmed stop / terminal reporting requires actual thread completion (not premature channel drop on early return or normal result receipt) while keeping coordinator polling nonblocking; (4) P1: make configured timeout ceiling lock-free / independent of the execution mutex so next_job_deadline cannot deadlock behind active I/O; (5) P1: anchor monotonic clock BEFORE remaining-budget epoch calculation and preserve durable deadline for concurrent CLI/LLM completion checks; (6) P2: parse Linux /proc/<pid>/stat as raw bytes (tolerant of truncated non-UTF-8 comm), carry absolute execution deadline through setup in StdProcessRunner and threaded wrappers, delegate next_job_deadline/next_job_deadline_for in OrderedWorkerPort, route successful cancel-retry termination through deadline-aware confirmation helper, inject DeterministicClock into seeded symbiote-sim adapter_chaos/concurrent_adapter_chaos loops, finish RTI isolation for EpochMillis/ClockPort/SystemClock/CliFailureSummary, keep queued sync CLI route stable across submission-to-execution, replace 20ms sleep races in thread-cancellation tests with explicit sync barriers, and fix runtime_scenarios.rs:4392 recovery comment.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-TERM-AND-DEADLINE
   git_branch: dkubb/fix/adapter-pass41
-  git_base_revision: 9024cc51d8fe9058cc997f30e8b22b8fc64f4e4f
+  git_base_revision: 8adb108c972c8b4867c07f69bc1d494c017bfd4f
+  git_head_revision: 4b98983b7fd166230afd37cba404d927634a8434
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
