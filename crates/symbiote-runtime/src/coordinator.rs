@@ -1119,7 +1119,7 @@ where
             let Some(report) = self.pending_report.as_ref() else {
                 break;
             };
-            if is_capped_late_notification(self.persisted.view(), report) {
+            if is_capped_droppable_report(self.persisted.view(), report) {
                 if let Some(completed_report) = self.pending_report.take() {
                     self.pending_report_event_id = None;
                     self.acknowledge_pending_report(&completed_report);
@@ -1760,6 +1760,26 @@ fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerRep
         && (!count.can_record() || !view.session_late_notification_count().can_record())
 }
 
+fn is_capped_retry_evidence<Item>(view: ExecutionView<'_>, report: &WorkerReport<Item>) -> bool {
+    let WorkerReport::RetryEvidence { job, .. } = report else {
+        return false;
+    };
+    let Some(record) = view.job(*job) else {
+        return false;
+    };
+    if record.phase != JobPhase::InDoubt {
+        return false;
+    }
+    if record.cancel_requested {
+        return true;
+    }
+    view.retry_evidence_count(*job).is_some_and(|count| !count.can_record())
+}
+
+fn is_capped_droppable_report<Item>(view: ExecutionView<'_>, report: &WorkerReport<Item>) -> bool {
+    is_capped_late_notification(view, report) || is_capped_retry_evidence(view, report)
+}
+
 fn reconcile_persisted_unacknowledged_report<
     Item: Clone + Eq,
     S,
@@ -1784,7 +1804,7 @@ fn reconcile_persisted_unacknowledged_report<
         worker.acknowledge_report(report.job_id());
         return false;
     }
-    if is_capped_late_notification(persisted.view(), &report) {
+    if is_capped_droppable_report(persisted.view(), &report) {
         worker.acknowledge_report(report.job_id());
         return true;
     }
@@ -8312,6 +8332,95 @@ mod tests {
                     coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
                     Some(JobPhase::Submitted)
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn excess_retry_evidence_drops_bounded_without_exhausting_rejected_capacity() {
+            use symbiote_kernel::{MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::with_rejected_limits(1, 1024),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<416>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Queue 18 distinct typed RetryEvidence reports followed by a healthy Reconciled.
+                for idx in 1u64..=18 {
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx).ok()?);
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+                }
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+
+                for _ in 0..MAX_RETRY_EVIDENCE_PER_JOB {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                assert_eq!(coord.view().retry_evidence_count(j1), Some(RetryEvidenceCount::MAX));
+
+                // Next tick drops excess reports 17 and 18 under the drop budget without consuming
+                // the single rejected slot, and processes the healthy Reconciled report cleanly.
+                let acked_before = coord.worker().acked;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.worker().acked - acked_before, 3);
+                assert_eq!(coord.view().event_log().rejected().len(), 0);
+
+                // Also verify excess RetryEvidence on a cancel_requested InDoubt job drops cleanly.
+                let mut cancelled = Coordinator::new(
+                    InMemoryEventLogStore::with_rejected_limits(1, 1024),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    cancelled
+                        .start_session(SessionId::const_new::<417>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(cancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(cancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(cancelled.request_cancel(j1).ok()?);
+                cancelled.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(cancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for idx in 1u64..=3 {
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx).ok()?);
+                    cancelled
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+                }
+                assert_eq!(cancelled.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(cancelled.view().event_log().rejected().len(), 0);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
