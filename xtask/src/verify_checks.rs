@@ -1204,10 +1204,7 @@ fn flatten_syn_use_tree(
     match tree {
         syn::UseTree::Path(path_node) => {
             let mut next = prefix.to_vec();
-            let seg = unraw_ident(&path_node.ident);
-            if seg != "self" {
-                next.push(seg);
-            }
+            next.push(unraw_ident(&path_node.ident));
             flatten_syn_use_tree(&path_node.tree, leading_colon, is_exported, &next, out);
         }
         syn::UseTree::Name(name_node) => {
@@ -1560,6 +1557,17 @@ impl VerinScopeGraph {
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
                 self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
+                eval_verin_unresolved_suffix_fallback(rest, local_name, &mut delta);
+                return delta;
+            }
+            if let ["self", rest @ ..] = segs.as_slice() {
+                self.eval_from_nodes(
+                    mod_id,
+                    BTreeSet::from([mod_id]),
+                    rest,
+                    local_name,
+                    &mut delta,
+                );
                 eval_verin_unresolved_suffix_fallback(rest, local_name, &mut delta);
                 return delta;
             }
@@ -2965,6 +2973,21 @@ impl JsonSchemaScopeGraph {
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
                 self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
+                if matches!(rest, [.., "JsonSchema"])
+                    && let Some(alias) = local_name
+                {
+                    delta.traits.insert(alias.to_owned());
+                }
+                return delta;
+            }
+            if let ["self", rest @ ..] = segs.as_slice() {
+                self.eval_from_nodes(
+                    mod_id,
+                    BTreeSet::from([mod_id]),
+                    rest,
+                    local_name,
+                    &mut delta,
+                );
                 if matches!(rest, [.., "JsonSchema"])
                     && let Some(alias) = local_name
                 {
@@ -6912,8 +6935,20 @@ fn collect_pub_traits_in_item_macro(
 
 const MAX_IMPORT_CANDIDATES: usize = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportTarget {
+    path: Vec<String>,
+    absolute: bool,
+}
+
 fn push_unique_candidate(out: &mut Vec<Vec<String>>, cand: Vec<String>) {
     if !cand.is_empty() && out.len() < MAX_IMPORT_CANDIDATES && !out.contains(&cand) {
+        out.push(cand);
+    }
+}
+
+fn push_unique_target(out: &mut Vec<ImportTarget>, cand: ImportTarget) {
+    if !cand.path.is_empty() && out.len() < MAX_IMPORT_CANDIDATES && !out.contains(&cand) {
         out.push(cand);
     }
 }
@@ -6922,10 +6957,10 @@ fn push_unique_candidate(out: &mut Vec<Vec<String>>, cand: Vec<String>) {
 struct ImportScope {
     crate_ident: String,
     parent: Option<Box<Self>>,
-    aliases: BTreeMap<String, Vec<Vec<String>>>,
+    aliases: BTreeMap<String, Vec<ImportTarget>>,
     local_defs: BTreeMap<String, Vec<String>>,
-    super_glob_aliases: BTreeMap<String, Vec<Vec<String>>>,
-    globs: Vec<Vec<String>>,
+    super_glob_aliases: BTreeMap<String, Vec<ImportTarget>>,
+    globs: Vec<ImportTarget>,
 }
 
 impl ImportScope {
@@ -7004,9 +7039,9 @@ impl ImportScope {
                                     .or_insert_with(|| v.clone());
                             }
                             for (k, v) in &ancestor_scope.local_defs {
-                                self.super_glob_aliases
-                                    .entry(k.clone())
-                                    .or_insert_with(|| vec![v.clone()]);
+                                self.super_glob_aliases.entry(k.clone()).or_insert_with(|| {
+                                    vec![ImportTarget { path: v.clone(), absolute: true }]
+                                });
                             }
                             for (k, v) in &ancestor_scope.super_glob_aliases {
                                 self.super_glob_aliases
@@ -7014,12 +7049,12 @@ impl ImportScope {
                                     .or_insert_with(|| v.clone());
                             }
                             for g in &ancestor_scope.globs {
-                                push_unique_candidate(&mut self.globs, g.clone());
+                                push_unique_target(&mut self.globs, g.clone());
                             }
                         }
                     } else {
                         for prefix in expanded {
-                            push_unique_candidate(&mut self.globs, prefix);
+                            push_unique_target(&mut self.globs, prefix);
                         }
                     }
                 }
@@ -7091,6 +7126,92 @@ impl ImportScope {
         Ok(())
     }
 
+    fn expand_alias_target(
+        target: &ImportTarget,
+        snapshot: &BTreeMap<String, Vec<ImportTarget>>,
+        local_defs: &BTreeMap<String, Vec<String>>,
+        super_glob_aliases: &BTreeMap<String, Vec<ImportTarget>>,
+        out: &mut Vec<ImportTarget>,
+    ) {
+        if target.absolute {
+            push_unique_target(out, target.clone());
+            return;
+        }
+        if target.path.first().map(String::as_str) == Some("self") {
+            let Some(second) = target.path.get(1) else {
+                push_unique_target(out, target.clone());
+                return;
+            };
+            if let Some(local) = local_defs.get(second) {
+                let mut rebuilt = local.clone();
+                rebuilt.extend(target.path.iter().skip(2).cloned());
+                push_unique_target(out, ImportTarget { path: rebuilt, absolute: true });
+                return;
+            }
+            if let Some(replacements) = snapshot.get(second) {
+                let mut expanded_any = false;
+                for replacement in replacements {
+                    if replacement.path.first().map(String::as_str) != Some("self") {
+                        let mut rebuilt = replacement.path.clone();
+                        rebuilt.extend(target.path.iter().skip(2).cloned());
+                        push_unique_target(
+                            out,
+                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
+                        );
+                        expanded_any = true;
+                    }
+                }
+                if expanded_any {
+                    return;
+                }
+            }
+            if let Some(replacements) = super_glob_aliases.get(second) {
+                let mut expanded_any = false;
+                for replacement in replacements {
+                    if replacement.path.first().map(String::as_str) != Some("self") {
+                        let mut rebuilt = replacement.path.clone();
+                        rebuilt.extend(target.path.iter().skip(2).cloned());
+                        push_unique_target(
+                            out,
+                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
+                        );
+                        expanded_any = true;
+                    }
+                }
+                if expanded_any {
+                    return;
+                }
+            }
+            push_unique_target(out, target.clone());
+            return;
+        }
+        if let Some(first) = target.path.first() {
+            if let Some(replacements) = snapshot.get(first) {
+                let mut expanded_any = false;
+                for replacement in replacements {
+                    if replacement.path.first() != Some(first) {
+                        let mut rebuilt = replacement.path.clone();
+                        rebuilt.extend(target.path.iter().skip(1).cloned());
+                        push_unique_target(
+                            out,
+                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
+                        );
+                        expanded_any = true;
+                    }
+                }
+                if expanded_any {
+                    return;
+                }
+            } else if let Some(local) = local_defs.get(first) {
+                let mut rebuilt = local.clone();
+                rebuilt.extend(target.path.iter().skip(1).cloned());
+                push_unique_target(out, ImportTarget { path: rebuilt, absolute: true });
+                return;
+            }
+        }
+        push_unique_target(out, target.clone());
+    }
+
     fn resolve_chained_aliases(&mut self) {
         // Resolve chained module aliases (e.g. `use symbiote_runtime as rt; use rt::ClockPort;`).
         for _ in 0..8 {
@@ -7099,24 +7220,13 @@ impl ImportScope {
             for targets in self.aliases.values_mut() {
                 let mut rebuilt_all = Vec::new();
                 for target in targets.iter() {
-                    if let Some(first) = target.first()
-                        && let Some(replacements) = snapshot.get(first)
-                    {
-                        let mut expanded_any = false;
-                        for replacement in replacements {
-                            if replacement.first() != Some(first) {
-                                let mut rebuilt = replacement.clone();
-                                rebuilt.extend(target.iter().skip(1).cloned());
-                                push_unique_candidate(&mut rebuilt_all, rebuilt);
-                                expanded_any = true;
-                            }
-                        }
-                        if !expanded_any {
-                            push_unique_candidate(&mut rebuilt_all, target.clone());
-                        }
-                    } else {
-                        push_unique_candidate(&mut rebuilt_all, target.clone());
-                    }
+                    Self::expand_alias_target(
+                        target,
+                        &snapshot,
+                        &self.local_defs,
+                        &self.super_glob_aliases,
+                        &mut rebuilt_all,
+                    );
                 }
                 if *targets != rebuilt_all {
                     *targets = rebuilt_all;
@@ -7125,24 +7235,13 @@ impl ImportScope {
             }
             let mut rebuilt_globs = Vec::new();
             for glob in &self.globs {
-                if let Some(first) = glob.first()
-                    && let Some(replacements) = snapshot.get(first)
-                {
-                    let mut expanded_any = false;
-                    for replacement in replacements {
-                        if replacement.first() != Some(first) {
-                            let mut rebuilt = replacement.clone();
-                            rebuilt.extend(glob.iter().skip(1).cloned());
-                            push_unique_candidate(&mut rebuilt_globs, rebuilt);
-                            expanded_any = true;
-                        }
-                    }
-                    if !expanded_any {
-                        push_unique_candidate(&mut rebuilt_globs, glob.clone());
-                    }
-                } else {
-                    push_unique_candidate(&mut rebuilt_globs, glob.clone());
-                }
+                Self::expand_alias_target(
+                    glob,
+                    &snapshot,
+                    &self.local_defs,
+                    &self.super_glob_aliases,
+                    &mut rebuilt_globs,
+                );
             }
             if self.globs != rebuilt_globs {
                 self.globs = rebuilt_globs;
@@ -7158,12 +7257,12 @@ impl ImportScope {
         crate_ident: &str,
         parent: Option<&Self>,
         binding: &SynUseBinding,
-    ) -> Vec<Vec<String>> {
+    ) -> Vec<ImportTarget> {
         if binding.path.is_empty() {
             return Vec::new();
         }
         if binding.leading_colon {
-            return vec![binding.path.clone()];
+            return vec![ImportTarget { path: binding.path.clone(), absolute: true }];
         }
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
         match segs.as_slice() {
@@ -7171,31 +7270,46 @@ impl ImportScope {
                 let mut out = Vec::with_capacity(1 + rest.len());
                 out.push(crate_ident.to_owned());
                 out.extend(rest.iter().map(|s| (*s).to_owned()));
-                vec![out]
+                vec![ImportTarget { path: out, absolute: true }]
             }
             ["self", rest @ ..] => {
                 if rest.is_empty() {
                     Vec::new()
                 } else {
-                    vec![rest.iter().map(|s| (*s).to_owned()).collect()]
+                    vec![ImportTarget { path: binding.path.clone(), absolute: false }]
                 }
             }
             ["super", rest @ ..] => {
                 if let Some(parent_scope) = parent {
                     let tail: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
-                    return parent_scope.resolve_segments(&tail);
+                    return parent_scope
+                        .resolve_segments(&tail)
+                        .into_iter()
+                        .map(|path| ImportTarget { path, absolute: true })
+                        .collect();
                 }
                 if rest.is_empty() {
                     Vec::new()
                 } else {
-                    vec![rest.iter().map(|s| (*s).to_owned()).collect()]
+                    vec![ImportTarget {
+                        path: rest.iter().map(|s| (*s).to_owned()).collect(),
+                        absolute: false,
+                    }]
                 }
             }
-            _ => vec![binding.path.clone()],
+            _ => vec![ImportTarget { path: binding.path.clone(), absolute: false }],
         }
     }
 
     fn resolve_segments(&self, segs: &[String]) -> Vec<Vec<String>> {
+        self.resolve_segments_in_scope(segs, true)
+    }
+
+    fn resolve_segments_in_scope(
+        &self,
+        segs: &[String],
+        allow_extern_root: bool,
+    ) -> Vec<Vec<String>> {
         let Some((first, tail)) = segs.split_first() else {
             return Vec::new();
         };
@@ -7206,7 +7320,7 @@ impl ImportScope {
             return vec![out];
         }
         if first == "self" {
-            return self.resolve_segments(tail);
+            return self.resolve_segments_in_scope(tail, false);
         }
         if first == "super" {
             if let Some(parent_scope) = &self.parent {
@@ -7217,7 +7331,7 @@ impl ImportScope {
         if let Some(alias_targets) = self.aliases.get(first) {
             let mut out = Vec::new();
             for target in alias_targets {
-                let mut rebuilt = target.clone();
+                let mut rebuilt = target.path.clone();
                 rebuilt.extend(tail.iter().cloned());
                 push_unique_candidate(&mut out, rebuilt);
             }
@@ -7231,18 +7345,18 @@ impl ImportScope {
         if let Some(super_targets) = self.super_glob_aliases.get(first) {
             let mut out = Vec::new();
             for target in super_targets {
-                let mut rebuilt = target.clone();
+                let mut rebuilt = target.path.clone();
                 rebuilt.extend(tail.iter().cloned());
                 push_unique_candidate(&mut out, rebuilt);
             }
             return out;
         }
         let mut candidates = Vec::new();
-        if segs.len() >= 2 {
+        if allow_extern_root && segs.len() >= 2 {
             push_unique_candidate(&mut candidates, segs.to_vec());
         }
         for glob in &self.globs {
-            let mut candidate = glob.clone();
+            let mut candidate = glob.path.clone();
             candidate.extend(segs.iter().cloned());
             push_unique_candidate(&mut candidates, candidate);
         }
@@ -8185,7 +8299,10 @@ fn extend_scope_with_type_aliases(
                     && resolved[0] == scope.crate_ident
                     && resolved[1] == *alias;
                 if !is_self_local {
-                    push_unique_candidate(&mut candidates, resolved);
+                    push_unique_target(
+                        &mut candidates,
+                        ImportTarget { path: resolved, absolute: true },
+                    );
                 }
             }
             if !candidates.is_empty() && scope.aliases.get(alias) != Some(&candidates) {
@@ -13869,6 +13986,78 @@ runs:
                 "case `{label}` got unexpected error: {err}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn self_qualified_included_local_module_cannot_masquerade_as_external_crate()
+    -> Result<(), String> {
+        let dir = TempDir::new("self-local-mod-shadow")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/local_mod.inc",
+            "mod demo_rt {\n    pub(super) trait ClockPort {}\n}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "include!(\"local_mod.inc\");\n",
+                "use self::demo_rt::ClockPort;\n",
+                "struct Sim;\n",
+                "impl ClockPort for Sim {}\n",
+            ),
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected included local mod demo_rt via self:: not to satisfy parity".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Direct `impl self::demo_rt::ClockPort for Sim {}` also must not masquerade as external.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "include!(\"local_mod.inc\");\n",
+                "struct Sim;\n",
+                "impl self::demo_rt::ClockPort for Sim {}\n",
+            ),
+        )?;
+        let direct_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected direct self::demo_rt::ClockPort not to satisfy parity".to_owned()
+            })?;
+        assert!(direct_err.contains("demo-rt::ClockPort"), "unexpected error: {direct_err}");
+
+        // Explicit leading-colon `use ::demo_rt::ClockPort;` bypasses local `mod demo_rt`.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "include!(\"local_mod.inc\");\n",
+                "use ::demo_rt::ClockPort;\n",
+                "struct Sim;\n",
+                "impl ClockPort for Sim {}\n",
+            ),
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Legitimate `use demo_rt as rt; use self::rt::ClockPort;` still resolves to `demo_rt`.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "use demo_rt as rt;\n",
+                "use self::rt::ClockPort;\n",
+                "struct Sim;\n",
+                "impl ClockPort for Sim {}\n",
+            ),
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
