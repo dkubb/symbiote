@@ -1827,47 +1827,143 @@ fn ensure_plan_dir_identity_matches(
     }
 }
 
+enum PlanIdentityOutcome {
+    Matches,
+    #[cfg(unix)]
+    Unowned(AppError),
+    MetadataError(AppError),
+}
+
 #[cfg(unix)]
-fn verify_plan_dir_and_file_identity(
+fn classify_plan_dir_and_file_identity(
     dir_check: Result<PlanPathIdentityCheck, AppError>,
     file_check: Result<PlanPathIdentityCheck, AppError>,
     path: &Path,
     operation: &'static str,
-) -> Result<(), AppError> {
+) -> PlanIdentityOutcome {
     match dir_check {
         Ok(PlanPathIdentityCheck::Matches) => {}
         Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
-            return Err(AppError::Io {
+            return PlanIdentityOutcome::Unowned(AppError::Io {
                 operation,
                 detail: format!("state directory for `{}` was removed or replaced", path.display()),
             });
         }
-        Err(err) => return Err(err),
+        Err(err) => return PlanIdentityOutcome::MetadataError(err),
     }
     match file_check {
-        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
-        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => Err(AppError::Io {
-            operation,
-            detail: format!("plan bindings file `{}` was unlinked or replaced", path.display()),
-        }),
-        Err(err) => Err(err),
+        Ok(PlanPathIdentityCheck::Matches) => PlanIdentityOutcome::Matches,
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            PlanIdentityOutcome::Unowned(AppError::Io {
+                operation,
+                detail: format!("plan bindings file `{}` was unlinked or replaced", path.display()),
+            })
+        }
+        Err(err) => PlanIdentityOutcome::MetadataError(err),
     }
 }
 
 #[cfg(not(unix))]
-fn verify_plan_dir_and_file_identity(
+fn classify_plan_dir_and_file_identity(
     dir_check: Result<PlanPathIdentityCheck, AppError>,
     file_check: Result<PlanPathIdentityCheck, AppError>,
     _path: &Path,
     _operation: &'static str,
-) -> Result<(), AppError> {
+) -> PlanIdentityOutcome {
     match dir_check {
         Ok(PlanPathIdentityCheck::Matches) => {}
-        Err(err) => return Err(err),
+        Err(err) => return PlanIdentityOutcome::MetadataError(err),
     }
     match file_check {
-        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
-        Err(err) => Err(err),
+        Ok(PlanPathIdentityCheck::Matches) => PlanIdentityOutcome::Matches,
+        Err(err) => PlanIdentityOutcome::MetadataError(err),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates anchor, paths, checks, and cleanup callback"
+)]
+fn verify_temp_plan_file_with_recovery<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    tmp_path: &Path,
+    operation: &'static str,
+    remove_fn: &mut R,
+) -> Result<(), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match classify_plan_dir_and_file_identity(dir_check, file_check, tmp_path, operation) {
+        PlanIdentityOutcome::Matches => Ok(()),
+        #[cfg(unix)]
+        PlanIdentityOutcome::Unowned(err) => Err(err),
+        PlanIdentityOutcome::MetadataError(primary) => {
+            match remove_owned_plan_file_with(
+                dir_anchor,
+                state_dir,
+                file_identity,
+                tmp_path,
+                remove_fn,
+            ) {
+                Ok(_) => Err(primary),
+                Err(cleanup_err) => Err(AppError::Io {
+                    operation,
+                    detail: format!(
+                        "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
+                        tmp_path.display()
+                    ),
+                }),
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
+)]
+fn verify_published_plan_target_with_recovery<R, S>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    target_path: &Path,
+    operation: &'static str,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<(), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    match classify_plan_dir_and_file_identity(dir_check, file_check, target_path, operation) {
+        PlanIdentityOutcome::Matches => Ok(()),
+        #[cfg(unix)]
+        PlanIdentityOutcome::Unowned(err) => Err(err),
+        PlanIdentityOutcome::MetadataError(primary) => {
+            match rollback_owned_plan_file_with_sync(
+                dir_anchor,
+                state_dir,
+                file_identity,
+                target_path,
+                remove_fn,
+                sync_dir_fn,
+            ) {
+                Ok(()) => Err(primary),
+                Err(rollback_err) => Err(AppError::Io {
+                    operation,
+                    detail: format!(
+                        "{primary}; failed to roll back `{}`: {rollback_err}",
+                        target_path.display()
+                    ),
+                }),
+            }
+        }
     }
 }
 
@@ -1947,34 +2043,120 @@ where
 }
 
 #[cfg(unix)]
-fn create_temp_plan_bindings_file_with<'a, O, M>(
+fn cleanup_uninspected_temp_plan_file_for_meta<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_path: &Path,
+    path_meta: io::Result<fs::Metadata>,
+    primary: AppError,
+    remove_fn: &mut R,
+) -> AppError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    if let Err(dir_err) = dir_anchor.ensure_matches(state_dir) {
+        return AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; refused to remove temporary file `{}`: {dir_err}",
+                tmp_path.display()
+            ),
+        };
+    }
+    match path_meta {
+        Ok(meta) if meta.file_type().is_symlink() => AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; refused to remove replaced symlink `{}`",
+                tmp_path.display()
+            ),
+        },
+        Ok(_) => match remove_plan_file_ignoring_not_found_with(tmp_path, remove_fn) {
+            Ok(()) => primary,
+            Err(cleanup_err) => AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: format!(
+                    "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
+                    tmp_path.display()
+                ),
+            },
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => primary,
+        Err(meta_err) => AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; failed to inspect temporary file `{}` for cleanup: {meta_err}",
+                tmp_path.display()
+            ),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn create_temp_plan_bindings_file_with<'a, O, M, R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
     tmp_path: &'a Path,
     open_fn: O,
     meta_fn: M,
+    remove_fn: &mut R,
 ) -> Result<(File, PlanFileIdentity), AppError>
 where
     O: FnOnce(&'a Path) -> io::Result<File>,
     M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    R: FnMut(&Path) -> io::Result<()>,
 {
     let tmp_file = open_fn(tmp_path).map_err(|err| AppError::Io {
         operation: "create temporary plan bindings file",
         detail: format!("`{}`: {err}", tmp_path.display()),
     })?;
-    let identity = PlanFileIdentity::from_file_with(&tmp_file, tmp_path, meta_fn)?;
-    Ok((tmp_file, identity))
+    match PlanFileIdentity::from_file_with(&tmp_file, tmp_path, meta_fn) {
+        Ok(identity) => Ok((tmp_file, identity)),
+        Err(primary) => {
+            let err = cleanup_uninspected_temp_plan_file_for_meta(
+                dir_anchor,
+                state_dir,
+                tmp_path,
+                fs::symlink_metadata(tmp_path),
+                primary,
+                remove_fn,
+            );
+            drop(tmp_file);
+            Err(err)
+        }
+    }
 }
 
 #[cfg(unix)]
-fn create_temp_plan_bindings_file(tmp_path: &Path) -> Result<(File, PlanFileIdentity), AppError> {
+fn create_temp_plan_bindings_file<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_path: &Path,
+    remove_fn: &mut R,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
     create_temp_plan_bindings_file_with(
+        dir_anchor,
+        state_dir,
         tmp_path,
         |p| OpenOptions::new().create_new(true).write(true).open(p),
         File::metadata,
+        remove_fn,
     )
 }
 
 #[cfg(not(unix))]
-fn create_temp_plan_bindings_file(tmp_path: &Path) -> Result<(File, PlanFileIdentity), AppError> {
+fn create_temp_plan_bindings_file<R>(
+    _dir_anchor: &PlanDirAnchor,
+    _state_dir: &Path,
+    tmp_path: &Path,
+    _remove_fn: &mut R,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
     let tmp_file =
         OpenOptions::new().create_new(true).write(true).open(tmp_path).map_err(|err| {
             AppError::Io {
@@ -2047,84 +2229,47 @@ where
     AppError::Io { operation: "write temporary plan bindings file", detail }
 }
 
-fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates anchor, paths, link results, and rollback ops"
+)]
+fn finalize_plan_bindings_link_with_ops<S, R>(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
-    encoded: &SerializedPlanBindings,
-    before_publish: B,
-    mut ops: PlanBindingsSaveOps<W, S, R>,
+    tmp_identity: PlanFileIdentity,
+    tmp_path: &Path,
+    target_path: &Path,
+    link_res: io::Result<()>,
+    unlink_res: Result<bool, String>,
+    sync_dir: &mut S,
+    remove: &mut R,
 ) -> Result<(), AppError>
 where
-    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
     S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
     R: FnMut(&Path) -> io::Result<()>,
-    B: FnOnce(&Path),
 {
-    dir_anchor.ensure_matches(state_dir)?;
-    let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path =
-        state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
-    let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
-    let (mut tmp_file, tmp_identity) = create_temp_plan_bindings_file(&tmp_path)?;
-    let write_res = (ops.write_and_sync)(&mut tmp_file, encoded.as_bytes());
-    #[cfg(not(unix))]
-    drop(tmp_file);
-    if let Err(err) = write_res {
-        let write_err = finish_plan_bindings_write_error(
-            dir_anchor,
-            state_dir,
-            tmp_identity,
-            &tmp_path,
-            &err,
-            &mut ops.remove,
-        );
-        #[cfg(unix)]
-        drop(tmp_file);
-        return Err(write_err);
-    }
-    before_publish(&tmp_path);
-    if let Err(err) = verify_plan_dir_and_file_identity(
-        dir_anchor.check_path(state_dir),
-        tmp_identity.check_path(&tmp_path),
-        &tmp_path,
-        "atomically publish plan bindings file",
-    ) {
-        drop(remove_owned_plan_file_with(
-            dir_anchor,
-            state_dir,
-            tmp_identity,
-            &tmp_path,
-            &mut ops.remove,
-        ));
-        #[cfg(unix)]
-        drop(tmp_file);
-        return Err(err);
-    }
-    let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res = remove_owned_plan_file_with(
-        dir_anchor,
-        state_dir,
-        tmp_identity,
-        &tmp_path,
-        &mut ops.remove,
-    );
-    let res = match (link_res, unlink_res) {
+    match (link_res, unlink_res) {
         (Ok(()), Ok(_)) => {
-            verify_plan_dir_and_file_identity(
+            verify_published_plan_target_with_recovery(
+                dir_anchor,
+                state_dir,
+                tmp_identity,
                 dir_anchor.check_path(state_dir),
-                tmp_identity.check_path(&target_path),
-                &target_path,
+                tmp_identity.check_path(target_path),
+                target_path,
                 "verify published plan bindings file",
+                remove,
+                sync_dir,
             )?;
-            match (ops.sync_dir)(dir_anchor, state_dir) {
+            match sync_dir(dir_anchor, state_dir) {
                 Ok(()) => Ok(()),
                 Err(sync_err) => match rollback_owned_plan_file_with_sync(
                     dir_anchor,
                     state_dir,
                     tmp_identity,
-                    &target_path,
-                    &mut ops.remove,
-                    &mut ops.sync_dir,
+                    target_path,
+                    remove,
+                    sync_dir,
                 ) {
                     Ok(()) => Err(sync_err),
                     Err(rollback_err) => Err(AppError::Io {
@@ -2142,9 +2287,9 @@ where
                 dir_anchor,
                 state_dir,
                 tmp_identity,
-                &target_path,
-                &mut ops.remove,
-                &mut ops.sync_dir,
+                target_path,
+                remove,
+                sync_dir,
             ) {
                 Ok(()) => format!("`{}`: {unlink_err}", tmp_path.display()),
                 Err(rollback_err) => format!(
@@ -2167,7 +2312,79 @@ where
                 tmp_path.display()
             ),
         }),
-    };
+    }
+}
+
+fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
+    state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
+    encoded: &SerializedPlanBindings,
+    before_publish: B,
+    mut ops: PlanBindingsSaveOps<W, S, R>,
+) -> Result<(), AppError>
+where
+    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    R: FnMut(&Path) -> io::Result<()>,
+    B: FnOnce(&Path),
+{
+    dir_anchor.ensure_matches(state_dir)?;
+    let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
+    let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
+    let (mut tmp_file, tmp_identity) =
+        create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut ops.remove)?;
+    let write_res = (ops.write_and_sync)(&mut tmp_file, encoded.as_bytes());
+    #[cfg(not(unix))]
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let write_err = finish_plan_bindings_write_error(
+            dir_anchor,
+            state_dir,
+            tmp_identity,
+            &tmp_path,
+            &err,
+            &mut ops.remove,
+        );
+        #[cfg(unix)]
+        drop(tmp_file);
+        return Err(write_err);
+    }
+    before_publish(&tmp_path);
+    if let Err(err) = verify_temp_plan_file_with_recovery(
+        dir_anchor,
+        state_dir,
+        tmp_identity,
+        dir_anchor.check_path(state_dir),
+        tmp_identity.check_path(&tmp_path),
+        &tmp_path,
+        "atomically publish plan bindings file",
+        &mut ops.remove,
+    ) {
+        #[cfg(unix)]
+        drop(tmp_file);
+        return Err(err);
+    }
+    let link_res = fs::hard_link(&tmp_path, &target_path);
+    let unlink_res = remove_owned_plan_file_with(
+        dir_anchor,
+        state_dir,
+        tmp_identity,
+        &tmp_path,
+        &mut ops.remove,
+    );
+    let res = finalize_plan_bindings_link_with_ops(
+        state_dir,
+        dir_anchor,
+        tmp_identity,
+        &tmp_path,
+        &target_path,
+        link_res,
+        unlink_res,
+        &mut ops.sync_dir,
+        &mut ops.remove,
+    );
     #[cfg(unix)]
     drop(tmp_file);
     res
@@ -6703,22 +6920,34 @@ tasks:
                     })
                     .is_err()
                 );
+                let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
+                let mut rm = super::super::remove_plan_path;
                 assert!(
                     super::super::create_temp_plan_bindings_file_with(
+                        &anchor,
+                        &dir,
                         &dir.join("missing/f.tmp"),
                         |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
                         fs::File::metadata,
+                        &mut rm,
                     )
                     .is_err()
                 );
-                assert!(
+                let tmp_meta_path = dir.join("f.tmp");
+                assert!(matches!(
                     super::super::create_temp_plan_bindings_file_with(
-                        &dir.join("f.tmp"),
+                        &anchor,
+                        &dir,
+                        &tmp_meta_path,
                         |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
                         |_| Err(io::Error::other("tmp meta err")),
-                    )
-                    .is_err()
-                );
+                        &mut rm,
+                    ),
+                    Err(AppError::Io { operation: "inspect temporary plan bindings file", ref detail })
+                        if detail.contains("tmp meta err")
+                ));
+                // Pass 54 P2 #5: zero leftover .tmp file after metadata failure!
+                assert!(!tmp_meta_path.exists());
                 let state_dir = tmp.state_dir("state")?;
                 assert!(
                     super::super::open_session_persistence_and_anchor_with(&state_dir, |_| {
@@ -6733,44 +6962,216 @@ tasks:
 
         #[cfg(unix)]
         #[test]
+        fn covers_uninspected_temp_plan_file_cleanup_branches() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("plan-uninspected-tmp-cleanup").ok()?;
+                let dir = tmp.path.join("state");
+                fs::create_dir(&dir).ok()?;
+                let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
+                let mut rm = super::super::remove_plan_path;
+                let other_dir = tmp.path.join("other-state");
+                fs::create_dir(&other_dir).ok()?;
+                let primary_meta = AppError::Io {
+                    operation: "inspect temporary plan bindings file",
+                    detail: "primary meta fail".to_owned(),
+                };
+                assert!(matches!(
+                    super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                        &anchor,
+                        &other_dir,
+                        &other_dir.join("f.tmp"),
+                        Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+                        primary_meta.clone(),
+                        &mut rm,
+                    ),
+                    AppError::Io { ref detail, .. } if detail.contains("refused to remove")
+                ));
+                let link_target = dir.join("real.txt");
+                fs::write(&link_target, b"real").ok()?;
+                let sym_tmp = dir.join("sym.tmp");
+                std::os::unix::fs::symlink(&link_target, &sym_tmp).ok()?;
+                let sym_meta = fs::symlink_metadata(&sym_tmp).ok()?;
+                assert!(matches!(
+                    super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                        &anchor,
+                        &dir,
+                        &sym_tmp,
+                        Ok(sym_meta),
+                        primary_meta.clone(),
+                        &mut rm,
+                    ),
+                    AppError::Io { ref detail, .. } if detail.contains("replaced symlink")
+                ));
+                assert!(fs::symlink_metadata(&sym_tmp).ok()?.file_type().is_symlink());
+                let regular_meta = fs::symlink_metadata(&link_target).ok()?;
+                assert!(matches!(
+                    super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                        &anchor,
+                        &dir,
+                        &link_target,
+                        Ok(regular_meta),
+                        primary_meta.clone(),
+                        &mut |_: &Path| Err(io::Error::other("unlink denied")),
+                    ),
+                    AppError::Io { ref detail, .. }
+                        if detail.contains("primary meta fail") && detail.contains("unlink denied")
+                ));
+                assert_eq!(
+                    super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                        &anchor,
+                        &dir,
+                        &dir.join("already-gone.tmp"),
+                        Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+                        primary_meta.clone(),
+                        &mut rm,
+                    ),
+                    primary_meta
+                );
+                assert!(matches!(
+                    super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                        &anchor,
+                        &dir,
+                        &dir.join("stat-denied.tmp"),
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "lstat denied")),
+                        primary_meta,
+                        &mut rm,
+                    ),
+                    AppError::Io { ref detail, .. } if detail.contains("lstat denied")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn covers_plan_dir_and_file_identity_check_helper_branches() {
             let checked = (|| -> Option<()> {
                 let tmp = TempPlanDir::new("plan-identity-helpers").ok()?;
                 let dir = tmp.path.join("state");
                 fs::create_dir(&dir).ok()?;
+                let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
                 let io_err = AppError::Io { operation: "check", detail: "boom".to_owned() };
                 assert!(
                     super::super::ensure_plan_dir_identity_matches(Err(io_err.clone()), &dir)
                         .is_err()
                 );
-                assert!(
-                    super::super::verify_plan_dir_and_file_identity(
+                let mut rm = super::super::remove_plan_path;
+
+                // Pre-link temp verification: Unowned (dir missing), MetadataError + cleanup Ok,
+                // MetadataError + cleanup Err.
+                let tmp_f1 = dir.join("pre1.tmp");
+                let (h1, id1) =
+                    super::super::create_temp_plan_bindings_file(&anchor, &dir, &tmp_f1, &mut rm)
+                        .ok()?;
+                assert!(matches!(
+                    super::super::verify_temp_plan_file_with_recovery(
+                        &anchor,
+                        &dir,
+                        id1,
                         Ok(super::super::PlanPathIdentityCheck::Missing),
                         Ok(super::super::PlanPathIdentityCheck::Matches),
-                        &dir,
+                        &tmp_f1,
                         "op",
-                    )
-                    .is_err()
-                );
-                assert!(
-                    super::super::verify_plan_dir_and_file_identity(
+                        &mut rm,
+                    ),
+                    Err(AppError::Io { ref detail, .. }) if detail.contains("removed or replaced")
+                ));
+                assert!(tmp_f1.is_file());
+                assert!(matches!(
+                    super::super::verify_temp_plan_file_with_recovery(
+                        &anchor,
+                        &dir,
+                        id1,
                         Err(io_err.clone()),
                         Ok(super::super::PlanPathIdentityCheck::Matches),
-                        &dir,
+                        &tmp_f1,
                         "op",
-                    )
-                    .is_err()
-                );
-                assert!(
-                    super::super::verify_plan_dir_and_file_identity(
+                        &mut rm,
+                    ),
+                    Err(AppError::Io { operation: "check", ref detail }) if detail == "boom"
+                ));
+                assert!(!tmp_f1.exists());
+                drop(h1);
+
+                let tmp_f2 = dir.join("pre2.tmp");
+                let (h2, id2) =
+                    super::super::create_temp_plan_bindings_file(&anchor, &dir, &tmp_f2, &mut rm)
+                        .ok()?;
+                assert!(matches!(
+                    super::super::verify_temp_plan_file_with_recovery(
+                        &anchor,
+                        &dir,
+                        id2,
                         Ok(super::super::PlanPathIdentityCheck::Matches),
                         Err(io_err.clone()),
-                        &dir,
+                        &tmp_f2,
                         "op",
-                    )
-                    .is_err()
-                );
+                        &mut |_: &Path| Err(io::Error::other("pre cleanup denied")),
+                    ),
+                    Err(AppError::Io { operation: "op", ref detail })
+                        if detail.contains("boom") && detail.contains("pre cleanup denied")
+                ));
+                drop(h2);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn covers_published_plan_target_recovery_and_owned_remove_branches() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("plan-published-recovery-helpers").ok()?;
+                let dir = tmp.path.join("state");
+                fs::create_dir(&dir).ok()?;
+                let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
+                let io_err = AppError::Io { operation: "check", detail: "boom".to_owned() };
                 let mut rm = super::super::remove_plan_path;
+                let mut sd = super::super::PlanDirAnchor::sync_all;
+
+                // Post-link target verification: MetadataError + rollback Ok & rollback Err.
+                let pub_f1 = dir.join("pub1.json");
+                let (p1, pid1) =
+                    super::super::create_temp_plan_bindings_file(&anchor, &dir, &pub_f1, &mut rm)
+                        .ok()?;
+                assert!(matches!(
+                    super::super::verify_published_plan_target_with_recovery(
+                        &anchor,
+                        &dir,
+                        pid1,
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        Err(io_err.clone()),
+                        &pub_f1,
+                        "pub-op",
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    Err(AppError::Io { operation: "check", ref detail }) if detail == "boom"
+                ));
+                assert!(!pub_f1.exists());
+                drop(p1);
+
+                let pub_f2 = dir.join("pub2.json");
+                let (p2, pid2) =
+                    super::super::create_temp_plan_bindings_file(&anchor, &dir, &pub_f2, &mut rm)
+                        .ok()?;
+                assert!(matches!(
+                    super::super::verify_published_plan_target_with_recovery(
+                        &anchor,
+                        &dir,
+                        pid2,
+                        Err(io_err.clone()),
+                        Ok(super::super::PlanPathIdentityCheck::Matches),
+                        &pub_f2,
+                        "pub-op",
+                        &mut |_: &Path| Err(io::Error::other("pub rb denied")),
+                        &mut sd,
+                    ),
+                    Err(AppError::Io { operation: "pub-op", ref detail })
+                        if detail.contains("boom") && detail.contains("pub rb denied")
+                ));
+                drop(p2);
                 assert!(
                     super::super::remove_owned_plan_file_for_check(
                         Ok(super::super::PlanPathIdentityCheck::Mismatch),
