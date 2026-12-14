@@ -618,11 +618,15 @@ mod tests {
                 use super::*;
 
                 #[test]
-                fn returns_non_decreasing_monotonic_instants() {
+                fn returns_advancing_monotonic_instants_across_real_time() {
                     let clock = SystemClock::new();
                     let before = clock.now();
+                    std::thread::sleep(Duration::from_millis(5));
                     let after = clock.now();
-                    assert!(after >= before);
+                    assert!(
+                        after > before,
+                        "expected monotonic time to advance: {before:?} -> {after:?}"
+                    );
                 }
             }
 
@@ -630,9 +634,22 @@ mod tests {
                 use super::*;
 
                 #[test]
-                fn returns_positive_unix_epoch_millis() {
+                fn tracks_and_advances_real_unix_epoch_millis() {
                     let clock = SystemClock::new();
-                    assert!(clock.now_epoch_millis().as_millis() > 0);
+                    let os_before = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let first = clock.now_epoch_millis().as_millis();
+                    let os_after = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    assert!(first >= os_before && first <= os_after);
+                    std::thread::sleep(Duration::from_millis(5));
+                    let second = clock.now_epoch_millis().as_millis();
+                    assert!(
+                        second > first,
+                        "expected epoch millis to advance: {first} -> {second}"
+                    );
                 }
             }
 
@@ -640,12 +657,18 @@ mod tests {
                 use super::*;
 
                 #[test]
-                fn blocks_without_moving_monotonic_clock_backwards() {
+                fn blocks_for_requested_duration_and_advances_monotonic_clock() {
                     let clock = SystemClock::new();
+                    let wall_before = std::time::Instant::now();
                     let before = clock.now();
-                    clock.sleep(Duration::from_millis(2));
+                    clock.sleep(Duration::from_millis(10));
+                    let wall_elapsed = wall_before.elapsed();
                     let after = clock.now();
-                    assert!(after >= before);
+                    assert!(
+                        wall_elapsed >= Duration::from_millis(5),
+                        "expected sleep to block, elapsed={wall_elapsed:?}"
+                    );
+                    assert!(after > before, "expected monotonic clock to advance across sleep");
                 }
             }
         }
@@ -781,17 +804,24 @@ mod proptests {
                 use super::*;
 
                 proptest! {
-                    #![proptest_config(ProptestConfig::with_cases(8))]
+                    #![proptest_config(ProptestConfig::with_cases(4))]
 
                     #[test]
-                    fn repeated_samples_never_move_backwards(samples in 1usize..=8) {
+                    fn repeated_samples_advance_across_real_time(
+                        samples in 1usize..=4,
+                        wait_ms in 2u64..=5,
+                    ) {
                         let clock = SystemClock::new();
-                        let mut prev = clock.now();
+                        let start = clock.now();
+                        let mut prev = start;
                         for _ in 0..samples {
                             let next = clock.now();
                             prop_assert!(next >= prev);
                             prev = next;
                         }
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+                        let after = clock.now();
+                        prop_assert!(after > start);
                     }
                 }
             }
@@ -800,14 +830,22 @@ mod proptests {
                 use super::*;
 
                 proptest! {
-                    #![proptest_config(ProptestConfig::with_cases(8))]
+                    #![proptest_config(ProptestConfig::with_cases(4))]
 
                     #[test]
-                    fn always_reports_positive_unix_epoch_millis(samples in 1usize..=4) {
+                    fn tracks_os_clock_and_advances_across_real_time(wait_ms in 2u64..=5) {
                         let clock = SystemClock::new();
-                        for _ in 0..samples {
-                            prop_assert!(clock.now_epoch_millis().as_millis() > 0);
-                        }
+                        let os_before = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                        let first = clock.now_epoch_millis().as_millis();
+                        let os_after = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                        prop_assert!(first >= os_before && first <= os_after);
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+                        let second = clock.now_epoch_millis().as_millis();
+                        prop_assert!(second > first);
                     }
                 }
             }
@@ -819,14 +857,17 @@ mod proptests {
                     #![proptest_config(ProptestConfig::with_cases(4))]
 
                     #[test]
-                    fn sleeps_for_small_durations_without_reversing_monotonic_clock(
-                        millis in 0u64..=1,
+                    fn sleeps_for_requested_millis_and_advances_monotonic_clock(
+                        millis in 5u64..=10,
                     ) {
                         let clock = SystemClock::new();
+                        let wall_before = std::time::Instant::now();
                         let before = clock.now();
                         clock.sleep(Duration::from_millis(millis));
+                        let wall_elapsed = wall_before.elapsed();
                         let after = clock.now();
-                        prop_assert!(after >= before);
+                        prop_assert!(wall_elapsed >= Duration::from_millis(millis.saturating_sub(2)));
+                        prop_assert!(after > before);
                     }
                 }
             }
