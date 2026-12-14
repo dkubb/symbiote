@@ -51,10 +51,7 @@ const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote", "crates/sym
 /// This list is a shrinking ratchet: any new unbound `@TAG` fails
 /// `cargo xtask verify`, and any allow-listed `@TAG` that becomes bound (or is
 /// removed) fails until its stale entry is deleted here.
-const UNBOUND_GHERKIN_TAG_ALLOWLIST: &[&str] = &[
-    "@EL-01", "@EL-02", "@EL-03", "@EL-04", "@EL-05", "@EL-06", "@EL-07", "@EL-08", "@EL-09",
-    "@EL-10", "@EL-11", "@EL-12", "@EL-13",
-];
+const UNBOUND_GHERKIN_TAG_ALLOWLIST: &[&str] = &[];
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
