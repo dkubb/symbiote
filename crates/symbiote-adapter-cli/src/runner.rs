@@ -889,6 +889,15 @@ fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
     }
 }
 
+fn timeout_secs_for_budget_ms(budget_ms: u64, ceiling: Option<CliTimeoutSecs>) -> CliTimeoutSecs {
+    let secs = u16::try_from(budget_ms.div_ceil(1_000).clamp(1, u64::from(MAX_CLI_TIMEOUT_SECS)))
+        .unwrap_or(MAX_CLI_TIMEOUT_SECS);
+    let derived = NonZeroU16::new(secs)
+        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
+        .unwrap_or(CliTimeoutSecs::MAX);
+    ceiling.map_or(derived, |cap| derived.min(cap))
+}
+
 /// Injectable seam for executing local CLI commands synchronously.
 pub trait ProcessRunner {
     /// Execute `spec` synchronously and return its captured [`ProcessOutput`].
@@ -1061,15 +1070,30 @@ pub trait ProcessRunner {
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        if budget_ms == Some(0) {
+            let limit = timeout.or_else(|| self.max_timeout()).unwrap_or(CliTimeoutSecs::DEFAULT);
+            return Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }));
+        }
         let result = match (cancelled, timeout, budget_ms) {
             (Some(flag), Some(limit), Some(ms)) => {
                 self.run_cancellable_with_budget(spec, limit, ms, flag)
             }
+            (Some(flag), None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.run_cancellable_with_budget(spec, limit, ms, flag)
+            }
             (Some(flag), Some(limit), None) => self.run_cancellable_with_timeout(spec, limit, flag),
-            (Some(flag), None, _) => self.run_cancellable(spec, flag),
+            (Some(flag), None, None) => self.run_cancellable(spec, flag),
             (None, Some(limit), Some(ms)) => self.run_with_budget(spec, limit, ms).map(Some),
+            (None, None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.run_with_budget(spec, limit, ms).map(Some)
+            }
             (None, Some(limit), None) => self.run_with_timeout(spec, limit).map(Some),
-            (None, None, _) => self.run(spec).map(Some),
+            (None, None, None) => self.run(spec).map(Some),
         };
         result.map_err(ProcessFailure::from_error)
     }
@@ -1260,10 +1284,18 @@ pub trait ProcessSpawner {
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, ProcessFailure> {
+        if budget_ms == Some(0) {
+            let limit = timeout.or_else(|| self.max_timeout()).unwrap_or(CliTimeoutSecs::DEFAULT);
+            return Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }));
+        }
         let result = match (timeout, budget_ms) {
             (Some(limit), Some(ms)) => self.spawn_with_budget(spec, limit, ms),
+            (None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.spawn_with_budget(spec, limit, ms)
+            }
             (Some(limit), None) => self.spawn_with_timeout(spec, limit),
-            (None, _) => self.spawn(spec),
+            (None, None) => self.spawn(spec),
         };
         result.map_err(ProcessFailure::from_error)
     }
@@ -8391,6 +8423,204 @@ mod tests {
             }
         }
     }
+
+    mod process_runner {
+        use std::sync::atomic::AtomicBool;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct BudgetOnlyDefaultSpyRunner {
+            ceiling: Option<CliTimeoutSecs>,
+            plain_calls: usize,
+            last_timeout: Option<CliTimeoutSecs>,
+            last_budget_ms: Option<u64>,
+            last_cancellable: bool,
+        }
+
+        impl ProcessRunner for BudgetOnlyDefaultSpyRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                self.plain_calls += 1;
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "plain".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<ProcessOutput, ProcessError> {
+                self.last_timeout = Some(timeout);
+                self.last_budget_ms = Some(budget_ms);
+                self.last_cancellable = false;
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "budget".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_cancellable_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+                _cancelled: &AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.last_timeout = Some(timeout);
+                self.last_budget_ms = Some(budget_ms);
+                self.last_cancellable = true;
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "cancellable-budget".to_owned(),
+                    stderr: String::new(),
+                }))
+            }
+        }
+
+        mod run_with_stop_handle {
+            use super::*;
+
+            #[test]
+            fn forwards_budget_only_calls_and_rejects_zero_budget() {
+                let checked = sample_spec("default-runner", &[], "").map(|spec| {
+                    let ceiling = CliTimeoutSecs::const_new::<2>();
+                    let mut spy =
+                        BudgetOnlyDefaultSpyRunner { ceiling: Some(ceiling), ..Default::default() };
+                    let cancel = AtomicBool::new(false);
+
+                    // Zero budget with timeout=None fails closed without calling run().
+                    assert!(matches!(
+                        spy.run_with_stop_handle(&spec, None, Some(0), None),
+                        Err(crate::runner::ProcessFailure::Terminal(ProcessError::TimedOut {
+                            timeout
+                        })) if timeout == ceiling
+                    ));
+                    assert_eq!(spy.plain_calls, 0);
+
+                    // Positive budget with timeout=None forwards to run_with_budget.
+                    let ok = spy.run_with_stop_handle(&spec, None, Some(250), None);
+                    assert_eq!(
+                        ok.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                        Some("budget")
+                    );
+                    assert_eq!(spy.plain_calls, 0);
+                    assert_eq!(spy.last_budget_ms, Some(250));
+                    assert_eq!(spy.last_timeout, Some(CliTimeoutSecs::const_new::<1>()));
+
+                    // Cancellable budget-only call forwards to run_cancellable_with_budget clamped by ceiling.
+                    let ok_c = spy.run_with_stop_handle(&spec, None, Some(5_000), Some(&cancel));
+                    assert_eq!(
+                        ok_c.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                        Some("cancellable-budget")
+                    );
+                    assert_eq!(spy.last_budget_ms, Some(5_000));
+                    assert_eq!(spy.last_timeout, Some(ceiling));
+                    assert!(spy.last_cancellable);
+
+                    // Cancelled flag short-circuits even when budget_ms is Some(0).
+                    assert!(matches!(
+                        spy.run_with_stop_handle(
+                            &spec,
+                            None,
+                            Some(0),
+                            Some(&AtomicBool::new(true))
+                        ),
+                        Ok(None)
+                    ));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod process_spawner {
+        use super::*;
+
+        struct NoopDefaultSpawned;
+
+        impl SpawnedProcess for NoopDefaultSpawned {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct BudgetOnlyDefaultSpySpawner {
+            ceiling: Option<CliTimeoutSecs>,
+            plain_calls: usize,
+            last_timeout: Option<CliTimeoutSecs>,
+            last_budget_ms: Option<u64>,
+        }
+
+        impl ProcessSpawner for BudgetOnlyDefaultSpySpawner {
+            type Handle = NoopDefaultSpawned;
+
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.plain_calls += 1;
+                Ok(NoopDefaultSpawned)
+            }
+
+            fn spawn_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<Self::Handle, ProcessError> {
+                self.last_timeout = Some(timeout);
+                self.last_budget_ms = Some(budget_ms);
+                Ok(NoopDefaultSpawned)
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use super::*;
+
+            #[test]
+            fn forwards_budget_only_spawns_and_rejects_zero_budget() {
+                let checked = sample_spec("default-spawner", &[], "").map(|spec| {
+                    let ceiling = CliTimeoutSecs::const_new::<2>();
+                    let mut spy = BudgetOnlyDefaultSpySpawner {
+                        ceiling: Some(ceiling),
+                        ..Default::default()
+                    };
+                    assert!(matches!(
+                        spy.spawn_with_stop_handle(&spec, None, Some(0)),
+                        Err(crate::runner::ProcessFailure::Terminal(ProcessError::TimedOut {
+                            timeout
+                        })) if timeout == ceiling
+                    ));
+                    assert_eq!(spy.plain_calls, 0);
+
+                    assert!(spy.spawn_with_stop_handle(&spec, None, Some(250)).is_ok());
+                    assert_eq!(spy.plain_calls, 0);
+                    assert_eq!(spy.last_budget_ms, Some(250));
+                    assert_eq!(spy.last_timeout, Some(CliTimeoutSecs::const_new::<1>()));
+
+                    assert!(spy.spawn_with_stop_handle(&spec, None, Some(5_000)).is_ok());
+                    assert_eq!(spy.last_budget_ms, Some(5_000));
+                    assert_eq!(spy.last_timeout, Some(ceiling));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9078,6 +9308,177 @@ mod proptests {
                                     Some(payload.as_str())
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod process_runner {
+        use std::sync::atomic::AtomicBool;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct PropBudgetDefaultRunner {
+            last_budget_ms: Option<u64>,
+            plain_calls: usize,
+        }
+
+        impl ProcessRunner for PropBudgetDefaultRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                self.plain_calls += 1;
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "plain".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<ProcessOutput, ProcessError> {
+                self.last_budget_ms = Some(budget_ms);
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "budget".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_cancellable_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: CliTimeoutSecs,
+                budget_ms: u64,
+                _cancelled: &AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.last_budget_ms = Some(budget_ms);
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "budget".to_owned(),
+                    stderr: String::new(),
+                }))
+            }
+        }
+
+        mod run_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_any_positive_budget_without_timeout_and_rejects_zero(
+                    budget_ms in 0u64..=10_000,
+                    with_cancel in any::<bool>(),
+                ) {
+                    if let Ok(program) = ProgramName::try_new("prop-default-run".to_owned()) {
+                        let spec = CommandSpec {
+                            program,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        let mut spy = PropBudgetDefaultRunner::default();
+                        let flag = AtomicBool::new(false);
+                        let res = spy.run_with_stop_handle(
+                            &spec,
+                            None,
+                            Some(budget_ms),
+                            with_cancel.then_some(&flag),
+                        );
+                        prop_assert_eq!(spy.plain_calls, 0);
+                        if budget_ms == 0 {
+                            let is_timeout = matches!(
+                                res,
+                                Err(crate::runner::ProcessFailure::Terminal(
+                                    ProcessError::TimedOut { .. }
+                                ))
+                            );
+                            prop_assert!(is_timeout);
+                        } else {
+                            prop_assert!(res.is_ok());
+                            prop_assert_eq!(spy.last_budget_ms, Some(budget_ms));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod process_spawner {
+        use super::super::{ProcessSpawner, SpawnedProcess};
+        use super::*;
+
+        struct PropNoopSpawned;
+
+        impl SpawnedProcess for PropNoopSpawned {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct PropBudgetDefaultSpawner {
+            last_budget_ms: Option<u64>,
+            plain_calls: usize,
+        }
+
+        impl ProcessSpawner for PropBudgetDefaultSpawner {
+            type Handle = PropNoopSpawned;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.plain_calls += 1;
+                Ok(PropNoopSpawned)
+            }
+
+            fn spawn_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<Self::Handle, ProcessError> {
+                self.last_budget_ms = Some(budget_ms);
+                Ok(PropNoopSpawned)
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_any_positive_budget_without_timeout_and_rejects_zero(
+                    budget_ms in 0u64..=10_000,
+                ) {
+                    if let Ok(program) = ProgramName::try_new("prop-default-spawn".to_owned()) {
+                        let spec = CommandSpec {
+                            program,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        let mut spy = PropBudgetDefaultSpawner::default();
+                        let res = spy.spawn_with_stop_handle(&spec, None, Some(budget_ms));
+                        prop_assert_eq!(spy.plain_calls, 0);
+                        if budget_ms == 0 {
+                            let is_timeout = matches!(
+                                res,
+                                Err(crate::runner::ProcessFailure::Terminal(
+                                    ProcessError::TimedOut { .. }
+                                ))
+                            );
+                            prop_assert!(is_timeout);
+                        } else {
+                            prop_assert!(res.is_ok());
+                            prop_assert_eq!(spy.last_budget_ms, Some(budget_ms));
                         }
                     }
                 }
