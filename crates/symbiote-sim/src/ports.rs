@@ -355,13 +355,14 @@ impl HttpTransport for SimHttpTransport {
 mod tests {
     use core::time::Duration;
 
+    use symbiote_atlas::sequence;
     use symbiote_context::{Context, ContextId};
-    use symbiote_event_log::{CausalDepth, ProducerId};
+    use symbiote_event_log::{CausalDepth, EventId, ProducerId, Proposal};
     use symbiote_kernel::{
-        CapabilityId, CreatedJobSummary, EpochMillis, ExecutionState, JobId, ROOT_SCOPE_ID,
-        RevisionId,
+        CapabilityId, Command, CreatedJobSummary, EpochMillis, ExecutionState, JobId,
+        ROOT_SCOPE_ID, RevisionId, SessionId,
     };
-    use symbiote_petri::TransitionId;
+    use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
         ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
         MonotonicInstant, RuntimeEnv as _, StoreError,
@@ -370,7 +371,7 @@ mod tests {
 
     use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
     use crate::fault::Percent;
-    use crate::rng::SimSeed;
+    use crate::rng::{SimRng, SimSeed};
 
     mod sim_clock {
         use super::*;
@@ -399,7 +400,7 @@ mod tests {
         use super::*;
 
         #[test]
-        fn allocates_monotonic_ids_and_advances_past_state() {
+        fn allocates_monotonic_ids_and_advances_past_state() -> Result<(), String> {
             let mut env = SimEnv::new();
             let producer = ProducerId::const_new::<1>();
             let ev1 = env.next_event_id(producer);
@@ -421,9 +422,53 @@ mod tests {
             let ts = env.diagnostic_timestamp();
             assert_eq!(ts, env.diagnostic_timestamp());
 
-            let state = ExecutionState::new();
-            env.advance_past_state(&state.view());
-            assert!(env.next_job_id().is_ok());
+            let wf = sequence(vec![CapabilityId::const_new::<1>()])
+                .map_err(|err| format!("valid workflow: {err}"))?;
+            let ev_start =
+                EventId::try_new(1, 7).map_err(|err| format!("valid event id: {err}"))?;
+            let ev_job = EventId::try_new(1, 8).map_err(|err| format!("valid event id: {err}"))?;
+            let mut state = ExecutionState::new();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev_start,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    ))
+                    .map_err(|err| format!("start session: {err}"))?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev_job,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<12>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .map_err(|err| format!("create job: {err}"))?,
+            );
+
+            let mut recovered = SimEnv::new();
+            recovered.advance_past_state(&state.view());
+            assert_eq!(recovered.next_job_id(), Ok(JobId::const_new::<13>()));
+            assert_eq!(
+                recovered.next_event_id(producer),
+                EventId::try_new(1, 9)
+                    .map_err(|err| format!("expected event id: {err}"))
+                    .map_or_else(
+                        |_| Err(symbiote_runtime::EnvError::EventSeqExhausted(producer)),
+                        Ok,
+                    )
+            );
+            Ok(())
         }
     }
 
@@ -462,6 +507,16 @@ mod tests {
             let mut faulty = SimContextStoreSink::new(SimSeed::new(7), Percent::HUNDRED);
             assert!(matches!(faulty.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
             assert_eq!(faulty.persisted_count(), 0);
+
+            let half = Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
+            let mut seeded = SimContextStoreSink::new(SimSeed::new(19), half);
+            let mut rng = SimRng::new(SimSeed::new(19));
+            for offset in 10u64..18 {
+                let id = ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
+                let ctx = Context::try_new(vec![format!("item-{offset}")])
+                    .map_err(|err| format!("valid ctx: {err}"))?;
+                assert_eq!(seeded.persist_context(id, &ctx).is_err(), rng.chance_percent(50));
+            }
             Ok(())
         }
     }
@@ -481,6 +536,13 @@ mod tests {
 
             let mut faulty = SimArtifactStore::new(SimSeed::new(11), Percent::HUNDRED);
             assert!(faulty.put(b"payload").is_err());
+
+            let half = Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
+            let mut seeded = SimArtifactStore::new(SimSeed::new(23), half);
+            let mut rng = SimRng::new(SimSeed::new(23));
+            for step in 0u8..8 {
+                assert_eq!(seeded.put(&[step]).is_err(), rng.chance_percent(50));
+            }
             Ok(())
         }
     }
@@ -490,8 +552,16 @@ mod tests {
 
         #[test]
         fn ranks_deterministically_for_identical_seed_and_job() {
-            let job = CreatedJobSummary {
+            let job_a = CreatedJobSummary {
                 job_id: JobId::const_new::<42>(),
+                scope: ROOT_SCOPE_ID,
+                revision: RevisionId::const_new::<1>(),
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+                causal_depth: CausalDepth::ZERO,
+            };
+            let job_b = CreatedJobSummary {
+                job_id: JobId::const_new::<43>(),
                 scope: ROOT_SCOPE_ID,
                 revision: RevisionId::const_new::<1>(),
                 transition: TransitionId::const_new::<1>(),
@@ -501,8 +571,10 @@ mod tests {
             let r1 = SimRanker::new(SimSeed::new(99));
             let r2 = SimRanker::new(SimSeed::new(99));
             let r3 = SimRanker::new(SimSeed::new(100));
-            assert_eq!(r1.rank(&job), r2.rank(&job));
-            assert_ne!(r1.rank(&job), r3.rank(&job));
+            assert_eq!(r1.rank(&job_a), r2.rank(&job_a));
+            assert_ne!(r1.rank(&job_a), r3.rank(&job_a));
+            assert_ne!(r1.rank(&job_a), r1.rank(&job_b));
+            assert_ne!(r1.rank(&job_a), 99);
         }
     }
 
@@ -666,7 +738,7 @@ mod proptests {
 
     use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
     use crate::fault::Percent;
-    use crate::rng::SimSeed;
+    use crate::rng::{SimRng, SimSeed};
 
     mod sim_clock {
         use super::*;
@@ -743,6 +815,28 @@ mod proptests {
                 prop_assert_eq!(sink.ensure_persisted(id_a, &ctx_a), Ok(()));
                 prop_assert_eq!(sink.ensure_persisted(id_b, &ctx_b), Ok(()));
                 prop_assert_eq!(sink.persisted_count(), 2);
+
+                let Ok(half) = Percent::try_new(50) else {
+                    return Err(TestCaseError::fail("valid 50% fault rate"));
+                };
+                let mut seeded = SimContextStoreSink::new(SimSeed::new(seed), half);
+                let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                let mut expected_persisted = 0usize;
+                for offset in 0u64..8 {
+                    let Ok(step_id) = ContextId::try_new(id_raw + 100 + offset) else {
+                        return Err(TestCaseError::fail("valid step id"));
+                    };
+                    let Ok(step_ctx) = Context::try_new(vec![format!("step-{offset}-{item}")]) else {
+                        return Err(TestCaseError::fail("valid step context"));
+                    };
+                    let should_fail = expected_rng.chance_percent(half.as_u8());
+                    let outcome = seeded.persist_context(step_id, &step_ctx);
+                    prop_assert_eq!(outcome.is_err(), should_fail);
+                    if !should_fail {
+                        expected_persisted += 1;
+                    }
+                }
+                prop_assert_eq!(seeded.persisted_count(), expected_persisted);
             }
         }
     }
@@ -760,7 +854,23 @@ mod proptests {
                 let Ok(digest) = store.put(&bytes) else {
                     return Err(TestCaseError::fail("zero-fault put must succeed"));
                 };
-                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(bytes));
+                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(bytes.clone()));
+
+                let Ok(half) = Percent::try_new(50) else {
+                    return Err(TestCaseError::fail("valid 50% fault rate"));
+                };
+                let mut seeded = SimArtifactStore::new(SimSeed::new(seed), half);
+                let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                for step in 0u8..8 {
+                    let mut payload = bytes.clone();
+                    payload.push(step);
+                    let should_fail = expected_rng.chance_percent(half.as_u8());
+                    let outcome = seeded.put(&payload);
+                    prop_assert_eq!(outcome.is_err(), should_fail);
+                    if let Ok(d) = outcome {
+                        prop_assert_eq!(seeded.get(&d), ArtifactLookup::Available(payload));
+                    }
+                }
             }
         }
     }
@@ -774,11 +884,22 @@ mod proptests {
                 seed in any::<u64>(),
                 job_raw in 1u64..=1_000_000,
             ) {
-                let Ok(job_id) = JobId::try_new(job_raw) else {
-                    return Err(TestCaseError::fail("valid job id"));
+                let Ok(job_id_a) = JobId::try_new(job_raw) else {
+                    return Err(TestCaseError::fail("valid job id a"));
                 };
-                let job = CreatedJobSummary {
-                    job_id,
+                let Ok(job_id_b) = JobId::try_new(job_raw + 1) else {
+                    return Err(TestCaseError::fail("valid job id b"));
+                };
+                let job_a = CreatedJobSummary {
+                    job_id: job_id_a,
+                    scope: ROOT_SCOPE_ID,
+                    revision: RevisionId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                    causal_depth: CausalDepth::ZERO,
+                };
+                let job_b = CreatedJobSummary {
+                    job_id: job_id_b,
                     scope: ROOT_SCOPE_ID,
                     revision: RevisionId::const_new::<1>(),
                     transition: TransitionId::const_new::<1>(),
@@ -787,7 +908,8 @@ mod proptests {
                 };
                 let a = SimRanker::new(SimSeed::new(seed));
                 let b = SimRanker::new(SimSeed::new(seed));
-                prop_assert_eq!(a.rank(&job), b.rank(&job));
+                prop_assert_eq!(a.rank(&job_a), b.rank(&job_a));
+                prop_assert_ne!(a.rank(&job_a), a.rank(&job_b));
             }
         }
     }
