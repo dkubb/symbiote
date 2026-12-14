@@ -168,13 +168,17 @@ mod persisted {
             let mut state = match ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
             {
                 Ok(state) => state,
-                Err(KernelError::MissingContext(missing)) => {
+                Err(err) => {
                     let mut unchecked =
                         ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
                     Self::restore_rejected_ids(&mut unchecked, &snapshot.rejected)?;
-                    return Err(RuntimeError::IncompleteContextRecovery(missing));
+                    return Err(match err {
+                        KernelError::MissingContext(missing) => {
+                            RuntimeError::IncompleteContextRecovery(missing)
+                        }
+                        other => RuntimeError::Kernel(other),
+                    });
                 }
-                Err(other) => return Err(RuntimeError::Kernel(other)),
             };
             Self::restore_rejected_ids(&mut state, &snapshot.rejected)?;
             Ok(state)
@@ -7825,6 +7829,109 @@ mod tests {
                     assert_eq!(
                         res_direct.err(),
                         Some(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn snapshot_conflict_precedes_non_monotonic_job_output_during_recovery() {
+                use symbiote_context::ContextId;
+
+                struct StaticSnapshotStore(EventLogSnapshot);
+
+                impl EventLogStore for StaticSnapshotStore {
+                    fn persist_accepted(
+                        &mut self,
+                        _event: &symbiote_event_log::Accepted<Fact>,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    fn persist_rejected(
+                        &mut self,
+                        _event_id: EventId,
+                        _reason: &str,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                        Ok(self.0.clone())
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = make_coordinator(1);
+                    let start = coord
+                        .start_session(
+                            SessionId::const_new::<94>(),
+                            wf,
+                            Context::try_new(vec!["a".to_owned()]).ok()?,
+                            tag,
+                        )
+                        .ok()?;
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["b".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let accepted = coord.view().event_log().accepted().to_vec();
+                    let bad_contexts = ContextStore::from_entries([
+                        (ContextId::const_new::<1>(), Context::try_new(vec!["a".to_owned()]).ok()?),
+                        (
+                            ContextId::const_new::<2>(),
+                            Context::try_new(vec!["bad".to_owned()]).ok()?,
+                        ),
+                    ])
+                    .ok()?;
+
+                    // SnapshotConflict must take precedence over JobOutputNotMonotonic.
+                    let both_broken = StaticSnapshotStore(EventLogSnapshot {
+                        accepted: accepted.clone(),
+                        rejected: vec![start.id()],
+                    });
+                    let res_conflict = Coordinator::recover(
+                        both_broken,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        bad_contexts.clone(),
+                    );
+                    assert_eq!(
+                        res_conflict.err(),
+                        Some(RuntimeError::SnapshotConflict(start.id()))
+                    );
+
+                    // Without the rejected-ID collision, JobOutputNotMonotonic surfaces cleanly.
+                    let non_mono_only =
+                        StaticSnapshotStore(EventLogSnapshot { accepted, rejected: Vec::new() });
+                    let res_non_mono = Coordinator::recover(
+                        non_mono_only,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        bad_contexts,
+                    );
+                    assert_eq!(
+                        res_non_mono.err(),
+                        Some(RuntimeError::Kernel(KernelError::JobOutputNotMonotonic {
+                            job: j1,
+                            output_context_id: ContextId::const_new::<2>(),
+                        }))
                     );
                     Some(())
                 })();
