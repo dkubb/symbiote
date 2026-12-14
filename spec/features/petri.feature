@@ -103,13 +103,12 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       Then Splice returns the matching SpliceError
 
     @PETRI-13
-    Scenario: Isolated continuation splice preserves target outputs across repeated same-transition splices
-      Given a validated parent WorkflowNet with target Transition T outputting to P_out and two child WorkflowNets C1 and C2
-      When WorkflowNet::splice_isolated inserts C1 for target T and then inserts C2 for target T on the resulting net
-      Then T retains its original output P_out untouched after both splices
-      And C1 and C2 receive disjoint fresh PlaceIds and TransitionIds whose remapped exits both feed P_out
-      And C1 and C2 never chain through each other's spliced entry places
-      And the resulting PetriNet satisfies PetriNet::try_new and ConflictsResolved while invalid bounds return the same SpliceError variants as splice
+    Scenario: Isolated continuation splice preserves parent and continuation WorkflowNet invariants across repeated and Terminal-target splices
+      Given a validated parent WorkflowNet with target Transition T outputting to P_out or a Terminal Place and two child WorkflowNets C1 and C2
+      When WorkflowNet::splice_isolated prepares C1 for target T and then prepares C2 for target T with C1's identifiers reserved
+      Then the parent WorkflowNet remains unchanged with T outputting to its original outputs and every Terminal at exact in-degree 1
+      And C1 and C2 each return an independently validated IsolatedSplice continuation WorkflowNet with disjoint fresh PlaceIds and TransitionIds targeting T's declared outputs
+      And both parent and continuation WorkflowNets pass WorkflowNet::try_new and serde round-trip validation while invalid bounds or Terminal in-degree violations return matching SpliceError variants
 
   Rule: Generic Petri JsonSchema IDs prevent parameter delimiter collisions
 

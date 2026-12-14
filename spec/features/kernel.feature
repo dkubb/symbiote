@@ -245,12 +245,11 @@ Feature: Lowered Petri execution authority and replayable kernel state
   Rule: Dynamic splices are isolated per firing so same-transition siblings never cross-contaminate continuations
 
     @KERNEL-20
-    Scenario: Concurrent and sequential sibling Jobs on the same Transition keep their dynamic splices isolated
-      Given a WorkflowNet where two Tokens reach the same atomic Transition T outputting to P_exit
+    Scenario: Concurrent and sequential sibling Jobs on the same Transition keep dynamic splices isolated and structurally valid
+      Given a WorkflowNet where two Tokens reach the same atomic Transition T outputting to P_exit or a Terminal Place
       When sibling Job A and sibling Job B both fire T and propose distinct child WorkflowNets C_A and C_B
-      Then AdmitSplice for Job A leaves T outputting to P_exit and forwards only Job A's Token into C_A's spliced entry
-      And AdmitSplice for Job B wires C_B's exit directly to P_exit instead of chaining through C_A
-      And Job A's Token executes only C_A while Job B's Token executes only C_B with exact replay parity
+      Then AdmitSplice for Job A and AdmitSplice for Job B keep every scope_workflow and scope_continuations WorkflowNet valid under WorkflowNet::try_new, serde round-trip, and exact Terminal in-degree 1
+      And Job A's Token executes only C_A while Job B's Token executes only C_B without chaining through each other, with exact replay parity
       When Job A splices C_A before a subsequent sibling Job B fires T without proposing an expansion
-      Then Job B's output Token lands directly on P_exit without executing C_A
-      And nested dynamic splices inside C_A still execute and converge cleanly to P_exit
+      Then Job B's output Token lands directly on T's original outputs without executing C_A
+      And nested dynamic splices, Composite Transitions, and unmatched guarded Tokens inside isolated continuations execute and replay cleanly

@@ -9,8 +9,9 @@ use symbiote_event_log::{
     Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
 };
 use symbiote_petri::{
-    FireError, GuardTag, GuardedToken, InputPort, Marking, PetriNet, PlaceId, PortKind,
-    SplicedWorkflowNet, Transition, TransitionBody, TransitionId, WorkflowNet,
+    FireError, GuardTag, GuardedToken, InputPort, IsolatedSplice, Marking, PetriNet, PlaceId,
+    PortKind, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition, TransitionBody,
+    TransitionId, WorkflowNet,
 };
 
 use crate::domain::{
@@ -37,8 +38,31 @@ use crate::protocol::{
 struct CompositeParent {
     parent_scope: ScopeInstanceId,
     parent_revision: RevisionId,
+    parent_continuation: Option<RevisionId>,
     parent_transition: TransitionId,
     enter_event: EventId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContinuationState {
+    workflow: WorkflowNet<CapabilityId, GuardTag>,
+    marking: Marking<KernelToken>,
+    target_owner: Option<RevisionId>,
+    target_outputs: Vec<PlaceId>,
+    spliced_targets: BTreeSet<TransitionId>,
+}
+
+#[derive(Debug)]
+enum SplicePlan {
+    Structural {
+        owner: Option<RevisionId>,
+        target: TransitionId,
+        spliced: SplicedWorkflowNet<CapabilityId, GuardTag>,
+    },
+    Isolated {
+        owner: Option<RevisionId>,
+        isolated: IsolatedSplice<CapabilityId, GuardTag>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,17 +72,207 @@ struct ScopeState {
     active_workflow: WorkflowNet<CapabilityId, GuardTag>,
     prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
     marking: Marking<KernelToken>,
+    spliced_targets: BTreeSet<TransitionId>,
+    declared_outputs: BTreeMap<TransitionId, Vec<PlaceId>>,
+    continuation_transitions: BTreeMap<TransitionId, RevisionId>,
+    continuations: BTreeMap<RevisionId, ContinuationState>,
     latest_structural_event: EventId,
     structural_readers_at_current_revision: BTreeSet<EventId>,
     output_state: ScopeOutputState,
 }
 
 impl ScopeState {
-    fn workflow_at(&self, revision: RevisionId) -> &WorkflowNet<CapabilityId, GuardTag> {
-        if revision == self.active_revision {
-            &self.active_workflow
+    fn new(
+        parent: Option<CompositeParent>,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        marking: Marking<KernelToken>,
+        start_event: EventId,
+    ) -> Self {
+        let mut declared_outputs = BTreeMap::new();
+        for tr in workflow.net().transitions() {
+            drop(declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
+        }
+        Self {
+            parent,
+            active_revision: INITIAL_REVISION_ID,
+            active_workflow: workflow,
+            prior_workflows: BTreeMap::new(),
+            marking,
+            spliced_targets: BTreeSet::new(),
+            declared_outputs,
+            continuation_transitions: BTreeMap::new(),
+            continuations: BTreeMap::new(),
+            latest_structural_event: start_event,
+            structural_readers_at_current_revision: BTreeSet::new(),
+            output_state: ScopeOutputState::Pending,
+        }
+    }
+
+    fn transition_owner(&self, transition: TransitionId) -> Option<RevisionId> {
+        self.continuation_transitions.get(&transition).copied()
+    }
+
+    fn workflow_for(&self, owner: Option<RevisionId>) -> &WorkflowNet<CapabilityId, GuardTag> {
+        owner
+            .and_then(|rev| self.continuations.get(&rev))
+            .map_or(&self.active_workflow, |cont| &cont.workflow)
+    }
+
+    fn marking_for(&self, owner: Option<RevisionId>) -> &Marking<KernelToken> {
+        owner
+            .and_then(|rev| self.continuations.get(&rev))
+            .map_or(&self.marking, |cont| &cont.marking)
+    }
+
+    fn set_marking_for(&mut self, owner: Option<RevisionId>, next: Marking<KernelToken>) {
+        if let Some(rev) = owner {
+            if let Some(cont) = self.continuations.get_mut(&rev) {
+                cont.marking = next;
+            }
         } else {
-            self.prior_workflows.get(&revision).unwrap_or(&self.active_workflow)
+            self.marking = next;
+        }
+    }
+
+    fn emit_tokens(&mut self, owner: Option<RevisionId>, outputs: &[PlaceId], token: KernelToken) {
+        for &place in outputs {
+            self.emit_token_to_place(owner, place, token);
+        }
+    }
+
+    fn emit_token_to_place(
+        &mut self,
+        owner: Option<RevisionId>,
+        place: PlaceId,
+        token: KernelToken,
+    ) {
+        let Some(cont_rev) = owner else {
+            self.marking.push(place, token);
+            return;
+        };
+        let forward = self.continuations.get_mut(&cont_rev).and_then(|cont| {
+            if place == cont.workflow.exit() {
+                Some((cont.target_owner, cont.target_outputs.clone()))
+            } else {
+                cont.marking.push(place, token);
+                None
+            }
+        });
+        if let Some((next_owner, targets)) = forward {
+            self.emit_tokens(next_owner, &targets, token);
+        }
+    }
+
+    fn ancestor_terminal_targets(&self, owner: Option<RevisionId>) -> Vec<PlaceId> {
+        let mut terminals = Vec::new();
+        let mut cursor = owner;
+        while let Some(cont_rev) = cursor {
+            let Some(cont) = self.continuations.get(&cont_rev) else {
+                break;
+            };
+            let parent_wf = self.workflow_for(cont.target_owner);
+            for &out_place in &cont.target_outputs {
+                if parent_wf.is_terminal(out_place) {
+                    terminals.push(out_place);
+                }
+            }
+            if cont.target_outputs.contains(&parent_wf.exit()) {
+                cursor = cont.target_owner;
+            } else {
+                break;
+            }
+        }
+        terminals
+    }
+
+    fn collect_scope_reservations(
+        &self,
+        exclude_owner: Option<RevisionId>,
+    ) -> (Vec<PlaceId>, Vec<TransitionId>, usize, usize) {
+        let mut reserved_places = Vec::new();
+        let mut reserved_transitions = Vec::new();
+        let mut extra_logical_places = 0usize;
+        let mut extra_transitions = 0usize;
+
+        if exclude_owner.is_some() {
+            reserved_places.extend_from_slice(self.active_workflow.net().places());
+            reserved_transitions
+                .extend(self.active_workflow.net().transitions().iter().map(Transition::id));
+            // Subtract 1 to offset the excluded continuation's own `exit` place
+            // so `owner_wf.places.len() + extra_logical_places` equals exact logical places.
+            extra_logical_places = extra_logical_places
+                .saturating_add(self.active_workflow.net().places().len().saturating_sub(1));
+            extra_transitions =
+                extra_transitions.saturating_add(self.active_workflow.net().transitions().len());
+        }
+
+        for (&rev, cont) in &self.continuations {
+            if exclude_owner == Some(rev) {
+                continue;
+            }
+            reserved_places.extend_from_slice(cont.workflow.net().places());
+            reserved_transitions
+                .extend(cont.workflow.net().transitions().iter().map(Transition::id));
+            extra_logical_places = extra_logical_places
+                .saturating_add(cont.workflow.net().places().len().saturating_sub(1));
+            extra_transitions =
+                extra_transitions.saturating_add(cont.workflow.net().transitions().len());
+        }
+
+        (reserved_places, reserved_transitions, extra_logical_places, extra_transitions)
+    }
+
+    fn ancestor_exit_fanout(&self, owner: Option<RevisionId>) -> usize {
+        let Some(cont_rev) = owner else {
+            return 1;
+        };
+        let Some(cont) = self.continuations.get(&cont_rev) else {
+            return 1;
+        };
+        let parent_wf = self.workflow_for(cont.target_owner);
+        let parent_exit_weight = self.ancestor_exit_fanout(cont.target_owner);
+        cont.target_outputs.iter().fold(0usize, |acc, &out_place| {
+            let weight = if out_place == parent_wf.exit() { parent_exit_weight } else { 1 };
+            acc.saturating_add(weight)
+        })
+    }
+
+    fn plan_splice(
+        &self,
+        target: TransitionId,
+        child: &WorkflowNet<CapabilityId, GuardTag>,
+    ) -> Result<SplicePlan, SpliceError> {
+        let owner = self.transition_owner(target);
+        let (reserved_places, reserved_transitions, extra_logical_places, extra_transitions) =
+            self.collect_scope_reservations(owner);
+        let ancestor_terminals = self.ancestor_terminal_targets(owner);
+        let exit_output_fanout = self.ancestor_exit_fanout(owner);
+        let reservation = SpliceReservation::empty()
+            .with_reserved_places(&reserved_places)
+            .with_reserved_transitions(&reserved_transitions)
+            .with_extra_logical_places(extra_logical_places)
+            .with_extra_transitions(extra_transitions)
+            .with_extra_terminal_targets(&ancestor_terminals)
+            .with_exit_output_fanout(exit_output_fanout);
+        let owner_wf = self.workflow_for(owner);
+        let already_spliced = match owner {
+            None => self.spliced_targets.contains(&target),
+            Some(rev) => {
+                self.continuations.get(&rev).is_some_and(|c| c.spliced_targets.contains(&target))
+            }
+        };
+        if already_spliced {
+            let target_outputs = self.declared_outputs.get(&target).map_or(&[][..], Vec::as_slice);
+            let isolated = owner_wf.splice_isolated_with_reservation(
+                target,
+                child,
+                target_outputs,
+                &reservation,
+            )?;
+            Ok(SplicePlan::Isolated { owner, isolated })
+        } else {
+            let spliced = owner_wf.splice_with_reservation(target, child, &reservation)?;
+            Ok(SplicePlan::Structural { owner, target, spliced })
         }
     }
 }
@@ -137,6 +351,7 @@ impl PartialEq for TokenLineage {
 #[derive(Debug)]
 struct CreateJobEffect {
     scope: ScopeInstanceId,
+    owner: Option<RevisionId>,
     revision: RevisionId,
     job: JobId,
     transition: TransitionId,
@@ -148,6 +363,7 @@ struct CreateJobEffect {
 #[derive(Debug)]
 struct EnterCompositeEffect {
     parent_scope: ScopeInstanceId,
+    parent_continuation: Option<RevisionId>,
     child_scope: ScopeInstanceId,
     parent_revision: RevisionId,
     transition: TransitionId,
@@ -158,9 +374,23 @@ struct EnterCompositeEffect {
 }
 
 #[derive(Debug)]
+struct ExitCompositeEffect {
+    parent_scope: ScopeInstanceId,
+    parent_continuation: Option<RevisionId>,
+    child_scope: ScopeInstanceId,
+    parent_outputs: Vec<PlaceId>,
+    exit_place: PlaceId,
+    exit_token_index: usize,
+    exit_token_origin: EventId,
+    parent_output_token: KernelToken,
+    next_output_state: ScopeOutputState,
+}
+
+#[derive(Debug)]
 struct SucceedJobEffect {
     job: JobId,
     scope: ScopeInstanceId,
+    owner: Option<RevisionId>,
     transition: TransitionId,
     output_places: Vec<PlaceId>,
     outcome: GuardTag,
@@ -173,7 +403,7 @@ struct AdmitSpliceEffect {
     scope: ScopeInstanceId,
     source_result_event: EventId,
     new_revision: RevisionId,
-    spliced: SplicedWorkflowNet<CapabilityId, GuardTag>,
+    plan: SplicePlan,
     forwarded_token: KernelToken,
 }
 
@@ -189,21 +419,13 @@ enum TransitionEffect {
     EnterComposite(EnterCompositeEffect),
     RejectCompositeEntry {
         parent_scope: ScopeInstanceId,
+        parent_continuation: Option<RevisionId>,
         transition: TransitionId,
         consumed_pairs: Vec<(PortKind, KernelToken)>,
         reason: CompositeEntryRejectionReason,
         next_parent_marking: Marking<KernelToken>,
     },
-    ExitComposite {
-        parent_scope: ScopeInstanceId,
-        child_scope: ScopeInstanceId,
-        parent_outputs: Vec<PlaceId>,
-        exit_place: PlaceId,
-        exit_token_index: usize,
-        exit_token_origin: EventId,
-        parent_output_token: KernelToken,
-        next_output_state: ScopeOutputState,
-    },
+    ExitComposite(ExitCompositeEffect),
     UpdatePhase {
         job: JobId,
         next_phase: JobPhase,
@@ -764,9 +986,10 @@ impl ExecutionState {
         if self.jobs.contains_key(&job) {
             return Err(KernelError::DuplicateJob(job));
         }
+        let owner = scope_state.transition_owner(transition_id);
         let (transition, next_marking, input_tokens) = consume_enabled_inputs(
-            scope_state.active_workflow.net(),
-            &scope_state.marking,
+            scope_state.workflow_for(owner).net(),
+            scope_state.marking_for(owner),
             transition_id,
             selected_indices,
         )?;
@@ -790,6 +1013,7 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::CreateJob(CreateJobEffect {
                 scope,
+                owner,
                 revision: scope_state.active_revision,
                 job,
                 transition: transition_id,
@@ -813,9 +1037,10 @@ impl ExecutionState {
         if self.scopes.contains_key(&child_scope) {
             return Err(KernelError::ScopeAlreadyExists(child_scope));
         }
+        let parent_continuation = parent_state.transition_owner(transition_id);
         let (transition, next_parent_marking, consumed_pairs) = consume_enabled_inputs(
-            parent_state.active_workflow.net(),
-            &parent_state.marking,
+            parent_state.workflow_for(parent_continuation).net(),
+            parent_state.marking_for(parent_continuation),
             transition_id,
             selected_indices,
         )?;
@@ -853,6 +1078,7 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::EnterComposite(EnterCompositeEffect {
                 parent_scope,
+                parent_continuation,
                 child_scope,
                 parent_revision: parent_state.active_revision,
                 transition: transition_id,
@@ -876,9 +1102,10 @@ impl ExecutionState {
         let role = if parent_state.parent.is_some() { ScopeRole::Child } else { ScopeRole::Root };
         let _ =
             check_scope_action(parent_state.output_state, role, ScopeAction::RejectCompositeEntry);
+        let parent_continuation = parent_state.transition_owner(transition_id);
         let (transition, next_parent_marking, consumed_pairs) = consume_enabled_inputs(
-            parent_state.active_workflow.net(),
-            &parent_state.marking,
+            parent_state.workflow_for(parent_continuation).net(),
+            parent_state.marking_for(parent_continuation),
             transition_id,
             selected_indices,
         )?;
@@ -912,6 +1139,7 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::RejectCompositeEntry {
                 parent_scope,
+                parent_continuation,
                 transition: transition_id,
                 consumed_pairs,
                 reason,
@@ -955,10 +1183,9 @@ impl ExecutionState {
         let parent_outputs = self
             .scopes
             .get(&parent.parent_scope)
-            .and_then(|ps| {
-                ps.workflow_at(parent.parent_revision).net().transition(parent.parent_transition)
-            })
-            .map_or_default(|tr| tr.outputs().to_vec());
+            .and_then(|ps| ps.declared_outputs.get(&parent.parent_transition))
+            .cloned()
+            .unwrap_or_default();
         let parent_output_token = KernelToken::new(event_id, *exit_token.data(), *exit_token.tag());
         let causes = dedup_causes(&[parent.enter_event, *exit_token.origin()]);
         let fact = Fact::CompositeExited {
@@ -970,8 +1197,9 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::ExitComposite {
+            effect: TransitionEffect::ExitComposite(ExitCompositeEffect {
                 parent_scope: parent.parent_scope,
+                parent_continuation: parent.parent_continuation,
                 child_scope,
                 parent_outputs,
                 exit_place,
@@ -979,7 +1207,7 @@ impl ExecutionState {
                 exit_token_origin: *exit_token.origin(),
                 parent_output_token,
                 next_output_state,
-            },
+            }),
         })
     }
 
@@ -1235,15 +1463,16 @@ impl ExecutionState {
         ) else {
             return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
         };
-        let output_places = self
-            .scopes
-            .get(&job_state.record.scope)
-            .and_then(|s| {
-                s.workflow_at(job_state.record.revision)
-                    .net()
-                    .transition(job_state.record.transition)
-            })
-            .map_or_default(|tr| tr.outputs().to_vec());
+        let (owner, output_places) =
+            self.scopes.get(&job_state.record.scope).map_or((None, Vec::new()), |s| {
+                (
+                    s.transition_owner(job_state.record.transition),
+                    s.declared_outputs
+                        .get(&job_state.record.transition)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            });
         let fact = Fact::JobSucceeded {
             job,
             outcome,
@@ -1257,6 +1486,7 @@ impl ExecutionState {
             effect: TransitionEffect::SucceedJob(SucceedJobEffect {
                 job,
                 scope: job_state.record.scope,
+                owner,
                 transition: job_state.record.transition,
                 output_places,
                 outcome,
@@ -1379,20 +1609,18 @@ impl ExecutionState {
                 proposed: new_revision,
             });
         }
-        let (admissibility, spliced) = match scope_state
-            .active_workflow
-            .splice_isolated(pending.transition, &pending.child_workflow)
-        {
-            Ok(spliced) => (SpliceAdmissibility::Admissible, Ok(spliced)),
-            Err(err) => (SpliceAdmissibility::Inadmissible, Err(err)),
-        };
+        let (admissibility, plan) =
+            match scope_state.plan_splice(pending.transition, &pending.child_workflow) {
+                Ok(plan) => (SpliceAdmissibility::Admissible, Ok(plan)),
+                Err(err) => (SpliceAdmissibility::Inadmissible, Err(err)),
+            };
         let _ = check_expansion_resolution(
             ExpansionState::Pending,
             admissibility,
             self.highest_revision,
             ExpansionAction::Admit,
         );
-        let spliced = spliced.map_err(KernelError::SpliceRejected)?;
+        let plan = plan.map_err(KernelError::SpliceRejected)?;
         let forwarded_token =
             KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
         let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
@@ -1407,7 +1635,7 @@ impl ExecutionState {
                 scope,
                 source_result_event,
                 new_revision,
-                spliced,
+                plan,
                 forwarded_token,
             }),
         })
@@ -1426,20 +1654,18 @@ impl ExecutionState {
         if pending.scope != scope {
             return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
         }
-        let (structural_admissibility, rejection_reason) = match scope_state
-            .active_workflow
-            .splice_isolated(pending.transition, &pending.child_workflow)
-        {
-            Ok(_) if !self.highest_revision.has_next() => (
-                SpliceAdmissibility::Admissible,
-                Some(SpliceRejectionReason::RevisionSpaceExhausted),
-            ),
-            Ok(_) => (SpliceAdmissibility::Admissible, None),
-            Err(err) => (
-                SpliceAdmissibility::Inadmissible,
-                Some(SpliceRejectionReason::from_splice_error(err)),
-            ),
-        };
+        let (structural_admissibility, rejection_reason) =
+            match scope_state.plan_splice(pending.transition, &pending.child_workflow) {
+                Ok(_) if !self.highest_revision.has_next() => (
+                    SpliceAdmissibility::Admissible,
+                    Some(SpliceRejectionReason::RevisionSpaceExhausted),
+                ),
+                Ok(_) => (SpliceAdmissibility::Admissible, None),
+                Err(err) => (
+                    SpliceAdmissibility::Inadmissible,
+                    Some(SpliceRejectionReason::from_splice_error(err)),
+                ),
+            };
         let Some((ExpansionState::Rejected, reason)) = check_expansion_resolution(
             ExpansionState::Pending,
             structural_admissibility,
@@ -1633,18 +1859,20 @@ impl ExecutionState {
         expected_tokens: &[KernelToken],
     ) -> Result<Vec<usize>, KernelError> {
         let scope_state = self.scope(scope)?;
-        let Some(transition) = scope_state.active_workflow.net().transition(transition_id) else {
+        let owner = scope_state.transition_owner(transition_id);
+        let Some(transition) = scope_state.workflow_for(owner).net().transition(transition_id)
+        else {
             return Err(KernelError::Petri(FireError::UnknownTransition(transition_id)));
         };
         if transition.inputs().len() != expected_tokens.len() {
             return Err(KernelError::ReplayLogMismatch(event_id));
         }
+        let marking = scope_state.marking_for(owner);
         let mut used = BTreeSet::new();
         let mut indices = Vec::with_capacity(expected_tokens.len());
         for (port, expected) in transition.inputs().iter().zip(expected_tokens.iter()) {
             let place = port.place();
-            let found = scope_state
-                .marking
+            let found = marking
                 .tokens_at(place)
                 .iter()
                 .enumerate()
@@ -1701,32 +1929,20 @@ impl ExecutionState {
                 self.apply_enter_composite(event_id, eff, verified_contributions);
             }
             TransitionEffect::RejectCompositeEntry {
-                parent_scope, next_parent_marking, ..
-            } => {
-                self.apply_reject_composite_entry(event_id, parent_scope, next_parent_marking);
-            }
-            TransitionEffect::ExitComposite {
                 parent_scope,
-                child_scope,
-                parent_outputs,
-                exit_place,
-                exit_token_index,
-                exit_token_origin,
-                parent_output_token,
-                next_output_state,
+                parent_continuation,
+                next_parent_marking,
+                ..
             } => {
-                self.apply_exit_composite(
+                self.apply_reject_composite_entry(
                     event_id,
                     parent_scope,
-                    child_scope,
-                    parent_outputs,
-                    exit_place,
-                    exit_token_index,
-                    exit_token_origin,
-                    parent_output_token,
-                    next_output_state,
-                    verified_contributions,
+                    parent_continuation,
+                    next_parent_marking,
                 );
+            }
+            TransitionEffect::ExitComposite(eff) => {
+                self.apply_exit_composite(event_id, &eff, verified_contributions);
             }
             TransitionEffect::UpdatePhase {
                 job,
@@ -1790,30 +2006,25 @@ impl ExecutionState {
     fn apply_exit_composite(
         &mut self,
         event_id: EventId,
-        parent_scope: ScopeInstanceId,
-        child_scope: ScopeInstanceId,
-        parent_outputs: Vec<PlaceId>,
-        exit_place: PlaceId,
-        exit_token_index: usize,
-        exit_token_origin: EventId,
-        parent_output_token: KernelToken,
-        next_output_state: ScopeOutputState,
+        eff: &ExitCompositeEffect,
         verified_contributions: Option<VerifiedContributions>,
     ) {
-        let _ = self.scopes.entry(child_scope).and_modify(|child_state| {
-            let _ = child_state.marking.remove_at(exit_place, exit_token_index);
-            child_state.output_state = next_output_state;
+        let _ = self.scopes.entry(eff.child_scope).and_modify(|child_state| {
+            let _ = child_state.marking.remove_at(eff.exit_place, eff.exit_token_index);
+            child_state.output_state = eff.next_output_state;
         });
-        let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
-            for out_place in parent_outputs {
-                parent_state.marking.push(out_place, parent_output_token);
-            }
+        let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
+            parent_state.emit_tokens(
+                eff.parent_continuation,
+                &eff.parent_outputs,
+                eff.parent_output_token,
+            );
         });
         drop(self.token_lineage.insert(
             event_id,
             TokenLineage {
-                context_id: *parent_output_token.data(),
-                dep_origins: vec![exit_token_origin],
+                context_id: *eff.parent_output_token.data(),
+                dep_origins: vec![eff.exit_token_origin],
                 is_passthrough: true,
                 verified_contributions,
             },
@@ -1867,19 +2078,7 @@ impl ExecutionState {
                 verified_contributions,
             },
         ));
-        drop(self.scopes.insert(
-            ROOT_SCOPE_ID,
-            ScopeState {
-                parent: None,
-                active_revision: INITIAL_REVISION_ID,
-                active_workflow: workflow,
-                prior_workflows: BTreeMap::new(),
-                marking,
-                latest_structural_event: event_id,
-                structural_readers_at_current_revision: BTreeSet::new(),
-                output_state: ScopeOutputState::Pending,
-            },
-        ));
+        drop(self.scopes.insert(ROOT_SCOPE_ID, ScopeState::new(None, workflow, marking, event_id)));
     }
 
     fn apply_create_job(
@@ -1889,7 +2088,7 @@ impl ExecutionState {
         causal_depth: CausalDepth,
     ) {
         let _ = self.scopes.entry(eff.scope).and_modify(|s| {
-            s.marking = eff.next_marking;
+            s.set_marking_for(eff.owner, eff.next_marking);
             let _ = s.structural_readers_at_current_revision.insert(event_id);
         });
         self.insert_fresh_job(
@@ -1931,27 +2130,24 @@ impl ExecutionState {
             },
         ));
         let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
-            parent_state.marking = eff.next_parent_marking;
+            parent_state.set_marking_for(eff.parent_continuation, eff.next_parent_marking);
             let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
         });
         let child_marking = eff.child_workflow.initial_marking(eff.entry_token);
         drop(self.scopes.insert(
             eff.child_scope,
-            ScopeState {
-                parent: Some(CompositeParent {
+            ScopeState::new(
+                Some(CompositeParent {
                     parent_scope: eff.parent_scope,
                     parent_revision: eff.parent_revision,
+                    parent_continuation: eff.parent_continuation,
                     parent_transition: eff.transition,
                     enter_event: event_id,
                 }),
-                active_revision: INITIAL_REVISION_ID,
-                active_workflow: eff.child_workflow,
-                prior_workflows: BTreeMap::new(),
-                marking: child_marking,
-                latest_structural_event: event_id,
-                structural_readers_at_current_revision: BTreeSet::new(),
-                output_state: ScopeOutputState::Pending,
-            },
+                eff.child_workflow,
+                child_marking,
+                event_id,
+            ),
         ));
     }
 
@@ -1959,10 +2155,11 @@ impl ExecutionState {
         &mut self,
         event_id: EventId,
         parent_scope: ScopeInstanceId,
+        parent_continuation: Option<RevisionId>,
         next_parent_marking: Marking<KernelToken>,
     ) {
         let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
-            parent_state.marking = next_parent_marking;
+            parent_state.set_marking_for(parent_continuation, next_parent_marking);
             let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
         });
     }
@@ -2026,9 +2223,7 @@ impl ExecutionState {
         } else {
             let token = KernelToken::new(event_id, eff.output_context_id, eff.outcome);
             let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
-                for out_place in eff.output_places {
-                    scope_state.marking.push(out_place, token);
-                }
+                scope_state.emit_tokens(eff.owner, &eff.output_places, token);
             });
         }
     }
@@ -2037,16 +2232,75 @@ impl ExecutionState {
         drop(self.pending_expansions.remove(&eff.source_result_event));
         self.highest_revision = eff.new_revision;
         self.latest_revision_event = Some(event_id);
-        let spliced_entry = eff.spliced.spliced_entry();
-        let next_workflow = eff.spliced.into_workflow();
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
             let prev_rev = scope_state.active_revision;
-            let prev_wf = core::mem::replace(&mut scope_state.active_workflow, next_workflow);
-            drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
+            match eff.plan {
+                SplicePlan::Structural { owner: None, target, spliced } => {
+                    let spliced_entry = spliced.spliced_entry();
+                    let (next_workflow, _, _, transition_map) = spliced.into_parts();
+                    for &new_tr in transition_map.values() {
+                        if let Some(tr) = next_workflow.net().transition(new_tr) {
+                            drop(
+                                scope_state.declared_outputs.insert(new_tr, tr.outputs().to_vec()),
+                            );
+                        }
+                    }
+                    let prev_wf =
+                        core::mem::replace(&mut scope_state.active_workflow, next_workflow);
+                    drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
+                    let _ = scope_state.spliced_targets.insert(target);
+                    scope_state.marking.push(spliced_entry, eff.forwarded_token);
+                }
+                SplicePlan::Structural { owner: Some(cont_rev), target, spliced } => {
+                    let spliced_entry = spliced.spliced_entry();
+                    let (next_workflow, _, _, transition_map) = spliced.into_parts();
+                    for &new_tr in transition_map.values() {
+                        if let Some(tr) = next_workflow.net().transition(new_tr) {
+                            drop(
+                                scope_state.declared_outputs.insert(new_tr, tr.outputs().to_vec()),
+                            );
+                        }
+                        let _ = scope_state.continuation_transitions.insert(new_tr, cont_rev);
+                    }
+                    drop(
+                        scope_state
+                            .prior_workflows
+                            .insert(prev_rev, scope_state.active_workflow.clone()),
+                    );
+                    if let Some(cont) = scope_state.continuations.get_mut(&cont_rev) {
+                        cont.workflow = next_workflow;
+                        let _ = cont.spliced_targets.insert(target);
+                        cont.marking.push(spliced_entry, eff.forwarded_token);
+                    }
+                }
+                SplicePlan::Isolated { owner, isolated } => {
+                    let (cont_wf, target_outputs, _, _) = isolated.into_parts();
+                    for tr in cont_wf.net().transitions() {
+                        drop(scope_state.declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
+                        let _ =
+                            scope_state.continuation_transitions.insert(tr.id(), eff.new_revision);
+                    }
+                    drop(
+                        scope_state
+                            .prior_workflows
+                            .insert(prev_rev, scope_state.active_workflow.clone()),
+                    );
+                    let marking = cont_wf.initial_marking(eff.forwarded_token);
+                    drop(scope_state.continuations.insert(
+                        eff.new_revision,
+                        ContinuationState {
+                            workflow: cont_wf,
+                            marking,
+                            target_owner: owner,
+                            target_outputs,
+                            spliced_targets: BTreeSet::new(),
+                        },
+                    ));
+                }
+            }
             scope_state.active_revision = eff.new_revision;
             scope_state.latest_structural_event = event_id;
             scope_state.structural_readers_at_current_revision.clear();
-            scope_state.marking.push(spliced_entry, eff.forwarded_token);
         });
     }
 
@@ -2122,9 +2376,9 @@ impl ExecutionState {
                     self.join_dependency_contexts(consumed_pairs, contexts).map(|_| None)
                 }
             },
-            TransitionEffect::ExitComposite { exit_token_origin, .. } => Ok(self
+            TransitionEffect::ExitComposite(eff) => Ok(self
                 .token_lineage
-                .get(exit_token_origin)
+                .get(&eff.exit_token_origin)
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
                 .map(Arc::clone)),
             TransitionEffect::SucceedJob(eff) => {
@@ -2279,9 +2533,7 @@ impl<'a> ExecutionView<'a> {
         if pending.scope != scope {
             return None;
         }
-        let structural = match scope_state
-            .active_workflow
-            .splice_isolated(pending.transition, &pending.child_workflow)
+        let structural = match scope_state.plan_splice(pending.transition, &pending.child_workflow)
         {
             Ok(_) => SpliceAdmissibility::Admissible,
             Err(_) => SpliceAdmissibility::Inadmissible,
@@ -2295,35 +2547,19 @@ impl<'a> ExecutionView<'a> {
     pub fn unmatched_guarded_tokens(&self) -> Vec<UnmatchedDataToken> {
         let mut unmatched = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            let wf = &scope_state.active_workflow;
-            for (place, tokens) in scope_state.marking.places() {
-                if place == wf.exit() || wf.is_terminal(place) {
-                    continue;
-                }
-                let outgoing_ports: Vec<&InputPort<GuardTag>> = wf
-                    .net()
-                    .transitions()
-                    .iter()
-                    .flat_map(|tr| tr.inputs().iter().filter(|port| port.place() == place))
-                    .collect();
-                if outgoing_ports.is_empty()
-                    || !outgoing_ports.iter().all(|port| port.guard().is_some())
-                {
-                    continue;
-                }
-                for (token_index, &token) in tokens.iter().enumerate() {
-                    let matched = outgoing_ports
-                        .iter()
-                        .any(|port| port.guard().is_some_and(|g| token.matches_guard(g)));
-                    if !matched {
-                        unmatched.push(UnmatchedDataToken {
-                            scope: scope_id,
-                            place,
-                            token_index,
-                            token,
-                        });
-                    }
-                }
+            collect_unmatched_guarded_tokens(
+                scope_id,
+                &scope_state.active_workflow,
+                &scope_state.marking,
+                &mut unmatched,
+            );
+            for cont in scope_state.continuations.values() {
+                collect_unmatched_guarded_tokens(
+                    scope_id,
+                    &cont.workflow,
+                    &cont.marking,
+                    &mut unmatched,
+                );
             }
         }
         unmatched
@@ -2448,6 +2684,34 @@ impl<'a> ExecutionView<'a> {
         self.state.scopes.get(&scope).map(|s| &s.active_workflow)
     }
 
+    /// Return all active isolated sibling-splice continuation `WorkflowNet`s in `scope`,
+    /// ordered by ascending `RevisionId`.
+    #[must_use]
+    pub fn scope_continuations(
+        &self,
+        scope: ScopeInstanceId,
+    ) -> Vec<(RevisionId, &'a WorkflowNet<CapabilityId, GuardTag>)> {
+        self.state.scopes.get(&scope).map_or_else(Vec::new, |s| {
+            s.continuations.iter().map(|(&rev, cont)| (rev, &cont.workflow)).collect()
+        })
+    }
+
+    /// Borrow the current `Marking` for an isolated sibling-splice continuation at `revision`
+    /// in `scope`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn scope_continuation_marking(
+        &self,
+        scope: ScopeInstanceId,
+        revision: RevisionId,
+    ) -> Option<&'a Marking<KernelToken>> {
+        self.state
+            .scopes
+            .get(&scope)
+            .and_then(|s| s.continuations.get(&revision))
+            .map(|c| &c.marking)
+    }
+
     /// Borrow the current `Marking` for `scope`, if it exists.
     #[inline]
     #[must_use]
@@ -2519,9 +2783,10 @@ impl<'a> ExecutionView<'a> {
         contexts: &ContextStore<Item>,
     ) -> Result<CompositeEntryInput<Item>, KernelError> {
         let scope_state = self.state.scope(ready.scope)?;
+        let owner = scope_state.transition_owner(ready.transition);
         let (transition, _, consumed_pairs) = consume_enabled_inputs(
-            scope_state.active_workflow.net(),
-            &scope_state.marking,
+            scope_state.workflow_for(owner).net(),
+            scope_state.marking_for(owner),
             ready.transition,
             &ready.selected_indices,
         )?;
@@ -2575,23 +2840,79 @@ impl<'a> ExecutionView<'a> {
     fn ready_transitions_by_kind(self, atomic: bool) -> Vec<ReadyTransition> {
         let mut ready = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            for transition in scope_state.active_workflow.net().transitions() {
-                if transition.is_atomic() != atomic {
-                    continue;
-                }
-                if let Some(selected_indices) =
-                    find_matching_indices(transition.inputs(), &scope_state.marking)
-                {
-                    ready.push(ReadyTransition {
-                        scope: scope_id,
-                        revision: scope_state.active_revision,
-                        transition: transition.id(),
-                        selected_indices,
-                    });
-                }
+            collect_ready_transitions(
+                scope_id,
+                scope_state.active_revision,
+                &scope_state.active_workflow,
+                &scope_state.marking,
+                atomic,
+                &mut ready,
+            );
+            for cont in scope_state.continuations.values() {
+                collect_ready_transitions(
+                    scope_id,
+                    scope_state.active_revision,
+                    &cont.workflow,
+                    &cont.marking,
+                    atomic,
+                    &mut ready,
+                );
             }
         }
         ready
+    }
+}
+
+fn collect_ready_transitions(
+    scope: ScopeInstanceId,
+    revision: RevisionId,
+    wf: &WorkflowNet<CapabilityId, GuardTag>,
+    marking: &Marking<KernelToken>,
+    atomic: bool,
+    out: &mut Vec<ReadyTransition>,
+) {
+    for transition in wf.net().transitions() {
+        if transition.is_atomic() != atomic {
+            continue;
+        }
+        if let Some(selected_indices) = find_matching_indices(transition.inputs(), marking) {
+            out.push(ReadyTransition {
+                scope,
+                revision,
+                transition: transition.id(),
+                selected_indices,
+            });
+        }
+    }
+}
+
+fn collect_unmatched_guarded_tokens(
+    scope: ScopeInstanceId,
+    wf: &WorkflowNet<CapabilityId, GuardTag>,
+    marking: &Marking<KernelToken>,
+    out: &mut Vec<UnmatchedDataToken>,
+) {
+    for (place, tokens) in marking.places() {
+        if place == wf.exit() || wf.is_terminal(place) {
+            continue;
+        }
+        let outgoing_ports: Vec<&InputPort<GuardTag>> = wf
+            .net()
+            .transitions()
+            .iter()
+            .flat_map(|tr| tr.inputs().iter().filter(|port| port.place() == place))
+            .collect();
+        if outgoing_ports.is_empty() || !outgoing_ports.iter().all(|port| port.guard().is_some()) {
+            continue;
+        }
+        for (token_index, &token) in tokens.iter().enumerate() {
+            let matched = outgoing_ports
+                .iter()
+                .any(|port| port.guard().is_some_and(|g| token.matches_guard(g)));
+            if !matched {
+                out.push(UnmatchedDataToken { scope, place, token_index, token });
+            }
+        }
     }
 }
 

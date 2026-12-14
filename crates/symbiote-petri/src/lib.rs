@@ -30,7 +30,7 @@ pub use crate::net::{
 };
 pub use crate::port::InputPort;
 pub use crate::splice::{
-    PlaceMap, SpliceError, SpliceReservation, SplicedWorkflowNet, TransitionMap,
+    IsolatedSplice, PlaceMap, SpliceError, SpliceReservation, SplicedWorkflowNet, TransitionMap,
 };
 pub use crate::token::{ColoredToken, GuardedToken};
 pub use crate::workflow::{WorkflowNet, WorkflowNetError};

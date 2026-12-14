@@ -1127,8 +1127,8 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     let parent_net = PetriNet::try_new(
         vec![p(1), p(2), p(3)],
         vec![
-            Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "target")?,
-            Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "downstream")?,
+            Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "target".to_owned())?,
+            Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "downstream".to_owned())?,
         ],
     )?;
     let parent = WorkflowNet::try_new(parent_net, p(1), p(3), vec![])?;
@@ -1136,7 +1136,7 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     let c1 = WorkflowNet::try_new(
         PetriNet::try_new(
             vec![p(1), p(2)],
-            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c1")?],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c1".to_owned())?],
         )?,
         p(1),
         p(2),
@@ -1145,7 +1145,7 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     let c2 = WorkflowNet::try_new(
         PetriNet::try_new(
             vec![p(1), p(2)],
-            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c2")?],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c2".to_owned())?],
         )?,
         p(1),
         p(2),
@@ -1153,44 +1153,159 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     )?;
 
     let first = parent.splice_isolated(t(1), &c1)?;
-    assert_eq!(first.workflow().net().transition(t(1)).map(Transition::outputs), Some(&[p(2)][..]));
+    assert_eq!(parent.net().transition(t(1)).map(Transition::outputs), Some(&[p(2)][..]));
+    assert_eq!(first.target_outputs(), &[p(2)]);
     let c1_tr = first.transition_map()[&t(1)];
     assert_eq!(
         first.workflow().net().transition(c1_tr).map(Transition::outputs),
-        Some(&[p(2)][..])
+        Some(&[first.spliced_exit()][..])
     );
     assert_ne!(first.spliced_entry(), p(2));
+    assert_workflow_valid_and_terminal_in_degree_one(&parent)?;
+    assert_workflow_valid_and_terminal_in_degree_one(first.workflow())?;
+    #[cfg(feature = "serde")]
+    {
+        assert_workflow_serde_roundtrip(&parent)?;
+        assert_workflow_serde_roundtrip(first.workflow())?;
+    }
 
-    let second = first.workflow().splice_isolated(t(1), &c2)?;
-    assert_eq!(
-        second.workflow().net().transition(t(1)).map(Transition::outputs),
-        Some(&[p(2)][..])
-    );
+    let c1_trans_ids: Vec<TransitionId> =
+        first.workflow().net().transitions().iter().map(Transition::id).collect();
+    let second_reservation = SpliceReservation::empty()
+        .with_reserved_places(first.workflow().net().places())
+        .with_reserved_transitions(&c1_trans_ids)
+        .with_extra_logical_places(first.workflow().net().places().len() - 1)
+        .with_extra_transitions(c1_trans_ids.len());
+    let second =
+        parent.splice_isolated_with_reservation(t(1), &c2, &[p(2)], &second_reservation)?;
+    assert_eq!(parent.net().transition(t(1)).map(Transition::outputs), Some(&[p(2)][..]));
+    assert_eq!(second.target_outputs(), &[p(2)]);
     let c2_tr = second.transition_map()[&t(1)];
     assert_ne!(c1_tr, c2_tr);
     assert_ne!(first.spliced_entry(), second.spliced_entry());
-    // Neither C1 nor C2 routes into the other's spliced_entry; both exit directly to P2.
-    assert_eq!(
-        second.workflow().net().transition(c1_tr).map(Transition::outputs),
-        Some(&[p(2)][..])
-    );
-    assert_eq!(
-        second.workflow().net().transition(c2_tr).map(Transition::outputs),
-        Some(&[p(2)][..])
-    );
+    assert_ne!(first.spliced_exit(), second.spliced_exit());
+    assert!(!first.workflow().net().has_place(second.spliced_entry()));
+    assert!(!first.workflow().net().has_place(second.spliced_exit()));
+    assert_workflow_valid_and_terminal_in_degree_one(second.workflow())?;
+    #[cfg(feature = "serde")]
+    assert_workflow_serde_roundtrip(second.workflow())?;
 
-    // Resulting PetriNet remains structurally valid under PetriNet::try_new.
-    let revalidated = PetriNet::try_new(
-        second.workflow().net().places().to_vec(),
-        second.workflow().net().transitions().to_vec(),
-    );
-    assert!(revalidated.is_ok());
+    // Check `into_workflow` and `into_parts` accessors on `IsolatedSplice`.
+    let expected_wf = first.workflow().clone();
+    let expected_map = first.place_map().clone();
+    let (wf_parts, outs_parts, pmap_parts, tmap_parts) = first.clone().into_parts();
+    assert_eq!(wf_parts, expected_wf);
+    assert_eq!(outs_parts, vec![p(2)]);
+    assert_eq!(pmap_parts, expected_map);
+    assert_eq!(tmap_parts[&t(1)], c1_tr);
+    assert_eq!(first.into_workflow(), expected_wf);
 
-    // Invalid target still fails closed with matching SpliceError.
+    assert_terminal_target_isolated_splices_valid(&c1, &c2)?;
+
+    // Invalid target and exhausted identifier space still fail closed with matching SpliceError.
     assert_eq!(
         parent.splice_isolated(t(99), &c1),
         Err(SpliceError::UnknownTargetTransition(t(99)))
     );
+    assert_eq!(
+        parent.splice_isolated_with_reservation(t(99), &c1, &[p(2)], &SpliceReservation::empty()),
+        Err(SpliceError::UnknownTargetTransition(t(99)))
+    );
+    let all_places: Vec<PlaceId> = (1u16..=4096).map(p).collect();
+    assert_eq!(
+        parent.splice_isolated_with_reservation(
+            t(1),
+            &c1,
+            &[p(2)],
+            &SpliceReservation::empty().with_reserved_places(&all_places),
+        ),
+        Err(SpliceError::PlaceLimitExceeded { total: 4098, max: MAX_PLACES })
+    );
+    let all_transitions: Vec<TransitionId> = (1u16..=4096).map(t).collect();
+    assert_eq!(
+        parent.splice_isolated_with_reservation(
+            t(1),
+            &c1,
+            &[p(2)],
+            &SpliceReservation::empty().with_reserved_transitions(&all_transitions),
+        ),
+        Err(SpliceError::TransitionLimitExceeded { total: 4097, max: MAX_TRANSITIONS })
+    );
+    Ok(())
+}
+
+fn assert_terminal_target_isolated_splices_valid(
+    c1: &WorkflowNet<String, GuardTag>,
+    c2: &WorkflowNet<String, GuardTag>,
+) -> TestResult {
+    let term_parent = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2), p(3)],
+            vec![
+                Transition::try_atomic(
+                    t(1),
+                    vec![InputPort::dependency(p(1), Some(g(1)))],
+                    vec![p(2)],
+                    "main".to_owned(),
+                )?,
+                Transition::try_atomic(
+                    t(2),
+                    vec![InputPort::dependency(p(1), Some(g(2)))],
+                    vec![p(3)],
+                    "side".to_owned(),
+                )?,
+            ],
+        )?,
+        p(1),
+        p(2),
+        vec![p(3)],
+    )?;
+    let two_writer_child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![
+                Transition::try_atomic(
+                    t(1),
+                    vec![InputPort::dependency(p(1), Some(g(1)))],
+                    vec![p(2)],
+                    "a".to_owned(),
+                )?,
+                Transition::try_atomic(
+                    t(2),
+                    vec![InputPort::dependency(p(1), Some(g(2)))],
+                    vec![p(2)],
+                    "b".to_owned(),
+                )?,
+            ],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    assert_eq!(
+        term_parent.splice_isolated(t(2), &two_writer_child),
+        Err(SpliceError::TerminalInDegreeExceeded { place: p(3), in_degree: 2 })
+    );
+    let term_iso_1 = term_parent.splice_isolated(t(2), c1)?;
+    let term_iso_1_trs: Vec<TransitionId> =
+        term_iso_1.workflow().net().transitions().iter().map(Transition::id).collect();
+    let term_res = SpliceReservation::empty()
+        .with_reserved_places(term_iso_1.workflow().net().places())
+        .with_reserved_transitions(&term_iso_1_trs)
+        .with_extra_logical_places(term_iso_1.workflow().net().places().len() - 1)
+        .with_extra_transitions(term_iso_1_trs.len());
+    let term_iso_2 = term_parent.splice_isolated_with_reservation(t(2), c2, &[p(3)], &term_res)?;
+    assert_eq!(term_iso_1.target_outputs(), &[p(3)]);
+    assert_eq!(term_iso_2.target_outputs(), &[p(3)]);
+    assert_workflow_valid_and_terminal_in_degree_one(&term_parent)?;
+    assert_workflow_valid_and_terminal_in_degree_one(term_iso_1.workflow())?;
+    assert_workflow_valid_and_terminal_in_degree_one(term_iso_2.workflow())?;
+    #[cfg(feature = "serde")]
+    {
+        assert_workflow_serde_roundtrip(&term_parent)?;
+        assert_workflow_serde_roundtrip(term_iso_1.workflow())?;
+        assert_workflow_serde_roundtrip(term_iso_2.workflow())?;
+    }
     Ok(())
 }
 
@@ -1199,26 +1314,71 @@ proptest! {
     fn prop_splice_preserves_validity_and_disjoint_ids(
         parent_base in 1u16..=500,
         child_base in 1u16..=500,
+        target_is_terminal in any::<bool>(),
     ) {
         let p_in = p(parent_base);
         let p_mid = p(parent_base + 1);
         let p_out = p(parent_base + 2);
-        let pt1 = Transition::try_atomic(t(parent_base), vec![dep_un(p_in)], vec![p_mid], "a");
-        let pt2 = Transition::try_atomic(t(parent_base + 1), vec![dep_un(p_mid)], vec![p_out], "b");
-
+        let p_term = p(parent_base + 3);
         let c_in = p(child_base);
         let c_mid = p(child_base + 1);
         let c_out = p(child_base + 2);
-        let ct1 = Transition::try_atomic(t(child_base), vec![dep_un(c_in)], vec![c_mid], "c1");
-        let ct2 = Transition::try_atomic(t(child_base + 1), vec![dep_un(c_mid)], vec![c_out], "c2");
+        let c_term = p(child_base + 3);
 
-        if let (Ok(pt1), Ok(pt2), Ok(ct1), Ok(ct2)) = (pt1, pt2, ct1, ct2)
-            && let Ok(pnet) = PetriNet::try_new(vec![p_in, p_mid, p_out], vec![pt1, pt2])
-            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_mid, c_out], vec![ct1, ct2])
-            && let Ok(pwf) = WorkflowNet::try_new(pnet, p_in, p_out, vec![])
-            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![])
+        let ct1 = Transition::try_atomic(
+            t(child_base),
+            vec![dep_un(c_in)],
+            vec![c_mid, c_term],
+            "c1".to_owned(),
+        );
+        let ct2 = Transition::try_atomic(
+            t(child_base + 1),
+            vec![dep_un(c_mid)],
+            vec![c_out],
+            "c2".to_owned(),
+        );
+        let parent_wf = if target_is_terminal {
+            let pt1 = Transition::try_atomic(
+                t(parent_base),
+                vec![InputPort::dependency(p_in, Some(g(1)))],
+                vec![p_out],
+                "a".to_owned(),
+            );
+            let pt2 = Transition::try_atomic(
+                t(parent_base + 1),
+                vec![InputPort::dependency(p_in, Some(g(2)))],
+                vec![p_term],
+                "term".to_owned(),
+            );
+            pt1.ok()
+                .zip(pt2.ok())
+                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
+        } else {
+            let pt1 = Transition::try_atomic(
+                t(parent_base),
+                vec![dep_un(p_in)],
+                vec![p_mid],
+                "a".to_owned(),
+            );
+            let pt2 = Transition::try_atomic(
+                t(parent_base + 1),
+                vec![dep_un(p_mid)],
+                vec![p_out],
+                "b".to_owned(),
+            );
+            pt1.ok()
+                .zip(pt2.ok())
+                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
+        };
+        let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
+
+        if let (Some(pwf), Ok(ct1), Ok(ct2)) = (parent_wf, ct1, ct2)
+            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_mid, c_out, c_term], vec![ct1, ct2])
+            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
         {
-            let res = pwf.splice(t(parent_base), &cwf);
+            let res = pwf.splice(target_id, &cwf);
             prop_assert!(res.is_ok());
             if let Ok(spliced) = res {
                 let wf = spliced.workflow();
@@ -1228,15 +1388,9 @@ proptest! {
                 for &ft in spliced.transition_map().values() {
                     prop_assert!(pwf.net().transition(ft).is_none());
                 }
-                let re_net = PetriNet::try_new(
-                    wf.net().places().to_vec(),
-                    wf.net().transitions().to_vec(),
-                );
-                prop_assert!(re_net.is_ok());
-                if let Ok(rn) = re_net {
-                    let re_wf = WorkflowNet::try_new(rn, wf.entry(), wf.exit(), wf.terminals().to_vec());
-                    prop_assert!(re_wf.is_ok());
-                }
+                prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(wf).is_ok());
+                #[cfg(feature = "serde")]
+                prop_assert!(assert_workflow_serde_roundtrip(wf).is_ok());
             }
         }
     }
@@ -1245,51 +1399,97 @@ proptest! {
     fn prop_splice_isolated_preserves_target_outputs_and_disjoint_ids(
         parent_base in 1u16..=500,
         child_base in 1u16..=500,
+        target_is_terminal in any::<bool>(),
     ) {
         let p_in = p(parent_base);
         let p_mid = p(parent_base + 1);
         let p_out = p(parent_base + 2);
-        let pt1 = Transition::try_atomic(t(parent_base), vec![dep_un(p_in)], vec![p_mid], "a");
-        let pt2 = Transition::try_atomic(t(parent_base + 1), vec![dep_un(p_mid)], vec![p_out], "b");
-
+        let p_term = p(parent_base + 3);
         let c_in = p(child_base);
         let c_out = p(child_base + 1);
-        let ct1 = Transition::try_atomic(t(child_base), vec![dep_un(c_in)], vec![c_out], "c1");
+        let c_term = p(child_base + 2);
+        let ct1 = Transition::try_atomic(
+            t(child_base),
+            vec![dep_un(c_in)],
+            vec![c_out, c_term],
+            "c1".to_owned(),
+        );
+        let parent_wf = if target_is_terminal {
+            let pt1 = Transition::try_atomic(
+                t(parent_base),
+                vec![InputPort::dependency(p_in, Some(g(1)))],
+                vec![p_out],
+                "a".to_owned(),
+            );
+            let pt2 = Transition::try_atomic(
+                t(parent_base + 1),
+                vec![InputPort::dependency(p_in, Some(g(2)))],
+                vec![p_term],
+                "term".to_owned(),
+            );
+            pt1.ok()
+                .zip(pt2.ok())
+                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
+        } else {
+            let pt1 = Transition::try_atomic(
+                t(parent_base),
+                vec![dep_un(p_in)],
+                vec![p_mid],
+                "a".to_owned(),
+            );
+            let pt2 = Transition::try_atomic(
+                t(parent_base + 1),
+                vec![dep_un(p_mid)],
+                vec![p_out],
+                "b".to_owned(),
+            );
+            pt1.ok()
+                .zip(pt2.ok())
+                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
+        };
+        let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
+        let expected_out = if target_is_terminal { p_term } else { p_mid };
 
-        if let (Ok(pt1), Ok(pt2), Ok(ct1)) = (pt1, pt2, ct1)
-            && let Ok(pnet) = PetriNet::try_new(vec![p_in, p_mid, p_out], vec![pt1, pt2])
-            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_out], vec![ct1])
-            && let Ok(pwf) = WorkflowNet::try_new(pnet, p_in, p_out, vec![])
-            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![])
+        if let (Some(pwf), Ok(ct1)) = (parent_wf, ct1)
+            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_out, c_term], vec![ct1])
+            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
         {
-            let first = pwf.splice_isolated(t(parent_base), &cwf);
+            let first = pwf.splice_isolated(target_id, &cwf);
             prop_assert!(first.is_ok());
             if let Ok(s1) = first {
-                let second = s1.workflow().splice_isolated(t(parent_base), &cwf);
+                let s1_trs: Vec<TransitionId> =
+                    s1.workflow().net().transitions().iter().map(Transition::id).collect();
+                let res = SpliceReservation::empty()
+                    .with_reserved_places(s1.workflow().net().places())
+                    .with_reserved_transitions(&s1_trs)
+                    .with_extra_logical_places(s1.workflow().net().places().len() - 1)
+                    .with_extra_transitions(s1_trs.len());
+                let second = pwf.splice_isolated_with_reservation(
+                    target_id,
+                    &cwf,
+                    &[expected_out],
+                    &res,
+                );
                 prop_assert!(second.is_ok());
                 if let Ok(s2) = second {
-                    let wf2 = s2.workflow();
-                    prop_assert_eq!(
-                        wf2.net().transition(t(parent_base)).map(Transition::outputs),
-                        Some(&[p_mid][..])
-                    );
+                    prop_assert_eq!(s1.target_outputs(), &[expected_out]);
+                    prop_assert_eq!(s2.target_outputs(), &[expected_out]);
                     prop_assert_ne!(s1.spliced_entry(), s2.spliced_entry());
+                    prop_assert_ne!(s1.spliced_exit(), s2.spliced_exit());
                     let c1_tr = s1.transition_map()[&t(child_base)];
                     let c2_tr = s2.transition_map()[&t(child_base)];
                     prop_assert_ne!(c1_tr, c2_tr);
-                    prop_assert_eq!(
-                        wf2.net().transition(c1_tr).map(Transition::outputs),
-                        Some(&[p_mid][..])
-                    );
-                    prop_assert_eq!(
-                        wf2.net().transition(c2_tr).map(Transition::outputs),
-                        Some(&[p_mid][..])
-                    );
-                    let re_net = PetriNet::try_new(
-                        wf2.net().places().to_vec(),
-                        wf2.net().transitions().to_vec(),
-                    );
-                    prop_assert!(re_net.is_ok());
+                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(&pwf).is_ok());
+                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s1.workflow()).is_ok());
+                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s2.workflow()).is_ok());
+                    #[cfg(feature = "serde")]
+                    {
+                        prop_assert!(assert_workflow_serde_roundtrip(&pwf).is_ok());
+                        prop_assert!(assert_workflow_serde_roundtrip(s1.workflow()).is_ok());
+                        prop_assert!(assert_workflow_serde_roundtrip(s2.workflow()).is_ok());
+                    }
                 }
             }
         }
@@ -1505,5 +1705,77 @@ fn petri_splice_with_reservation_respects_reserved_ids_budgets_and_ancestor_term
     assert_workflow_valid_and_terminal_in_degree_one(ok_ancestor.workflow())?;
     #[cfg(feature = "serde")]
     assert_workflow_serde_roundtrip(ok_ancestor.workflow())?;
+    Ok(())
+}
+
+#[test]
+fn petri_splice_with_reservation_enforces_transitive_fanout_and_exit_refs() -> TestResult {
+    let parent = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "p".to_owned())?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c".to_owned())?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+
+    // Transitive exit fan-out enforces MAX_OUTPUT_PLACES across nested continuations.
+    assert_eq!(SpliceReservation::default().exit_output_fanout(), 1);
+    let double_exit_child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(
+                t(1),
+                vec![dep_un(p(1))],
+                vec![p(2), p(2)],
+                "dup".to_owned(),
+            )?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let fanout_40 = SpliceReservation::empty().with_exit_output_fanout(40);
+    assert_eq!(fanout_40.exit_output_fanout(), 40);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &double_exit_child, &fanout_40),
+        Err(SpliceError::OutputPortLimitExceeded {
+            transition: t(1),
+            count: 80,
+            max: MAX_OUTPUT_PLACES,
+        })
+    );
+
+    // Multiple parent.exit() references on target also violate ancestor Terminal in-degree 1.
+    let double_exit_parent = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(
+                t(1),
+                vec![dep_un(p(1))],
+                vec![p(2), p(2)],
+                "p2".to_owned(),
+            )?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let ancestor_term = [p(99)];
+    let with_ancestor_term = SpliceReservation::empty().with_extra_terminal_targets(&ancestor_term);
+    assert_eq!(
+        double_exit_parent.splice_with_reservation(t(1), &child, &with_ancestor_term),
+        Err(SpliceError::TerminalInDegreeExceeded { place: p(99), in_degree: 2 })
+    );
     Ok(())
 }

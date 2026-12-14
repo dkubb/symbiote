@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::id::{GuardTag, PlaceId, TransitionId};
+use crate::id::{GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
 use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
 use crate::port::InputPort;
 use crate::proofs::{
@@ -86,13 +86,21 @@ pub type TransitionMap = BTreeMap<TransitionId, TransitionId>;
 
 /// Scope-wide identifier reservations and logical capacity usage supplied when
 /// splicing a `WorkflowNet` alongside existing isolated continuations.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpliceReservation<'a> {
     reserved_places: &'a [PlaceId],
     reserved_transitions: &'a [TransitionId],
     extra_logical_places: usize,
     extra_transitions: usize,
     extra_terminal_targets: &'a [PlaceId],
+    exit_output_fanout: usize,
+}
+
+impl Default for SpliceReservation<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl<'a> SpliceReservation<'a> {
@@ -106,6 +114,7 @@ impl<'a> SpliceReservation<'a> {
             extra_logical_places: 0,
             extra_transitions: 0,
             extra_terminal_targets: &[],
+            exit_output_fanout: 1,
         }
     }
 
@@ -149,6 +158,14 @@ impl<'a> SpliceReservation<'a> {
         self
     }
 
+    /// Supply the transitive output fan-out represented by one write to the workflow `exit`.
+    #[inline]
+    #[must_use]
+    pub const fn with_exit_output_fanout(mut self, fanout: usize) -> Self {
+        self.exit_output_fanout = fanout;
+        self
+    }
+
     /// Return reserved `PlaceId`s excluded from fresh allocation.
     #[inline]
     #[must_use]
@@ -182,6 +199,13 @@ impl<'a> SpliceReservation<'a> {
     #[must_use]
     pub const fn extra_terminal_targets(&self) -> &'a [PlaceId] {
         self.extra_terminal_targets
+    }
+
+    /// Return the transitive output fan-out represented by one write to the workflow `exit`.
+    #[inline]
+    #[must_use]
+    pub const fn exit_output_fanout(&self) -> usize {
+        self.exit_output_fanout
     }
 }
 
@@ -232,6 +256,72 @@ impl<A, G> SplicedWorkflowNet<A, G> {
     }
 }
 
+/// Output of `WorkflowNet::splice_isolated` containing an independently valid
+/// continuation `WorkflowNet`, target continuation output places, and fresh
+/// identifier maps.
+///
+/// The parent `WorkflowNet` remains unmodified so sibling firings of `target`
+/// never cross-contaminate continuations, and both the parent `WorkflowNet`
+/// and [`Self::workflow`] independently satisfy all [`WorkflowNet::try_new`]
+/// invariants and `serde` round-trip guarantees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedSplice<A, G = GuardTag> {
+    workflow: WorkflowNet<A, G>,
+    target_outputs: Vec<PlaceId>,
+    place_map: PlaceMap,
+    transition_map: TransitionMap,
+}
+
+impl<A, G> IsolatedSplice<A, G> {
+    /// Return the independently validated remapped child continuation `WorkflowNet`.
+    #[must_use]
+    pub const fn workflow(&self) -> &WorkflowNet<A, G> {
+        &self.workflow
+    }
+
+    /// Consume this isolated splice result and return the continuation `WorkflowNet`.
+    #[must_use]
+    pub fn into_workflow(self) -> WorkflowNet<A, G> {
+        self.workflow
+    }
+
+    /// Return the fresh `PlaceId` assigned to the continuation `WorkflowNet`'s `entry` place.
+    #[must_use]
+    pub const fn spliced_entry(&self) -> PlaceId {
+        self.workflow.entry()
+    }
+
+    /// Return the fresh `PlaceId` assigned to the continuation `WorkflowNet`'s `exit` place.
+    #[must_use]
+    pub const fn spliced_exit(&self) -> PlaceId {
+        self.workflow.exit()
+    }
+
+    /// Return the target `Transition`'s declared output places fed by the continuation `exit`.
+    #[must_use]
+    pub fn target_outputs(&self) -> &[PlaceId] {
+        &self.target_outputs
+    }
+
+    /// Return the mapping from every child `PlaceId` (including `entry` and `exit`) to its fresh `PlaceId`.
+    #[must_use]
+    pub const fn place_map(&self) -> &PlaceMap {
+        &self.place_map
+    }
+
+    /// Return the mapping from every child `TransitionId` to its fresh `TransitionId`.
+    #[must_use]
+    pub const fn transition_map(&self) -> &TransitionMap {
+        &self.transition_map
+    }
+
+    /// Consume this isolated splice result and return `(workflow, target_outputs, place_map, transition_map)`.
+    #[must_use]
+    pub fn into_parts(self) -> (WorkflowNet<A, G>, Vec<PlaceId>, PlaceMap, TransitionMap) {
+        (self.workflow, self.target_outputs, self.place_map, self.transition_map)
+    }
+}
+
 fn collect_existing_place_raws<A, G>(
     parent: &WorkflowNet<A, G>,
     reservation: &SpliceReservation<'_>,
@@ -260,16 +350,12 @@ fn collect_existing_transition_raws<A, G>(
     set.into_iter().collect()
 }
 
-fn validate_splice_preconditions<'a, A, G>(
-    parent: &'a WorkflowNet<A, G>,
-    target: TransitionId,
+fn validate_splice_bounds_and_terminals<A, G>(
+    parent: &WorkflowNet<A, G>,
     child: &WorkflowNet<A, G>,
+    target_outputs: &[PlaceId],
     reservation: &SpliceReservation<'_>,
-) -> Result<(&'a [PlaceId], Vec<PlaceId>), SpliceError> {
-    let Some(target_tr) = parent.net().transition(target) else {
-        return Err(SpliceError::UnknownTargetTransition(target));
-    };
-
+) -> Result<Vec<PlaceId>, SpliceError> {
     let child_non_exit_places: Vec<PlaceId> =
         child.net().places().iter().copied().filter(|&p| p != child.exit()).collect();
     let total_places = parent
@@ -295,7 +381,6 @@ fn validate_splice_preconditions<'a, A, G>(
         });
     }
 
-    let target_outputs = target_tr.outputs();
     let child_outputs_raw: Vec<u16> = child
         .net()
         .transitions()
@@ -313,24 +398,27 @@ fn validate_splice_preconditions<'a, A, G>(
             });
         }
     }
-    if target_outputs.contains(&parent.exit())
-        && child_exit_in_degree != 1
+    let exit_refs = target_outputs.iter().filter(|&&out_place| out_place == parent.exit()).count();
+    let effective_ancestor_in_degree = exit_refs.saturating_mul(child_exit_in_degree);
+    if exit_refs > 0
+        && effective_ancestor_in_degree != 1
         && let Some(&ancestor_term) = reservation.extra_terminal_targets().first()
     {
         return Err(SpliceError::TerminalInDegreeExceeded {
             place: ancestor_term,
-            in_degree: child_exit_in_degree,
+            in_degree: effective_ancestor_in_degree,
         });
     }
 
+    let effective_target_outputs_len = target_outputs.iter().fold(0usize, |acc, &out_place| {
+        let weight = if out_place == parent.exit() { reservation.exit_output_fanout() } else { 1 };
+        acc.saturating_add(weight)
+    });
     for child_tr in child.net().transitions() {
         let mut rewritten_len: usize = 0;
         for &out_place in child_tr.outputs() {
-            if out_place == child.exit() {
-                rewritten_len += target_outputs.len();
-            } else {
-                rewritten_len += 1;
-            }
+            let weight = if out_place == child.exit() { effective_target_outputs_len } else { 1 };
+            rewritten_len = rewritten_len.saturating_add(weight);
         }
         if rewritten_len > MAX_OUTPUT_PLACES {
             return Err(SpliceError::OutputPortLimitExceeded {
@@ -341,6 +429,21 @@ fn validate_splice_preconditions<'a, A, G>(
         }
     }
 
+    Ok(child_non_exit_places)
+}
+
+fn validate_splice_preconditions<'a, A, G>(
+    parent: &'a WorkflowNet<A, G>,
+    target: TransitionId,
+    child: &WorkflowNet<A, G>,
+    reservation: &SpliceReservation<'_>,
+) -> Result<(&'a [PlaceId], Vec<PlaceId>), SpliceError> {
+    let Some(target_tr) = parent.net().transition(target) else {
+        return Err(SpliceError::UnknownTargetTransition(target));
+    };
+    let target_outputs = target_tr.outputs();
+    let child_non_exit_places =
+        validate_splice_bounds_and_terminals(parent, child, target_outputs, reservation)?;
     Ok((target_outputs, child_non_exit_places))
 }
 
@@ -381,46 +484,6 @@ impl<A, G> WorkflowNet<A, G> {
         &self,
         target: TransitionId,
         child: &Self,
-        reservation: &SpliceReservation<'_>,
-    ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
-    where
-        A: Clone,
-        G: Clone,
-    {
-        self.splice_impl(target, child, true, reservation)
-    }
-
-    /// Immutably splice `child` as an isolated per-firing continuation for `target`.
-    ///
-    /// Allocates fresh non-colliding `PlaceId`s and `TransitionId`s for `child`,
-    /// wires every child output arc targeting `child.exit()` onto `target`'s
-    /// declared output places, and leaves `target` (and all other parent transitions)
-    /// untouched so sibling firings of `target` never chain into `child`'s
-    /// `spliced_entry`. Callers inject the expanding firing's forwarded token
-    /// directly into [`SplicedWorkflowNet::spliced_entry`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
-    /// or rewritten output counts exceed bounds, or wiring `child.exit()` onto a
-    /// parent `Terminal` would violate `child_exit_in_degree == 1`.
-    pub fn splice_isolated(
-        &self,
-        target: TransitionId,
-        child: &Self,
-    ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
-    where
-        A: Clone,
-        G: Clone,
-    {
-        self.splice_impl(target, child, false, &SpliceReservation::empty())
-    }
-
-    fn splice_impl(
-        &self,
-        target: TransitionId,
-        child: &Self,
-        rewire_target: bool,
         reservation: &SpliceReservation<'_>,
     ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
     where
@@ -468,7 +531,7 @@ impl<A, G> WorkflowNet<A, G> {
 
         let mut new_transitions = Vec::with_capacity(total_transitions);
         for parent_tr in self.net().transitions() {
-            if rewire_target && parent_tr.id() == target {
+            if parent_tr.id() == target {
                 new_transitions.push(Transition::from_spliced_parts(
                     parent_tr.id(),
                     parent_tr.inputs().to_vec(),
@@ -515,5 +578,143 @@ impl<A, G> WorkflowNet<A, G> {
         let workflow = Self::from_spliced_parts(new_net, self.endpoints(), new_terminals);
 
         Ok(SplicedWorkflowNet { workflow, spliced_entry, place_map, transition_map })
+    }
+
+    /// Immutably prepare an isolated per-firing continuation for `target`.
+    ///
+    /// Allocates fresh non-colliding `PlaceId`s and `TransitionId`s for every
+    /// `Place` and `Transition` in `child`, validates capacity bounds and
+    /// `Terminal` in-degree against `target`'s declared outputs, and returns an
+    /// independently validated continuation `WorkflowNet` inside
+    /// [`IsolatedSplice`] while leaving `self` unchanged. Both `self` and
+    /// [`IsolatedSplice::workflow`] satisfy all [`WorkflowNet::try_new`]
+    /// invariants and `serde` round-trip guarantees.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
+    /// or rewritten output counts exceed bounds, or wiring `child.exit()` onto a
+    /// parent `Terminal` would violate `child_exit_in_degree == 1`.
+    pub fn splice_isolated(
+        &self,
+        target: TransitionId,
+        child: &Self,
+    ) -> Result<IsolatedSplice<A, G>, SpliceError>
+    where
+        A: Clone,
+        G: Clone,
+    {
+        let Some(target_tr) = self.net().transition(target) else {
+            return Err(SpliceError::UnknownTargetTransition(target));
+        };
+        self.splice_isolated_with_reservation(
+            target,
+            child,
+            target_tr.outputs(),
+            &SpliceReservation::empty(),
+        )
+    }
+
+    /// Immutably prepare an isolated per-firing continuation for `target` with
+    /// explicit `target_outputs` and scope-wide `reservation`.
+    ///
+    /// Useful when `target` in `self` was already structurally spliced once and
+    /// subsequent sibling firings must continue targeting `target`'s original
+    /// declared outputs without colliding with identifiers used by `self` or
+    /// other active continuations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
+    /// or rewritten output counts exceed bounds, fresh identifier space is
+    /// exhausted, or a `Terminal` target would violate `child_exit_in_degree == 1`.
+    pub fn splice_isolated_with_reservation(
+        &self,
+        target: TransitionId,
+        child: &Self,
+        target_outputs: &[PlaceId],
+        reservation: &SpliceReservation<'_>,
+    ) -> Result<IsolatedSplice<A, G>, SpliceError>
+    where
+        A: Clone,
+        G: Clone,
+    {
+        if self.net().transition(target).is_none() {
+            return Err(SpliceError::UnknownTargetTransition(target));
+        }
+        let _child_non_exit_places =
+            validate_splice_bounds_and_terminals(self, child, target_outputs, reservation)?;
+
+        let child_places = child.net().places();
+        let existing_places_raw = collect_existing_place_raws(self, reservation);
+        let fresh_places = allocate_fresh_place_ids(&existing_places_raw, child_places.len());
+        if fresh_places.len() != child_places.len() {
+            return Err(SpliceError::PlaceLimitExceeded {
+                total: existing_places_raw.len().saturating_add(child_places.len()),
+                max: MAX_PLACES,
+            });
+        }
+
+        let existing_trans_raw = collect_existing_transition_raws(self, reservation);
+        let fresh_trans_ids =
+            allocate_fresh_transition_ids(&existing_trans_raw, child.net().transitions().len());
+        if fresh_trans_ids.len() != child.net().transitions().len() {
+            return Err(SpliceError::TransitionLimitExceeded {
+                total: existing_trans_raw.len().saturating_add(child.net().transitions().len()),
+                max: MAX_TRANSITIONS,
+            });
+        }
+
+        let mut place_map = PlaceMap::new();
+        for (&old_p, &new_p) in child_places.iter().zip(fresh_places.iter()) {
+            let _ = place_map.insert(old_p, new_p);
+        }
+
+        let mut transition_map = TransitionMap::new();
+        for (child_tr, &new_t) in child.net().transitions().iter().zip(fresh_trans_ids.iter()) {
+            let _ = transition_map.insert(child_tr.id(), new_t);
+        }
+
+        let mut remapped_transitions = Vec::with_capacity(child.net().transitions().len());
+        for child_tr in child.net().transitions() {
+            let mapped_id = transition_map[&child_tr.id()];
+            let mapped_inputs: Vec<InputPort<G>> = child_tr
+                .inputs()
+                .iter()
+                .map(|port| {
+                    let mapped_place = place_map[&port.place()];
+                    InputPort::new(mapped_place, port.kind(), port.guard().cloned())
+                })
+                .collect();
+            let mapped_outputs: Vec<PlaceId> =
+                child_tr.outputs().iter().map(|out_place| place_map[out_place]).collect();
+            remapped_transitions.push(Transition::from_spliced_parts(
+                mapped_id,
+                mapped_inputs,
+                mapped_outputs,
+                child_tr.body().clone(),
+            ));
+        }
+
+        let remapped_entry = place_map[&child.entry()];
+        let remapped_exit = place_map[&child.exit()];
+        let Ok(endpoints) = WorkflowEndpoints::try_new(remapped_entry, remapped_exit) else {
+            return Err(SpliceError::PlaceLimitExceeded {
+                total: existing_places_raw.len().saturating_add(child_places.len()),
+                max: MAX_PLACES,
+            });
+        };
+        let remapped_terminals: Vec<PlaceId> =
+            child.terminals().iter().map(|term| place_map[term]).collect();
+
+        let remapped_net = PetriNet::from_spliced_parts(fresh_places, remapped_transitions);
+        let workflow = Self::from_spliced_parts(remapped_net, endpoints, remapped_terminals);
+
+        Ok(IsolatedSplice {
+            workflow,
+            target_outputs: target_outputs.to_vec(),
+            place_map,
+            transition_map,
+        })
     }
 }
