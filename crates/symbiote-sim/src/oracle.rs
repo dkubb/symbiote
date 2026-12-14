@@ -3627,6 +3627,39 @@ mod proptests {
                     prop_assert_eq!(check_fingerprint_match(&lhs, &rhs), expected);
                 }
             }
+
+            #[test]
+            fn detects_isolated_late_notifications_mismatch(
+                admission_count in 0usize..=8,
+                is_root_exited in any::<bool>(),
+                lhs_late_seq in 0u64..=4,
+                rhs_late_seq in 0u64..=4,
+            ) {
+                let lhs_base = build_fingerprint(admission_count, is_root_exited, false, 1, 1);
+                let rhs_base = build_fingerprint(admission_count, is_root_exited, false, 1, 1);
+                let lhs_eid =
+                    (lhs_late_seq > 0).then(|| EventId::try_new(1, lhs_late_seq).ok()).flatten();
+                let rhs_eid =
+                    (rhs_late_seq > 0).then(|| EventId::try_new(1, rhs_late_seq).ok()).flatten();
+                prop_assert!(lhs_base.is_some());
+                prop_assert!(rhs_base.is_some());
+                prop_assert_eq!(lhs_eid.is_some(), lhs_late_seq > 0);
+                prop_assert_eq!(rhs_eid.is_some(), rhs_late_seq > 0);
+                if let (Some(mut lhs), Some(mut rhs)) = (lhs_base, rhs_base) {
+                    if let Some(eid) = lhs_eid {
+                        drop(lhs.late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
+                    }
+                    if let Some(eid) = rhs_eid {
+                        drop(rhs.late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
+                    }
+                    let expected = if lhs_late_seq == rhs_late_seq {
+                        Ok(())
+                    } else {
+                        Err(OracleError::StateMismatch { field: "late_notifications" })
+                    };
+                    prop_assert_eq!(check_fingerprint_match(&lhs, &rhs), expected);
+                }
+            }
         }
     }
 
