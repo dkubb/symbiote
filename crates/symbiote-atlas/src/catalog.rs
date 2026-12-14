@@ -13,7 +13,7 @@ use crate::pattern::Pattern;
 /// Rejection returned when a `PatternCatalog` operation violates catalog invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
-    /// A `Pattern` with the same `(PatternId, PatternVersion)` is already registered.
+    /// Duplicate `(PatternId, PatternVersion)` key rejected during catalog registration.
     DuplicateVersion {
         /// Conflicting `PatternId`.
         id: PatternId,
@@ -27,7 +27,7 @@ impl fmt::Display for CatalogError {
         match self {
             Self::DuplicateVersion { id, version } => write!(
                 f,
-                "pattern `{}` version {} is already registered in catalog",
+                "duplicate catalog entry for pattern `{}` version {}",
                 id.as_str(),
                 version.as_inner()
             ),
@@ -209,18 +209,33 @@ mod tests {
     mod catalog_error {
         use super::*;
 
-        #[test]
-        fn displays_conflicting_id_and_version() {
-            let checked = PatternId::try_new("core/review".to_owned()).map(|id| {
-                let err = CatalogError::DuplicateVersion {
-                    id,
-                    version: PatternVersion::const_new::<2>(),
-                };
-                let msg = err.to_string();
-                assert!(msg.contains("core/review"));
-                assert!(msg.contains('2'));
-            });
-            assert_eq!(checked, Ok(()));
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn displays_conflicting_id_and_version_without_claiming_prior_registration() {
+                        let checked = PatternId::try_new("core/review".to_owned()).map(|id| {
+                            let err = CatalogError::DuplicateVersion {
+                                id,
+                                version: PatternVersion::const_new::<2>(),
+                            };
+                            let msg = err.to_string();
+                            assert_eq!(
+                                msg,
+                                "duplicate catalog entry for pattern `core/review` version 2"
+                            );
+                            assert!(!msg.contains("already registered"));
+                        });
+                        assert_eq!(checked, Ok(()));
+                    }
+                }
+            }
         }
     }
 
@@ -452,7 +467,7 @@ mod proptests {
     use alloc::borrow::ToOwned;
     use alloc::collections::BTreeMap;
     use alloc::collections::btree_map::Entry;
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -462,6 +477,45 @@ mod proptests {
     use crate::combinators::sequence;
     use crate::id::{PatternId, PatternVersion};
     use crate::pattern::Pattern;
+
+    mod catalog_error {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn formats_conflicting_id_and_version_without_claiming_prior_registration(
+                            raw_id in "[a-z0-9/_-]{1,64}",
+                            raw_ver in 1u16..=u16::MAX,
+                        ) {
+                            let built = PatternId::try_new(raw_id)
+                                .ok()
+                                .zip(PatternVersion::try_new(raw_ver).ok());
+                            prop_assert!(built.is_some());
+                            if let Some((id, version)) = built {
+                                let expected = alloc::format!(
+                                    "duplicate catalog entry for pattern `{}` version {}",
+                                    id.as_str(),
+                                    version.as_inner()
+                                );
+                                let msg = CatalogError::DuplicateVersion { id, version }.to_string();
+                                prop_assert_eq!(&msg, &expected);
+                                prop_assert!(!msg.contains("already registered"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     mod in_memory_pattern_catalog {
         use super::*;
