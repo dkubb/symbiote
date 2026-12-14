@@ -34,9 +34,13 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
     `PatternVersion`, combinator place and transition capacity bounds,
     zero-token `NativeTransition` bounds, `NonZeroU32`-backed `TokenBudget`,
     total per-capability `RoutingPolicy` dispatch and `ActionExecutionPlan`
-    resolution, `WorkflowCostSummary` count and token-budget invariants,
-    zero-budget pure native workflows, and monotonic budget reduction when
-    converting or removing LLM transitions.
+    resolution, `WorkflowCostSummary` count and static per-transition
+    token-budget invariants, recursive `ActionTreeNode` summarization
+    equivalence to flattened `Seq<WorkflowAction>` accounting, zero-budget pure
+    native workflows, and monotonic budget reduction when converting or
+    removing LLM transitions (with the mechanical projection from
+    `WorkflowNet<WorkflowAction, G>` to `ActionTreeNode` verified by unit,
+    property, and mutation tests).
 - **`symbiote-kernel`:** Lowering safety (only `Succeed` emits data tokens),
     `ObservedNoSuccess` after cancellation acknowledgment, `RetryAfterEvidence`
     requirement, and revision-transport preservation of open jobs.

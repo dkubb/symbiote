@@ -1,10 +1,11 @@
 //! Deterministic per-capability [`RoutingPolicy`] and Verus-verified [`WorkflowCostSummary`] accounting.
 
+use alloc::vec::Vec;
 use core::fmt;
 
 use symbiote_petri::{TransitionBody, WorkflowNet};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View, int, nat};
+use vstd::prelude::{Seq, View, int, nat, seq};
 
 #[cfg(verus_keep_ghost)]
 use crate::action::NativeTransition;
@@ -680,6 +681,243 @@ verin::verus! {
             Self::try_new(native, llm, total, budget).ok()
         }
     }
+
+    /// Recursive transition-body tree projected from a `WorkflowNet<WorkflowAction, G>`.
+    enum ActionTreeNode {
+        Atomic(WorkflowAction),
+        Composite(Vec<ActionTreeNode>),
+    }
+
+    /// Specification flattening of one [`ActionTreeNode`] into its atomic action sequence.
+    spec fn spec_flatten_node(node: ActionTreeNode) -> Seq<WorkflowAction>
+        decreases node,
+    {
+        match node {
+            ActionTreeNode::Atomic(action) => seq![action],
+            ActionTreeNode::Composite(children) => {
+                spec_flatten_forest_prefix(children@, children@.len())
+            }
+        }
+    }
+
+    /// Specification flattening of the first `len` items of a forest of [`ActionTreeNode`]s.
+    spec fn spec_flatten_forest_prefix(
+        nodes: Seq<ActionTreeNode>,
+        len: nat,
+    ) -> Seq<WorkflowAction>
+        decreases nodes, len,
+    {
+        if len == 0 || len > nodes.len() {
+            Seq::empty()
+        } else {
+            spec_flatten_forest_prefix(nodes, (len - 1) as nat)
+                + spec_flatten_node(nodes[len - 1])
+        }
+    }
+
+    /// Specification flattening of an entire [`ActionTreeNode`] slice into atomic actions.
+    spec fn spec_flatten_forest(nodes: Seq<ActionTreeNode>) -> Seq<WorkflowAction> {
+        spec_flatten_forest_prefix(nodes, nodes.len())
+    }
+
+    /// Prove that concatenating two action sequences adds their counts and budgets.
+    pub proof fn lemma_concat_counts_and_budget(
+        policy: RoutingPolicy,
+        left: Seq<WorkflowAction>,
+        right: Seq<WorkflowAction>,
+    )
+        ensures
+            spec_native_count(left + right)
+                == spec_native_count(left) + spec_native_count(right),
+            spec_llm_count(left + right) == spec_llm_count(left) + spec_llm_count(right),
+            spec_actions_budget(policy, left + right)
+                == spec_actions_budget(policy, left) + spec_actions_budget(policy, right),
+        decreases right.len(),
+    {
+        if right.len() == 0 {
+            assert(left + right =~= left);
+        } else {
+            let right_prefix = right.drop_last();
+            assert((left + right).drop_last() =~= left + right_prefix);
+            assert((left + right).last() == right.last());
+            lemma_concat_counts_and_budget(policy, left, right_prefix);
+        }
+    }
+
+    /// Prove that flattened forest prefix length is monotonic in the prefix count.
+    proof fn lemma_flatten_prefix_len_monotonic(
+        nodes: Seq<ActionTreeNode>,
+        start: nat,
+        end: nat,
+    )
+        requires
+            start <= end,
+            end <= nodes.len(),
+        ensures
+            spec_flatten_forest_prefix(nodes, start).len()
+                <= spec_flatten_forest_prefix(nodes, end).len(),
+        decreases end - start,
+    {
+        if start < end {
+            lemma_flatten_prefix_len_monotonic(nodes, start, (end - 1) as nat);
+        }
+    }
+
+    /// Recursively summarize an [`ActionTreeNode`] slice and prove exact
+    /// equivalence to flattened action-sequence accounting.
+    fn summarize_action_nodes(
+        policy: &RoutingPolicy,
+        nodes: &[ActionTreeNode],
+    ) -> (out: Option<WorkflowCostSummary>)
+        ensures
+            match out {
+                None => spec_flatten_forest(nodes@).len() > u16::MAX as int,
+                Some(summary) => {
+                    let flat = spec_flatten_forest(nodes@);
+                    flat.len() <= u16::MAX as int
+                        && summary.spec_native_transitions() as nat == spec_native_count(flat)
+                        && summary.spec_llm_transitions() as nat == spec_llm_count(flat)
+                        && summary.spec_total_transitions() as int == flat.len()
+                        && summary.spec_max_llm_token_budget() as int
+                            == spec_actions_budget(*policy, flat)
+                }
+            },
+        decreases nodes@,
+    {
+        let mut summary = WorkflowCostSummary::zero();
+        let mut idx: usize = 0;
+        while idx < nodes.len()
+            invariant
+                idx <= nodes.len(),
+                ({
+                    let flat = spec_flatten_forest_prefix(nodes@, idx as nat);
+                    summary.spec_native_transitions() as nat == spec_native_count(flat)
+                        && summary.spec_llm_transitions() as nat == spec_llm_count(flat)
+                        && summary.spec_total_transitions() as int == flat.len()
+                        && summary.spec_max_llm_token_budget() as int
+                            == spec_actions_budget(*policy, flat)
+                }),
+            decreases nodes.len() - idx,
+        {
+            match &nodes[idx] {
+                ActionTreeNode::Atomic(action) => {
+                    let next = summary.record_action(policy, action);
+                    match next {
+                        Some(updated) => {
+                            proof {
+                                let prev_flat = spec_flatten_forest_prefix(nodes@, idx as nat);
+                                let next_flat =
+                                    spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
+                                let step_seq = seq![*action];
+                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*action));
+                                assert(spec_flatten_node(nodes@[idx as int]) == step_seq);
+                                assert(next_flat =~= prev_flat + step_seq);
+                                assert(next_flat.drop_last() =~= prev_flat);
+                                assert(next_flat.last() == *action);
+                            }
+                            summary = updated;
+                        }
+                        None => {
+                            proof {
+                                let prev_flat = spec_flatten_forest_prefix(nodes@, idx as nat);
+                                let next_flat =
+                                    spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
+                                let step_seq = seq![*action];
+                                assert(nodes@[idx as int] == ActionTreeNode::Atomic(*action));
+                                assert(spec_flatten_node(nodes@[idx as int]) == step_seq);
+                                assert(next_flat =~= prev_flat + step_seq);
+                                lemma_flatten_prefix_len_monotonic(
+                                    nodes@,
+                                    (idx + 1) as nat,
+                                    nodes@.len(),
+                                );
+                            }
+                            return None;
+                        }
+                    }
+                }
+                ActionTreeNode::Composite(children) => {
+                    proof {
+                        assert(nodes@[idx as int] == ActionTreeNode::Composite(*children));
+                    }
+                    let child_opt = summarize_action_nodes(policy, children.as_slice());
+                    match child_opt {
+                        Some(child_summary) => {
+                            let merged = summary.merge(child_summary);
+                            match merged {
+                                Some(updated) => {
+                                    proof {
+                                        let prev_flat =
+                                            spec_flatten_forest_prefix(nodes@, idx as nat);
+                                        let next_flat =
+                                            spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
+                                        let child_flat = spec_flatten_forest(children@);
+                                        assert(spec_flatten_node(nodes@[idx as int]) == child_flat);
+                                        assert(next_flat =~= prev_flat + child_flat);
+                                        lemma_concat_counts_and_budget(
+                                            *policy,
+                                            prev_flat,
+                                            child_flat,
+                                        );
+                                    }
+                                    summary = updated;
+                                }
+                                None => {
+                                    proof {
+                                        let prev_flat =
+                                            spec_flatten_forest_prefix(nodes@, idx as nat);
+                                        let next_flat =
+                                            spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
+                                        let child_flat = spec_flatten_forest(children@);
+                                        assert(spec_flatten_node(nodes@[idx as int]) == child_flat);
+                                        assert(next_flat =~= prev_flat + child_flat);
+                                        lemma_flatten_prefix_len_monotonic(
+                                            nodes@,
+                                            (idx + 1) as nat,
+                                            nodes@.len(),
+                                        );
+                                    }
+                                    return None;
+                                }
+                            }
+                        }
+                        None => {
+                            proof {
+                                let prev_flat = spec_flatten_forest_prefix(nodes@, idx as nat);
+                                let next_flat =
+                                    spec_flatten_forest_prefix(nodes@, (idx + 1) as nat);
+                                let child_flat = spec_flatten_forest(children@);
+                                assert(spec_flatten_node(nodes@[idx as int]) == child_flat);
+                                assert(next_flat =~= prev_flat + child_flat);
+                                lemma_flatten_prefix_len_monotonic(
+                                    nodes@,
+                                    (idx + 1) as nat,
+                                    nodes@.len(),
+                                );
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        Some(summary)
+    }
+}
+
+fn workflow_to_action_nodes<G>(workflow: &WorkflowNet<WorkflowAction, G>) -> Vec<ActionTreeNode> {
+    workflow
+        .net()
+        .transitions()
+        .iter()
+        .map(|transition| match transition.body() {
+            TransitionBody::Atomic(action) => ActionTreeNode::Atomic(action.clone()),
+            TransitionBody::Composite(child) => {
+                ActionTreeNode::Composite(workflow_to_action_nodes(child))
+            }
+        })
+        .collect()
 }
 
 impl RoutingPolicy {
@@ -700,19 +938,8 @@ impl RoutingPolicy {
         &self,
         workflow: &WorkflowNet<WorkflowAction, G>,
     ) -> Result<WorkflowCostSummary, CostSummaryError> {
-        let mut summary = WorkflowCostSummary::zero();
-        for transition in workflow.net().transitions() {
-            summary = match transition.body() {
-                TransitionBody::Atomic(action) => summary
-                    .record_action(self, action)
-                    .ok_or(CostSummaryError::TransitionCountOverflow)?,
-                TransitionBody::Composite(child) => {
-                    let child_summary = self.summarize_workflow(child)?;
-                    summary.merge(child_summary).ok_or(CostSummaryError::TransitionCountOverflow)?
-                }
-            };
-        }
-        Ok(summary)
+        let nodes = workflow_to_action_nodes(workflow);
+        summarize_action_nodes(self, &nodes).ok_or(CostSummaryError::TransitionCountOverflow)
     }
 }
 
