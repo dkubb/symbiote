@@ -5932,6 +5932,276 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn start_session_rejects_non_empty_store_even_after_unstarted_refusal() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+
+                    let mut first = make_coordinator(1);
+                    drop(
+                        first
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf.clone(),
+                                seed.clone(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    let existing_store = first.store().clone();
+
+                    let mut fresh = Coordinator::new(
+                        existing_store,
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    // Record a rejected worker report on the unstarted coordinator so
+                    // `log.rejected()` becomes non-empty while `log.is_empty()` stays true.
+                    fresh
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
+                    assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert!(!fresh.view().event_log().rejected().is_empty());
+
+                    // Fresh start_session must STILL detect the unseen accepted history in store.
+                    assert_eq!(
+                        fresh.start_session(
+                            SessionId::const_new::<2>(),
+                            wf.clone(),
+                            seed.clone(),
+                            tag,
+                        ),
+                        Err(RuntimeError::StoreNotEmpty)
+                    );
+
+                    // Rejected-only store seeded with 1:1 must NOT bypass StoreNotEmpty even when
+                    // an unstarted fresh coordinator duplicates rejected 1:1 via request_cancel first.
+                    let mut rej_only = InMemoryEventLogStore::new();
+                    rej_only.persist_rejected(EventId::try_new(1, 1).ok()?, "prior").ok()?;
+                    let mut fresh_rej = Coordinator::new(
+                        rej_only,
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    assert!(matches!(
+                        fresh_rej.request_cancel(JobId::const_new::<99>()),
+                        Err(RuntimeError::Refused { id, .. }) if id == EventId::try_new(1, 1).ok()?
+                    ));
+                    assert_eq!(
+                        fresh_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag),
+                        Err(RuntimeError::StoreNotEmpty)
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod tick {
+            use super::*;
+
+            #[test]
+            fn record_too_large_on_succeeded_fact_retires_cleanly_across_transient_fallback_fault()
+            {
+                struct SizeLimitedStore {
+                    inner: InMemoryEventLogStore,
+                    fail_next_failure_persist: bool,
+                }
+
+                impl EventLogStore for SizeLimitedStore {
+                    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                        self.inner.load_snapshot()
+                    }
+
+                    fn persist_accepted(
+                        &mut self,
+                        event: &symbiote_event_log::Accepted<Fact>,
+                    ) -> Result<(), StoreError> {
+                        if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                            return Err(StoreError::RecordTooLarge {
+                                actual: 5_000_000,
+                                limit: 4_194_304,
+                            });
+                        }
+                        if self.fail_next_failure_persist
+                            && matches!(event.payload(), Fact::JobFailed { .. })
+                        {
+                            self.fail_next_failure_persist = false;
+                            return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                        }
+                        self.inner.persist_accepted(event)
+                    }
+
+                    fn persist_rejected(
+                        &mut self,
+                        id: EventId,
+                        reason: &str,
+                    ) -> Result<(), StoreError> {
+                        self.inner.persist_rejected(id, reason)
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        SizeLimitedStore {
+                            inner: InMemoryEventLogStore::new(),
+                            fail_next_failure_persist: true,
+                        },
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["ok".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(
+                        coord.tick(),
+                        Err(RuntimeError::Store(StoreError::Backend(
+                            "transient io on fallback".to_owned()
+                        )))
+                    );
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    let fallback = coord.tick().ok()?;
+                    assert!(matches!(
+                        fallback,
+                        TickOutcome::Progressed(ref acc)
+                            if acc.id() == EventId::try_new(2, 2).ok()?
+                                && matches!(
+                                    acc.payload(),
+                                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                        if *job == j1
+                                )
+                    ));
+                    assert_eq!(coord.view().admission_count(), 0);
+                    assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn transient_fallback_retry_preserves_uncommitted_event_id_at_final_local_seq() {
+                struct TransientFallbackStore {
+                    inner: InMemoryEventLogStore,
+                    fail_next_failure: bool,
+                }
+
+                impl EventLogStore for TransientFallbackStore {
+                    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                        self.inner.load_snapshot()
+                    }
+
+                    fn persist_accepted(
+                        &mut self,
+                        event: &symbiote_event_log::Accepted<Fact>,
+                    ) -> Result<(), StoreError> {
+                        if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                            return Err(StoreError::RecordTooLarge {
+                                actual: 5_000_000,
+                                limit: 4_194_304,
+                            });
+                        }
+                        if self.fail_next_failure
+                            && matches!(event.payload(), Fact::JobFailed { .. })
+                        {
+                            self.fail_next_failure = false;
+                            return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                        }
+                        self.inner.persist_accepted(event)
+                    }
+
+                    fn persist_rejected(
+                        &mut self,
+                        id: EventId,
+                        reason: &str,
+                    ) -> Result<(), StoreError> {
+                        self.inner.persist_rejected(id, reason)
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut max_env = DeterministicEnv::new();
+                    max_env.set_producer_next_seq(
+                        WORKER_PRODUCER,
+                        symbiote_event_log::LocalSeq::const_new::<9_223_372_036_854_775_806>(),
+                    );
+                    let mut coord = Coordinator::new(
+                        TransientFallbackStore {
+                            inner: InMemoryEventLogStore::new(),
+                            fail_next_failure: true,
+                        },
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        max_env,
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["ok".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(
+                        coord.tick(),
+                        Err(RuntimeError::Store(StoreError::Backend(
+                            "transient io on fallback".to_owned()
+                        )))
+                    );
+                    let final_fallback = coord.tick().ok()?;
+                    assert!(matches!(
+                        final_fallback,
+                        TickOutcome::Progressed(ref acc)
+                            if acc.id() == EventId::try_new(2, 9_223_372_036_854_775_807).ok()?
+                                && matches!(
+                                    acc.payload(),
+                                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                        if *job == j1
+                                )
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
 
         mod recover {
@@ -7414,259 +7684,6 @@ mod tests {
                 let started =
                     recovered_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag).ok()?;
                 assert_eq!(started.id(), EventId::try_new(1, 2).ok()?);
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
-        }
-
-        #[test]
-        fn start_session_rejects_non_empty_store_even_after_unstarted_refusal() {
-            let checked = (|| -> Option<()> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
-
-                let mut first = make_coordinator(1);
-                drop(
-                    first
-                        .start_session(SessionId::const_new::<1>(), wf.clone(), seed.clone(), tag)
-                        .ok()?,
-                );
-                let existing_store = first.store().clone();
-
-                let mut fresh = Coordinator::new(
-                    existing_store,
-                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                    MockWorker::default(),
-                    DeterministicEnv::new(),
-                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                    ContextStore::<String>::new(),
-                );
-                // Record a rejected worker report on the unstarted coordinator so
-                // `log.rejected()` becomes non-empty while `log.is_empty()` stays true.
-                fresh
-                    .worker_mut()
-                    .reports
-                    .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
-                assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert!(!fresh.view().event_log().rejected().is_empty());
-
-                // Fresh start_session must STILL detect the unseen accepted history in store.
-                assert_eq!(
-                    fresh.start_session(SessionId::const_new::<2>(), wf.clone(), seed.clone(), tag),
-                    Err(RuntimeError::StoreNotEmpty)
-                );
-
-                // Rejected-only store seeded with 1:1 must NOT bypass StoreNotEmpty even when
-                // an unstarted fresh coordinator duplicates rejected 1:1 via request_cancel first.
-                let mut rej_only = InMemoryEventLogStore::new();
-                rej_only.persist_rejected(EventId::try_new(1, 1).ok()?, "prior").ok()?;
-                let mut fresh_rej = Coordinator::new(
-                    rej_only,
-                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                    MockWorker::default(),
-                    DeterministicEnv::new(),
-                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                    ContextStore::<String>::new(),
-                );
-                assert!(matches!(
-                    fresh_rej.request_cancel(JobId::const_new::<99>()),
-                    Err(RuntimeError::Refused { id, .. }) if id == EventId::try_new(1, 1).ok()?
-                ));
-                assert_eq!(
-                    fresh_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag),
-                    Err(RuntimeError::StoreNotEmpty)
-                );
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
-        }
-
-        #[test]
-        fn record_too_large_on_succeeded_fact_retires_cleanly_across_transient_fallback_fault() {
-            struct SizeLimitedStore {
-                inner: InMemoryEventLogStore,
-                fail_next_failure_persist: bool,
-            }
-
-            impl EventLogStore for SizeLimitedStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
-                        return Err(StoreError::RecordTooLarge {
-                            actual: 5_000_000,
-                            limit: 4_194_304,
-                        });
-                    }
-                    if self.fail_next_failure_persist
-                        && matches!(event.payload(), Fact::JobFailed { .. })
-                    {
-                        self.fail_next_failure_persist = false;
-                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
-            let checked = (|| -> Option<()> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let j1 = JobId::const_new::<1>();
-                let mut coord = Coordinator::new(
-                    SizeLimitedStore {
-                        inner: InMemoryEventLogStore::new(),
-                        fail_next_failure_persist: true,
-                    },
-                    InMemoryPatternCatalog::new(),
-                    MockWorker::default(),
-                    DeterministicEnv::new(),
-                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                    ContextStore::<String>::new(),
-                );
-                drop(
-                    coord
-                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
-                        .ok()?,
-                );
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
-                    job: j1,
-                    outcome: tag,
-                    context_delta: vec!["ok".to_owned()],
-                    expansion: None,
-                });
-                assert_eq!(
-                    coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(
-                        "transient io on fallback".to_owned()
-                    )))
-                );
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
-                let fallback = coord.tick().ok()?;
-                assert!(matches!(
-                    fallback,
-                    TickOutcome::Progressed(ref acc)
-                        if acc.id() == EventId::try_new(2, 2).ok()?
-                            && matches!(
-                                acc.payload(),
-                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
-                                    if *job == j1
-                            )
-                ));
-                assert_eq!(coord.view().admission_count(), 0);
-                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
-        }
-
-        #[test]
-        fn transient_fallback_retry_preserves_uncommitted_event_id_at_final_local_seq() {
-            struct TransientFallbackStore {
-                inner: InMemoryEventLogStore,
-                fail_next_failure: bool,
-            }
-
-            impl EventLogStore for TransientFallbackStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
-                        return Err(StoreError::RecordTooLarge {
-                            actual: 5_000_000,
-                            limit: 4_194_304,
-                        });
-                    }
-                    if self.fail_next_failure && matches!(event.payload(), Fact::JobFailed { .. }) {
-                        self.fail_next_failure = false;
-                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
-            let checked = (|| -> Option<()> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let j1 = JobId::const_new::<1>();
-                let mut max_env = DeterministicEnv::new();
-                max_env.set_producer_next_seq(
-                    WORKER_PRODUCER,
-                    symbiote_event_log::LocalSeq::const_new::<9_223_372_036_854_775_806>(),
-                );
-                let mut coord = Coordinator::new(
-                    TransientFallbackStore {
-                        inner: InMemoryEventLogStore::new(),
-                        fail_next_failure: true,
-                    },
-                    InMemoryPatternCatalog::new(),
-                    MockWorker::default(),
-                    max_env,
-                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                    ContextStore::<String>::new(),
-                );
-                drop(
-                    coord
-                        .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
-                        .ok()?,
-                );
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
-                    job: j1,
-                    outcome: tag,
-                    context_delta: vec!["ok".to_owned()],
-                    expansion: None,
-                });
-                assert_eq!(
-                    coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(
-                        "transient io on fallback".to_owned()
-                    )))
-                );
-                let final_fallback = coord.tick().ok()?;
-                assert!(matches!(
-                    final_fallback,
-                    TickOutcome::Progressed(ref acc)
-                        if acc.id() == EventId::try_new(2, 9_223_372_036_854_775_807).ok()?
-                            && matches!(
-                                acc.payload(),
-                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
-                                    if *job == j1
-                            )
-                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
