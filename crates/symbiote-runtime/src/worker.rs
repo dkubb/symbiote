@@ -1887,10 +1887,10 @@ mod tests {
                 }
             }
 
-            mod item {
+            mod next_job_deadline {
                 use super::*;
 
-                mod next_job_deadline {
+                mod item {
                     use super::*;
 
                     #[test]
@@ -1911,8 +1911,12 @@ mod tests {
                         assert_eq!(none_port.next_job_deadline(target), None);
                     }
                 }
+            }
 
-                mod current_epoch_millis {
+            mod current_epoch_millis {
+                use super::*;
+
+                mod item {
                     use super::*;
 
                     #[test]
@@ -3066,10 +3070,10 @@ mod proptests {
                 }
             }
 
-            mod item {
+            mod next_job_deadline {
                 use super::*;
 
-                mod next_job_deadline {
+                mod item {
                     use super::*;
 
                     proptest! {
@@ -3091,8 +3095,12 @@ mod proptests {
                         }
                     }
                 }
+            }
 
-                mod current_epoch_millis {
+            mod current_epoch_millis {
+                use super::*;
+
+                mod item {
                     use super::*;
 
                     proptest! {
