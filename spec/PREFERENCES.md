@@ -116,3 +116,15 @@ Verus gates over time.
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
     `symbiote` (`[[bin]] name = "symbiote"`) as an alias from the same
     `apps/symbiote` package.
+
+## 4. Planning and Task Prioritization
+
+- **Fix confirmed bugs before extending the system:** When a confirmed bug
+    exists in current functionality, prioritize fixing that defect before
+    extending the system with new features.
+- **Task prioritization tie-breaker (`atomic-changes` verb order):** When
+    selecting among ready tasks in `plan.yaml` and all other factors
+    (dependencies, severity, blocking impact, and risk) are equal, break ties
+    using the canonical `atomic-changes` transformation-priority verb order:
+    `Remove`, `Fix`, `Move`, `Rename`, `Refactor`, `Change`, `Add`, `Upgrade`,
+    `Downgrade`.

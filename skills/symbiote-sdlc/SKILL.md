@@ -142,6 +142,11 @@ Load these local references when needed:
   collaborators.
 - Break work into the smallest coherent, independently verifiable tasks in the
   `dag-chart` YAML plan. Encode only hard dependencies.
+- Prioritize confirmed bugs in current functionality ahead of extending the
+  system with new features, then order ready tasks by dependencies, severity,
+  blocking impact, and risk. When all other factors are equal, break ties using
+  the canonical `atomic-changes` verb priority order: `Remove`, `Fix`, `Move`,
+  `Rename`, `Refactor`, `Change`, `Add`, `Upgrade`, `Downgrade`.
 - Give each task a self-contained contract: *what*, *why*, exact inputs,
   boundary invariants, acceptance criteria, and maturity (`provisional` or
   `publishable`).
