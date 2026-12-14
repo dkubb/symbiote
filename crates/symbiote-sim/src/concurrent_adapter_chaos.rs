@@ -235,6 +235,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow().job_ownership(job)
     }
 
+    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().next_job_deadline()
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().current_epoch_millis()
+    }
+
     fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
         self.0.borrow().session_binding()
     }
@@ -1426,6 +1434,35 @@ mod tests {
                 Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
             );
             assert_eq!(port.session_binding(), Some(b_a));
+        }
+
+        #[test]
+        fn shared_port_forwards_deadline_and_epoch_clock_queries() {
+            use std::sync::Arc;
+
+            use symbiote_adapter_cli::{
+                CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, FakeProcessRunner,
+                ThreadedProcessSpawner,
+            };
+            use symbiote_kernel::EpochMillis;
+            use symbiote_runtime::{ManualClock, MonotonicInstant, WorkerPort};
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let inner = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<9>()),
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let port = super::super::SharedPort::new(inner);
+
+            assert_eq!(port.current_epoch_millis(), Some(origin));
+            assert_eq!(port.next_job_deadline(), Some(origin.saturating_add_millis(9_000)));
+            let _ = clock.advance_millis(2_000);
+            let advanced = origin.saturating_add_millis(2_000);
+            assert_eq!(port.current_epoch_millis(), Some(advanced));
+            assert_eq!(port.next_job_deadline(), Some(advanced.saturating_add_millis(9_000)));
         }
     }
 }

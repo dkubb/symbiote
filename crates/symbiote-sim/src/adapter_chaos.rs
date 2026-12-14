@@ -158,6 +158,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
         self.0.borrow().job_ownership(job)
     }
 
+    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().next_job_deadline()
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().current_epoch_millis()
+    }
+
     fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
         self.0.borrow().session_binding()
     }
@@ -279,6 +287,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.inner.job_ownership(job)
+    }
+
+    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.inner.next_job_deadline()
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        self.inner.current_epoch_millis()
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
@@ -1637,6 +1653,41 @@ mod tests {
                 Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
             );
             assert_eq!(shared_mut.session_binding(), Some(b_a));
+        }
+
+        #[test]
+        fn shared_and_delayed_wrappers_forward_deadline_and_epoch_clock_queries() {
+            use std::sync::Arc;
+
+            use symbiote_adapter_cli::{
+                CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, FakeProcessRunner,
+                ThreadedProcessSpawner,
+            };
+            use symbiote_kernel::EpochMillis;
+            use symbiote_runtime::{ManualClock, MonotonicInstant, WorkerPort};
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let inner = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<7>()),
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let shared = super::super::SharedWorker::new(inner);
+            let delayed = super::super::DelayedSharedWorker::new(shared.clone(), 42, true);
+
+            assert_eq!(shared.current_epoch_millis(), Some(origin));
+            assert_eq!(delayed.current_epoch_millis(), Some(origin));
+            assert_eq!(shared.next_job_deadline(), Some(origin.saturating_add_millis(7_000)));
+            assert_eq!(delayed.next_job_deadline(), Some(origin.saturating_add_millis(7_000)));
+
+            let _ = clock.advance_millis(1_500);
+            let advanced = origin.saturating_add_millis(1_500);
+            assert_eq!(shared.current_epoch_millis(), Some(advanced));
+            assert_eq!(delayed.current_epoch_millis(), Some(advanced));
+            assert_eq!(shared.next_job_deadline(), Some(advanced.saturating_add_millis(7_000)));
+            assert_eq!(delayed.next_job_deadline(), Some(advanced.saturating_add_millis(7_000)));
         }
     }
 }
