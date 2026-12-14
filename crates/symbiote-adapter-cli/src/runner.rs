@@ -954,7 +954,7 @@ pub trait ProcessRunner {
     /// [`ProcessError::UnconfirmedTermination`] failure so callers can keep
     /// polling [`SpawnedProcess::poll_stop_status`] without dropping the child.
     #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
         None
     }
 }
@@ -1029,24 +1029,43 @@ pub trait SpawnedProcess: Send {
     }
 }
 
-impl SpawnedProcess for Box<dyn SpawnedProcess> {
+/// Owned dynamic [`SpawnedProcess`] wrapper with a concrete nominal type for
+/// RTI source indexing and heterogeneous unconfirmed-stop retention.
+pub struct BoxedSpawnedProcess(Box<dyn SpawnedProcess>);
+
+impl BoxedSpawnedProcess {
+    /// Wrap a boxed [`SpawnedProcess`] trait object in a concrete handle type.
+    #[inline]
+    #[must_use]
+    pub fn new(inner: Box<dyn SpawnedProcess>) -> Self {
+        Self(inner)
+    }
+}
+
+impl fmt::Debug for BoxedSpawnedProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoxedSpawnedProcess").finish_non_exhaustive()
+    }
+}
+
+impl SpawnedProcess for BoxedSpawnedProcess {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        (**self).try_wait()
+        self.0.try_wait()
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        (**self).kill()
+        self.0.kill()
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        (**self).poll_stop_status()
+        self.0.poll_stop_status()
     }
 
     fn retain_resource(
         &mut self,
         resource: Box<dyn core::any::Any + Send>,
     ) -> Option<Box<dyn core::any::Any + Send>> {
-        (**self).retain_resource(resource)
+        self.0.retain_resource(resource)
     }
 }
 
@@ -1113,7 +1132,7 @@ pub trait ProcessSpawner {
     /// Take ownership of any still-live child handle retained after a spawn
     /// initialization failure returned [`ProcessError::UnconfirmedTermination`].
     #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
         None
     }
 }
@@ -2362,7 +2381,7 @@ fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
 pub struct StdProcessRunner<C = SystemClock> {
     clock: C,
     timeout: CliTimeoutSecs,
-    unconfirmed: VecDeque<Box<dyn SpawnedProcess>>,
+    unconfirmed: VecDeque<BoxedSpawnedProcess>,
 }
 
 impl<C: fmt::Debug> fmt::Debug for StdProcessRunner<C> {
@@ -2481,7 +2500,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
         let result = drive_managed_to_completion(&mut handle.inner, None);
         if handle.inner.is_active() {
-            self.unconfirmed.push_back(Box::new(handle));
+            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
         }
         result?.ok_or_else(|| {
             ProcessError::IoFailed("process completed without captured output".to_owned())
@@ -2524,12 +2543,12 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
         let result = drive_managed_to_completion(&mut handle.inner, Some(cancelled));
         if handle.inner.is_active() {
-            self.unconfirmed.push_back(Box::new(handle));
+            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
         }
         result
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
         self.unconfirmed.pop_front()
     }
 }
@@ -2584,7 +2603,7 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
     ) -> ProcessError {
         let err = cleanup_managed_on_init_error(&mut handle.inner, init_err);
         if handle.inner.is_active() {
-            self.unconfirmed.push_back(Box::new(handle));
+            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
         }
         err
     }
@@ -2680,14 +2699,14 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         self.spawn_with_effective_budget(spec, effective, clamped_ms)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
         self.unconfirmed.pop_front()
     }
 }
 
 struct ThreadedProcessOutcome {
     result: Result<ProcessOutput, ProcessError>,
-    unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
+    unconfirmed_stop: Option<BoxedSpawnedProcess>,
 }
 
 fn reap_joined_worker(
@@ -2710,7 +2729,7 @@ fn reap_joined_worker(
 /// (`ProcessSpawner`) when real OS process termination is required.
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
-    unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
+    unconfirmed_stop: Option<BoxedSpawnedProcess>,
     exited_rx: Option<mpsc::Receiver<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
@@ -3188,7 +3207,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         guard.run_cancellable_with_budget(spec, timeout, remaining_ms, cancelled)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
         self.lock().ok().and_then(|mut guard| guard.take_unconfirmed_stop())
     }
 }
@@ -6647,18 +6666,20 @@ mod tests {
             #[derive(Clone)]
             struct UnconfirmedRunner {
                 state: Arc<AtomicU8>,
-                retained: Arc<Mutex<Option<Box<dyn SpawnedProcess>>>>,
+                retained: Arc<Mutex<Option<super::super::BoxedSpawnedProcess>>>,
             }
 
             impl ProcessRunner for UnconfirmedRunner {
                 fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                     if let Ok(mut guard) = self.retained.lock() {
-                        *guard = Some(Box::new(FlippingStopHandle(Arc::clone(&self.state))));
+                        *guard = Some(super::super::BoxedSpawnedProcess::new(Box::new(
+                            FlippingStopHandle(Arc::clone(&self.state)),
+                        )));
                     }
                     Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                fn take_unconfirmed_stop(&mut self) -> Option<super::super::BoxedSpawnedProcess> {
                     self.retained.lock().ok().and_then(|mut guard| guard.take())
                 }
             }
@@ -6808,6 +6829,131 @@ mod tests {
                 stderr: String::new(),
             })]);
             assert_eq!(preloaded.remaining(), 1);
+        }
+    }
+
+    mod boxed_spawned_process {
+        use super::super::{BoxedSpawnedProcess, ProcessStopStatus};
+        use super::*;
+
+        struct StubHandle {
+            wait_result: Result<Option<ProcessOutput>, ProcessError>,
+            kill_result: Result<(), ProcessError>,
+            stop_status: ProcessStopStatus,
+            consume_resource: bool,
+        }
+
+        impl SpawnedProcess for StubHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.wait_result.clone()
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.kill_result.clone()
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                self.stop_status.clone()
+            }
+
+            fn retain_resource(
+                &mut self,
+                resource: Box<dyn core::any::Any + Send>,
+            ) -> Option<Box<dyn core::any::Any + Send>> {
+                if self.consume_resource { None } else { Some(resource) }
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            #[test]
+            fn wraps_dynamic_spawned_process_and_formats_debug() {
+                let boxed = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                    wait_result: Ok(None),
+                    kill_result: Ok(()),
+                    stop_status: ProcessStopStatus::StillRunning,
+                    consume_resource: false,
+                }));
+                assert!(format!("{boxed:?}").contains("BoxedSpawnedProcess"));
+            }
+        }
+
+        mod spawned_process {
+            use super::*;
+
+            mod try_wait {
+                use super::*;
+
+                #[test]
+                fn delegates_try_wait_to_inner_handle() {
+                    let expected = ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "ok".to_owned(),
+                        stderr: String::new(),
+                    };
+                    let mut boxed = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                        wait_result: Ok(Some(expected.clone())),
+                        kill_result: Ok(()),
+                        stop_status: ProcessStopStatus::ConfirmedStopped,
+                        consume_resource: false,
+                    }));
+                    assert_eq!(boxed.try_wait(), Ok(Some(expected)));
+                }
+            }
+
+            mod kill {
+                use super::*;
+
+                #[test]
+                fn delegates_kill_to_inner_handle() {
+                    let mut boxed = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                        wait_result: Ok(None),
+                        kill_result: Err(ProcessError::IoFailed("eperm".to_owned())),
+                        stop_status: ProcessStopStatus::Inconclusive,
+                        consume_resource: false,
+                    }));
+                    assert_eq!(boxed.kill(), Err(ProcessError::IoFailed("eperm".to_owned())));
+                }
+            }
+
+            mod poll_stop_status {
+                use super::*;
+
+                #[test]
+                fn delegates_poll_stop_status_to_inner_handle() {
+                    let mut boxed = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                        wait_result: Ok(None),
+                        kill_result: Ok(()),
+                        stop_status: ProcessStopStatus::Inconclusive,
+                        consume_resource: false,
+                    }));
+                    assert_eq!(boxed.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                }
+            }
+
+            mod retain_resource {
+                use super::*;
+
+                #[test]
+                fn delegates_retain_resource_to_inner_handle() {
+                    let mut returning = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                        wait_result: Ok(None),
+                        kill_result: Ok(()),
+                        stop_status: ProcessStopStatus::StillRunning,
+                        consume_resource: false,
+                    }));
+                    assert!(returning.retain_resource(Box::new(42u32)).is_some());
+
+                    let mut consuming = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                        wait_result: Ok(None),
+                        kill_result: Ok(()),
+                        stop_status: ProcessStopStatus::StillRunning,
+                        consume_resource: true,
+                    }));
+                    assert!(consuming.retain_resource(Box::new(42u32)).is_none());
+                }
+            }
         }
     }
 }
@@ -6968,6 +7114,150 @@ mod proptests {
                     format!("24 22 0:21 / /proc rw,relatime - proc proc rw,{opt}\n")
                 };
                 prop_assert_eq!(proc_mountinfo_has_unrestricted_visibility(&line), expected);
+            }
+        }
+    }
+
+    mod boxed_spawned_process {
+        use super::super::{BoxedSpawnedProcess, ProcessStopStatus, SpawnedProcess};
+        use super::*;
+
+        struct PropHandle {
+            stdout: String,
+            kill_ok: bool,
+            status_idx: u8,
+            consume: bool,
+        }
+
+        impl SpawnedProcess for PropHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: self.stdout.clone(),
+                    stderr: String::new(),
+                }))
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                if self.kill_ok {
+                    Ok(())
+                } else {
+                    Err(ProcessError::IoFailed("blocked".to_owned()))
+                }
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                match self.status_idx % 3 {
+                    0 => ProcessStopStatus::StillRunning,
+                    1 => ProcessStopStatus::Inconclusive,
+                    _ => ProcessStopStatus::ConfirmedStopped,
+                }
+            }
+
+            fn retain_resource(
+                &mut self,
+                resource: Box<dyn core::any::Any + Send>,
+            ) -> Option<Box<dyn core::any::Any + Send>> {
+                if self.consume { None } else { Some(resource) }
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn wraps_any_handle_and_formats_debug(stdout in "[a-z0-9]{0,16}") {
+                    let boxed = BoxedSpawnedProcess::new(Box::new(PropHandle {
+                        stdout,
+                        kill_ok: true,
+                        status_idx: 0,
+                        consume: false,
+                    }));
+                    let debug_text = format!("{boxed:?}");
+                    prop_assert!(debug_text.contains("BoxedSpawnedProcess"));
+                }
+            }
+        }
+
+        mod spawned_process {
+            use super::*;
+
+            mod try_wait {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_try_wait_output(stdout in "[a-z0-9]{0,16}") {
+                        let mut boxed = BoxedSpawnedProcess::new(Box::new(PropHandle {
+                            stdout: stdout.clone(),
+                            kill_ok: true,
+                            status_idx: 0,
+                            consume: false,
+                        }));
+                        let waited = boxed.try_wait();
+                        prop_assert_eq!(
+                            waited.as_ref().ok().and_then(|o| o.as_ref()).map(|o| o.stdout.as_str()),
+                            Some(stdout.as_str())
+                        );
+                    }
+                }
+            }
+
+            mod kill {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_kill_outcome(kill_ok in any::<bool>()) {
+                        let mut boxed = BoxedSpawnedProcess::new(Box::new(PropHandle {
+                            stdout: String::new(),
+                            kill_ok,
+                            status_idx: 0,
+                            consume: false,
+                        }));
+                        prop_assert_eq!(boxed.kill().is_ok(), kill_ok);
+                    }
+                }
+            }
+
+            mod poll_stop_status {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_stop_status(status_idx in 0u8..9) {
+                        let mut boxed = BoxedSpawnedProcess::new(Box::new(PropHandle {
+                            stdout: String::new(),
+                            kill_ok: true,
+                            status_idx,
+                            consume: false,
+                        }));
+                        let expected_status = match status_idx % 3 {
+                            0 => ProcessStopStatus::StillRunning,
+                            1 => ProcessStopStatus::Inconclusive,
+                            _ => ProcessStopStatus::ConfirmedStopped,
+                        };
+                        prop_assert_eq!(boxed.poll_stop_status(), expected_status);
+                    }
+                }
+            }
+
+            mod retain_resource {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_resource_retention(consume in any::<bool>()) {
+                        let mut boxed = BoxedSpawnedProcess::new(Box::new(PropHandle {
+                            stdout: String::new(),
+                            kill_ok: true,
+                            status_idx: 0,
+                            consume,
+                        }));
+                        prop_assert_eq!(boxed.retain_resource(Box::new(1u8)).is_none(), consume);
+                    }
+                }
             }
         }
     }

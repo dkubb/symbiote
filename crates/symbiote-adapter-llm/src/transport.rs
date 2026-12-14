@@ -3056,7 +3056,7 @@ mod tests {
         #[derive(Clone)]
         struct UnconfirmedCurlRunner {
             state: Arc<std::sync::atomic::AtomicU8>,
-            retained: Arc<Mutex<Option<Box<dyn SpawnedProcess>>>>,
+            retained: Arc<Mutex<Option<symbiote_adapter_cli::BoxedSpawnedProcess>>>,
         }
 
         impl symbiote_adapter_cli::ProcessRunner for UnconfirmedCurlRunner {
@@ -3065,12 +3065,16 @@ mod tests {
                 _spec: &CommandSpec,
             ) -> Result<symbiote_adapter_cli::ProcessOutput, ProcessError> {
                 if let Ok(mut guard) = self.retained.lock() {
-                    *guard = Some(Box::new(GatedProcHandle(Arc::clone(&self.state))));
+                    *guard = Some(symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(
+                        GatedProcHandle(Arc::clone(&self.state)),
+                    )));
                 }
                 Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
             }
 
-            fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+            fn take_unconfirmed_stop(
+                &mut self,
+            ) -> Option<symbiote_adapter_cli::BoxedSpawnedProcess> {
                 self.retained.lock().ok().and_then(|mut guard| guard.take())
             }
         }
@@ -3152,7 +3156,7 @@ mod tests {
             #[derive(Clone)]
             struct SignaledUnconfirmedRunner {
                 state: Arc<AtomicU8>,
-                retained: Arc<Mutex<Option<Box<dyn SpawnedProcess>>>>,
+                retained: Arc<Mutex<Option<symbiote_adapter_cli::BoxedSpawnedProcess>>>,
                 done_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
             }
 
@@ -3162,7 +3166,9 @@ mod tests {
                     _spec: &CommandSpec,
                 ) -> Result<symbiote_adapter_cli::ProcessOutput, ProcessError> {
                     if let Ok(mut guard) = self.retained.lock() {
-                        *guard = Some(Box::new(GatedProcHandle(Arc::clone(&self.state))));
+                        *guard = Some(symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(
+                            GatedProcHandle(Arc::clone(&self.state)),
+                        )));
                     }
                     if let Ok(mut guard) = self.done_tx.lock()
                         && let Some(tx) = guard.take()
@@ -3172,7 +3178,9 @@ mod tests {
                     Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                fn take_unconfirmed_stop(
+                    &mut self,
+                ) -> Option<symbiote_adapter_cli::BoxedSpawnedProcess> {
                     self.retained.lock().ok().and_then(|mut guard| guard.take())
                 }
             }

@@ -24,8 +24,9 @@ use crate::routing::{
     UnroutedJobPolicy, render_routed_job_prompt_for_profile,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput,
-    ProcessRunner, ProcessSpawner, ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner,
+    BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, FailedProcessExit, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, SpawnedProcess,
+    ThreadedProcessSpawner,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -986,7 +987,7 @@ fn timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: CliTimeoutSecs) -> 
         .unwrap_or(ceiling)
 }
 
-struct UnconfirmedProcessSlot(Option<Box<dyn SpawnedProcess>>);
+struct UnconfirmedProcessSlot(Option<BoxedSpawnedProcess>);
 
 impl core::fmt::Debug for UnconfirmedProcessSlot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -5976,7 +5977,7 @@ mod tests {
                 clock: Arc<ManualClock>,
                 advance_ms: u64,
                 state: Arc<AtomicU8>,
-                retained: Option<Box<dyn SpawnedProcess>>,
+                retained: Option<crate::runner::BoxedSpawnedProcess>,
             }
 
             impl ProcessRunner for UnconfirmedSyncRunner {
@@ -5984,11 +5985,13 @@ mod tests {
                     if self.advance_ms > 0 {
                         let _ = self.clock.advance_millis(self.advance_ms);
                     }
-                    self.retained = Some(Box::new(GatedUnconfirmedHandle(Arc::clone(&self.state))));
+                    self.retained = Some(crate::runner::BoxedSpawnedProcess::new(Box::new(
+                        GatedUnconfirmedHandle(Arc::clone(&self.state)),
+                    )));
                     Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                fn take_unconfirmed_stop(&mut self) -> Option<crate::runner::BoxedSpawnedProcess> {
                     self.retained.take()
                 }
             }
@@ -6069,18 +6072,20 @@ mod tests {
 
             struct InitFailSpawner {
                 state: Arc<AtomicU8>,
-                retained: Option<Box<dyn SpawnedProcess>>,
+                retained: Option<crate::runner::BoxedSpawnedProcess>,
             }
 
             impl ProcessSpawner for InitFailSpawner {
                 type Handle = GatedUnconfirmedHandle;
 
                 fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-                    self.retained = Some(Box::new(GatedUnconfirmedHandle(Arc::clone(&self.state))));
+                    self.retained = Some(crate::runner::BoxedSpawnedProcess::new(Box::new(
+                        GatedUnconfirmedHandle(Arc::clone(&self.state)),
+                    )));
                     Err(ProcessError::UnconfirmedTermination("init EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                fn take_unconfirmed_stop(&mut self) -> Option<crate::runner::BoxedSpawnedProcess> {
                     self.retained.take()
                 }
             }
