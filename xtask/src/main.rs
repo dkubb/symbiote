@@ -729,6 +729,10 @@ fn append_dst_coverage_post_sep_args(
                 run_args.extend(post_iter.cloned());
                 break;
             }
+            if arg == "-" {
+                trailing_literal_filters.push(arg.clone());
+                continue;
+            }
             if !parse_emulated_libtest_arg(arg, &mut post_iter, run_args)? {
                 run_args.push(arg.clone());
             }
@@ -3318,6 +3322,60 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["-", "--include-ignored", "--", "--exact"])),
             Ok(dst_cov_base(&["-", "--", "--include-ignored", "--exact"]))
+        );
+    }
+
+    #[test]
+    fn routes_lone_hyphen_between_separators_after_second_separator() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--exact", "--", "-"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--exact", "--", "-", "--", "foo"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "-"])),
+            Ok(dst_cov_base(&["--", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "-", "--", "foo"])),
+            Ok(dst_cov_base(&["--", "--", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "-", "--exact"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "--exact", "-", "--", "foo"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "-", "--", "foo"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-",
+                "--include-ignored",
+                "--",
+                "-",
+                "--exact",
+            ])),
+            Ok(dst_cov_base(&["-", "--", "--include-ignored", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--",
+                "-",
+                "sim_01",
+                "--skip=sim_02",
+                "-",
+                "--",
+                "--skip=foo",
+            ])),
+            Ok(dst_cov_base(&["--", "sim_01", "--skip", "sim_02", "--", "-", "-", "--skip=foo"]))
         );
     }
 
