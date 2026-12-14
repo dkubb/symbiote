@@ -366,6 +366,25 @@ verin::verus! {
     }
 }
 
+/// Validate that total raw item payload bytes across borrowed `slices` do not
+/// exceed [`MAX_CONTEXT_TOTAL_BYTES`] without allocating or cloning any item.
+///
+/// # Errors
+///
+/// Returns [`ContextError::ByteLimitExceeded`] when the combined payload byte
+/// count exceeds [`MAX_CONTEXT_TOTAL_BYTES`].
+pub fn check_slices_byte_limit<Item: ContextItemBytes>(
+    slices: &[&[Item]],
+) -> Result<usize, ContextError> {
+    let mut total = 0usize;
+    for slice in slices {
+        for item in *slice {
+            total = checked_add_payload_bytes(total, item.context_item_bytes())?;
+        }
+    }
+    Ok(total)
+}
+
 impl<Item: ContextItemBytes> Context<Item> {
     /// Return the saturating sum of raw payload bytes across all items in this [`Context`].
     #[must_use]
@@ -380,11 +399,69 @@ impl<Item: ContextItemBytes> Context<Item> {
     /// Returns [`ContextError::ByteLimitExceeded`] when the combined payload
     /// byte count exceeds [`MAX_CONTEXT_TOTAL_BYTES`].
     pub fn check_byte_limit(&self) -> Result<usize, ContextError> {
-        let mut total = 0usize;
-        for item in &self.items {
-            total = checked_add_payload_bytes(total, item.context_item_bytes())?;
+        check_slices_byte_limit(&[self.items.as_slice()])
+    }
+}
+
+impl<Item: Clone + ContextItemBytes> Context<Item> {
+    /// Returns a new [`Context`] containing this context's items followed by
+    /// `suffix`, checking both [`MAX_CONTEXT_ITEMS`] and
+    /// [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed items before cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when `self.len() + suffix.len()`
+    /// exceeds [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`]
+    /// when combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn extend_checked_bytes(&self, suffix: &[Item]) -> Result<Self, ContextError> {
+        let remaining = MAX_CONTEXT_ITEMS - self.items.len();
+        if suffix.len() > remaining {
+            return Err(ContextError::LimitExceeded);
         }
-        Ok(total)
+        let _ = check_slices_byte_limit(&[self.items.as_slice(), suffix])?;
+        let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
+        combined.extend_from_slice(&self.items);
+        combined.extend_from_slice(suffix);
+        Ok(Self { items: combined })
+    }
+}
+
+impl<Item: Clone + PartialEq + Eq + ContextItemBytes> Context<Item> {
+    /// Joins contexts in declared input-port order, checking both
+    /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed slices
+    /// before cloning any item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::EmptyJoin`] when `inputs_in_port_order` is empty,
+    /// [`ContextError::LimitExceeded`] when combined item count exceeds
+    /// [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`] when
+    /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn join_checked_bytes(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
+        let Some((first, _)) = inputs_in_port_order.split_first() else {
+            return Err(ContextError::EmptyJoin);
+        };
+        let slices: Vec<&[Item]> = inputs_in_port_order.iter().map(|ctx| ctx.items()).collect();
+        let prefix_len = common_prefix_len(&slices);
+
+        let mut total_len = prefix_len;
+        let mut parts: Vec<&[Item]> = Vec::with_capacity(slices.len() + 1);
+        parts.push(&first.items()[..prefix_len]);
+        for slice in &slices {
+            let suffix = &slice[prefix_len..];
+            if suffix.len() > MAX_CONTEXT_ITEMS - total_len {
+                return Err(ContextError::LimitExceeded);
+            }
+            total_len += suffix.len();
+            parts.push(suffix);
+        }
+        let _ = check_slices_byte_limit(&parts)?;
+
+        let mut joined = Vec::with_capacity(total_len);
+        for part in parts {
+            joined.extend_from_slice(part);
+        }
+        Ok(Self { items: joined })
     }
 }
 
@@ -1195,7 +1272,7 @@ mod tests {
     use super::{
         Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
         EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES, MAX_CONTEXT_TOTAL_BYTES,
-        common_prefix_len,
+        check_slices_byte_limit, common_prefix_len,
     };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
@@ -1862,6 +1939,183 @@ mod tests {
         assert_eq!(sampled_key, Ok(true));
     }
 
+    mod check_slices_byte_limit {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+
+        #[derive(Debug)]
+        struct CountedBytes {
+            bytes: usize,
+            clones: alloc::sync::Arc<AtomicUsize>,
+        }
+
+        impl PartialEq for CountedBytes {
+            fn eq(&self, other: &Self) -> bool {
+                self.bytes == other.bytes
+            }
+        }
+
+        impl Eq for CountedBytes {}
+
+        impl Clone for CountedBytes {
+            fn clone(&self) -> Self {
+                let _ = self.clones.fetch_add(1, Ordering::Relaxed);
+                Self { bytes: self.bytes, clones: alloc::sync::Arc::clone(&self.clones) }
+            }
+        }
+
+        impl ContextItemBytes for CountedBytes {
+            fn context_item_bytes(&self) -> usize {
+                self.bytes
+            }
+        }
+
+        #[test]
+        fn enforces_exact_boundary_without_cloning_items() {
+            let clones = alloc::sync::Arc::new(AtomicUsize::new(0));
+            let half_a = [CountedBytes {
+                bytes: MAX_CONTEXT_TOTAL_BYTES / 2,
+                clones: alloc::sync::Arc::clone(&clones),
+            }];
+            let half_b = [CountedBytes {
+                bytes: MAX_CONTEXT_TOTAL_BYTES / 2,
+                clones: alloc::sync::Arc::clone(&clones),
+            }];
+            let one = [CountedBytes { bytes: 1, clones: alloc::sync::Arc::clone(&clones) }];
+
+            assert_eq!(check_slices_byte_limit::<CountedBytes>(&[]), Ok(0));
+            assert_eq!(
+                check_slices_byte_limit(&[&half_a[..], &half_b[..]]),
+                Ok(MAX_CONTEXT_TOTAL_BYTES)
+            );
+            assert_eq!(
+                check_slices_byte_limit(&[&half_a[..], &half_b[..], &one[..]]),
+                Err(ContextError::ByteLimitExceeded)
+            );
+            assert_eq!(clones.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    mod context {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+
+        #[derive(Debug)]
+        struct CountedItem {
+            tag: u8,
+            bytes: usize,
+            clones: alloc::sync::Arc<AtomicUsize>,
+        }
+
+        impl PartialEq for CountedItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.tag == other.tag && self.bytes == other.bytes
+            }
+        }
+
+        impl Eq for CountedItem {}
+
+        impl Clone for CountedItem {
+            fn clone(&self) -> Self {
+                let _ = self.clones.fetch_add(1, Ordering::Relaxed);
+                Self {
+                    tag: self.tag,
+                    bytes: self.bytes,
+                    clones: alloc::sync::Arc::clone(&self.clones),
+                }
+            }
+        }
+
+        impl ContextItemBytes for CountedItem {
+            fn context_item_bytes(&self) -> usize {
+                self.bytes
+            }
+        }
+
+        mod extend_checked_bytes {
+            use super::*;
+
+            #[test]
+            fn rejects_item_and_byte_overflows_with_zero_clones() {
+                let checked = (|| -> Option<()> {
+                    let clones = alloc::sync::Arc::new(AtomicUsize::new(0));
+                    let make = |tag, bytes| CountedItem {
+                        tag,
+                        bytes,
+                        clones: alloc::sync::Arc::clone(&clones),
+                    };
+                    let base =
+                        Context::try_new(vec![make(1, MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]).ok()?;
+                    let over = [make(2, MAX_CONTEXT_TOTAL_BYTES / 2 + 1)];
+                    assert_eq!(
+                        base.extend_checked_bytes(&over),
+                        Err(ContextError::ByteLimitExceeded)
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+                    let full = Context::try_new(vec![0u8; MAX_CONTEXT_ITEMS]).ok()?;
+                    assert_eq!(full.extend_checked_bytes(&[1u8]), Err(ContextError::LimitExceeded));
+
+                    let fits = [make(3, MAX_CONTEXT_TOTAL_BYTES / 2 - 1)];
+                    let extended = base.extend_checked_bytes(&fits).ok()?;
+                    assert_eq!(extended.len(), 2);
+                    assert_eq!(clones.load(Ordering::Relaxed), 2);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod join_checked_bytes {
+            use super::*;
+
+            #[test]
+            fn rejects_empty_item_and_byte_overflows_with_zero_clones() {
+                let checked = (|| -> Option<()> {
+                    assert_eq!(
+                        Context::<u8>::join_checked_bytes(&[]),
+                        Err(ContextError::EmptyJoin)
+                    );
+
+                    let clones = alloc::sync::Arc::new(AtomicUsize::new(0));
+                    let make = |tag, bytes| CountedItem {
+                        tag,
+                        bytes,
+                        clones: alloc::sync::Arc::clone(&clones),
+                    };
+                    let left =
+                        Context::try_new(vec![make(0, 16), make(1, MAX_CONTEXT_TOTAL_BYTES / 2)])
+                            .ok()?;
+                    let right =
+                        Context::try_new(vec![make(0, 16), make(2, MAX_CONTEXT_TOTAL_BYTES / 2)])
+                            .ok()?;
+                    assert_eq!(
+                        Context::join_checked_bytes(&[&left, &right]),
+                        Err(ContextError::ByteLimitExceeded)
+                    );
+                    assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+                    let big_a = Context::try_new((0..200u16).collect()).ok()?;
+                    let big_b = Context::try_new((1000..1200u16).collect()).ok()?;
+                    assert_eq!(
+                        Context::join_checked_bytes(&[&big_a, &big_b]),
+                        Err(ContextError::LimitExceeded)
+                    );
+
+                    let small_l = Context::try_new(vec![make(0, 10), make(1, 20)]).ok()?;
+                    let small_r = Context::try_new(vec![make(0, 10), make(2, 30)]).ok()?;
+                    let joined = Context::join_checked_bytes(&[&small_l, &small_r]).ok()?;
+                    assert_eq!(joined.len(), 3);
+                    assert_eq!(clones.load(Ordering::Relaxed), 3);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
     mod context_store {
         use super::*;
 
@@ -1952,7 +2206,7 @@ mod proptests {
 
     use super::{
         Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
-        MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, common_prefix_len,
+        MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1964,8 +2218,119 @@ mod proptests {
         }
     }
 
+    mod check_slices_byte_limit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_exact_sum_across_arbitrary_slice_partitions(
+                groups in prop::collection::vec(
+                    prop::collection::vec(
+                        prop_oneof![
+                            0usize..=1024,
+                            (MAX_CONTEXT_TOTAL_BYTES / 2 - 2)..=(MAX_CONTEXT_TOTAL_BYTES / 2 + 2),
+                        ],
+                        0..=4,
+                    ),
+                    0..=6,
+                ),
+            ) {
+                let owned: Vec<Vec<PropSyntheticBytes>> = groups
+                    .iter()
+                    .map(|g| g.iter().copied().map(PropSyntheticBytes).collect())
+                    .collect();
+                let slices: Vec<&[PropSyntheticBytes]> = owned.iter().map(Vec::as_slice).collect();
+                let sum: u128 = groups
+                    .iter()
+                    .flatten()
+                    .map(|&n| u128::try_from(n).unwrap_or(0))
+                    .sum();
+                let max_u128 = u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0);
+                if sum <= max_u128 {
+                    prop_assert_eq!(
+                        check_slices_byte_limit(&slices),
+                        Ok(usize::try_from(sum).unwrap_or(0))
+                    );
+                } else {
+                    prop_assert_eq!(
+                        check_slices_byte_limit(&slices),
+                        Err(ContextError::ByteLimitExceeded)
+                    );
+                }
+            }
+        }
+    }
+
     mod context {
         use super::*;
+
+        mod extend_checked_bytes {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_extend_and_byte_limit_contract(
+                    base_sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES / 2, 0..=8),
+                    suffix_sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES / 2, 0..=8),
+                ) {
+                    let base_items: Vec<PropSyntheticBytes> =
+                        base_sizes.iter().copied().map(PropSyntheticBytes).collect();
+                    let suffix_items: Vec<PropSyntheticBytes> =
+                        suffix_sizes.iter().copied().map(PropSyntheticBytes).collect();
+                    if let Ok(base) = Context::try_new(base_items) {
+                        let sum: u128 = base_sizes
+                            .iter()
+                            .chain(suffix_sizes.iter())
+                            .map(|&n| u128::try_from(n).unwrap_or(0))
+                            .sum();
+                        let res = base.extend_checked_bytes(&suffix_items);
+                        if sum <= u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0) {
+                            prop_assert_eq!(res, base.extend(&suffix_items));
+                        } else {
+                            prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod join_checked_bytes {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_join_and_byte_limit_contract(
+                    raw_inputs in prop::collection::vec(
+                        prop::collection::vec(
+                            prop_oneof![
+                                0usize..=1024,
+                                (MAX_CONTEXT_TOTAL_BYTES / 2 - 2)..=(MAX_CONTEXT_TOTAL_BYTES / 2 + 2),
+                            ],
+                            0..=4,
+                        ),
+                        1..=5,
+                    ),
+                ) {
+                    let contexts: Vec<Context<PropSyntheticBytes>> = raw_inputs
+                        .iter()
+                        .filter_map(|items| {
+                            Context::try_new(
+                                items.iter().copied().map(PropSyntheticBytes).collect(),
+                            )
+                            .ok()
+                        })
+                        .collect();
+                    let refs: Vec<&Context<PropSyntheticBytes>> = contexts.iter().collect();
+                    let checked = Context::join_checked_bytes(&refs);
+                    let plain = Context::join(&refs);
+                    match plain {
+                        Ok(ctx) if ctx.check_byte_limit().is_ok() => prop_assert_eq!(checked, Ok(ctx)),
+                        Ok(_) => prop_assert_eq!(checked, Err(ContextError::ByteLimitExceeded)),
+                        Err(err) => prop_assert_eq!(checked, Err(err)),
+                    }
+                }
+            }
+        }
 
         mod total_payload_bytes {
             use super::*;
