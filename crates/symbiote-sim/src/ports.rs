@@ -883,14 +883,13 @@ impl SimCgroupV2Fs {
     /// Returns `true` when `leaf_dir` existed and `pid` was added.
     #[must_use]
     pub fn add_descendant_pid(&self, leaf_dir: &Path, pid: NonZeroU32) -> bool {
-        let Ok(mut guard) = self.state.lock() else {
-            return false;
-        };
-        let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
-            return false;
-        };
-        entries.push(pid);
-        true
+        self.state.lock().is_ok_and(|mut guard| {
+            let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
+                return false;
+            };
+            entries.push(pid);
+            true
+        })
     }
 
     /// Return the total number of atomic `cgroup.kill` writes executed.
@@ -941,13 +940,10 @@ impl CgroupV2Fs for SimCgroupV2Fs {
     }
 
     fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
-        let Ok(guard) = self.state.lock() else {
-            return false;
-        };
-        match file {
+        self.state.lock().is_ok_and(|guard| match file {
             CgroupControlFile::Procs => true,
             CgroupControlFile::Kill => guard.kill_control_supported,
-        }
+        })
     }
 
     fn write_control_file(
@@ -2287,6 +2283,14 @@ mod tests {
                 return;
             };
             assert!(fs.create_leaf_dir(leaf.leaf_dir()).is_err());
+            assert!(matches!(
+                fs.write_control_file(leaf.leaf_dir(), CgroupControlFile::Procs, &[0xFF]),
+                Err(err) if err.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(matches!(
+                fs.write_control_file(leaf.leaf_dir(), CgroupControlFile::Procs, b"not-a-pid"),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput
+            ));
             assert_eq!(fs.leaf_count(), 1);
             assert_eq!(leaf.attach_pid(leader_pid), Ok(()));
             assert!(fs.add_descendant_pid(leaf.leaf_dir(), setsid_pid));
