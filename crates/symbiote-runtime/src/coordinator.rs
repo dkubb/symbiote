@@ -11578,6 +11578,8 @@ mod tests {
                     assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
                     let ctx_len_before = coord.contexts().len();
+                    let side_acks_before =
+                        coord.worker().acked.iter().filter(|&&job| job == side_job).count();
                     let retired = coord.tick().ok()?;
                     assert!(matches!(
                         retired,
@@ -11590,7 +11592,10 @@ mod tests {
                     ));
                     assert!(coord.pending_report.is_none());
                     assert_eq!(coord.contexts().len(), ctx_len_before);
-                    assert!(coord.worker().acked.contains(&side_job));
+                    assert_eq!(
+                        coord.worker().acked.iter().filter(|&&job| job == side_job).count(),
+                        side_acks_before + 1
+                    );
 
                     // Sibling cancellation is NOT blocked by PendingWorkerReport!
                     let mut cancel_branch = Coordinator::recover(
