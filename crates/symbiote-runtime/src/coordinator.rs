@@ -453,12 +453,54 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>>
         Self::with_context_sink(store, catalog, worker, env, policy, contexts, context_log)
     }
 
+    /// Recover a [`Coordinator`] wired with a single owning [`DurableContextStore`],
+    /// returning `worker` intact inside `Err((worker, err))` on failure so live
+    /// foreign workers are never dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((worker, err))` when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
+    pub fn try_recover_with_durable_contexts(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        durable_contexts: DurableContextStore<Item>,
+    ) -> Result<Self, (W, RuntimeError)>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::DeserializeOwned,
+        S: EventLogStore,
+        P: PatternCatalog<CapabilityId, GuardTag>,
+        W: WorkerPort<Item>,
+        E: RuntimeEnv,
+    {
+        let (context_log, contexts) = durable_contexts.into_parts();
+        Self::try_recover_with_context_sink(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            context_log,
+        )
+    }
+
     /// Recover a [`Coordinator`] wired with a single owning [`DurableContextStore`].
+    ///
+    /// Consuming convenience wrapper over [`Self::try_recover_with_durable_contexts`]
+    /// that drops `worker` on failure. Callers holding live or retaining workers
+    /// should use [`Self::try_recover_with_durable_contexts`] or
+    /// [`Self::verify_worker_binding`] to preserve worker ownership on mismatch.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when snapshot loading, replay validation,
-    /// accepted/rejected disjointness checks, or [`ContextStore`] completeness checks fail.
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
     pub fn recover_with_durable_contexts(
         store: S,
         catalog: P,
@@ -474,8 +516,15 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>>
         W: WorkerPort<Item>,
         E: RuntimeEnv,
     {
-        let (context_log, contexts) = durable_contexts.into_parts();
-        Self::recover_with_context_sink(store, catalog, worker, env, policy, contexts, context_log)
+        Self::try_recover_with_durable_contexts(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            durable_contexts,
+        )
+        .map_err(|(_worker, err)| err)
     }
 }
 
@@ -616,20 +665,50 @@ where
     S: EventLogStore,
     E: RuntimeEnv,
 {
+    /// Recover a [`Coordinator`] by replaying the durable [`crate::EventLogSnapshot`] from `store`,
+    /// returning `worker` intact inside `Err((worker, err))` on failure so live foreign
+    /// workers are never dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((worker, err))` when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
+    pub fn try_recover(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        contexts: ContextStore<Item>,
+    ) -> Result<Self, (W, RuntimeError)>
+    where
+        Item: Hash + ContextItemBytes,
+        P: PatternCatalog<CapabilityId, GuardTag>,
+        W: WorkerPort<Item>,
+    {
+        Self::try_recover_with_context_sink(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            NoopContextSink,
+        )
+    }
+
     /// Recover a [`Coordinator`] by replaying the durable [`crate::EventLogSnapshot`] from `store`.
     ///
-    /// Replays accepted [`Fact`]s via [`symbiote_kernel::ExecutionState::replay`] and
-    /// [`symbiote_kernel::ExecutionState::replay_with_contexts`], restores permanently
-    /// rejected [`EventId`]s (rejecting snapshots where an ID appears in both sets),
-    /// verifies that every [`ContextId`] referenced by the replayed `EventLog` exists in `contexts`,
-    /// advances `env` strictly past all replayed identifiers, and idempotently redelivers
-    /// [`WorkerPort::send_cancel`] for any recovered `Job` with an outstanding
-    /// [`Fact::CancelRequested`] before the first [`Self::tick`] can poll queued work.
+    /// Consuming convenience wrapper over [`Self::try_recover`] that drops `worker` on
+    /// failure. Callers holding live or retaining workers should use [`Self::try_recover`]
+    /// or [`Self::verify_worker_binding`] to preserve worker ownership on mismatch.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when snapshot loading, replay validation,
-    /// accepted/rejected disjointness checks, or [`ContextStore`] completeness checks fail.
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
     pub fn recover(
         store: S,
         catalog: P,
@@ -643,15 +722,8 @@ where
         P: PatternCatalog<CapabilityId, GuardTag>,
         W: WorkerPort<Item>,
     {
-        Self::recover_with_context_sink(
-            store,
-            catalog,
-            worker,
-            env,
-            policy,
-            contexts,
-            NoopContextSink,
-        )
+        Self::try_recover(store, catalog, worker, env, policy, contexts)
+            .map_err(|(_worker, err)| err)
     }
 }
 
@@ -763,10 +835,10 @@ where
 
     /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
     ///
-    /// Validates and binds the durable [`SessionBinding`] (including any
-    /// persisted [`SessionRunSalt`] in [`Fact::SessionStarted`]) on `worker`
-    /// before idempotently redelivering [`WorkerPort::send_cancel`] for any
-    /// recovered `Job` with an outstanding [`Fact::CancelRequested`].
+    /// Consuming convenience wrapper over [`Self::try_recover_with_context_sink`]
+    /// that drops `worker` on failure. Callers holding live or retaining workers
+    /// should use [`Self::try_recover_with_context_sink`] or
+    /// [`Self::verify_worker_binding`] to preserve worker ownership on mismatch.
     ///
     /// # Errors
     ///
@@ -7280,6 +7352,118 @@ mod tests {
             }
         }
 
+        mod try_recover {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use super::*;
+
+            struct DropSpyWorker {
+                inner: DurableMockWorker,
+                drops: Arc<AtomicUsize>,
+            }
+
+            impl Drop for DropSpyWorker {
+                fn drop(&mut self) {
+                    let _ = self.drops.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            impl WorkerPort<String> for DropSpyWorker {
+                fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                    self.inner.dispatch(job)
+                }
+
+                fn send_cancel(&mut self, job: JobId) {
+                    self.inner.send_cancel(job);
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_report()
+                }
+
+                fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_durable_report()
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    self.inner.acknowledge_report(job);
+                }
+
+                fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                    self.inner.unacknowledged_report()
+                }
+
+                fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                    self.inner.job_ownership(job)
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.inner.session_binding()
+                }
+
+                fn retention_state(&self) -> crate::domain::WorkerRetentionState {
+                    self.inner.retention_state()
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    self.inner.bind_session(binding)
+                }
+            }
+
+            #[test]
+            fn preserves_foreign_worker_without_dropping_on_binding_mismatch() {
+                let checked = (|| -> Option<()> {
+                    let a = make_running_durable_session(SessionId::const_new::<82>(), "goal-A")?;
+                    let b = make_running_durable_session(SessionId::const_new::<83>(), "goal-B")?;
+                    let binding_a = a.session_binding()?;
+                    let binding_b = b.session_binding()?;
+
+                    let drops = Arc::new(AtomicUsize::new(0));
+                    let spy =
+                        DropSpyWorker { inner: a.worker().clone(), drops: Arc::clone(&drops) };
+
+                    let res = Coordinator::try_recover(
+                        b.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        spy,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        b.contexts().clone(),
+                    );
+                    let Err((returned_worker, err)) = res else {
+                        return None;
+                    };
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert_eq!(
+                        err,
+                        RuntimeError::WorkerSessionMismatch {
+                            expected: Some(binding_b),
+                            actual: binding_a,
+                        }
+                    );
+                    // Returned worker can still recover its own Session A cleanly.
+                    let rec_a = Coordinator::try_recover(
+                        a.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        returned_worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        a.contexts().clone(),
+                    );
+                    assert!(rec_a.is_ok());
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    drop(rec_a);
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod try_recover_with_context_sink {
             use super::*;
 
@@ -10261,6 +10445,83 @@ mod proptests {
                             rec_err.err(),
                             expected_a.map(|actual| RuntimeError::WorkerSessionMismatch {
                                 expected: expected_b,
+                                actual,
+                            })
+                        );
+                    }
+                }
+            }
+        }
+
+        mod try_recover {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn returns_foreign_worker_intact_across_any_distinct_run_salts(
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
+                ) {
+                    prop_assume!(salt_a_raw != salt_b_raw);
+                    if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_a_raw),
+                        core::num::NonZeroU64::new(salt_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let (Ok(salt_a), Ok(salt_b)) = (
+                        crate::domain::SessionRunSalt::try_new(nz_a),
+                        crate::domain::SessionRunSalt::try_new(nz_b),
+                    ) {
+                        let sid = SessionId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let Ok(mut a) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_a) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert!(a.start_session(sid, wf.clone(), Context::empty(), tag).is_ok());
+
+                        let Ok(mut b) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_b) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert!(b.start_session(sid, wf, Context::empty(), tag).is_ok());
+
+                        let binding_a = a.session_binding();
+                        let binding_b = b.session_binding();
+                        let res = Coordinator::try_recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        );
+                        let Err((returned, err)) = res else {
+                            prop_assert!(false, "expected mismatch");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(returned.session_binding(), binding_a);
+                        prop_assert_eq!(
+                            Some(err),
+                            binding_a.map(|actual| RuntimeError::WorkerSessionMismatch {
+                                expected: binding_b,
                                 actual,
                             })
                         );
