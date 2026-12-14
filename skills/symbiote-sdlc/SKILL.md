@@ -143,15 +143,16 @@ Load these local references when needed:
 - Break work into the smallest coherent, independently verifiable tasks in the
   `dag-chart` YAML plan. Encode only hard dependencies.
 - Prioritize ready tasks using the prevention-first hierarchy in
-  `spec/PREFERENCES.md`: (1) active user-facing regressions and data-loss or
-  corruption bugs, (2) feedback-loop tightening (fast gates, DST seams, and
-  in-tree DST tracks), (3) representation and proof hardening (tighter `verin`
-  bounds, closed enums/typestates, and Verus invariants), (4) remaining
-  confirmed bugs on current functionality, (5) refactoring and cleanup, and
-  (6) new features. Within any tier, when dependencies, severity, blocking
-  impact, and risk are equal, break ties using the canonical `atomic-changes`
-  verb priority order: `Remove`, `Fix`, `Move`, `Rename`, `Refactor`, `Change`,
-  `Add`, `Upgrade`, `Downgrade`.
+  `spec/PREFERENCES.md`: (1) active user-facing regressions, security or secret
+  leaks, and data-loss or corruption bugs, (2) feedback-loop tightening (cheap
+  gates and seams first, then subsystem-sliced DST tracks interleaved with
+  Tier-3 hardening in the same area), (3) representation and proof hardening
+  (tighter `verin` bounds, closed enums/typestates, and Verus invariants),
+  (4) remaining confirmed bugs on current functionality, (5) refactoring and
+  cleanup, and (6) new features. Within any tier, when dependencies, severity,
+  blocking impact, and risk are equal, break ties using the canonical
+  `atomic-changes` verb priority order: `Remove`, `Fix`, `Move`, `Rename`,
+  `Refactor`, `Change`, `Add`, `Upgrade`, `Downgrade`.
 - Give each task a self-contained contract: *what*, *why*, exact inputs,
   boundary invariants, acceptance criteria, and maturity (`provisional` or
   `publishable`).

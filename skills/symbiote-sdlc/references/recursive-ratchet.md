@@ -281,10 +281,12 @@ input to the SDLC itself:
    invariant discovery engine, not only as a gate. When a DST oracle holds
    across thousands of seeds and expresses a real system invariant (such as
    cancel lineage or report ordering), promote that law into a tighter `verin`
-   type, closed lifecycle enum or typestate, or Verus invariant, then simplify
-   the redundant runtime oracle. When tightening a type causes an existing bug
-   to fail compilation, land the tighter type and the fix together in one
-   atomic commit rather than adding an ad-hoc runtime check.
+   type, closed lifecycle enum or typestate, or Verus invariant. Retain a cheap
+   compile-time or construction-time witness in the DST as a graduation exit
+   check, and delete the runtime oracle check only once mutation testing proves
+   the type or proof makes it redundant. When tightening a type causes an
+   existing bug to fail compilation, land the tighter type and the fix together
+   in one atomic commit rather than adding an ad-hoc runtime check.
 1. **Promote to the narrowest durable owner** (strongest practical layer first):
     1. Compiler/type constraint, built-in Clippy lint, or custom `dylint` lint
        (moves mechanical checking out of prompt text).

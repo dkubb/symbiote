@@ -149,11 +149,14 @@ Verus gates over time.
     functionality before extending the system with new features, prioritizing
     prevention and faster detection ahead of point-by-point fixes in this exact
     order:
-    1. **Active user-facing regressions and data-loss or corruption bugs**
-       (broken operator workflows or silent corruption jump straight to the
-       front).
-    1. **Feedback-loop tightening** (fast compile-time, `xtask verify`, and
-       bounded in-tree DST seams and tracks so bugs surface immediately).
+    1. **Active user-facing regressions, security or secret leaks, and
+       data-loss or corruption bugs** (broken operator workflows, secret
+       exposure, or silent corruption jump straight to the front).
+    1. **Feedback-loop tightening** (land cheap compile-time, `xtask verify`,
+       and port/process-control seam gates first, then interleave large
+       subsystem-sliced DST track upstreaming alongside Tier-3 hardening in the
+       same subsystem so each cross-checks the other instead of stalling Tier
+       3).
     1. **Representation and proof hardening** (tighter `verin` domain bounds,
        closed lifecycle enums or typestates, and `verin::verus!` invariants
        that make impossible states unrepresentable).
@@ -176,5 +179,7 @@ Verus gates over time.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into
-    a Rust type, typestate, or Verus proof, then simplify the redundant runtime
-    oracle.
+    a Rust type, typestate, or Verus proof. Keep a cheap compile-time or
+    construction-time witness in the DST as the graduation exit check, and
+    delete the runtime oracle assertion only once mutation testing proves the
+    type or proof makes it redundant.
