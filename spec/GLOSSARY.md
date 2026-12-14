@@ -60,3 +60,4 @@ docstrings. Never introduce silent synonyms.
 | `OperationalEnvProfile` | Noun | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |
 | `OperationalEnvVarName` | Noun | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
 | `SecretEnvVarName` | Noun | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
+| `ChildEnvPolicy` | Noun | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
