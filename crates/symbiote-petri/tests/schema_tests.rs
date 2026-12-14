@@ -832,10 +832,14 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
     assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(too_many_transitions).is_err());
 }
 
+/// Bound to `spec/features/petri.feature` (`@PETRI-15`).
 #[test]
 fn colored_token_schema_and_deserialize_agree_on_required_option_fields() {
     type OptToken = ColoredToken<Option<u64>, Option<String>, Option<GuardTag>>;
     let schema = schemars::schema_for!(OptToken);
+    let schema_val = schema.as_value();
+    assert_eq!(schema_val.get("required"), Some(&json!(["origin", "data", "tag"])));
+    assert_eq!(schema_val.get("additionalProperties").and_then(Value::as_bool), Some(false));
 
     let accepted = [
         json!({"origin": null, "data": null, "tag": null}),

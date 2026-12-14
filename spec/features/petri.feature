@@ -121,4 +121,14 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       And distinct parameter combinations produce distinct schema_id values
       And combined tuple schemas keep separate definitions that validate
 
+  Rule: ColoredToken JsonSchema matches serde required keys for Option types
+
+    @PETRI-15
+    Scenario: ColoredToken JsonSchema requires origin, data, and tag keys
+      Given ColoredToken with Option origin, data, and tag type parameters
+      When JsonSchema and serde deserialization validate JSON objects
+      Then the schema requires origin, data, and tag and rejects extra keys
+      And explicit null values for all three keys pass schema and serde
+      And missing keys or unknown keys fail both schema and serde
+
 
