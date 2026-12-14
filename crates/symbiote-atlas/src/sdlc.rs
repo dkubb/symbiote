@@ -774,6 +774,90 @@ mod tests {
                 alloc::vec![sdlc_full_pipeline_pattern().id().clone()]
             );
         }
+
+        struct BatchOnlyCatalog {
+            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+            batches: Vec<Vec<PatternId>>,
+            direct_register_calls: usize,
+        }
+
+        impl BatchOnlyCatalog {
+            const fn new() -> Self {
+                Self {
+                    inner: InMemoryPatternCatalog::new(),
+                    batches: Vec::new(),
+                    direct_register_calls: 0,
+                }
+            }
+        }
+
+        impl PatternCatalog<WorkflowAction, GuardTag> for BatchOnlyCatalog {
+            fn register(
+                &mut self,
+                pattern: Pattern<WorkflowAction, GuardTag>,
+            ) -> Result<(), CatalogError> {
+                self.direct_register_calls += 1;
+                Err(CatalogError::DuplicateVersion {
+                    id: pattern.id().clone(),
+                    version: pattern.version(),
+                })
+            }
+
+            fn register_batch<I>(&mut self, patterns: I) -> Result<(), CatalogError>
+            where
+                Self: Sized,
+                I: IntoIterator<Item = Pattern<WorkflowAction, GuardTag>>,
+            {
+                let batch: Vec<Pattern<WorkflowAction, GuardTag>> = patterns.into_iter().collect();
+                self.batches.push(batch.iter().map(|pat| pat.id().clone()).collect());
+                self.inner.register_batch(batch)
+            }
+
+            fn get(
+                &self,
+                id: &PatternId,
+                version: PatternVersion,
+            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.get(id, version)
+            }
+
+            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.latest(id)
+            }
+
+            fn list_ids(&self) -> Vec<PatternId> {
+                self.inner.list_ids()
+            }
+        }
+
+        #[test]
+        fn delegates_directly_to_register_batch_without_calling_register() {
+            let expected: Vec<PatternId> =
+                builtin_sdlc_patterns().into_iter().map(|pat| pat.id().clone()).collect();
+            let mut catalog = BatchOnlyCatalog::new();
+
+            assert_eq!(register_builtin_sdlc_patterns(&mut catalog), Ok(()));
+            assert_eq!(catalog.direct_register_calls, 0);
+            assert_eq!(catalog.batches, alloc::vec![expected.clone()]);
+            assert_eq!(catalog.list_ids(), expected);
+            for pat in builtin_sdlc_patterns() {
+                assert_eq!(catalog.get(pat.id(), pat.version()), Some(&pat));
+                assert_eq!(catalog.latest(pat.id()), Some(&pat));
+            }
+
+            assert_eq!(
+                register_builtin_sdlc_patterns(&mut catalog),
+                Err(CatalogError::DuplicateVersion {
+                    id: sdlc_full_pipeline_pattern().id().clone(),
+                    version: PatternVersion::const_new::<1>(),
+                })
+            );
+            assert_eq!(catalog.direct_register_calls, 0);
+            assert_eq!(catalog.batches.len(), 2);
+
+            assert!(catalog.register(sdlc_integrate_pattern()).is_err());
+            assert_eq!(catalog.direct_register_calls, 1);
+        }
     }
 }
 
@@ -1147,6 +1231,97 @@ mod proptests {
                 );
                 prop_assert_eq!(failing.inner.len(), fail_idx);
                 prop_assert_eq!(failing.order, expected[..fail_idx].to_vec());
+            }
+        }
+
+        struct PropBatchOnlyCatalog {
+            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+            batches: Vec<Vec<PatternId>>,
+            direct_register_calls: usize,
+        }
+
+        impl PropBatchOnlyCatalog {
+            const fn new() -> Self {
+                Self {
+                    inner: InMemoryPatternCatalog::new(),
+                    batches: Vec::new(),
+                    direct_register_calls: 0,
+                }
+            }
+        }
+
+        impl PatternCatalog<WorkflowAction, GuardTag> for PropBatchOnlyCatalog {
+            fn register(
+                &mut self,
+                pattern: Pattern<WorkflowAction, GuardTag>,
+            ) -> Result<(), CatalogError> {
+                self.direct_register_calls += 1;
+                Err(CatalogError::DuplicateVersion {
+                    id: pattern.id().clone(),
+                    version: pattern.version(),
+                })
+            }
+
+            fn register_batch<I>(&mut self, patterns: I) -> Result<(), CatalogError>
+            where
+                Self: Sized,
+                I: IntoIterator<Item = Pattern<WorkflowAction, GuardTag>>,
+            {
+                let batch: Vec<Pattern<WorkflowAction, GuardTag>> = patterns.into_iter().collect();
+                self.batches.push(batch.iter().map(|pat| pat.id().clone()).collect());
+                self.inner.register_batch(batch)
+            }
+
+            fn get(
+                &self,
+                id: &PatternId,
+                version: PatternVersion,
+            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.get(id, version)
+            }
+
+            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.latest(id)
+            }
+
+            fn list_ids(&self) -> Vec<PatternId> {
+                self.inner.list_ids()
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn delegates_directly_to_register_batch_and_propagates_batch_rejection(
+                pre_idx in 0usize..4usize,
+            ) {
+                let builtins = builtin_sdlc_patterns();
+                let expected: Vec<PatternId> =
+                    builtins.iter().map(|pat| pat.id().clone()).collect();
+                let target = builtins[pre_idx].clone();
+
+                let mut fresh = PropBatchOnlyCatalog::new();
+                prop_assert_eq!(register_builtin_sdlc_patterns(&mut fresh), Ok(()));
+                prop_assert_eq!(fresh.direct_register_calls, 0);
+                prop_assert_eq!(&fresh.batches, &alloc::vec![expected.clone()]);
+                prop_assert_eq!(fresh.list_ids(), expected.clone());
+                prop_assert_eq!(fresh.get(target.id(), target.version()), Some(&target));
+                prop_assert_eq!(fresh.latest(target.id()), Some(&target));
+
+                let mut seeded = PropBatchOnlyCatalog::new();
+                prop_assert_eq!(seeded.inner.register(target.clone()), Ok(()));
+                prop_assert_eq!(
+                    register_builtin_sdlc_patterns(&mut seeded),
+                    Err(CatalogError::DuplicateVersion {
+                        id: target.id().clone(),
+                        version: target.version(),
+                    })
+                );
+                prop_assert_eq!(seeded.direct_register_calls, 0);
+                prop_assert_eq!(seeded.batches, alloc::vec![expected]);
+                prop_assert_eq!(seeded.inner.len(), 1);
+
+                prop_assert!(fresh.register(target).is_err());
+                prop_assert_eq!(fresh.direct_register_calls, 1);
             }
         }
     }
