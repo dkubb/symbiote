@@ -24,8 +24,8 @@ use crate::routing::{
     render_routed_job_prompt_for_profile,
 };
 use crate::runner::{
-    CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner,
+    CliTimeoutSecs, CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput,
+    ProcessRunner, ProcessSpawner, ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -931,6 +931,25 @@ fn translate_cli_output(
     }
 }
 
+fn effective_cli_timeout(
+    config_timeout: CliTimeoutSecs,
+    runner_cap: Option<CliTimeoutSecs>,
+) -> CliTimeoutSecs {
+    match runner_cap {
+        Some(cap) if cap < config_timeout => cap,
+        _ => config_timeout,
+    }
+}
+
+fn timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: CliTimeoutSecs) -> CliTimeoutSecs {
+    let ceiling_secs = ceiling.as_u16();
+    let ceil_secs_u64 = remaining_ms.saturating_add(999) / 1_000;
+    let clamped = u16::try_from(ceil_secs_u64).unwrap_or(ceiling_secs).clamp(1, ceiling_secs);
+    core::num::NonZeroU16::new(clamped)
+        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
+        .unwrap_or(ceiling)
+}
+
 #[derive(Debug)]
 struct PendingCliJob {
     job: DispatchedJob<String>,
@@ -944,9 +963,10 @@ struct PendingCliJob {
 /// emit `CancelAcknowledged` and `Failed(Cancelled)` without spawning any child
 /// process.
 #[derive(Debug)]
-pub struct CliWorkerPort<R> {
+pub struct CliWorkerPort<R, C = SystemClock> {
     config: CliProviderConfig,
     runner: R,
+    clock: C,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
@@ -956,13 +976,28 @@ pub struct CliWorkerPort<R> {
     failure_diagnostics: FailureDiagnosticCache,
 }
 
-impl<R> CliWorkerPort<R> {
+impl<R> CliWorkerPort<R, SystemClock> {
     /// Construct a [`CliWorkerPort`] with provider configuration, runner, and catalog IDs.
     #[must_use]
     pub const fn new(config: CliProviderConfig, runner: R, catalog_ids: Vec<PatternId>) -> Self {
+        Self::with_clock(config, runner, SystemClock::new(), catalog_ids)
+    }
+}
+
+impl<R, C> CliWorkerPort<R, C> {
+    /// Construct a [`CliWorkerPort`] with an explicit [`ClockPort`] driving
+    /// durable and per-job execution deadlines.
+    #[must_use]
+    pub const fn with_clock(
+        config: CliProviderConfig,
+        runner: R,
+        clock: C,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             runner,
+            clock,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
@@ -971,6 +1006,13 @@ impl<R> CliWorkerPort<R> {
             unacked_report: None,
             failure_diagnostics: FailureDiagnosticCache::new(),
         }
+    }
+
+    /// Borrow the active [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
@@ -1042,7 +1084,7 @@ impl<R> CliWorkerPort<R> {
     }
 }
 
-impl<R: ProcessRunner> CliWorkerPort<R> {
+impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
         let (spec, _schema_file) =
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
@@ -1057,7 +1099,38 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
                 }
             };
 
-        let output = match self.runner.run_with_timeout(&spec, self.config.timeout_secs) {
+        let effective_timeout =
+            effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
+        let (run_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
+            Some(deadline_epoch) => {
+                let now_epoch = self.clock.now_epoch_millis();
+                if now_epoch.has_reached(deadline_epoch) {
+                    self.failure_diagnostics.record(
+                        job.job_id,
+                        CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
+                    );
+                    return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+                }
+                let remaining_ms = deadline_epoch
+                    .as_millis()
+                    .saturating_sub(now_epoch.as_millis())
+                    .min(effective_timeout.as_millis());
+                let run_timeout = timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+                let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+                (run_timeout, Some(remaining_ms), live_deadline)
+            }
+            None => (
+                effective_timeout,
+                None,
+                self.clock.now().saturating_add_millis(effective_timeout.as_millis()),
+            ),
+        };
+
+        let run_result = match budget_ms {
+            Some(remaining_ms) => self.runner.run_with_budget(&spec, run_timeout, remaining_ms),
+            None => self.runner.run_with_timeout(&spec, run_timeout),
+        };
+        let output = match run_result {
             Ok(output) => output,
             Err(err) => {
                 let diag = diagnostic_from_process_error(&err);
@@ -1067,6 +1140,18 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
             }
         };
 
+        let expired_after_run = self.clock.now().has_reached(live_deadline)
+            || job
+                .deadline_epoch_ms
+                .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
+        if expired_after_run {
+            self.failure_diagnostics.record(
+                job.job_id,
+                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
+            );
+            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+        }
+
         let (report, diagnostic) = translate_cli_output(self.config.provider, job.job_id, &output);
         if let Some(diag) = diagnostic {
             self.failure_diagnostics.record(job.job_id, diag);
@@ -1075,7 +1160,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
     }
 }
 
-impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
+impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         self.pending.push_back(PendingCliJob { job, cancelled: false });
@@ -1172,15 +1257,12 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         ) {
             return None;
         }
-        Some(
-            SystemClock::new()
-                .now_epoch_millis()
-                .saturating_add_millis(self.config.timeout_secs.as_millis()),
-        )
+        let effective = effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
+        Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
-        Some(SystemClock::new().now_epoch_millis())
+        Some(self.clock.now_epoch_millis())
     }
 }
 
@@ -2838,6 +2920,97 @@ mod tests {
                 assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
                 assert_eq!(port.poll_durable_report(), None);
                 assert_eq!(port.runner().recorded().len(), 1);
+            }
+
+            #[test]
+            fn enforces_propagated_deadline_budget_and_runner_timeout_clamp() {
+                use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+                struct BudgetRecordingRunner {
+                    cap: Option<CliTimeoutSecs>,
+                    clock: Arc<ManualClock>,
+                    advance_on_run_ms: u64,
+                    observed_budgets: Vec<(CliTimeoutSecs, u64)>,
+                    invocations: usize,
+                }
+
+                impl ProcessRunner for BudgetRecordingRunner {
+                    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                        self.cap
+                    }
+
+                    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                        self.invocations += 1;
+                        let _ = self.clock.advance_millis(self.advance_on_run_ms);
+                        Ok(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
+                                .to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+
+                    fn run_with_budget(
+                        &mut self,
+                        spec: &CommandSpec,
+                        timeout: CliTimeoutSecs,
+                        budget_ms: u64,
+                    ) -> Result<ProcessOutput, ProcessError> {
+                        self.observed_budgets.push((timeout, budget_ms));
+                        self.run(spec)
+                    }
+                }
+
+                let origin = EpochMillis::from_millis(1_700_000_000_000);
+                let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+                let mut config = CliProviderConfig::agy();
+                config.timeout_secs = CliTimeoutSecs::const_new::<10>();
+                let cap = CliTimeoutSecs::const_new::<1>();
+                let runner = BudgetRecordingRunner {
+                    cap: Some(cap),
+                    clock: Arc::clone(&clock),
+                    advance_on_run_ms: 300,
+                    observed_budgets: Vec::new(),
+                    invocations: 0,
+                };
+                let mut port =
+                    CliWorkerPort::with_clock(config, runner, Arc::clone(&clock), Vec::new());
+                let target = JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                };
+                // Durable deadline clamps 10 s config against 1 s runner cap -> origin + 1_000 ms.
+                let durable_deadline = port.next_job_deadline(target);
+                assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+                assert_eq!(port.current_epoch_millis(), Some(origin));
+
+                // 800 ms elapse before execution starts -> runner gets 200 ms remaining budget;
+                // returning after +300 ms (1_100 ms total) crosses deadline -> TimedOut.
+                let j1 = JobId::const_new::<1>();
+                let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+                job1.deadline_epoch_ms = durable_deadline;
+                assert_eq!(port.dispatch(job1), Ok(()));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                let _ = clock.advance_millis(800);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.runner().observed_budgets, vec![(cap, 200)]);
+                assert_eq!(port.runner().invocations, 1);
+
+                // Already-expired deadline at execution time fails TimedOut without running.
+                let j2 = JobId::const_new::<2>();
+                let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+                job2.deadline_epoch_ms = Some(origin.saturating_add_millis(1_000));
+                assert_eq!(port.dispatch(job2), Ok(()));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.runner().invocations, 1);
             }
         }
     }

@@ -797,6 +797,16 @@ pub trait ProcessRunner {
     /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError>;
 
+    /// Return the runner's upper timeout ceiling, if it clamps per-invocation
+    /// timeouts.
+    ///
+    /// [`StdProcessRunner`] returns `Some(self.timeout())` so callers computing
+    /// durable submission deadlines match the runner's actual upper bound.
+    #[must_use]
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        None
+    }
+
     /// Execute `spec` synchronously enforcing a per-invocation wall-clock `timeout`.
     ///
     /// Defaults to delegating to [`ProcessRunner::run`] for scripted runners.
@@ -813,6 +823,26 @@ pub trait ProcessRunner {
     ) -> Result<ProcessOutput, ProcessError> {
         let _ = timeout;
         self.run(spec)
+    }
+
+    /// Execute `spec` synchronously enforcing `timeout` tightened to `budget_ms`
+    /// milliseconds when `budget_ms` is shorter than `timeout.as_millis()`.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run_with_timeout`].
+    /// [`StdProcessRunner`] overrides this to enforce exact sub-second
+    /// remaining budgets propagated from durable submission deadlines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let _ = budget_ms;
+        self.run_with_timeout(spec, timeout)
     }
 
     /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
@@ -2102,6 +2132,10 @@ impl<C> StdProcessRunner<C> {
 }
 
 impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C> {
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        Some(self.timeout)
+    }
+
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         self.run_with_timeout(spec, self.timeout)
     }
@@ -2112,7 +2146,21 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         timeout: CliTimeoutSecs,
     ) -> Result<ProcessOutput, ProcessError> {
         let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        let mut handle = self.spawn_with_timeout(spec, effective)?;
+        self.run_with_budget(spec, effective, effective.as_millis())
+    }
+
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        if budget_ms == 0 {
+            return Err(ProcessError::TimedOut { timeout: effective });
+        }
+        let clamped_ms = effective.as_millis().min(budget_ms);
+        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
         drive_managed_to_completion(&mut handle.inner, None)?.ok_or_else(|| {
             ProcessError::IoFailed("process completed without captured output".to_owned())
         })
@@ -2183,19 +2231,13 @@ impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
     }
 }
 
-impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<C> {
-    type Handle = StdSpawnedProcess<C>;
-
-    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        self.spawn_with_timeout(spec, self.timeout)
-    }
-
-    fn spawn_with_timeout(
-        &mut self,
+impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
+    fn spawn_with_effective_budget(
+        &self,
         spec: &CommandSpec,
-        timeout: CliTimeoutSecs,
-    ) -> Result<Self::Handle, ProcessError> {
-        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        effective: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<StdSpawnedProcess<C>, ProcessError> {
         let mut command = build_std_command(spec);
         let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
             program: spec.program.as_str().to_owned(),
@@ -2231,7 +2273,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
             None => None,
         };
 
-        let deadline = self.clock.now().saturating_add_millis(effective.as_millis());
+        let deadline = self.clock.now().saturating_add_millis(budget_ms);
 
         Ok(StdSpawnedProcess {
             inner: ManagedProcess {
@@ -2249,6 +2291,23 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
                 last_leader_probe: None,
             },
         })
+    }
+}
+
+impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<C> {
+    type Handle = StdSpawnedProcess<C>;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.spawn_with_timeout(spec, self.timeout)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        self.spawn_with_effective_budget(spec, effective, effective.as_millis())
     }
 }
 
@@ -2559,6 +2618,10 @@ impl ProcessRunner for FakeProcessRunner {
 }
 
 impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        self.lock().ok().and_then(|guard| guard.max_timeout())
+    }
+
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         let mut guard = self.lock().map_err(|_| {
             ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
@@ -2575,6 +2638,18 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
             ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
         })?;
         guard.run_with_timeout(spec, timeout)
+    }
+
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        guard.run_with_budget(spec, timeout, budget_ms)
     }
 
     fn run_cancellable(
