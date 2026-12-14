@@ -7,7 +7,7 @@ use core::ops::Deref;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1512,13 +1512,40 @@ impl SerializedPlanBindings {
     }
 }
 
-fn save_plan_bindings_bytes_with_dir_sync<F>(
+fn remove_plan_path(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+fn remove_plan_file_ignoring_not_found_with<R>(path: &Path, mut remove: R) -> io::Result<()>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match remove(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_and_sync_plan_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes).and_then(|()| file.sync_all())
+}
+
+struct PlanBindingsSaveOps<W, S, R> {
+    write_and_sync: W,
+    sync_dir: S,
+    remove: R,
+}
+
+fn save_plan_bindings_bytes_with_ops<W, S, R>(
     state_dir: &Path,
     encoded: &SerializedPlanBindings,
-    sync_dir_fn: F,
+    mut ops: PlanBindingsSaveOps<W, S, R>,
 ) -> Result<(), AppError>
 where
-    F: FnOnce(&Path) -> Result<(), AppError>,
+    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    S: FnOnce(&Path) -> Result<(), AppError>,
+    R: FnMut(&Path) -> io::Result<()>,
 {
     let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path =
@@ -1531,24 +1558,80 @@ where
                 detail: format!("`{}`: {err}", tmp_path.display()),
             }
         })?;
-    let write_res = tmp_file.write_all(encoded.as_bytes()).and_then(|()| tmp_file.sync_all());
+    let write_res = (ops.write_and_sync)(&mut tmp_file, encoded.as_bytes());
     drop(tmp_file);
     if let Err(err) = write_res {
-        drop(fs::remove_file(&tmp_path));
-        return Err(AppError::Io {
-            operation: "write temporary plan bindings file",
-            detail: format!("`{}`: {err}", tmp_path.display()),
-        });
+        let detail = match remove_plan_file_ignoring_not_found_with(&tmp_path, &mut ops.remove) {
+            Ok(()) => format!("`{}`: {err}", tmp_path.display()),
+            Err(cleanup_err) => format!(
+                "`{}`: {err}; failed to remove temporary file: {cleanup_err}",
+                tmp_path.display()
+            ),
+        };
+        return Err(AppError::Io { operation: "write temporary plan bindings file", detail });
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
-    drop(fs::remove_file(&tmp_path));
-    if let Err(err) = link_res {
-        return Err(AppError::Io {
+    let unlink_res = remove_plan_file_ignoring_not_found_with(&tmp_path, &mut ops.remove);
+    match (link_res, unlink_res) {
+        (Ok(()), Ok(())) => match (ops.sync_dir)(state_dir) {
+            Ok(()) => Ok(()),
+            Err(sync_err) => {
+                match remove_plan_file_ignoring_not_found_with(&target_path, &mut ops.remove) {
+                    Ok(()) => Err(sync_err),
+                    Err(rollback_err) => Err(AppError::Io {
+                        operation: "sync plan bindings directory",
+                        detail: format!(
+                            "{sync_err}; failed to roll back `{}`: {rollback_err}",
+                            target_path.display()
+                        ),
+                    }),
+                }
+            }
+        },
+        (Ok(()), Err(unlink_err)) => {
+            let detail =
+                match remove_plan_file_ignoring_not_found_with(&target_path, &mut ops.remove) {
+                    Ok(()) => format!("`{}`: {unlink_err}", tmp_path.display()),
+                    Err(rollback_err) => format!(
+                        "`{}`: {unlink_err}; failed to roll back `{}`: {rollback_err}",
+                        tmp_path.display(),
+                        target_path.display()
+                    ),
+                };
+            Err(AppError::Io { operation: "remove temporary plan bindings file", detail })
+        }
+        (Err(err), Ok(())) => Err(AppError::Io {
             operation: "atomically publish plan bindings file",
             detail: format!("`{}`: {err}", target_path.display()),
-        });
+        }),
+        (Err(err), Err(unlink_err)) => Err(AppError::Io {
+            operation: "atomically publish plan bindings file",
+            detail: format!(
+                "`{}`: {err}; failed to remove temporary file `{}`: {unlink_err}",
+                target_path.display(),
+                tmp_path.display()
+            ),
+        }),
     }
-    sync_dir_fn(state_dir)
+}
+
+fn save_plan_bindings_bytes_with_dir_sync<F>(
+    state_dir: &Path,
+    encoded: &SerializedPlanBindings,
+    sync_dir_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path) -> Result<(), AppError>,
+{
+    save_plan_bindings_bytes_with_ops(
+        state_dir,
+        encoded,
+        PlanBindingsSaveOps {
+            write_and_sync: write_and_sync_plan_file,
+            sync_dir: sync_dir_fn,
+            remove: remove_plan_path,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -4275,6 +4358,7 @@ tasks:
                     Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
                         if detail.contains("simulated EIO")
                 ));
+                assert!(!state_dir.join("plan_bindings.json").exists());
 
                 #[cfg(unix)]
                 {
@@ -4284,6 +4368,171 @@ tasks:
                         Err(AppError::Io { operation: "sync plan bindings directory", .. })
                     ));
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn save_plan_bindings_surfaces_write_and_unlink_cleanup_errors() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-write-cleanup").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let state_dir = tmp.path.join("state");
+                fs::create_dir(&state_dir).ok()?;
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let bindings_path = state_dir.join("plan_bindings.json");
+
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                                Err(io::Error::other("simulated write fail"))
+                            },
+                            sync_dir: super::super::sync_plan_bindings_dir,
+                            remove: super::super::remove_plan_path,
+                        },
+                    ),
+                    Err(AppError::Io { operation: "write temporary plan bindings file", ref detail })
+                        if detail.contains("simulated write fail")
+                ));
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                                Err(io::Error::other("simulated write fail"))
+                            },
+                            sync_dir: super::super::sync_plan_bindings_dir,
+                            remove: |_: &Path| Err(io::Error::other("tmp unlink denied")),
+                        },
+                    ),
+                    Err(AppError::Io { operation: "write temporary plan bindings file", ref detail })
+                        if detail.contains("tmp unlink denied")
+                ));
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::sync_plan_bindings_dir,
+                            remove: |p: &Path| {
+                                if p == bindings_path {
+                                    fs::remove_file(p)
+                                } else {
+                                    Err(io::Error::other("tmp remove denied"))
+                                }
+                            },
+                        },
+                    ),
+                    Err(AppError::Io { operation: "remove temporary plan bindings file", ref detail })
+                        if detail.contains("tmp remove denied")
+                ));
+                assert!(!bindings_path.exists());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn save_plan_bindings_surfaces_target_rollback_and_post_link_cleanup_errors() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-rollback-cleanup").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let state_dir = tmp.path.join("state");
+                fs::create_dir(&state_dir).ok()?;
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let bindings_path = state_dir.join("plan_bindings.json");
+
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::sync_plan_bindings_dir,
+                            remove: |_: &Path| Err(io::Error::other("all removes denied")),
+                        },
+                    ),
+                    Err(AppError::Io { operation: "remove temporary plan bindings file", ref detail })
+                        if detail.contains("all removes denied") && detail.contains("roll back")
+                ));
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::sync_plan_bindings_dir,
+                            remove: |_: &Path| Err(io::Error::other("post-link tmp remove denied")),
+                        },
+                    ),
+                    Err(AppError::Io { operation: "atomically publish plan bindings file", ref detail })
+                        if detail.contains("post-link tmp remove denied")
+                ));
+                fs::remove_file(&bindings_path).ok()?;
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_ops(
+                        &state_dir,
+                        &encoded,
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: |dir: &Path| Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: format!("`{}`: simulated sync err", dir.display()),
+                            }),
+                            remove: |p: &Path| {
+                                if p == bindings_path {
+                                    Err(io::Error::other("target rollback denied"))
+                                } else {
+                                    fs::remove_file(p)
+                                }
+                            },
+                        },
+                    ),
+                    Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                        if detail.contains("simulated sync err")
+                            && detail.contains("target rollback denied")
+                ));
+                assert!(
+                    super::super::remove_plan_file_ignoring_not_found_with(
+                        &bindings_path,
+                        |_: &Path| Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+                    )
+                    .is_ok()
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
