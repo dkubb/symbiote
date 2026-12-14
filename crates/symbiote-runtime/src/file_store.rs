@@ -133,13 +133,7 @@ impl FileEventLogStore {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .map_err(|err| io_backend_error("open event log", &path, &err))?;
-        let mut file = LockedFile::lock(file, &path)?;
+        let mut file = LockedFile::open_or_create_locked(&path, "open event log")?;
         sync_dir(&dir)?;
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
@@ -445,14 +439,92 @@ impl LockedFile {
         }
     }
 
-    fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
+    fn create_new_locked_with_hook<F>(
+        path: &Path,
+        op: &str,
+        before_publish: F,
+    ) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&Path),
+    {
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("session_log");
+        let tmp_path = next_temp_path(parent_dir_or_dot(path), file_name);
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
             .append(true)
-            .open(path)
+            .open(&tmp_path)
             .map_err(|err| io_backend_error(op, path, &err))?;
-        Self::lock(file, path)
+        let locked = Self::lock(file, path).inspect_err(|_| {
+            drop(fs::remove_file(&tmp_path));
+        })?;
+        before_publish(&tmp_path);
+        let link_res = fs::hard_link(&tmp_path, path);
+        drop(fs::remove_file(&tmp_path));
+        link_res.map_err(|err| io_backend_error(op, path, &err))?;
+        Ok(locked)
+    }
+
+    fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
+        Self::create_new_locked_with_hook(path, op, |_| {})
+    }
+
+    fn open_or_create_locked_with_hook<F>(
+        path: &Path,
+        op: &str,
+        before_publish: F,
+    ) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&Path),
+    {
+        if let Some(existing) = Self::try_open_existing_locked(path, op)? {
+            return Ok(existing);
+        }
+        match Self::create_new_locked_with_hook(path, op, before_publish) {
+            Ok(created) => Ok(created),
+            Err(create_err) => Self::try_open_existing_locked(path, op)?.ok_or(create_err),
+        }
+    }
+
+    fn open_or_create_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
+        Self::open_or_create_locked_with_hook(path, op, |_| {})
+    }
+
+    fn materialize_log_pair(
+        dir: &Path,
+        event_path: &Path,
+        context_path: &Path,
+        event_existing: Option<Self>,
+        context_existing: Option<Self>,
+    ) -> Result<(Self, Self), StoreError> {
+        let created_event = event_existing.is_none();
+        let created_context = context_existing.is_none();
+        let event_file = match event_existing {
+            Some(file) => file,
+            None => Self::create_new_locked(event_path, "create event log")?,
+        };
+        let context_file = match context_existing {
+            Some(file) => file,
+            None => match Self::create_new_locked(context_path, "create context log") {
+                Ok(locked) => locked,
+                Err(err) => {
+                    if created_event {
+                        drop(fs::remove_file(event_path));
+                    }
+                    return Err(err);
+                }
+            },
+        };
+        if let Err(err) = sync_dir(dir) {
+            if created_event {
+                drop(fs::remove_file(event_path));
+            }
+            if created_context {
+                drop(fs::remove_file(context_path));
+            }
+            return Err(err);
+        }
+        Ok((event_file, context_file))
     }
 
     const fn as_file(&self) -> &File {
@@ -1129,13 +1201,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
-            .map_err(|err| io_backend_error("open context log", &path, &err))?;
-        let mut file = LockedFile::lock(file, &path)?;
+        let mut file = LockedFile::open_or_create_locked(&path, "open context log")?;
         sync_dir(&dir)?;
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
@@ -1839,18 +1905,14 @@ impl SessionPersistence {
         };
         guard(&snapshot, &replayed_contexts.store)?;
 
-        let mut event_file = match event_existing {
-            Some(file) => file,
-            None => {
-                LockedFile::create_new_locked(&event_path, "create event log").map_err(E::from)?
-            }
-        };
-        let mut context_file = match context_existing {
-            Some(file) => file,
-            None => LockedFile::create_new_locked(&context_path, "create context log")
-                .map_err(E::from)?,
-        };
-        sync_dir(&self.dir).map_err(E::from)?;
+        let (mut event_file, mut context_file) = LockedFile::materialize_log_pair(
+            &self.dir,
+            &event_path,
+            &context_path,
+            event_existing,
+            context_existing,
+        )
+        .map_err(E::from)?;
 
         if replayed_events.tail_health.is_torn() {
             event_file
@@ -3198,6 +3260,140 @@ mod tests {
                 drop(reopened_ev);
                 assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
                 assert!(fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn create_new_locked_publishes_already_locked_against_concurrent_shared_probe() {
+            use std::sync::{Arc, Barrier};
+
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("publish-already-locked").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let target = dir.path().join(EVENT_LOG_FILE_NAME);
+
+                let before_pub_hit = Arc::new(Barrier::new(2));
+                let before_pub_release = Arc::new(Barrier::new(2));
+                let after_pub_hit = Arc::new(Barrier::new(2));
+                let after_pub_release = Arc::new(Barrier::new(2));
+                let tmp_slot = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+
+                let reader_target = target.clone();
+                let b1 = Arc::clone(&before_pub_hit);
+                let b2 = Arc::clone(&before_pub_release);
+                let b3 = Arc::clone(&after_pub_hit);
+                let b4 = Arc::clone(&after_pub_release);
+                let reader_tmp = Arc::clone(&tmp_slot);
+
+                let reader = std::thread::spawn(move || -> Option<()> {
+                    let _ = b1.wait();
+                    assert_eq!(
+                        fs::File::open(&reader_target).err().map(|e| e.kind()),
+                        Some(io::ErrorKind::NotFound)
+                    );
+                    let tmp_path = reader_tmp.lock().ok()?.clone()?;
+                    let tmp_probe = fs::File::open(&tmp_path).ok()?;
+                    assert!(matches!(
+                        tmp_probe.try_lock_shared(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                    drop(tmp_probe);
+                    let _ = b2.wait();
+
+                    let _ = b3.wait();
+                    let target_probe = fs::File::open(&reader_target).ok()?;
+                    assert!(matches!(
+                        target_probe.try_lock_shared(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                    assert!(!tmp_path.exists());
+                    drop(target_probe);
+                    let _ = b4.wait();
+                    Some(())
+                });
+
+                let w_b1 = Arc::clone(&before_pub_hit);
+                let w_b2 = Arc::clone(&before_pub_release);
+                let w_tmp = Arc::clone(&tmp_slot);
+                let locked = super::super::LockedFile::create_new_locked_with_hook(
+                    &target,
+                    "create event log",
+                    |tmp_path| {
+                        if let Ok(mut guard) = w_tmp.lock() {
+                            *guard = Some(tmp_path.to_path_buf());
+                        }
+                        let _ = w_b1.wait();
+                        let _ = w_b2.wait();
+                    },
+                )
+                .ok()?;
+                let _ = after_pub_hit.wait();
+                let _ = after_pub_release.wait();
+                assert_eq!(reader.join().ok()?, Some(()));
+                drop(locked);
+
+                let after_drop = fs::File::open(&target).ok()?;
+                assert!(after_drop.try_lock_shared().is_ok());
+                drop(after_drop.unlock());
+                drop(after_drop);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn open_or_create_locked_handles_competitor_and_pair_rolls_back_partial_create() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("competitor-and-rollback").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+
+                let raced_locked = dir.path().join("raced_locked.jsonl");
+                let mut holder: Option<fs::File> = None;
+                let res_locked = super::super::LockedFile::open_or_create_locked_with_hook(
+                    &raced_locked,
+                    "open raced log",
+                    |_| {
+                        if let Ok(f) = fs::OpenOptions::new()
+                            .create_new(true)
+                            .read(true)
+                            .append(true)
+                            .open(&raced_locked)
+                            && f.try_lock().is_ok()
+                        {
+                            holder = Some(f);
+                        }
+                    },
+                );
+                assert!(matches!(
+                    res_locked,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                ));
+                drop(holder);
+
+                let raced_unlocked = dir.path().join("raced_unlocked.jsonl");
+                let res_unlocked = super::super::LockedFile::open_or_create_locked_with_hook(
+                    &raced_unlocked,
+                    "open raced unlocked log",
+                    |_| {
+                        drop(fs::write(&raced_unlocked, b""));
+                    },
+                );
+                assert!(res_unlocked.is_ok());
+                drop(res_unlocked);
+
+                let pair_dir = TempSessionDir::new("rollback-partial-pair").ok()?;
+                let bundle = SessionPersistence::open(pair_dir.path()).ok()?;
+                let ctx_path = bundle.context_log_path();
+                let pair_res =
+                    bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                        fs::write(&ctx_path, b"raced")
+                            .map_err(|err| StoreError::Backend(err.to_string()))
+                    });
+                assert!(matches!(pair_res, Err(StoreError::Backend(_))));
+                assert!(!bundle.event_log_path().exists());
+                assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&b"raced"[..]));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
