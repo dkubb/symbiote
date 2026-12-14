@@ -362,6 +362,11 @@ pub struct SequencedWorkerReport<Item> {
 /// Typed error returned when enqueueing an invalid or overflowing [`SequencedWorkerReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReportOrderError {
+    /// Target `JobId` has not been dispatched or restored into this orderer yet.
+    UndispatchedJob {
+        /// Undispatched target `JobId`.
+        job: JobId,
+    },
     /// Received sequence number is strictly less than the next expected sequence for `job`.
     StaleReportSeq {
         /// Target `JobId`.
@@ -395,6 +400,9 @@ pub enum ReportOrderError {
 impl fmt::Display for ReportOrderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UndispatchedJob { job } => {
+                write!(f, "worker report rejected for undispatched job {}", job.as_u64())
+            }
             Self::StaleReportSeq { job, expected, received } => write!(
                 f,
                 "stale worker report sequence {} for job {} (expected >= {})",
@@ -460,19 +468,42 @@ impl<Item> PerJobReportOrderer<Item> {
         Self { per_job: BTreeMap::new(), ready: VecDeque::new(), unacknowledged: None }
     }
 
+    /// Register a dispatched `JobId` so sequenced reports for `job` are accepted
+    /// starting at [`JobReportSeq::INITIAL`].
+    ///
+    /// Calling `register_job` for an already tracked `JobId` is an idempotent no-op.
+    pub fn register_job(&mut self, job: JobId) {
+        let _ = self.per_job.entry(job).or_default();
+    }
+
+    /// Return `true` when `job` has been registered via dispatch or recovery restoration.
+    #[must_use]
+    pub fn is_job_tracked(&self, job: JobId) -> bool {
+        self.per_job.contains_key(&job)
+    }
+
+    /// Return `true` when at least one `JobId` has been registered in this orderer.
+    #[must_use]
+    pub fn has_tracked_jobs(&self) -> bool {
+        !self.per_job.is_empty()
+    }
+
     /// Enqueue one [`SequencedWorkerReport`], releasing it (and any newly contiguous
     /// buffered reports) into the durable ready queue in strict ascending sequence order.
     ///
     /// # Errors
     ///
-    /// Returns [`ReportOrderError::SequenceExhausted`], [`ReportOrderError::StaleReportSeq`],
-    /// [`ReportOrderError::DuplicateBufferedSeq`], or [`ReportOrderError::BufferLimitExceeded`].
+    /// Returns [`ReportOrderError::UndispatchedJob`], [`ReportOrderError::SequenceExhausted`],
+    /// [`ReportOrderError::StaleReportSeq`], [`ReportOrderError::DuplicateBufferedSeq`], or
+    /// [`ReportOrderError::BufferLimitExceeded`].
     pub fn enqueue(
         &mut self,
         sequenced: SequencedWorkerReport<Item>,
     ) -> Result<(), ReportOrderError> {
         let job = sequenced.report.job_id();
-        let state = self.per_job.entry(job).or_default();
+        let Some(state) = self.per_job.get_mut(&job) else {
+            return Err(ReportOrderError::UndispatchedJob { job });
+        };
         let Some(expected) = state.next_expected else {
             return Err(ReportOrderError::SequenceExhausted { job });
         };
@@ -540,10 +571,11 @@ impl<Item> PerJobReportOrderer<Item> {
         self.unacknowledged.clone()
     }
 
-    /// Return the next expected [`JobReportSeq`] for `job`, or `None` if sequence space exhausted.
+    /// Return the next expected [`JobReportSeq`] for `job`, or `None` if `job` is
+    /// untracked or its sequence space is exhausted.
     #[must_use]
     pub fn next_expected_seq(&self, job: JobId) -> Option<JobReportSeq> {
-        self.per_job.get(&job).map_or(Some(JobReportSeq::INITIAL), |state| state.next_expected)
+        self.per_job.get(&job).and_then(|state| state.next_expected)
     }
 
     /// Return the number of out-of-order future reports currently buffered for `job`.
@@ -632,7 +664,10 @@ where
     Item: Clone,
 {
     fn dispatch(&mut self, job: DispatchedJob<Item>) -> Result<(), WorkerError> {
-        self.inner.dispatch(job)
+        let job_id = job.job_id;
+        self.inner.dispatch(job)?;
+        self.orderer.register_job(job_id);
+        Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId) {
@@ -687,7 +722,7 @@ where
         if let Some(binding) = self.session.binding() {
             return Some(binding);
         }
-        if self.orderer.has_any_pending() {
+        if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
             return None;
         }
         self.inner.session_binding()
@@ -698,7 +733,7 @@ where
             if own != expected {
                 return Err(WorkerSessionError::AlreadyBound(own));
             }
-        } else if self.orderer.has_any_pending() {
+        } else if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
             return Err(WorkerSessionError::DirtyUnbound);
         }
         self.inner.verify_session_binding(expected)
@@ -717,7 +752,7 @@ where
             if own != binding {
                 return Err(WorkerSessionError::AlreadyBound(own));
             }
-        } else if self.orderer.has_any_pending() {
+        } else if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
             return Err(WorkerSessionError::DirtyUnbound);
         }
         self.inner.bind_session(binding)?;
@@ -973,6 +1008,19 @@ mod tests {
         fn holds_out_of_order_succeeded_until_started_arrives_and_enforces_bounds() {
             let job = JobId::const_new::<1>();
             let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.next_expected_seq(job), None);
+            assert!(!orderer.is_job_tracked(job));
+            assert!(!orderer.has_tracked_jobs());
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Err(ReportOrderError::UndispatchedJob { job })
+            );
+            orderer.register_job(job);
+            assert!(orderer.is_job_tracked(job));
+            assert!(orderer.has_tracked_jobs());
             assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
             assert!(!orderer.has_pending_for_job(job));
             assert!(!orderer.has_any_pending());
@@ -1048,6 +1096,7 @@ mod tests {
                 let job = JobId::const_new::<1>();
                 let job2 = JobId::const_new::<2>();
                 let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job2);
                 for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
                     let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
                     assert_eq!(
@@ -1073,6 +1122,7 @@ mod tests {
                     })
                 );
                 for err in [
+                    ReportOrderError::UndispatchedJob { job },
                     ReportOrderError::StaleReportSeq {
                         job,
                         expected: JobReportSeq::const_new::<2>(),
@@ -1137,6 +1187,15 @@ mod tests {
             let mut port = OrderedWorkerPort::new(StubWorker::default());
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
             assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+            let dispatched = DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            assert_eq!(port.dispatch(dispatched), Ok(()));
 
             let succeeded = WorkerReport::Succeeded {
                 job,
@@ -1350,6 +1409,7 @@ mod proptests {
             ) {
                 let job = JobId::const_new::<1>();
                 let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job);
                 for seq_raw in perm {
                     if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
                         let report = WorkerReport::LateNotification {

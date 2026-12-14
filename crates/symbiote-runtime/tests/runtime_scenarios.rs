@@ -5044,3 +5044,66 @@ fn ordered_worker_port_rejects_cross_session_inner_worker_swap_despite_distinct_
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn ordered_worker_port_rejects_premature_report_for_undispatched_created_job() {
+    use symbiote_runtime::{
+        JobReportSeq, OrderedWorkerPort, ReportOrderError, SequencedWorkerReport,
+    };
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        coord.start_session(SessionId::const_new::<423>(), wf, Context::empty(), tag).ok()?;
+        // Tick 1: CreateJob(1) only; j1 is Created and NOT yet dispatched.
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+
+        // Premature Failed(seq=2) for undispatched j1 is rejected instead of poisoning the buffer.
+        assert_eq!(
+            coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError },
+            }),
+            Err(ReportOrderError::UndispatchedJob { job: j1 })
+        );
+
+        // Tick 2 submits and dispatches j1; legitimate Started(1) + Succeeded(2) complete cleanly.
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j1 },
+            })
+            .ok()?;
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["clean-ok".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
