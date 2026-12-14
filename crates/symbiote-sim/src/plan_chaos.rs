@@ -550,6 +550,31 @@ fn verify_compiled_plan_wiring(
             }
         }
     }
+
+    let join_binding = compiled.bindings().values().find(|b| b.kind() == PlanStepKind::PlanJoin);
+    if compiled.has_plan_join() != join_binding.is_some() {
+        return false;
+    }
+    if let Some(join) = join_binding {
+        let Some(join_tr) = workflow.net().transition(join.transition_id()) else {
+            return false;
+        };
+        if join_tr.inputs().len() != join.depends_on().len()
+            || join_tr.outputs() != [workflow.exit()]
+        {
+            return false;
+        }
+        for (port, leaf_id) in join_tr.inputs().iter().zip(join.depends_on().iter()) {
+            let Some(leaf_binding) = compiled.binding_for_task(leaf_id) else {
+                return false;
+            };
+            if port.kind() != PortKind::Dependency
+                || place_producer.get(&port.place()) != Some(&leaf_binding.transition_id())
+            {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1573,12 +1598,106 @@ mod tests {
                     assert!(graph.is_ok(), "failed to parse live plan.yaml: {graph:?}");
                     if let Ok(dag) = graph {
                         assert!(dag.len() >= 40);
-                        if let Ok(compiled) = dag.compile(PlanFilter::All) {
-                            let synth = compiled.bindings().len() - compiled.task_order().len();
-                            if 1 + dag.len() + synth <= symbiote_context::MAX_CONTEXT_ITEMS {
-                                let transitive_w1 =
-                                    assert_plan_scales_across_capacities(&dag, 1, 303);
-                                assert!(transitive_w1 > 0);
+                        match dag.compile(PlanFilter::All) {
+                            Ok(compiled) => {
+                                let synth = compiled.bindings().len() - compiled.task_order().len();
+                                if 1 + dag.len() + synth <= symbiote_context::MAX_CONTEXT_ITEMS {
+                                    let transitive_w1 =
+                                        assert_plan_scales_across_capacities(&dag, 1, 303);
+                                    assert!(transitive_w1 > 0);
+                                }
+                            }
+                            Err(
+                                symbiote_plan::CompileError::PlaceLimitExceeded { .. }
+                                | symbiote_plan::CompileError::TransitionLimitExceeded { .. }
+                                | symbiote_plan::CompileError::InputPortLimitExceeded { .. }
+                                | symbiote_plan::CompileError::OutputPortLimitExceeded { .. },
+                            ) => {}
+                            Err(
+                                err @ (symbiote_plan::CompileError::EmptySubgraph { .. }
+                                | symbiote_plan::CompileError::Transition(_)
+                                | symbiote_plan::CompileError::PetriNet(_)
+                                | symbiote_plan::CompileError::WorkflowNet(_)),
+                            ) => {
+                                assert_eq!(
+                                    format!("unexpected live plan.yaml compile failure: {err:?}"),
+                                    ""
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn wiring_oracle_rejects_reversed_plan_join_input_port_order() {
+            let yaml = "\
+tasks:
+- id: T-LEFT
+  title: Left leaf
+  status: pending
+- id: T-RIGHT
+  title: Right leaf
+  status: pending
+";
+            let parsed = yaml.parse::<symbiote_plan::TaskGraph>();
+            assert!(parsed.is_ok());
+            if let Ok(graph) = parsed {
+                let compiled = graph.compile(PlanFilter::All);
+                assert!(compiled.is_ok());
+                if let Ok(compiled) = compiled {
+                    assert!(compiled.has_plan_join());
+                    assert!(super::super::verify_compiled_plan_wiring(
+                        compiled.workflow(),
+                        &compiled
+                    ));
+
+                    let join_info = compiled
+                        .bindings()
+                        .values()
+                        .find(|b| b.kind() == symbiote_plan::PlanStepKind::PlanJoin)
+                        .map(|b| (b.transition_id(), b.capability_id()));
+                    assert!(join_info.is_some());
+                    if let Some((join_tr_id, join_cap)) = join_info {
+                        let net = compiled.workflow().net();
+                        let mut mutated_transitions = Vec::new();
+                        for tr in net.transitions() {
+                            if tr.id() == join_tr_id {
+                                let mut reversed_inputs = tr.inputs().to_vec();
+                                reversed_inputs.reverse();
+                                let rebuilt = symbiote_petri::Transition::try_atomic(
+                                    tr.id(),
+                                    reversed_inputs,
+                                    tr.outputs().to_vec(),
+                                    join_cap,
+                                );
+                                assert!(rebuilt.is_ok());
+                                if let Ok(rebuilt) = rebuilt {
+                                    mutated_transitions.push(rebuilt);
+                                }
+                            } else {
+                                mutated_transitions.push(tr.clone());
+                            }
+                        }
+                        let mutated_net = symbiote_petri::PetriNet::try_new(
+                            net.places().to_vec(),
+                            mutated_transitions,
+                        );
+                        assert!(mutated_net.is_ok());
+                        if let Ok(mutated_net) = mutated_net {
+                            let mutated_wf = symbiote_petri::WorkflowNet::try_new(
+                                mutated_net,
+                                compiled.workflow().entry(),
+                                compiled.workflow().exit(),
+                                Vec::new(),
+                            );
+                            assert!(mutated_wf.is_ok());
+                            if let Ok(mutated_wf) = mutated_wf {
+                                assert!(!super::super::verify_compiled_plan_wiring(
+                                    &mutated_wf,
+                                    &compiled
+                                ));
                             }
                         }
                     }
