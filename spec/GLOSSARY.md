@@ -56,3 +56,4 @@ docstrings. Never introduce silent synonyms.
 | `PlanStepKind` | Noun | A closed classification (`PlanFork`, `Task`, or `PlanJoin`) distinguishing synthetic structural fan-out/fan-in transitions from real `PlanTask` transitions. | `node_kind`, `step_type` |
 | `TaskBinding` | Noun | The deterministic association between a `CapabilityId`, its `TransitionId`, its `PlanStepKind`, and any bound `PlanTask` metadata. | `cap_entry`, `task_map_row` |
 | `CompiledPlan` | Noun | A validated `WorkflowNet` compiled from a filtered `TaskGraph` paired with its complete deterministic `CapabilityId`-to-`TaskBinding` catalog. | `compiled_dag`, `plan_bundle` |
+| `EnvVarName` | Noun | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |

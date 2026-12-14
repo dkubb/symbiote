@@ -6,12 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+mod env_policy;
 mod envelope;
 mod provider;
 mod routing;
 mod runner;
 mod worker;
 
+pub use crate::env_policy::{EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES};
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,
     parse_provider_response, provider_response_json_schema, provider_response_openai_strict_schema,
