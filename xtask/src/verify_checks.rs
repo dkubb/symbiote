@@ -7013,18 +7013,39 @@ fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
 }
 
 fn extend_scope_with_type_aliases(scope: &mut ImportScope, items: &[syn::Item]) {
-    for item in items {
-        if item_is_cfg_test(item) {
-            continue;
-        }
-        if let syn::Item::Type(item_type) = item
-            && let syn::Type::Path(type_path) = item_type.ty.as_ref()
-            && type_path.qself.is_none()
-        {
-            let alias = unraw_ident(&item_type.ident);
-            if let Some(resolved) = scope.resolve_path(&type_path.path).into_iter().next() {
-                scope.aliases.insert(alias, resolved);
+    let type_aliases: Vec<(String, &syn::Path)> = items
+        .iter()
+        .filter(|item| !item_is_cfg_test(item))
+        .filter_map(|item| {
+            if let syn::Item::Type(item_type) = item
+                && let syn::Type::Path(type_path) = item_type.ty.as_ref()
+                && type_path.qself.is_none()
+            {
+                Some((unraw_ident(&item_type.ident), &type_path.path))
+            } else {
+                None
             }
+        })
+        .collect();
+    if type_aliases.is_empty() {
+        return;
+    }
+    let max_iters = (type_aliases.len() + 2).max(8);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for (alias, rhs_path) in &type_aliases {
+            if let Some(resolved) = scope.resolve_path(rhs_path).into_iter().next() {
+                let is_self_local = resolved.len() == 2
+                    && resolved[0] == scope.crate_ident
+                    && resolved[1] == *alias;
+                if !is_self_local && scope.aliases.get(alias) != Some(&resolved) {
+                    scope.aliases.insert(alias.clone(), resolved);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -10783,6 +10804,16 @@ runs:
                 "type alias",
                 "type MyRunner = demo_cli::StdProcessRunner;\npub fn bad() { let _ = MyRunner::new(); }\n",
                 "demo-cli::StdProcessRunner",
+            ),
+            (
+                "out-of-order chained type aliases",
+                "type A = B;\ntype B = demo_rt::SystemClock;\npub fn bad() { let _ = A::new(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "out-of-order chained type aliases through glob",
+                "use demo_rt::*;\ntype A = B;\ntype B = SystemClock;\npub fn bad() { let _ = A::new(); }\n",
+                "demo-rt::SystemClock",
             ),
             (
                 "qualified self trait default",
