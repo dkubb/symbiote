@@ -6776,13 +6776,21 @@ fn collect_pub_traits_in_item_macro(
     ))
 }
 
+const MAX_IMPORT_CANDIDATES: usize = 64;
+
+fn push_unique_candidate(out: &mut Vec<Vec<String>>, cand: Vec<String>) {
+    if !cand.is_empty() && out.len() < MAX_IMPORT_CANDIDATES && !out.contains(&cand) {
+        out.push(cand);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ImportScope {
     crate_ident: String,
     parent: Option<Box<Self>>,
-    aliases: BTreeMap<String, Vec<String>>,
+    aliases: BTreeMap<String, Vec<Vec<String>>>,
     local_defs: BTreeMap<String, Vec<String>>,
-    super_glob_aliases: BTreeMap<String, Vec<String>>,
+    super_glob_aliases: BTreeMap<String, Vec<Vec<String>>>,
     globs: Vec<Vec<String>>,
 }
 
@@ -6847,7 +6855,7 @@ impl ImportScope {
             match &binding.local_name {
                 Some(local) => {
                     if let Some(path) = expanded {
-                        self.aliases.insert(local.clone(), path);
+                        self.aliases.insert(local.clone(), vec![path]);
                     }
                 }
                 None => {
@@ -6860,21 +6868,18 @@ impl ImportScope {
                             self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for (k, v) in &parent_scope.local_defs {
-                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                            self.super_glob_aliases
+                                .entry(k.clone())
+                                .or_insert_with(|| vec![v.clone()]);
                         }
                         for (k, v) in &parent_scope.super_glob_aliases {
                             self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         for g in &parent_scope.globs {
-                            if !self.globs.contains(g) {
-                                self.globs.push(g.clone());
-                            }
+                            push_unique_candidate(&mut self.globs, g.clone());
                         }
-                    } else if let Some(prefix) = expanded
-                        && !prefix.is_empty()
-                        && !self.globs.contains(&prefix)
-                    {
-                        self.globs.push(prefix);
+                    } else if let Some(prefix) = expanded {
+                        push_unique_candidate(&mut self.globs, prefix);
                     }
                 }
             }
@@ -6952,27 +6957,57 @@ impl ImportScope {
         for _ in 0..8 {
             let snapshot = self.aliases.clone();
             let mut changed = false;
-            for target in self.aliases.values_mut() {
-                if let Some(first) = target.first()
-                    && let Some(replacement) = snapshot.get(first)
-                    && replacement.first() != Some(first)
-                {
-                    let mut rebuilt = replacement.clone();
-                    rebuilt.extend(target.iter().skip(1).cloned());
-                    *target = rebuilt;
+            for targets in self.aliases.values_mut() {
+                let mut rebuilt_all = Vec::new();
+                for target in targets.iter() {
+                    if let Some(first) = target.first()
+                        && let Some(replacements) = snapshot.get(first)
+                    {
+                        let mut expanded_any = false;
+                        for replacement in replacements {
+                            if replacement.first() != Some(first) {
+                                let mut rebuilt = replacement.clone();
+                                rebuilt.extend(target.iter().skip(1).cloned());
+                                push_unique_candidate(&mut rebuilt_all, rebuilt);
+                                expanded_any = true;
+                            }
+                        }
+                        if !expanded_any {
+                            push_unique_candidate(&mut rebuilt_all, target.clone());
+                        }
+                    } else {
+                        push_unique_candidate(&mut rebuilt_all, target.clone());
+                    }
+                }
+                if *targets != rebuilt_all {
+                    *targets = rebuilt_all;
                     changed = true;
                 }
             }
-            for glob in &mut self.globs {
+            let mut rebuilt_globs = Vec::new();
+            for glob in &self.globs {
                 if let Some(first) = glob.first()
-                    && let Some(replacement) = snapshot.get(first)
-                    && replacement.first() != Some(first)
+                    && let Some(replacements) = snapshot.get(first)
                 {
-                    let mut rebuilt = replacement.clone();
-                    rebuilt.extend(glob.iter().skip(1).cloned());
-                    *glob = rebuilt;
-                    changed = true;
+                    let mut expanded_any = false;
+                    for replacement in replacements {
+                        if replacement.first() != Some(first) {
+                            let mut rebuilt = replacement.clone();
+                            rebuilt.extend(glob.iter().skip(1).cloned());
+                            push_unique_candidate(&mut rebuilt_globs, rebuilt);
+                            expanded_any = true;
+                        }
+                    }
+                    if !expanded_any {
+                        push_unique_candidate(&mut rebuilt_globs, glob.clone());
+                    }
+                } else {
+                    push_unique_candidate(&mut rebuilt_globs, glob.clone());
                 }
+            }
+            if self.globs != rebuilt_globs {
+                self.globs = rebuilt_globs;
+                changed = true;
             }
             if !changed {
                 break;
@@ -7012,8 +7047,14 @@ impl ImportScope {
                         && let Some(parent_target) = parent_scope
                             .aliases
                             .get(first)
+                            .and_then(|targets| targets.first())
                             .or_else(|| parent_scope.local_defs.get(first))
-                            .or_else(|| parent_scope.super_glob_aliases.get(first))
+                            .or_else(|| {
+                                parent_scope
+                                    .super_glob_aliases
+                                    .get(first)
+                                    .and_then(|targets| targets.first())
+                            })
                     {
                         let mut out = parent_target.clone();
                         out.extend(tail.iter().map(|s| (*s).to_owned()));
@@ -7056,29 +7097,37 @@ impl ImportScope {
             }
             return if tail.is_empty() { Vec::new() } else { vec![tail.to_vec()] };
         }
-        if let Some(alias_target) = self.aliases.get(first) {
-            let mut out = alias_target.clone();
-            out.extend(tail.iter().cloned());
-            return vec![out];
+        if let Some(alias_targets) = self.aliases.get(first) {
+            let mut out = Vec::new();
+            for target in alias_targets {
+                let mut rebuilt = target.clone();
+                rebuilt.extend(tail.iter().cloned());
+                push_unique_candidate(&mut out, rebuilt);
+            }
+            return out;
         }
         if let Some(local_target) = self.local_defs.get(first) {
             let mut out = local_target.clone();
             out.extend(tail.iter().cloned());
             return vec![out];
         }
-        if let Some(super_target) = self.super_glob_aliases.get(first) {
-            let mut out = super_target.clone();
-            out.extend(tail.iter().cloned());
-            return vec![out];
+        if let Some(super_targets) = self.super_glob_aliases.get(first) {
+            let mut out = Vec::new();
+            for target in super_targets {
+                let mut rebuilt = target.clone();
+                rebuilt.extend(tail.iter().cloned());
+                push_unique_candidate(&mut out, rebuilt);
+            }
+            return out;
         }
         let mut candidates = Vec::new();
         if segs.len() >= 2 {
-            candidates.push(segs.to_vec());
+            push_unique_candidate(&mut candidates, segs.to_vec());
         }
         for glob in &self.globs {
             let mut candidate = glob.clone();
             candidate.extend(segs.iter().cloned());
-            candidates.push(candidate);
+            push_unique_candidate(&mut candidates, candidate);
         }
         candidates
     }
@@ -7786,14 +7835,18 @@ fn extend_scope_with_type_aliases(
     for _ in 0..max_iters {
         let mut changed = false;
         for (alias, rhs_path) in &type_aliases {
-            if let Some(resolved) = scope.resolve_path(rhs_path).into_iter().next() {
+            let mut candidates = Vec::new();
+            for resolved in scope.resolve_path(rhs_path) {
                 let is_self_local = resolved.len() == 2
                     && resolved[0] == scope.crate_ident
                     && resolved[1] == *alias;
-                if !is_self_local && scope.aliases.get(alias) != Some(&resolved) {
-                    scope.aliases.insert(alias.clone(), resolved);
-                    changed = true;
+                if !is_self_local {
+                    push_unique_candidate(&mut candidates, resolved);
                 }
+            }
+            if !candidates.is_empty() && scope.aliases.get(alias) != Some(&candidates) {
+                scope.aliases.insert(alias.clone(), candidates);
+                changed = true;
             }
         }
         if !changed {
@@ -12691,6 +12744,50 @@ runs:
             "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn composition_root_preserves_multi_segment_glob_candidates_through_type_aliases()
+    -> Result<(), String> {
+        let comp = setup_composition_root_fixture("multi-seg-glob-alias")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_cli::*;\n",
+                "use demo_rt::*;\n",
+                "type A = B;\n",
+                "type B = clock::SystemClock;\n",
+                "pub fn bad() { let _ = A::new(); }\n",
+            ),
+        )?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| {
+                "expected multi-segment glob chained type alias violation to fail".to_owned()
+            })?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }
