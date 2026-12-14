@@ -2028,6 +2028,35 @@ impl<Item> DurableContextStore<Item> {
     }
 }
 
+struct PreparedSessionLogs<Item> {
+    canonical_dir: PathBuf,
+    event_path: PathBuf,
+    context_path: PathBuf,
+    pair: MaterializedLogPair,
+    replayed_events: ReplayedLog,
+    replayed_contexts: ReplayedContextLog<Item>,
+}
+
+impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
+    PreparedSessionLogs<Item>
+{
+    fn into_stores(self) -> (FileEventLogStore, FileContextLog<Item>, ContextStore<Item>) {
+        let event_store = FileEventLogStore::from_locked_replayed(
+            self.canonical_dir.clone(),
+            self.event_path,
+            self.pair.event_file,
+            self.replayed_events,
+        );
+        let (context_log, contexts) = FileContextLog::from_locked_replayed(
+            self.canonical_dir,
+            self.context_path,
+            self.pair.context_file,
+            self.replayed_contexts,
+        );
+        (event_store, context_log, contexts)
+    }
+}
+
 /// Durable on-disk persistence bundle for one `Session` directory.
 ///
 /// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]),
@@ -2159,11 +2188,96 @@ impl SessionPersistence {
         )
     }
 
+    /// Acquire exclusive writer locks on both `event_log.jsonl` and
+    /// `contexts.jsonl` inside one canonicalized directory identity, invoke
+    /// `guard(&canonical_dir, &event_snapshot, &contexts)` before any mutation,
+    /// materialize missing logs and repair torn trailing lines, and invoke
+    /// `commit(&canonical_dir)` while both exclusive locks remain held.
+    ///
+    /// If `commit` fails, any log files newly created by this call are rolled
+    /// back while their exclusive locks remain held so failed startup leaves no
+    /// orphaned empty logs behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns `E` when locking, parsing, `guard`, materialization, durability
+    /// sync, or `commit` fails. If rolling back newly created logs also fails,
+    /// returns `E::from(StoreError::Backend(...))` detailing both errors.
+    pub fn open_session_logs_with_commit<Item, E, G, C>(
+        &self,
+        guard: G,
+        commit: C,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError> + core::fmt::Display,
+        G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        C: FnOnce(&Path) -> Result<(), E>,
+    {
+        self.open_session_logs_with_commit_ops(
+            guard,
+            commit,
+            PairMaterializeOps { sync_dir, truncate: truncate_and_sync_file, remove: remove_path },
+            remove_path,
+        )
+    }
+
+    fn open_session_logs_with_commit_ops<Item, E, G, C, S, T, R, CR>(
+        &self,
+        guard: G,
+        commit: C,
+        ops: PairMaterializeOps<S, T, R>,
+        commit_remove: CR,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError> + core::fmt::Display,
+        G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        C: FnOnce(&Path) -> Result<(), E>,
+        S: FnOnce(&Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+        CR: FnMut(&Path) -> io::Result<()>,
+    {
+        let prepared = self.prepare_session_logs_with_ops(guard, ops)?;
+        if let Err(err) = commit(&prepared.canonical_dir) {
+            return Err(
+                match prepared.pair.rollback_created_with(
+                    &prepared.event_path,
+                    &prepared.context_path,
+                    commit_remove,
+                ) {
+                    Ok(()) => err,
+                    Err(cleanup_err) => E::from(StoreError::Backend(format!(
+                        "{err}; failed to roll back logs: {cleanup_err}"
+                    ))),
+                },
+            );
+        }
+        Ok(prepared.into_stores())
+    }
+
     fn open_session_logs_with_ops<Item, E, F, S, T, R>(
         &self,
         guard: F,
         ops: PairMaterializeOps<S, T, R>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        S: FnOnce(&Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
+        self.prepare_session_logs_with_ops(guard, ops).map(PreparedSessionLogs::into_stores)
+    }
+
+    fn prepare_session_logs_with_ops<Item, E, F, S, T, R>(
+        &self,
+        guard: F,
+        ops: PairMaterializeOps<S, T, R>,
+    ) -> Result<PreparedSessionLogs<Item>, E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
@@ -2239,19 +2353,14 @@ impl SessionPersistence {
         )
         .map_err(E::from)?;
 
-        let event_store = FileEventLogStore::from_locked_replayed(
-            canonical_dir.clone(),
-            event_path,
-            pair.event_file,
-            replayed_events,
-        );
-        let (context_log, contexts) = FileContextLog::from_locked_replayed(
+        Ok(PreparedSessionLogs {
             canonical_dir,
+            event_path,
             context_path,
-            pair.context_file,
+            pair,
+            replayed_events,
             replayed_contexts,
-        );
-        Ok((event_store, context_log, contexts))
+        })
     }
 
     /// Open and replay the session's coupled [`DurableContextStore`] owning both
@@ -4296,6 +4405,108 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod open_session_logs_with_commit {
+            use super::*;
+
+            #[test]
+            fn rolls_back_newly_created_logs_while_locked_and_preserves_existing_on_commit_error() {
+                let checked = (|| -> Option<()> {
+                    // 1. Fresh dir: commit runs while both logs hold exclusive locks; on commit
+                    //    error both newly created empty logs are rolled back cleanly so a
+                    //    subsequent fresh open succeeds.
+                    let dir = TempSessionDir::new("commit-rollback-fresh").ok()?;
+                    let bundle = SessionPersistence::open(dir.path()).ok()?;
+                    let mut guard_dir = None;
+                    let mut commit_dir = None;
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |canonical_dir, snap, ctx| {
+                            assert!(snap.is_empty());
+                            assert!(ctx.is_empty());
+                            guard_dir = Some(canonical_dir.to_path_buf());
+                            Ok(())
+                        },
+                        |canonical_dir| {
+                            commit_dir = Some(canonical_dir.to_path_buf());
+                            let ev_probe = File::open(canonical_dir.join(EVENT_LOG_FILE_NAME))
+                                .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            let ctx_probe = File::open(canonical_dir.join(CONTEXT_LOG_FILE_NAME))
+                                .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            assert!(matches!(
+                                ev_probe.try_lock_shared(),
+                                Err(fs::TryLockError::WouldBlock)
+                            ));
+                            assert!(matches!(
+                                ctx_probe.try_lock_shared(),
+                                Err(fs::TryLockError::WouldBlock)
+                            ));
+                            drop((ev_probe, ctx_probe));
+                            Err(StoreError::Backend("binding publish failed".to_owned()))
+                        },
+                    );
+                    assert!(matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg)) if msg == "binding publish failed"
+                    ));
+                    assert_eq!(guard_dir, commit_dir);
+                    assert!(!bundle.event_log_path().exists());
+                    assert!(!bundle.context_log_path().exists());
+
+                    // 2. Subsequent commit succeeds and persists marker in the canonical dir.
+                    let (mut ev_store, ctx_log, _) = bundle
+                        .open_session_logs_with_commit::<String, StoreError, _, _>(
+                            |_, _, _| Ok(()),
+                            |canonical_dir| {
+                                fs::write(canonical_dir.join("marker.json"), b"{}")
+                                    .map_err(|err| StoreError::Backend(err.to_string()))
+                            },
+                        )
+                        .ok()?;
+                    let (ev1, _) = sample_two_accepted()?;
+                    assert_eq!(ev_store.persist_accepted(&ev1), Ok(()));
+                    drop((ev_store, ctx_log));
+
+                    // 3. Existing logs are NOT unlinked when commit fails.
+                    let ev_before = fs::read(bundle.event_log_path()).ok()?;
+                    let ctx_before = fs::read(bundle.context_log_path()).ok()?;
+                    let existing_res = bundle
+                        .open_session_logs_with_commit::<String, StoreError, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("post-existing commit fail".to_owned())),
+                        );
+                    assert!(matches!(
+                        existing_res,
+                        Err(StoreError::Backend(ref msg)) if msg == "post-existing commit fail"
+                    ));
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_before);
+
+                    // 4. Commit rollback cleanup error surfaces both primary and cleanup errors.
+                    let err_dir = TempSessionDir::new("commit-rollback-cleanup-err").ok()?;
+                    let err_bundle = SessionPersistence::open(err_dir.path()).ok()?;
+                    let cleanup_res = err_bundle
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("commit boom".to_owned())),
+                            super::super::super::PairMaterializeOps {
+                                sync_dir,
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: super::super::super::remove_path,
+                            },
+                            |_: &Path| Err(io::Error::other("rollback unlink denied")),
+                        );
+                    assert!(matches!(
+                        cleanup_res,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("commit boom")
+                                && msg.contains("failed to roll back logs")
+                                && msg.contains("rollback unlink denied")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 
     mod file_context_log {
@@ -5836,6 +6047,97 @@ mod proptests {
                             return Err(TestCaseError::fail("failed to read refused event log"));
                         };
                         prop_assert_eq!(ev_after, ev_before);
+                    }
+                }
+            }
+        }
+
+        mod open_session_logs_with_commit {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn rolls_back_only_newly_created_logs_when_commit_fails_and_shares_canonical_dir(
+                    seqs in prop::collection::vec(1u64..=32, 0..=4),
+                    preseed in any::<bool>(),
+                    commit_ok in any::<bool>(),
+                ) {
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                        return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                    };
+
+                    let mut expected_rejected = Vec::new();
+                    let mut preseeded_ev_bytes = None;
+                    if preseed {
+                        let Ok((mut ev_store, ctx_log, _)) = bundle.open_session_logs::<String>()
+                        else {
+                            return Err(TestCaseError::fail("preseed open_session_logs failed"));
+                        };
+                        for seq in seqs {
+                            let Ok(id) = EventId::try_new(2, seq) else {
+                                return Err(TestCaseError::fail("invalid EventId"));
+                            };
+                            prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
+                            if !expected_rejected.contains(&id) {
+                                expected_rejected.push(id);
+                            }
+                        }
+                        drop((ev_store, ctx_log));
+                        let Ok(bytes) = fs::read(bundle.event_log_path()) else {
+                            return Err(TestCaseError::fail("failed to read preseeded event log"));
+                        };
+                        preseeded_ev_bytes = Some(bytes);
+                    }
+
+                    let mut guard_dir = None;
+                    let mut commit_dir = None;
+                    let mut observed_rejected = None;
+                    let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |canonical_dir, snap, _| {
+                            guard_dir = Some(canonical_dir.to_path_buf());
+                            observed_rejected = Some(snap.rejected.clone());
+                            Ok(())
+                        },
+                        |canonical_dir| {
+                            commit_dir = Some(canonical_dir.to_path_buf());
+                            if commit_ok {
+                                fs::write(canonical_dir.join("commit.marker"), b"ok")
+                                    .map_err(|err| StoreError::Backend(err.to_string()))
+                            } else {
+                                Err(StoreError::Backend("simulated commit failure".to_owned()))
+                            }
+                        },
+                    );
+                    prop_assert_eq!(observed_rejected, Some(expected_rejected));
+                    prop_assert_eq!(guard_dir.as_ref(), commit_dir.as_ref());
+                    prop_assert!(guard_dir.is_some());
+
+                    if commit_ok {
+                        let Ok((ev_store, ctx_log, _)) = res else {
+                            return Err(TestCaseError::fail("expected commit Ok"));
+                        };
+                        prop_assert_eq!(Some(ev_store.dir().to_path_buf()), commit_dir.clone());
+                        prop_assert_eq!(Some(ctx_log.dir().to_path_buf()), commit_dir);
+                        prop_assert!(bundle.dir().join("commit.marker").is_file());
+                        drop((ev_store, ctx_log));
+                    } else {
+                        prop_assert!(res.is_err());
+                        if let Some(expected_bytes) = preseeded_ev_bytes {
+                            let Ok(actual_bytes) = fs::read(bundle.event_log_path()) else {
+                                return Err(TestCaseError::fail(
+                                    "preseeded event log disappeared on commit failure",
+                                ));
+                            };
+                            prop_assert_eq!(actual_bytes, expected_bytes);
+                        } else {
+                            prop_assert!(!bundle.event_log_path().exists());
+                            prop_assert!(!bundle.context_log_path().exists());
+                        }
                     }
                 }
             }
