@@ -8,13 +8,19 @@ commit, PR handoff, or periodic drift audit.
 
 | Trigger | Run These Gates | Do Not Run Here |
 | --- | --- | --- |
-| **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo test`, or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `mutants`, `dst`, `fuzz`. |
+| **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `mutants`, `dst`, `fuzz`. |
 | **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `mutants`, `dst`, `fuzz`. |
 | **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, full-workspace `mutants`, `dst`, `fuzz` (unless explicitly requested). |
-| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci`, `cargo xtask coverage` (enforcing 100.00% 4-axis with non-zero exit on misses), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
-| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask dst-cov` (isolated target dir to measure DST coverage plateaus), `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
+| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci`, `cargo xtask coverage` (runs via `cargo llvm-cov nextest`, enforcing 100.00% 4-axis with non-zero exit on misses), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
+| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
 Rules:
+
+- **Test runner split**: `cargo xtask test`, `cargo xtask coverage`, and
+  `cargo xtask dst-cov` execute non-doc test suites via `cargo-nextest` (pinned
+  to `0.9.152` in CI and configured by `.config/nextest.toml` with
+  `retries = 0`). Doctests continue running via `cargo test --workspace --doc`
+  because `cargo-nextest` does not execute doctests.
 
 - **Gate honesty**: a command is only a gate when it exits non-zero on
   threshold violation by default (for example, `cargo xtask coverage` must
