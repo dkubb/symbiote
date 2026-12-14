@@ -38,6 +38,13 @@ mod persisted {
     use crate::coordinator::RuntimeError;
     use crate::event_store::EventLogStore;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FreshStoreCheck {
+        Unchecked,
+        VerifiedEmptyOrRecovered,
+        PreexistingHistoryDetected,
+    }
+
     /// Atomic persistence boundary coupling [`ExecutionState`] with [`EventLogStore`].
     ///
     /// Keeping `state` and `store` private inside this module prevents
@@ -47,20 +54,29 @@ mod persisted {
     pub(super) struct PersistedState<S> {
         state: ExecutionState,
         store: S,
+        fresh_store_check: FreshStoreCheck,
     }
 
     impl<S> PersistedState<S> {
         #[inline]
         #[must_use]
         pub(super) const fn new(store: S) -> Self {
-            Self { state: ExecutionState::new(), store }
+            Self {
+                state: ExecutionState::new(),
+                store,
+                fresh_store_check: FreshStoreCheck::Unchecked,
+            }
         }
 
         #[cfg(test)]
         #[inline]
         #[must_use]
         pub(super) const fn with_max_events(store: S, max_events: usize) -> Self {
-            Self { state: ExecutionState::with_max_events(max_events), store }
+            Self {
+                state: ExecutionState::with_max_events(max_events),
+                store,
+                fresh_store_check: FreshStoreCheck::Unchecked,
+            }
         }
 
         #[inline]
@@ -105,6 +121,9 @@ mod persisted {
 
     impl<S: EventLogStore> PersistedState<S> {
         pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
+            if self.fresh_store_check == FreshStoreCheck::PreexistingHistoryDetected {
+                return Err(RuntimeError::StoreNotEmpty);
+            }
             let log = self.state.view().event_log();
             if log.is_empty() {
                 let snapshot = self.store.load_snapshot().map_err(RuntimeError::Store)?;
@@ -153,7 +172,7 @@ mod persisted {
             contexts: &ContextStore<Item>,
         ) -> Result<Self, RuntimeError> {
             let state = Self::replay_store(&store, contexts)?;
-            Ok(Self { state, store })
+            Ok(Self { state, store, fresh_store_check: FreshStoreCheck::VerifiedEmptyOrRecovered })
         }
 
         pub(super) fn apply_and_persist<Item: Clone + Eq + Hash, Diag>(
@@ -169,6 +188,17 @@ mod persisted {
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
         ) -> Result<PersistedOutcome, (RuntimeError, PersistErrorOrigin)> {
+            if self.fresh_store_check == FreshStoreCheck::Unchecked {
+                let snapshot = self
+                    .store
+                    .load_snapshot()
+                    .map_err(|err| (RuntimeError::Store(err), PersistErrorOrigin::Other))?;
+                self.fresh_store_check = if snapshot.is_empty() {
+                    FreshStoreCheck::VerifiedEmptyOrRecovered
+                } else {
+                    FreshStoreCheck::PreexistingHistoryDetected
+                };
+            }
             let event_id = proposal.id();
             let store = &mut self.store;
             let mut origin = PersistErrorOrigin::Other;
@@ -7398,7 +7428,28 @@ mod tests {
 
                 // Fresh start_session must STILL detect the unseen accepted history in store.
                 assert_eq!(
-                    fresh.start_session(SessionId::const_new::<2>(), wf, seed, tag),
+                    fresh.start_session(SessionId::const_new::<2>(), wf.clone(), seed.clone(), tag),
+                    Err(RuntimeError::StoreNotEmpty)
+                );
+
+                // Rejected-only store seeded with 1:1 must NOT bypass StoreNotEmpty even when
+                // an unstarted fresh coordinator duplicates rejected 1:1 via request_cancel first.
+                let mut rej_only = InMemoryEventLogStore::new();
+                rej_only.persist_rejected(EventId::try_new(1, 1).ok()?, "prior").ok()?;
+                let mut fresh_rej = Coordinator::new(
+                    rej_only,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                assert!(matches!(
+                    fresh_rej.request_cancel(JobId::const_new::<99>()),
+                    Err(RuntimeError::Refused { id, .. }) if id == EventId::try_new(1, 1).ok()?
+                ));
+                assert_eq!(
+                    fresh_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag),
                     Err(RuntimeError::StoreNotEmpty)
                 );
                 Some(())
