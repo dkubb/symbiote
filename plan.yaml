@@ -1299,3 +1299,10 @@ tasks:
   git_branch: dkubb/fix/dst-cov-args
   git_base_revision: 834aba28ddcfc559721a3063765de927faef571f
   git_head_revision: 63e364f7662f6cef655baa8ed3ba66a1de88f42e
+- id: T-BUG-DST-COV-PASS50
+  title: Fix dst-cov remaining nextest 0.9.152 option values, negative thread counts, and second separator
+  description: 'Follow-up from Codex Pass 50 on T-BUG-DST-COV-ARGS (0 P1, 4 P2, 2 P3): (1) add --flaky-result, --cargo-message-format, --user-config-file, and --rerun/-R to value-taking nextest options in xtask/src/main.rs (preventing -Rlatest.zip false -p rejection); (2) preserve pre-separator positional filters when --exact appears only after an explicit -- separator; (3) allow negative numeric values (-1, etc.) for --test-threads/-j/--jobs/--build-jobs while retaining selector rejection; (4) preserve arguments verbatim after a second -- separator; (5) reject empty native option values and assert the exact selector-specific diagnostic in smuggling tests.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-COV-ARGS
