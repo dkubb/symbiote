@@ -31,7 +31,12 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
 - **`symbiote-context`:** Bounded `Context`, longest-common-prefix
     deduplication, declared port-order preservation, and join bound safety.
 - **`symbiote-atlas`:** Bounded normalized `PatternId`, overflow-safe
-    `PatternVersion`, and combinator place and transition capacity bounds.
+    `PatternVersion`, combinator place and transition capacity bounds,
+    zero-token `NativeTransition` bounds, `NonZeroU32`-backed `TokenBudget`,
+    total per-capability `RoutingPolicy` dispatch and `ActionExecutionPlan`
+    resolution, `WorkflowCostSummary` count and token-budget invariants,
+    zero-budget pure native workflows, and monotonic budget reduction when
+    converting or removing LLM transitions.
 - **`symbiote-kernel`:** Lowering safety (only `Succeed` emits data tokens),
     `ObservedNoSuccess` after cancellation acknowledgment, `RetryAfterEvidence`
     requirement, and revision-transport preservation of open jobs.
