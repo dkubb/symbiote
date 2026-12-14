@@ -169,6 +169,17 @@ Feature: Symbiote thin composition root CLI binary
       And symbiote emits identical schema JSON output to sym
       And symbiote exits with code 2 on unknown flags and secret flags
 
+  Rule: Durable run-plan budget stops drain in-flight Jobs before returning resumable exit code 3
+
+    @APP-19
+    Scenario: Mid-flight budget exhaustion drains healthy in-flight Jobs to resumable exit code 3 and halts hung workers with exit code 4
+      Given a parallel plan.yaml running with --capacity 4 and a durable --state-dir
+      When --max-ticks expires while multiple Tasks are in flight with healthy workers
+      Then run-plan stops submitting new Jobs, drains the in-flight Jobs via tick_drain_only, and exits with code 3 while sym status reports active
+      And plain run-plan --resume completes with code 0 with every Task dispatched exactly once
+      And when a single-Task Session finishes during drain, run-plan returns Completed with code 0
+      And when an in-flight worker hangs past the bounded quiesce limit, run-plan never returns code 3 and halts honestly with JobsInDoubt and code 4
+
   Rule: Durable run-plan persists scheduler Capacity and status evaluates disposition with it
 
     @APP-20

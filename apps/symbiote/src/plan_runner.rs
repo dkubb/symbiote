@@ -32,7 +32,7 @@ use symbiote_plan::{
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
     FileEventLogStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence,
-    TickOutcome,
+    TickMode, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -1188,7 +1188,7 @@ fn classify_terminal_view(view: symbiote_kernel::ExecutionView<'_>) -> Option<Te
 struct AdmittedJobClassification {
     synthetic_in_doubt: Option<(JobId, Option<EventId>)>,
     external_in_doubt: Vec<InDoubtJobSummary>,
-    has_live_admitted: bool,
+    in_flight_jobs: Vec<InDoubtJobSummary>,
 }
 
 fn classify_admitted_jobs(
@@ -1214,7 +1214,7 @@ fn classify_admitted_jobs(
 
     let mut synthetic_in_doubt = None;
     let mut external_in_doubt = Vec::new();
-    let mut has_live_admitted = false;
+    let mut in_flight_jobs = Vec::new();
 
     for job_id in job_ids {
         let Some(record) = view.job(job_id) else {
@@ -1223,13 +1223,13 @@ fn classify_admitted_jobs(
         if !record.phase.is_admitted() {
             continue;
         }
+        let binding = compiled_binding_for_job(
+            compiled,
+            record.scope,
+            record.transition,
+            Some(record.capability),
+        );
         if record.phase == JobPhase::InDoubt {
-            let binding = compiled_binding_for_job(
-                compiled,
-                record.scope,
-                record.transition,
-                Some(record.capability),
-            );
             let is_synthetic = binding.is_some_and(|b| {
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
@@ -1246,11 +1246,16 @@ fn classify_admitted_jobs(
                 });
             }
         } else {
-            has_live_admitted = true;
+            in_flight_jobs.push(InDoubtJobSummary {
+                job_id,
+                scope_id: record.scope,
+                transition_id: record.transition,
+                task_id: binding.and_then(TaskBinding::task_id).cloned(),
+            });
         }
     }
 
-    AdmittedJobClassification { synthetic_in_doubt, external_in_doubt, has_live_admitted }
+    AdmittedJobClassification { synthetic_in_doubt, external_in_doubt, in_flight_jobs }
 }
 
 fn bounded_in_doubt_list(jobs: Vec<InDoubtJobSummary>) -> Result<InDoubtJobList, AppError> {
@@ -1270,7 +1275,7 @@ fn unrecoverable_in_doubt_at_budget(
     }
     let admitted = classify_admitted_jobs(view, compiled);
     if admitted.synthetic_in_doubt.is_some()
-        || admitted.has_live_admitted
+        || !admitted.in_flight_jobs.is_empty()
         || admitted.external_in_doubt.is_empty()
     {
         return Ok(None);
@@ -1309,16 +1314,80 @@ where
     Ok(Some(accepted))
 }
 
-const fn budget_resumability(options: &RunPlanOptions) -> BudgetStopResumability {
-    if options.state_dir.is_some() {
-        BudgetStopResumability::Resumable
-    } else {
-        BudgetStopResumability::Transient
+#[derive(Clone, Copy)]
+enum BudgetTrigger {
+    Tick(MaxTicks),
+    BlockedPoll(MaxBlockedPolls),
+}
+
+impl BudgetTrigger {
+    const fn into_error(self, resumability: BudgetStopResumability) -> AppError {
+        match self {
+            Self::Tick(limit) => AppError::TickBudgetExceeded { limit, resumability },
+            Self::BlockedPoll(limit) => AppError::BlockedPollBudgetExceeded { limit, resumability },
+        }
     }
 }
 
-fn handle_tick_budget_exhausted<S, C, SP, O>(
-    coord: &Coordinator<
+#[derive(Clone, Copy)]
+enum LoopMode {
+    Normal,
+    Draining(BudgetTrigger),
+}
+
+/// Proof-carrying closed disposition at a tick or blocked-poll budget boundary.
+///
+/// [`BudgetStopResumability::Resumable`] is only produced when durable
+/// `--state-dir` persistence is configured, zero `Submitted`, `Running`, or
+/// `CancelObserved` `Job`s remain in flight, and no unrecoverable `InDoubt`
+/// `Job`s block plain `--resume`.
+enum BudgetStopDisposition {
+    Completed,
+    Halted(HaltKind),
+    Stranded(InDoubtJobList),
+    Stopped(BudgetStopResumability),
+}
+
+fn classify_budget_stop(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    policy: SchedulerPolicy<CausalFifoRanker>,
+    has_state_dir: bool,
+) -> Result<BudgetStopDisposition, AppError> {
+    match classify_terminal_view(view) {
+        Some(TerminalViewOutcome::Completed) => return Ok(BudgetStopDisposition::Completed),
+        Some(TerminalViewOutcome::Halted(kind)) => return Ok(BudgetStopDisposition::Halted(kind)),
+        None => {}
+    }
+    if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy)? {
+        return Ok(BudgetStopDisposition::Stranded(in_doubt));
+    }
+    if !has_state_dir {
+        return Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Transient));
+    }
+    let admitted = classify_admitted_jobs(view, compiled);
+    if !admitted.in_flight_jobs.is_empty() {
+        let mut stranded = admitted.in_flight_jobs;
+        stranded.extend(admitted.external_in_doubt);
+        stranded.sort_by_key(|job| job.job_id);
+        return bounded_in_doubt_list(stranded).map(BudgetStopDisposition::Stranded);
+    }
+    Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable))
+}
+
+fn has_drain_work(view: symbiote_kernel::ExecutionView<'_>, compiled: &CompiledPlan) -> bool {
+    !classify_admitted_jobs(view, compiled).in_flight_jobs.is_empty()
+        || !view.ready_composite_exits().is_empty()
+}
+
+#[derive(Clone, Copy, Default)]
+struct LoopProgress {
+    ticks: usize,
+    blocked_polls: u64,
+}
+
+fn finish_budget_stop<S, C, SP, O>(
+    coord: &mut Coordinator<
         String,
         S,
         symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
@@ -1328,9 +1397,8 @@ fn handle_tick_budget_exhausted<S, C, SP, O>(
         C,
     >,
     params: &PlanLoopParams<'_>,
-    progress_ticks: usize,
-    total_blocked_polls: u64,
-    resumability: BudgetStopResumability,
+    trigger: BudgetTrigger,
+    counts: LoopProgress,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError>
 where
@@ -1338,33 +1406,75 @@ where
     SP: ProcessSpawner,
     O: FnMut(&str),
 {
+    use symbiote_runtime::WorkerPort as _;
+
     let view = coord.view();
-    match classify_terminal_view(view) {
-        Some(TerminalViewOutcome::Completed) => {
+    match classify_budget_stop(
+        view,
+        params.compiled,
+        *coord.policy(),
+        params.options.state_dir.is_some(),
+    )? {
+        BudgetStopDisposition::Completed => {
             let exit_tokens = view.root_exit_tokens();
             finalize_plan_summary(
                 params,
                 coord,
-                progress_ticks,
-                total_blocked_polls,
+                counts.ticks,
+                counts.blocked_polls,
                 &exit_tokens,
                 progress,
             )
         }
-        Some(TerminalViewOutcome::Halted(kind)) => {
+        BudgetStopDisposition::Halted(kind) => {
             progress(&format_halted_ndjson(kind));
             Err(AppError::SessionHalted(kind))
         }
-        None => {
-            if let Some(in_doubt) =
-                unrecoverable_in_doubt_at_budget(view, params.compiled, *coord.policy())?
-            {
-                progress(&format_in_doubt_halted_ndjson(&in_doubt));
-                return Err(AppError::JobsInDoubt(in_doubt));
+        BudgetStopDisposition::Stranded(stranded) => {
+            for job in stranded.iter() {
+                coord.worker_mut().send_cancel(job.job_id);
             }
-            Err(AppError::TickBudgetExceeded { limit: params.max_ticks, resumability })
+            progress(&format_in_doubt_halted_ndjson(&stranded));
+            Err(AppError::JobsInDoubt(stranded))
         }
+        BudgetStopDisposition::Stopped(resumability) => Err(trigger.into_error(resumability)),
     }
+}
+
+fn emit_progressed_fact<SP, O>(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    worker: &ConcurrentCliWorkerPort<SP>,
+    progress: &mut O,
+) where
+    SP: ProcessSpawner,
+    O: FnMut(&str),
+{
+    let failure_diagnostic = match accepted.payload() {
+        Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
+        _ => None,
+    };
+    progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
+}
+
+fn check_normal_in_doubt_halt<O>(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    progress: &mut O,
+) -> Result<(), AppError>
+where
+    O: FnMut(&str),
+{
+    let admitted = classify_admitted_jobs(view, compiled);
+    if admitted.synthetic_in_doubt.is_none()
+        && admitted.in_flight_jobs.is_empty()
+        && !admitted.external_in_doubt.is_empty()
+    {
+        let in_doubt = bounded_in_doubt_list(admitted.external_in_doubt)?;
+        progress(&format_in_doubt_halted_ndjson(&in_doubt));
+        return Err(AppError::JobsInDoubt(in_doubt));
+    }
+    Ok(())
 }
 
 fn drive_plan_coordinator<S, C, SP, P, O>(
@@ -1391,66 +1501,61 @@ where
     let tick_limit = params.max_ticks.into_inner();
     let blocked_limit = params.max_blocked_polls.into_inner();
     let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
-    let resumability = budget_resumability(params.options);
-    let mut progress_ticks: usize = 0;
+    let has_state_dir = params.options.state_dir.is_some();
+    let mut mode = LoopMode::Normal;
+    let mut counts = LoopProgress::default();
     let mut consecutive_blocked: usize = 0;
-    let mut total_blocked_polls: u64 = 0;
 
     loop {
-        if progress_ticks >= tick_limit {
-            return handle_tick_budget_exhausted(
-                coord,
-                params,
-                progress_ticks,
-                total_blocked_polls,
-                resumability,
-                progress,
-            );
+        match mode {
+            LoopMode::Normal if counts.ticks >= tick_limit => {
+                let trigger = BudgetTrigger::Tick(params.max_ticks);
+                if has_state_dir && has_drain_work(coord.view(), params.compiled) {
+                    mode = LoopMode::Draining(trigger);
+                    consecutive_blocked = 0;
+                    continue;
+                }
+                return finish_budget_stop(coord, params, trigger, counts, progress);
+            }
+            LoopMode::Normal => {
+                if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
+                    counts.ticks += 1;
+                    consecutive_blocked = 0;
+                    progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+                    continue;
+                }
+            }
+            LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
+                return finish_budget_stop(coord, params, trigger, counts, progress);
+            }
+            LoopMode::Draining(_) => {}
         }
 
-        if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
-            progress_ticks += 1;
-            consecutive_blocked = 0;
-            progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-            continue;
-        }
-
-        match coord.tick()? {
+        let tick_mode =
+            if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
+        match coord.tick_with_mode(tick_mode)? {
             TickOutcome::Progressed(accepted) => {
-                progress_ticks += 1;
+                counts.ticks += 1;
                 consecutive_blocked = 0;
-                let failure_diagnostic = match accepted.payload() {
-                    Fact::JobFailed { job, .. } => coord.worker().failure_diagnostic(*job),
-                    _ => None,
-                };
-                progress(&format_fact_progress_ndjson_with_diagnostic(
-                    &accepted,
-                    params.compiled,
-                    failure_diagnostic,
-                ));
+                emit_progressed_fact(&accepted, params.compiled, coord.worker(), progress);
             }
             TickOutcome::ReportRefused { id, reason } => {
-                progress_ticks += 1;
+                counts.ticks += 1;
                 consecutive_blocked = 0;
                 progress(&format_report_refused_ndjson(id, &reason));
             }
             TickOutcome::Blocked(_) => {
-                let admitted = classify_admitted_jobs(coord.view(), params.compiled);
-                if admitted.synthetic_in_doubt.is_none()
-                    && !admitted.has_live_admitted
-                    && !admitted.external_in_doubt.is_empty()
-                {
-                    let in_doubt = bounded_in_doubt_list(admitted.external_in_doubt)?;
-                    progress(&format_in_doubt_halted_ndjson(&in_doubt));
-                    return Err(AppError::JobsInDoubt(in_doubt));
+                if matches!(mode, LoopMode::Normal) {
+                    check_normal_in_doubt_halt(coord.view(), params.compiled, progress)?;
                 }
                 consecutive_blocked += 1;
-                total_blocked_polls = total_blocked_polls.saturating_add(1);
+                counts.blocked_polls = counts.blocked_polls.saturating_add(1);
                 if consecutive_blocked >= blocked_limit {
-                    return Err(AppError::BlockedPollBudgetExceeded {
-                        limit: params.max_blocked_polls,
-                        resumability,
-                    });
+                    let trigger = match mode {
+                        LoopMode::Normal => BudgetTrigger::BlockedPoll(params.max_blocked_polls),
+                        LoopMode::Draining(trigger) => trigger,
+                    };
+                    return finish_budget_stop(coord, params, trigger, counts, progress);
                 }
                 sleep(poll_duration);
             }
@@ -1458,8 +1563,8 @@ where
                 return finalize_plan_summary(
                     params,
                     coord,
-                    progress_ticks,
-                    total_blocked_polls,
+                    counts.ticks,
+                    counts.blocked_polls,
                     &exit_tokens,
                     progress,
                 );
@@ -7528,6 +7633,74 @@ tasks:
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn mid_flight_durable_budget_drains_healthy_jobs_and_strands_hung_workers() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("budget-drain-unit").ok()?;
+                let two_yaml = "\
+tasks:
+- id: T-A
+  title: First task
+  status: pending
+- id: T-B
+  title: Second task
+  status: pending
+  depends_on:
+  - T-A
+";
+                let plan_path = tmp.write_plan("two.yaml", two_yaml)?;
+
+                // 1. Healthy worker hitting max_ticks=2 while T-A is Submitted drains T-A cleanly,
+                //    returns Resumable (rc=3) with zero in-flight jobs, and plain --resume finishes T-B.
+                let state_healthy = tmp.state_dir("state-healthy")?;
+                let mut healthy_opts = base_options(plan_path.clone());
+                healthy_opts.state_dir = Some(state_healthy.clone());
+                healthy_opts.max_ticks = MaxTicks::const_new::<2>();
+                let mut runner1 = FakeProcessRunner::new();
+                runner1.push_stdout(agy_ok("a-drained"));
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &healthy_opts,
+                        ThreadedProcessSpawner::new(runner1),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<2>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
+                );
+                let mut resume_opts = healthy_opts;
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                let mut runner2 = FakeProcessRunner::new();
+                runner2.push_stdout(agy_ok("b-resumed"));
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &resume_opts,
+                        ThreadedProcessSpawner::new(runner2),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Ok(PlanExecutionOutput::Executed(_))
+                ));
+
+                // 2. Hung worker hitting max_ticks=2 or max_blocked_polls=2 on durable --state-dir
+                //    must NEVER return Resumable (rc=3); it returns JobsInDoubt (rc=4).
+                let state_hung = tmp.state_dir("state-hung")?;
+                let mut hung_opts = base_options(plan_path);
+                hung_opts.state_dir = Some(state_hung);
+                hung_opts.max_ticks = MaxTicks::const_new::<2>();
+                hung_opts.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
+                let hung_res =
+                    execute_plan_with_spawner(&hung_opts, HangingSpawner, |_| {}, |_| {});
+                assert!(matches!(hung_res, Err(AppError::JobsInDoubt(ref j)) if j.len() == 1));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
         #[test]
         fn persists_and_validates_capacity_in_plan_bindings_with_legacy_default() {
             let checked = (|| -> Option<()> {
@@ -7599,6 +7772,131 @@ tasks:
                         Capacity::const_new::<1>()
                     );
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Default)]
+        struct PassiveBudgetWorker;
+
+        impl symbiote_runtime::WorkerPort<String> for PassiveBudgetWorker {
+            fn dispatch(
+                &mut self,
+                _job: symbiote_runtime::DispatchedJob<String>,
+            ) -> Result<(), symbiote_runtime::WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+            fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                None
+            }
+        }
+
+        type PassiveBudgetCoordinator = symbiote_runtime::Coordinator<
+            String,
+            symbiote_runtime::InMemoryEventLogStore,
+            symbiote_atlas::InMemoryPatternCatalog<
+                symbiote_kernel::CapabilityId,
+                symbiote_petri::GuardTag,
+            >,
+            PassiveBudgetWorker,
+            symbiote_runtime::DeterministicEnv,
+            symbiote_scheduler::CausalFifoRanker,
+        >;
+
+        fn setup_in_doubt_plan_coord(
+            tmp: &TempPlanDir,
+            name: &str,
+            yaml: &str,
+            sid: symbiote_kernel::SessionId,
+        ) -> Option<(symbiote_plan::CompiledPlan, PassiveBudgetCoordinator)> {
+            let path = tmp.write_plan(name, yaml)?;
+            let compiled = load_and_compile_plan(&path, PlanFilterMode::Runnable).ok()?;
+            let policy = symbiote_scheduler::SchedulerPolicy::new(
+                Capacity::const_new::<1>(),
+                symbiote_scheduler::CausalFifoRanker,
+            );
+            let mut coord = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                PassiveBudgetWorker,
+                symbiote_runtime::DeterministicEnv::new(),
+                policy,
+                symbiote_context::ContextStore::<String>::new(),
+            );
+            coord
+                .start_session(
+                    sid,
+                    compiled.workflow().clone(),
+                    symbiote_context::Context::empty(),
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                )
+                .ok()?;
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(symbiote_runtime::TickKind::Progressed));
+            assert!(
+                super::super::check_normal_in_doubt_halt(coord.view(), &compiled, &mut |_| {})
+                    .is_ok()
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(symbiote_runtime::TickKind::Progressed));
+            coord.mark_in_doubt(symbiote_kernel::JobId::const_new::<1>()).ok()?;
+            Some((compiled, coord))
+        }
+
+        #[test]
+        fn classifies_external_and_synthetic_in_doubt_budget_stops() {
+            use symbiote_kernel::SessionId;
+            use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("budget-stop-classify").ok()?;
+                let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+
+                let (ext_compiled, ext_coord) = setup_in_doubt_plan_coord(
+                    &tmp,
+                    "ext.yaml",
+                    "tasks:\n- id: T-1\n  title: Ext\n  status: pending\n",
+                    SessionId::const_new::<1>(),
+                )?;
+                let ext_stop = super::super::classify_budget_stop(
+                    ext_coord.view(),
+                    &ext_compiled,
+                    policy,
+                    true,
+                )
+                .ok()?;
+                assert!(matches!(
+                    ext_stop,
+                    super::super::BudgetStopDisposition::Stranded(ref list) if list.len() == 1
+                ));
+
+                let (fork_compiled, fork_coord) = setup_in_doubt_plan_coord(
+                    &tmp,
+                    "fork.yaml",
+                    "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n",
+                    SessionId::const_new::<2>(),
+                )?;
+                assert!(
+                    super::super::check_normal_in_doubt_halt(
+                        fork_coord.view(),
+                        &fork_compiled,
+                        &mut |_| {}
+                    )
+                    .is_ok()
+                );
+                let fork_stop = super::super::classify_budget_stop(
+                    fork_coord.view(),
+                    &fork_compiled,
+                    policy,
+                    true,
+                )
+                .ok()?;
+                assert!(matches!(
+                    fork_stop,
+                    super::super::BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable)
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

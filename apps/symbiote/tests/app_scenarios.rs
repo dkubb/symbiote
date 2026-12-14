@@ -1223,8 +1223,8 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
         let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
         let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
-        // Interrupt immediately after synthetic PlanFork is Submitted (tick 1: CreateJob,
-        // tick 2: SubmitJob) before its completion report is persisted.
+        // Persist bindings and materialize PlanFork (tick 1: CreateJob), then simulate
+        // a hard process crash right after SubmitJob before any completion report persists.
         let part1_opts = RunPlanOptions {
             plan_path,
             provider: CliProviderChoice::Agy,
@@ -1236,7 +1236,7 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
-            max_ticks: MaxTicks::const_new::<2>(),
+            max_ticks: MaxTicks::const_new::<1>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             format: OutputFormat::Json,
@@ -1250,10 +1250,11 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
         assert_eq!(
             part1_res,
             Err(AppError::TickBudgetExceeded {
-                limit: MaxTicks::const_new::<2>(),
+                limit: MaxTicks::const_new::<1>(),
                 resumability: symbiote::BudgetStopResumability::Resumable,
             })
         );
+        simulate_mid_flight_crash(&state_dir, Capacity::const_new::<2>(), false, 1)?;
 
         let mid = inspect_session_status(&state_dir).ok()?;
         assert_eq!(mid.jobs.len(), 1);
@@ -1326,10 +1327,10 @@ tasks:
   status: pending
 ";
 
-    // Test interruption at both Submitted (max_ticks = 2) and Running (max_ticks = 3).
-    for (label, interrupt_ticks, expected_mid_phase) in [
-        ("submitted", MaxTicks::const_new::<2>(), JobPhase::Submitted),
-        ("running", MaxTicks::const_new::<3>(), JobPhase::Running),
+    // Test hard crash recovery at both Submitted and Running phases.
+    for (label, emit_started, crash_ticks, expected_mid_phase) in [
+        ("submitted", false, 1usize, JobPhase::Submitted),
+        ("running", true, 2usize, JobPhase::Running),
     ] {
         let checked = (|| -> Option<()> {
             let tmp = ScenarioTempDir::new(&format!("resume-external-{label}")).ok()?;
@@ -1338,15 +1339,6 @@ tasks:
             let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
             let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
-            let part1_calls = Arc::new(Mutex::new(0usize));
-            let part1_runner = CountingScenarioRunner {
-                calls: Arc::clone(&part1_calls),
-                output: json!({
-                    "status": "SUCCESS",
-                    "structured_output": { "outcome": 1, "context_delta": ["done"] }
-                })
-                .to_string(),
-            };
             let part1_opts = RunPlanOptions {
                 plan_path,
                 provider: CliProviderChoice::Agy,
@@ -1358,24 +1350,30 @@ tasks:
                 state_dir: Some(state_dir.clone()),
                 resume: ResumeMode::Fresh,
                 execution_mode: ExecutionMode::Execute,
-                max_ticks: interrupt_ticks,
+                max_ticks: MaxTicks::const_new::<1>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
                 format: OutputFormat::Json,
             };
             let part1_res = execute_plan_with_spawner(
                 &part1_opts,
-                ThreadedProcessSpawner::new(part1_runner),
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
                 std::thread::sleep,
                 |_| {},
             );
             assert_eq!(
                 part1_res,
                 Err(AppError::TickBudgetExceeded {
-                    limit: interrupt_ticks,
+                    limit: MaxTicks::const_new::<1>(),
                     resumability: symbiote::BudgetStopResumability::Resumable,
                 })
             );
+            simulate_mid_flight_crash(
+                &state_dir,
+                Capacity::const_new::<1>(),
+                emit_started,
+                crash_ticks,
+            )?;
 
             let mid = inspect_session_status(&state_dir).ok()?;
             assert_eq!(mid.jobs.len(), 1);
@@ -1502,10 +1500,8 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
     let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
     let part1_calls = Arc::new(Mutex::new(Vec::new()));
-    let part1_runner = ChildScopeSpliceRunner {
-        child_transition_id: child_tr_raw,
-        calls: Arc::clone(&part1_calls),
-    };
+    let part1_runner =
+        ChildScopeSpliceRunner { child_transition_id: child_tr_raw, calls: part1_calls };
     let part1_opts = RunPlanOptions {
         plan_path,
         provider: CliProviderChoice::Agy,
@@ -1517,7 +1513,7 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
         state_dir: Some(state_dir.clone()),
         resume: ResumeMode::Fresh,
         execution_mode: ExecutionMode::Execute,
-        max_ticks: MaxTicks::const_new::<16>(),
+        max_ticks: MaxTicks::const_new::<15>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         format: OutputFormat::Json,
@@ -1532,10 +1528,11 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
     assert_eq!(
         part1_res,
         Err(AppError::TickBudgetExceeded {
-            limit: MaxTicks::const_new::<16>(),
+            limit: MaxTicks::const_new::<15>(),
             resumability: symbiote::BudgetStopResumability::Resumable,
         })
     );
+    simulate_mid_flight_crash(&state_dir, Capacity::const_new::<1>(), false, 1)?;
 
     let mid = inspect_session_status(&state_dir).ok()?;
     let child_job = mid.jobs.iter().find(|j| j.scope != ROOT_SCOPE_ID)?;
@@ -1914,7 +1911,8 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
         let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
         let state_dir = StateDirPath::from_str(state_path.to_str()?).ok()?;
 
-        // 1. Interrupt run-plan mid-flight with a slow spawner + tiny max_ticks = 2.
+        // 1. Interrupt run-plan mid-flight with a hung spawner + tiny max_ticks = 2.
+        //    Bounded drain cannot finish the hung job, so run-plan halts honestly with JobsInDoubt (rc=4), never rc=3.
         let mut opts = RunPlanOptions {
             plan_path,
             provider: CliProviderChoice::Agy,
@@ -1928,16 +1926,14 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             execution_mode: ExecutionMode::Execute,
             max_ticks: MaxTicks::const_new::<2>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
-            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5>(),
             format: OutputFormat::Json,
         };
-        assert_eq!(
-            execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {}),
-            Err(AppError::TickBudgetExceeded {
-                limit: MaxTicks::const_new::<2>(),
-                resumability: symbiote::BudgetStopResumability::Resumable,
-            })
-        );
+        let first_err = execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {});
+        assert!(matches!(first_err, Err(AppError::JobsInDoubt(ref jobs)) if jobs.len() == 1));
+        if let Err(ref err) = first_err {
+            assert_eq!(err.exit_code(), symbiote::EXIT_CODE_IN_DOUBT);
+        }
 
         // 2. Resuming before reconcile marks the orphaned job InDoubt and halts with JobsInDoubt (exit code 4).
         opts.resume = ResumeMode::Resume;
@@ -2231,6 +2227,283 @@ fn app_18_symbiote_binary_alias_matches_sym_cli_behavior() {
         assert!(stderr.contains("secret flag `--api-key` is forbidden"));
         assert!(!stderr.contains("sk-alias-secret-marker"));
     }
+}
+
+#[derive(Clone)]
+struct TaskCountingRunner {
+    dispatched: Arc<Mutex<Vec<String>>>,
+    barrier: Option<Arc<Barrier>>,
+}
+
+impl ProcessRunner for TaskCountingRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let payload = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        let task_name = ["T-1", "T-2", "T-3", "T-4", "T-5"]
+            .into_iter()
+            .find(|id| payload.contains(&format!("`{id}`")))
+            .unwrap_or("unknown");
+        if let Ok(mut guard) = self.dispatched.lock() {
+            guard.push(task_name.to_owned());
+        }
+        if let Some(ref barrier) = self.barrier
+            && matches!(task_name, "T-1" | "T-2" | "T-3")
+        {
+            let _ = barrier.wait();
+        }
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: agy_success_stdout(&format!("done-{task_name}")),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct CountingKillHandle {
+    kills: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl symbiote_adapter_cli::SpawnedProcess for CountingKillHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        let _ = self.kills.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct CountingKillSpawner {
+    kills: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl symbiote_adapter_cli::ProcessSpawner for CountingKillSpawner {
+    type Handle = CountingKillHandle;
+
+    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        Ok(CountingKillHandle { kills: Arc::clone(&self.kills) })
+    }
+}
+
+fn assert_parallel_capacity_4_drains_and_resumes_exact_once() -> Option<()> {
+    const PARALLEL_5_YAML: &str = "\
+tasks:
+- id: T-1
+  title: Parallel worker one
+  status: pending
+- id: T-2
+  title: Parallel worker two
+  status: pending
+- id: T-3
+  title: Parallel worker three
+  status: pending
+- id: T-4
+  title: Parallel worker four
+  status: pending
+- id: T-5
+  title: Downstream join task
+  status: pending
+  depends_on:
+  - T-1
+  - T-2
+  - T-3
+  - T-4
+";
+    let tmp = ScenarioTempDir::new("app19-parallel-drain").ok()?;
+    let plan_file = tmp.0.join("parallel.yaml");
+    fs::write(&plan_file, PARALLEL_5_YAML).ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+    let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+    // Ticks 1..4 finish PlanFork, 5..8 materialize T-1..T-4, 9..13 submit/start T-1..T-3 (3 in-flight, T-4 Created).
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let runner1 = TaskCountingRunner {
+        dispatched: Arc::clone(&dispatched),
+        barrier: Some(Arc::new(Barrier::new(3))),
+    };
+    let part1_opts = RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: Capacity::const_new::<4>(),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<13>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        format: OutputFormat::Json,
+    };
+    let part1_res = execute_plan_with_spawner(
+        &part1_opts,
+        ThreadedProcessSpawner::new(runner1),
+        std::thread::sleep,
+        |_| {},
+    );
+    assert_eq!(
+        part1_res,
+        Err(AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<13>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        })
+    );
+    assert_eq!(part1_res.err().map(|e| e.exit_code()), Some(symbiote::EXIT_CODE_RESUMABLE_STOP));
+
+    // After drain, zero Submitted/Running/InDoubt jobs remain; T-1..T-3 Succeeded and T-4 is Created.
+    let mid = inspect_session_status(&state_dir).ok()?;
+    assert_eq!(mid.disposition, StatusDisposition::Active);
+    assert_eq!(mid.admission_count.into_inner(), 0);
+    assert!(
+        mid.jobs.iter().all(|j| !matches!(
+            j.phase,
+            JobPhase::Submitted | JobPhase::Running | JobPhase::InDoubt
+        ))
+    );
+    assert_eq!(mid.jobs.iter().filter(|j| j.phase == JobPhase::Created).count(), 1);
+    assert_eq!(dispatched.lock().ok().map(|v| v.len()), Some(3));
+
+    // Plain --resume completes with code 0 and EVERY task T-1..T-5 dispatched exactly once!
+    let runner2 = TaskCountingRunner { dispatched: Arc::clone(&dispatched), barrier: None };
+    let resume_opts = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..part1_opts
+    };
+    let resumed = execute_plan_with_spawner(
+        &resume_opts,
+        ThreadedProcessSpawner::new(runner2),
+        std::thread::sleep,
+        |_| {},
+    )
+    .ok()?;
+    let PlanExecutionOutput::Executed(summary) = resumed else {
+        return None;
+    };
+    assert_eq!(summary.task_count.into_inner(), 5);
+    let mut all_dispatched = dispatched.lock().ok()?.clone();
+    all_dispatched.sort();
+    assert_eq!(all_dispatched, vec!["T-1", "T-2", "T-3", "T-4", "T-5"]);
+    assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Completed);
+    Some(())
+}
+
+fn assert_single_task_completes_during_drain() -> Option<()> {
+    let tmp = ScenarioTempDir::new("app19-single-drain-complete").ok()?;
+    let plan_file = tmp.0.join("single.yaml");
+    fs::write(&plan_file, "tasks:\n- id: T-1\n  title: Solo task\n  status: pending\n").ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+    let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(agy_success_stdout("solo-finished-in-drain"));
+    let opts = RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: Capacity::const_new::<1>(),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<2>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        format: OutputFormat::Json,
+    };
+    let out = execute_plan_with_spawner(
+        &opts,
+        ThreadedProcessSpawner::new(runner),
+        std::thread::sleep,
+        |_| {},
+    )
+    .ok()?;
+    let PlanExecutionOutput::Executed(summary) = out else {
+        return None;
+    };
+    assert!(summary.final_context.items().iter().any(|item| item == "solo-finished-in-drain"));
+    assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Completed);
+    Some(())
+}
+
+fn assert_hung_worker_never_returns_resumable_rc3() -> Option<()> {
+    let tmp = ScenarioTempDir::new("app19-hung-drain").ok()?;
+    let plan_file = tmp.0.join("hung.yaml");
+    fs::write(&plan_file, "tasks:\n- id: T-HUNG\n  title: Hung task\n  status: pending\n").ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+
+    // Case 1: max_ticks expires mid-flight and drain times out -> rc=4 (JobsInDoubt), never rc=3.
+    let state_tick = StateDirPath::from_str(tmp.0.join("state-tick").to_str()?).ok()?;
+    let kills_tick = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tick_opts = RunPlanOptions {
+        plan_path: plan_path.clone(),
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: Capacity::const_new::<1>(),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_tick.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<2>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+        format: OutputFormat::Json,
+    };
+    let tick_err = execute_plan_with_spawner(
+        &tick_opts,
+        CountingKillSpawner { kills: Arc::clone(&kills_tick) },
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(
+        &tick_err,
+        Err(AppError::JobsInDoubt(jobs))
+            if jobs.len() == 1
+                && jobs[0].task_id.as_ref().map(symbiote_plan::TaskId::as_str) == Some("T-HUNG")
+    ));
+    assert_eq!(tick_err.err().map(|e| e.exit_code()), Some(symbiote::EXIT_CODE_IN_DOUBT));
+    assert!(kills_tick.load(Ordering::Relaxed) >= 1);
+    assert_eq!(inspect_session_status(&state_tick).ok()?.disposition, StatusDisposition::InDoubt);
+
+    // Case 2: blocked-poll budget expires on durable --state-dir -> rc=4 (JobsInDoubt), never rc=3.
+    let state_poll = StateDirPath::from_str(tmp.0.join("state-poll").to_str()?).ok()?;
+    let kills_poll = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_opts = RunPlanOptions {
+        state_dir: Some(state_poll.clone()),
+        max_ticks: MaxTicks::const_new::<32>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+        ..tick_opts
+    };
+    let poll_err = execute_plan_with_spawner(
+        &poll_opts,
+        CountingKillSpawner { kills: Arc::clone(&kills_poll) },
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(
+        &poll_err,
+        Err(AppError::JobsInDoubt(jobs))
+            if jobs.len() == 1
+                && jobs[0].task_id.as_ref().map(symbiote_plan::TaskId::as_str) == Some("T-HUNG")
+    ));
+    assert_eq!(poll_err.err().map(|e| e.exit_code()), Some(symbiote::EXIT_CODE_IN_DOUBT));
+    assert!(kills_poll.load(Ordering::Relaxed) >= 1);
+    assert_eq!(inspect_session_status(&state_poll).ok()?.disposition, StatusDisposition::InDoubt);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-19`).
+#[test]
+fn app_19_mid_flight_budget_stops_drain_healthy_jobs_and_strand_hung_workers() {
+    assert_eq!(assert_parallel_capacity_4_drains_and_resumes_exact_once(), Some(()));
+    assert_eq!(assert_single_task_completes_during_drain(), Some(()));
+    assert_eq!(assert_hung_worker_never_returns_resumable_rc3(), Some(()));
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-20`).
