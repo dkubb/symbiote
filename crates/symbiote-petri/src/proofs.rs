@@ -858,6 +858,179 @@ verin::verus! {
             }
         };
     }
+
+    /// Prove that an isolated continuation remap via injective fresh `trans_map` and `place_map`
+    /// preserves `ConflictsResolved` on the remapped child and remains strictly disjoint from
+    /// all existing parent and reserved continuation arcs.
+    pub proof fn remap_preserves_conflicts_resolved(
+        existing_arcs: Seq<RawInputArc>,
+        child_arcs: Seq<RawInputArc>,
+        trans_map: Map<usize, usize>,
+        place_map: Map<u16, u16>,
+    )
+        requires
+            spec_arcs_conflict_resolved(child_arcs),
+            forall|k: int|
+                0 <= k < child_arcs.len() ==> (
+                    trans_map.dom().contains((#[trigger] child_arcs[k]).0)
+                    && place_map.dom().contains(child_arcs[k].1)
+                ),
+            forall|a: int, b: int|
+                0 <= a < child_arcs.len() && 0 <= b < child_arcs.len()
+                && place_map[(#[trigger] child_arcs[a]).1] == place_map[(#[trigger] child_arcs[b]).1]
+                ==> child_arcs[a].1 == child_arcs[b].1,
+            forall|a: int, b: int|
+                0 <= a < child_arcs.len() && 0 <= b < child_arcs.len()
+                && trans_map[(#[trigger] child_arcs[a]).0] == trans_map[(#[trigger] child_arcs[b]).0]
+                ==> child_arcs[a].0 == child_arcs[b].0,
+            forall|e_idx: int, c_idx: int|
+                0 <= e_idx < existing_arcs.len() && 0 <= c_idx < child_arcs.len()
+                ==> (
+                    place_map[(#[trigger] child_arcs[c_idx]).1] != (#[trigger] existing_arcs[e_idx]).1
+                    && trans_map[child_arcs[c_idx].0] != existing_arcs[e_idx].0
+                ),
+        ensures
+            ({
+                let remapped = Seq::new(
+                    child_arcs.len(),
+                    |k: int| spec_remap_arc(child_arcs[k], trans_map, place_map),
+                );
+                spec_arcs_conflict_resolved(remapped)
+                    && (forall|e_idx: int, c_idx: int|
+                        0 <= e_idx < existing_arcs.len() && 0 <= c_idx < remapped.len()
+                        ==> (
+                            (#[trigger] remapped[c_idx]).1 != (#[trigger] existing_arcs[e_idx]).1
+                            && remapped[c_idx].0 != existing_arcs[e_idx].0
+                        ))
+            }),
+    {
+        let remapped = Seq::new(
+            child_arcs.len(),
+            |k: int| spec_remap_arc(child_arcs[k], trans_map, place_map),
+        );
+        assert forall|i: int, j: int|
+            0 <= i < remapped.len() && 0 <= j < remapped.len()
+            implies !spec_pair_has_conflict(#[trigger] remapped[i], #[trigger] remapped[j])
+        by {
+            if remapped[i].0 != remapped[j].0 && remapped[i].1 == remapped[j].1 {
+                assert(place_map[child_arcs[i].1] == place_map[child_arcs[j].1]);
+                assert(child_arcs[i].1 == child_arcs[j].1);
+                assert(child_arcs[i].0 != child_arcs[j].0);
+                assert(!spec_pair_has_conflict(child_arcs[i], child_arcs[j]));
+            }
+        };
+    }
+
+    /// Remap every raw `PlaceId` in `places` through `place_map`.
+    pub open spec fn spec_remap_places(places: Seq<u16>, place_map: Map<u16, u16>) -> Seq<u16> {
+        Seq::new(places.len(), |k: int| place_map[places[k]])
+    }
+
+    /// Prove that injective place remapping preserves exact occurrence counts (and therefore
+    /// exact `Terminal` in-degree `1`) for every remapped place in `child`.
+    pub proof fn remap_preserves_terminal_in_degree(
+        child_outputs: Seq<u16>,
+        place_map: Map<u16, u16>,
+        term: u16,
+    )
+        requires
+            place_map.dom().contains(term),
+            forall|k: int|
+                0 <= k < child_outputs.len() ==> place_map.dom().contains(#[trigger] child_outputs[k]),
+            forall|k: int|
+                0 <= k < child_outputs.len()
+                && place_map[#[trigger] child_outputs[k]] == place_map[term]
+                ==> child_outputs[k] == term,
+        ensures
+            spec_count_in_seq(spec_remap_places(child_outputs, place_map), place_map[term])
+                == spec_count_in_seq(child_outputs, term),
+        decreases child_outputs.len(),
+    {
+        let remapped = spec_remap_places(child_outputs, place_map);
+        if child_outputs.len() == 0 {
+            assert(remapped.len() == 0);
+        } else {
+            let prefix = child_outputs.drop_last();
+            let remapped_prefix = spec_remap_places(prefix, place_map);
+            assert(remapped.drop_last() =~= remapped_prefix);
+            let last_idx = child_outputs.len() - 1;
+            assert(remapped.last() == place_map[child_outputs[last_idx]]);
+            assert((remapped.last() == place_map[term]) <==> (child_outputs.last() == term));
+            remap_preserves_terminal_in_degree(prefix, place_map, term);
+        }
+    }
+
+    /// Prove that structural `WorkflowNet::splice` preserves exact `Terminal` in-degree `1`
+    /// on every parent `Terminal` place when `target_outputs` is replaced by fresh
+    /// `spliced_entry` and `child.exit()` has exact in-degree `1` whenever `target_outputs`
+    /// writes to `term`.
+    pub proof fn splice_preserves_terminal_in_degree(
+        other_parent_outputs: Seq<u16>,
+        target_outputs: Seq<u16>,
+        remapped_child_non_exit_outputs: Seq<u16>,
+        spliced_entry: u16,
+        term: u16,
+    )
+        requires
+            spec_count_in_seq(other_parent_outputs + target_outputs, term) == 1,
+            spliced_entry != term,
+            spec_count_in_seq(remapped_child_non_exit_outputs, term) == 0,
+        ensures
+            ({
+                let rewired_parent_outputs = other_parent_outputs + Seq::empty().push(spliced_entry);
+                let spliced_outputs =
+                    rewired_parent_outputs + remapped_child_non_exit_outputs + target_outputs;
+                spec_count_in_seq(spliced_outputs, term) == 1
+            }),
+            // Contrast: keeping `target_outputs` on `target` AND adding `target_outputs` from
+            // `child.exit()` doubles the in-degree of any targeted parent `Terminal`.
+            spec_count_in_seq(target_outputs, term) == 1 ==> (
+                spec_count_in_seq(
+                    (other_parent_outputs + target_outputs)
+                        + remapped_child_non_exit_outputs
+                        + target_outputs,
+                    term,
+                ) == 2
+            ),
+    {
+        lemma_count_concat(other_parent_outputs, target_outputs, term);
+        let entry_seq = Seq::empty().push(spliced_entry);
+        assert(entry_seq.len() == 1);
+        assert(entry_seq.drop_last().len() == 0);
+        assert(entry_seq.last() == spliced_entry);
+        assert(spec_count_in_seq(entry_seq.drop_last(), term) == 0);
+        assert(spec_count_in_seq(entry_seq, term) == 0);
+        let rewired_parent = other_parent_outputs + entry_seq;
+        lemma_count_concat(other_parent_outputs, entry_seq, term);
+        let prefix = rewired_parent + remapped_child_non_exit_outputs;
+        lemma_count_concat(rewired_parent, remapped_child_non_exit_outputs, term);
+        lemma_count_concat(prefix, target_outputs, term);
+
+        let unrewired = (other_parent_outputs + target_outputs) + remapped_child_non_exit_outputs;
+        lemma_count_concat(other_parent_outputs + target_outputs, remapped_child_non_exit_outputs, term);
+        lemma_count_concat(unrewired, target_outputs, term);
+    }
+
+    /// Prove that scope-wide place and transition budgets (`<= 256`) keep reserved IDs plus
+    /// newly allocated continuation IDs strictly within the `1..=4096` domain so fresh ID
+    /// allocation always yields exact cardinality.
+    pub proof fn isolated_splice_fresh_ids_fit(
+        logical_places: nat,
+        continuation_count: nat,
+        child_places: nat,
+        existing_transitions: nat,
+        child_transitions: nat,
+    )
+        requires
+            logical_places <= 256,
+            continuation_count <= 256,
+            child_places <= 256,
+            existing_transitions + child_transitions <= 256,
+        ensures
+            logical_places + continuation_count + child_places <= 4096,
+            existing_transitions + child_transitions <= 4096,
+    {
+    }
 }
 
 #[cfg(test)]
