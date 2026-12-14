@@ -417,6 +417,34 @@ fn io_backend_error(operation: &str, path: &Path, err: &io::Error) -> StoreError
     StoreError::Backend(format!("failed to {operation} `{}`: {err}", path.display()))
 }
 
+const MAX_LOCK_IDENTITY_ATTEMPTS: usize = 4;
+
+#[cfg(unix)]
+fn locked_file_identity_matches(
+    fd_meta: io::Result<fs::Metadata>,
+    path_meta: io::Result<fs::Metadata>,
+    path: &Path,
+) -> Result<bool, StoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fd_meta = fd_meta.map_err(|err| io_backend_error("verify locked file", path, &err))?;
+    match path_meta {
+        Ok(path_meta) => Ok((fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_backend_error("verify locked file path", path, &err)),
+    }
+}
+
+#[cfg(unix)]
+fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError> {
+    locked_file_identity_matches(file.metadata(), fs::metadata(path), path)
+}
+
+#[cfg(not(unix))]
+const fn locked_file_matches_path(_file: &File, _path: &Path) -> Result<bool, StoreError> {
+    Ok(true)
+}
+
 #[derive(Debug)]
 struct LockedFile(File);
 
@@ -431,12 +459,35 @@ impl LockedFile {
         Ok(Self(file))
     }
 
-    fn try_open_existing_locked(path: &Path, op: &str) -> Result<Option<Self>, StoreError> {
-        match OpenOptions::new().read(true).append(true).open(path) {
-            Ok(file) => Self::lock(file, path).map(Some),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(io_backend_error(op, path, &err)),
+    fn try_open_existing_locked_with_hook<F>(
+        path: &Path,
+        op: &str,
+        mut before_lock: F,
+    ) -> Result<Option<Self>, StoreError>
+    where
+        F: FnMut(),
+    {
+        for _ in 0..MAX_LOCK_IDENTITY_ATTEMPTS {
+            let file = match OpenOptions::new().read(true).append(true).open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(io_backend_error(op, path, &err)),
+            };
+            before_lock();
+            let locked = Self::lock(file, path)?;
+            if locked_file_matches_path(locked.as_file(), path)? {
+                return Ok(Some(locked));
+            }
+            drop(locked);
         }
+        Err(StoreError::Backend(format!(
+            "failed to {op} `{}`: file was unlinked or replaced while acquiring exclusive lock",
+            path.display()
+        )))
+    }
+
+    fn try_open_existing_locked(path: &Path, op: &str) -> Result<Option<Self>, StoreError> {
+        Self::try_open_existing_locked_with_hook(path, op, || {})
     }
 
     fn create_new_locked_with_hook<F>(
@@ -469,6 +520,31 @@ impl LockedFile {
         Self::create_new_locked_with_hook(path, op, |_| {})
     }
 
+    fn open_or_create_locked_with_hooks<L, P>(
+        path: &Path,
+        op: &str,
+        mut before_lock: L,
+        before_publish: P,
+    ) -> Result<Self, StoreError>
+    where
+        L: FnMut(),
+        P: FnOnce(&Path),
+    {
+        if let Some(existing) =
+            Self::try_open_existing_locked_with_hook(path, op, &mut before_lock)?
+        {
+            return Ok(existing);
+        }
+        match Self::create_new_locked_with_hook(path, op, before_publish) {
+            Ok(created) => Ok(created),
+            Err(create_err) => {
+                Self::try_open_existing_locked_with_hook(path, op, &mut before_lock)?
+                    .ok_or(create_err)
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn open_or_create_locked_with_hook<F>(
         path: &Path,
         op: &str,
@@ -477,17 +553,11 @@ impl LockedFile {
     where
         F: FnOnce(&Path),
     {
-        if let Some(existing) = Self::try_open_existing_locked(path, op)? {
-            return Ok(existing);
-        }
-        match Self::create_new_locked_with_hook(path, op, before_publish) {
-            Ok(created) => Ok(created),
-            Err(create_err) => Self::try_open_existing_locked(path, op)?.ok_or(create_err),
-        }
+        Self::open_or_create_locked_with_hooks(path, op, || {}, before_publish)
     }
 
     fn open_or_create_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
-        Self::open_or_create_locked_with_hook(path, op, |_| {})
+        Self::open_or_create_locked_with_hooks(path, op, || {}, |_| {})
     }
 
     fn materialize_log_pair(
@@ -2238,6 +2308,192 @@ mod tests {
     mod file_event_log_store {
         use super::*;
 
+        mod open {
+            use std::io::Write as _;
+
+            use super::*;
+
+            #[test]
+            fn opens_replays_truncates_torn_tail_and_rejects_lock_contention() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("event-open-isolated").ok()?;
+                    assert!(matches!(FileEventLogStore::open(""), Err(StoreError::Backend(_))));
+
+                    let blocker = TempSessionDir::new("event-open-dir-blocker").ok()?;
+                    fs::create_dir_all(blocker.path().join(EVENT_LOG_FILE_NAME)).ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(blocker.path()),
+                        Err(StoreError::Backend(_))
+                    ));
+
+                    let (ev1, _) = sample_two_accepted()?;
+                    let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(dir.path()),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    assert_eq!(store.persist_accepted(&ev1), Ok(()));
+                    let log_path = store.path().to_path_buf();
+                    drop(store);
+
+                    let clean_bytes = fs::read(&log_path).ok()?;
+                    let mut f = fs::OpenOptions::new().append(true).open(&log_path).ok()?;
+                    f.write_all(b"{\"kind\":\"accepted\",\"torn").ok()?;
+                    drop(f);
+                    assert!(fs::read(&log_path).ok()?.len() > clean_bytes.len());
+
+                    let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                    assert_eq!(reopened.accepted(), &[ev1]);
+                    drop(reopened);
+                    assert_eq!(fs::read(&log_path).ok()?, clean_bytes);
+
+                    let corrupt_dir = TempSessionDir::new("event-open-corrupt").ok()?;
+                    fs::create_dir_all(corrupt_dir.path()).ok()?;
+                    fs::write(corrupt_dir.path().join(EVENT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(corrupt_dir.path()),
+                        Err(StoreError::Backend(_))
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn detects_unlinked_inode_before_lock_and_never_writes_to_unlinked_file() {
+                use std::io::Read as _;
+
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("unlinked-inode-race").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+                    let path = dir.path().join(EVENT_LOG_FILE_NAME);
+                    let (ev1, _) = sample_two_accepted()?;
+
+                    // Writer A creates and locks event_log.jsonl; Writer B opens it before
+                    // locking; Writer A unlinks it during rollback and drops its lock.
+                    // Writer B detects the unlinked inode, publishes a fresh linked file,
+                    // and never writes to Writer A's unreachable unlinked inode.
+                    let mut writer_a =
+                        Some(LockedFile::create_new_locked(&path, "create event log").ok()?);
+                    let mut unlinked_probe = File::open(&path).ok()?;
+                    let mut hook_ran = false;
+                    let locked_b = LockedFile::open_or_create_locked_with_hooks(
+                        &path,
+                        "open event log",
+                        || {
+                            if !hook_ran {
+                                hook_ran = true;
+                                drop(fs::remove_file(&path));
+                                drop(writer_a.take());
+                            }
+                        },
+                        |_| {},
+                    )
+                    .ok()?;
+                    assert!(hook_ran);
+                    let mut store_b = FileEventLogStore::from_locked_replayed(
+                        dir.path().to_path_buf(),
+                        path,
+                        locked_b,
+                        super::super::super::ReplayedLog::empty(),
+                    );
+                    assert_eq!(store_b.persist_accepted(&ev1), Ok(()));
+                    drop(store_b);
+
+                    let mut unlinked_bytes = Vec::new();
+                    unlinked_probe.read_to_end(&mut unlinked_bytes).ok()?;
+                    assert_eq!(unlinked_bytes, Vec::<u8>::new());
+
+                    let recovered = FileEventLogStore::open(dir.path()).ok()?;
+                    assert_eq!(recovered.accepted(), &[ev1]);
+                    drop(recovered);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn fails_closed_when_inode_replaced_or_metadata_check_errors() {
+                use std::io::Write as _;
+
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("replaced-inode-race").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+
+                    let replaced_path = dir.path().join("replaced.jsonl");
+                    let mut holder_a = Some(
+                        LockedFile::create_new_locked(&replaced_path, "create replaced log")
+                            .ok()?,
+                    );
+                    let mut holder_c: Option<LockedFile> = None;
+                    let mut swapped = false;
+                    let res_replaced = LockedFile::try_open_existing_locked_with_hook(
+                        &replaced_path,
+                        "open replaced log",
+                        || {
+                            if !swapped {
+                                swapped = true;
+                                drop(fs::remove_file(&replaced_path));
+                                drop(holder_a.take());
+                                holder_c = LockedFile::create_new_locked(
+                                    &replaced_path,
+                                    "create replacement log",
+                                )
+                                .ok();
+                            }
+                        },
+                    );
+                    assert!(swapped);
+                    assert!(matches!(
+                        res_replaced,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    drop(holder_c);
+
+                    let churn_path = dir.path().join("churn.jsonl");
+                    fs::write(&churn_path, b"").ok()?;
+                    let res_churn = LockedFile::try_open_existing_locked_with_hook(
+                        &churn_path,
+                        "open churn log",
+                        || {
+                            drop(fs::remove_file(&churn_path));
+                            if let Ok(mut f) = File::create(&churn_path) {
+                                drop(f.write_all(b""));
+                            }
+                        },
+                    );
+                    assert!(matches!(
+                        res_churn,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                    ));
+
+                    let existing_meta = fs::metadata(&churn_path).ok()?;
+                    assert!(matches!(
+                        super::super::super::locked_file_identity_matches(
+                            Err(io::Error::other("fd stat fail")),
+                            Ok(existing_meta),
+                            &churn_path,
+                        ),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("verify locked file")
+                    ));
+                    let existing_meta2 = fs::metadata(&churn_path).ok()?;
+                    assert!(matches!(
+                        super::super::super::locked_file_identity_matches(
+                            Ok(existing_meta2),
+                            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+                            &churn_path,
+                        ),
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("verify locked file path")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         #[test]
         fn opens_creates_persists_detects_duplicates_and_replays_across_reopen() {
             let checked = (|| -> Option<()> {
@@ -3463,6 +3719,67 @@ mod tests {
     mod file_context_log {
         use super::*;
 
+        mod open {
+            use std::io::Write as _;
+
+            use super::*;
+
+            #[test]
+            fn opens_replays_truncates_torn_tail_and_rejects_lock_contention() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("context-open-isolated").ok()?;
+                    assert!(matches!(
+                        FileContextLog::<String>::open(""),
+                        Err(StoreError::Backend(_))
+                    ));
+
+                    let blocker = TempSessionDir::new("context-open-dir-blocker").ok()?;
+                    fs::create_dir_all(blocker.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
+                    assert!(matches!(
+                        FileContextLog::<String>::open(blocker.path()),
+                        Err(StoreError::Backend(_))
+                    ));
+
+                    let (mut log, mut store) = FileContextLog::<String>::open(dir.path()).ok()?;
+                    assert!(matches!(
+                        FileContextLog::<String>::open(dir.path()),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                    let id1 = store
+                        .intern_with_persist(c1.clone(), |id, c| log.persist_context(id, c))
+                        .ok()?
+                        .ok()?;
+                    assert_eq!(id1, ContextId::const_new::<1>());
+                    let log_path = log.path().to_path_buf();
+                    drop(log);
+
+                    let clean_bytes = fs::read(&log_path).ok()?;
+                    let mut f = fs::OpenOptions::new().append(true).open(&log_path).ok()?;
+                    f.write_all(b"{\"kind\":\"entry\",\"torn").ok()?;
+                    drop(f);
+                    assert!(fs::read(&log_path).ok()?.len() > clean_bytes.len());
+
+                    let (reopened_log, reopened_store) =
+                        FileContextLog::<String>::open(dir.path()).ok()?;
+                    assert_eq!(reopened_store.get(id1), Some(&c1));
+                    drop(reopened_log);
+                    assert_eq!(fs::read(&log_path).ok()?, clean_bytes);
+
+                    let corrupt_dir = TempSessionDir::new("context-open-corrupt").ok()?;
+                    fs::create_dir_all(corrupt_dir.path()).ok()?;
+                    fs::write(corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME), b"{corrupt\n")
+                        .ok()?;
+                    assert!(matches!(
+                        FileContextLog::<String>::open(corrupt_dir.path()),
+                        Err(StoreError::Backend(_))
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         #[test]
         fn appends_entries_preserves_watermarks_and_scales_past_100_4kib_steps() {
             let checked = (|| -> Option<()> {
@@ -4352,8 +4669,8 @@ mod proptests {
     use symbiote_event_log::EventId;
 
     use super::{
-        CONTEXTS_FILE_NAME, FileEventLogStore, SessionPersistence, load_context_store,
-        save_context_store,
+        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileContextLog,
+        FileEventLogStore, SessionPersistence, load_context_store, save_context_store,
     };
     use crate::event_store::{ContextStoreSink as _, EventLogStore, StoreError};
 
@@ -4472,6 +4789,140 @@ mod proptests {
                             if let Ok(snapshot) = snap {
                                 prop_assert_eq!(snapshot.rejected, expected);
                                 prop_assert!(snapshot.accepted.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mod open {
+            use std::io::Write as _;
+
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn replays_truncates_torn_tail_and_rejects_lock_contention(
+                    seqs in prop::collection::vec(1u64..=32, 0..=8),
+                    torn_tail in any::<bool>(),
+                ) {
+                    let dir = PropTempDir::new();
+                    prop_assert!(dir.is_ok());
+                    if let Ok(dir) = dir {
+                        let opened = FileEventLogStore::open(dir.path());
+                        prop_assert!(opened.is_ok());
+                        if let Ok(mut store) = opened {
+                            let mut expected = Vec::new();
+                            for seq in seqs {
+                                let id = EventId::try_new(2, seq);
+                                prop_assert!(id.is_ok());
+                                if let Ok(id) = id {
+                                    prop_assert_eq!(store.persist_rejected(id, "refused"), Ok(()));
+                                    if !expected.contains(&id) {
+                                        expected.push(id);
+                                    }
+                                }
+                            }
+                            prop_assert!(matches!(
+                                FileEventLogStore::open(dir.path()),
+                                Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                            ));
+                            drop(store);
+
+                            let log_path = dir.path().join(EVENT_LOG_FILE_NAME);
+                            let clean_bytes = fs::read(&log_path);
+                            prop_assert!(clean_bytes.is_ok());
+                            if let Ok(clean_bytes) = clean_bytes {
+                                if torn_tail {
+                                    let f = fs::OpenOptions::new().append(true).open(&log_path);
+                                    prop_assert!(f.is_ok());
+                                    if let Ok(mut f) = f {
+                                        let wrote =
+                                            f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
+                                        prop_assert!(wrote);
+                                    }
+                                }
+
+                                let reopened = FileEventLogStore::open(dir.path());
+                                prop_assert!(reopened.is_ok());
+                                if let Ok(after) = reopened {
+                                    prop_assert_eq!(
+                                        after.load_snapshot().map(|s| s.rejected),
+                                        Ok(expected)
+                                    );
+                                    drop(after);
+                                    prop_assert_eq!(fs::read(&log_path).ok(), Some(clean_bytes));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod file_context_log {
+        use super::*;
+
+        mod open {
+            use std::io::Write as _;
+
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn replays_truncates_torn_tail_and_rejects_lock_contention(
+                    entries in prop::collection::vec(prop::collection::vec("[a-z]{1,6}", 1..=3), 0..=6),
+                    torn_tail in any::<bool>(),
+                ) {
+                    let dir = PropTempDir::new();
+                    prop_assert!(dir.is_ok());
+                    if let Ok(dir) = dir {
+                        let opened = FileContextLog::<String>::open(dir.path());
+                        prop_assert!(opened.is_ok());
+                        if let Ok((mut log, mut store)) = opened {
+                            for items in entries {
+                                let ctx = Context::try_new(items);
+                                prop_assert!(ctx.is_ok());
+                                if let Ok(ctx) = ctx {
+                                    let interned = store.intern_with_persist(ctx, |id, c| {
+                                        log.persist_context(id, c)
+                                    });
+                                    prop_assert!(interned.is_ok());
+                                }
+                            }
+                            let expected_entries = store.entries();
+                            prop_assert!(matches!(
+                                FileContextLog::<String>::open(dir.path()),
+                                Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                            ));
+                            drop(log);
+
+                            let log_path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                            let clean_bytes = fs::read(&log_path);
+                            prop_assert!(clean_bytes.is_ok());
+                            if let Ok(clean_bytes) = clean_bytes {
+                                if torn_tail {
+                                    let f = fs::OpenOptions::new().append(true).open(&log_path);
+                                    prop_assert!(f.is_ok());
+                                    if let Ok(mut f) = f {
+                                        let wrote =
+                                            f.write_all(b"{\"kind\":\"entry\",\"torn").is_ok();
+                                        prop_assert!(wrote);
+                                    }
+                                }
+
+                                let reopened = FileContextLog::<String>::open(dir.path());
+                                prop_assert!(reopened.is_ok());
+                                if let Ok((after_log, after_store)) = reopened {
+                                    prop_assert_eq!(after_store.entries(), expected_entries);
+                                    drop(after_log);
+                                    prop_assert_eq!(fs::read(&log_path).ok(), Some(clean_bytes));
+                                }
                             }
                         }
                     }
