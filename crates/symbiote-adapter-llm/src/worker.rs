@@ -562,7 +562,13 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         };
 
         if self.handle.cancel().is_ok() {
-            return Some(reason.into_confirmed_completion(job_id));
+            return Some(Self::complete_after_confirmed_stop(
+                job_id,
+                *reason,
+                clock,
+                self.deadline,
+                self.deadline_epoch_ms,
+            ));
         }
 
         match self.handle.poll_stop_status() {
@@ -928,9 +934,18 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                 }
             }
         }
+        let done = LiveExchange::<S::Handle>::complete_after_confirmed_stop(
+            job,
+            HttpStopReason::Cancelled,
+            &self.clock,
+            live.deadline,
+            live.deadline_epoch_ms,
+        );
         drop(self.in_flight.remove(&job));
-        self.reports.push_back(WorkerReport::CancelAcknowledged { job });
-        self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+        self.reports.push_back(done.report);
+        if let Some(follow_up) = done.follow_up {
+            self.reports.push_back(follow_up);
+        }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -3457,6 +3472,95 @@ mod tests {
                         })
                     );
                     assert!(cancelled2.load(Ordering::Acquire));
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn cancel_retry_succeeding_past_deadline_reports_timed_out_consistently() {
+            struct RetryCancelHandle {
+                cancels: VecDeque<Result<(), TransportError>>,
+            }
+
+            impl SpawnedHttpRequest for RetryCancelHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    Ok(None)
+                }
+
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    self.cancels.pop_front().unwrap_or(Ok(()))
+                }
+            }
+
+            struct RetryCancelSpawner(VecDeque<RetryCancelHandle>);
+
+            impl HttpTransportSpawner for RetryCancelSpawner {
+                type Handle = RetryCancelHandle;
+
+                fn spawn_post_json(
+                    &mut self,
+                    _req: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.pop_front().ok_or(TransportError::NoScriptedResponse)
+                }
+            }
+
+            let checked =
+                sample_config(false).zip(TimeoutSecs::try_new(1).ok()).map(|(cfg, timeout)| {
+                    let clock1 = Arc::new(ManualClock::new());
+                    let mut port1 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                        cfg.clone().with_timeout_secs(timeout),
+                        RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
+                            cancels: VecDeque::from([
+                                Err(TransportError::IoFailed("EPERM".to_owned())),
+                                Ok(()),
+                            ]),
+                        }])),
+                        Arc::clone(&clock1),
+                        Vec::new(),
+                    );
+                    let job1 = JobId::const_new::<1>();
+                    assert_eq!(
+                        port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
+                    assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
+                    port1.send_cancel(job1);
+                    assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
+                    assert_eq!(
+                        port1.poll_report(),
+                        Some(WorkerReport::Failed { job: job1, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port1.poll_report(), None);
+
+                    let clock2 = Arc::new(ManualClock::new());
+                    let mut port2 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(timeout),
+                        RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
+                            cancels: VecDeque::from([
+                                Err(TransportError::IoFailed("EPERM".to_owned())),
+                                Ok(()),
+                            ]),
+                        }])),
+                        Arc::clone(&clock2),
+                        Vec::new(),
+                    );
+                    let job2 = JobId::const_new::<2>();
+                    assert_eq!(
+                        port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
+                    assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
+                    port2.send_cancel(job2);
+                    assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
+                    port2.send_cancel(job2);
+                    assert_eq!(
+                        port2.poll_report(),
+                        Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port2.poll_report(), None);
                 });
             assert_eq!(checked, Some(()));
         }
