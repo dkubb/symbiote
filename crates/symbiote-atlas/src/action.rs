@@ -2250,6 +2250,8 @@ mod proptests {
                 }
             }
             mod deserialize {
+                use alloc::string::ToString;
+
                 use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
@@ -2349,6 +2351,204 @@ mod proptests {
                                 .is_err()
                             );
                         }
+                    }
+
+                    #[test]
+                    fn rejects_malformed_json_and_compact_payloads(
+                        raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                        raw_label2 in "[a-zA-Z0-9._:/-]{1,64}",
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        op2_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        cap2_idx in 0usize..CapabilityClass::members().len(),
+                        extra_suffix in "[a-z0-9_]{0,60}",
+                        oversized_len in 65usize..=128usize,
+                    ) {
+                        let op = NativeOperation::members()[op_idx].as_str();
+                        let op2 = NativeOperation::members()[op2_idx].as_str();
+                        let cap = CapabilityClass::members()[cap_idx].as_str();
+                        let cap2 = CapabilityClass::members()[cap2_idx].as_str();
+                        let short_unknown = alloc::format!("x_{extra_suffix}");
+                        let exact_boundary = alloc::format!("x_{}", "a".repeat(62));
+                        let oversized_unknown = "z".repeat(oversized_len);
+
+                        // Duplicate JSON fields.
+                        let dup_kind = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","kind":"llm","label":"{raw_label}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_kind.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_kind.as_deref().is_some_and(|m| m.contains("kind")));
+
+                        let dup_label = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","label":"{raw_label2}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_label.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_label.as_deref().is_some_and(|m| m.contains("label")));
+
+                        let dup_op = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"{op}","operation":"{op2}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_op.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        let dup_cap = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"llm","label":"{raw_label}","capability":"{cap}","capability":"{cap2}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(dup_cap.as_deref().is_some_and(|m| m.contains("duplicate field")));
+                        prop_assert!(dup_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        // Missing required JSON fields.
+                        let missing_kind = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"label":"{raw_label}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_kind.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_kind.as_deref().is_some_and(|m| m.contains("kind")));
+
+                        let missing_label = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_label.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_label.as_deref().is_some_and(|m| m.contains("label")));
+
+                        let missing_op = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_op.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        let missing_cap = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"llm","label":"{raw_label}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(missing_cap.as_deref().is_some_and(|m| m.contains("missing field")));
+                        prop_assert!(missing_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        // Unknown and cross-variant JSON fields.
+                        let unknown_short = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"{op}","{short_unknown}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_short.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(unknown_short.as_deref().is_some_and(|m| m.contains(&short_unknown)));
+
+                        let unknown_boundary = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"{op}","{exact_boundary}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_boundary.as_deref().is_some_and(|m| m.contains(&exact_boundary)));
+                        prop_assert!(unknown_boundary.as_deref().is_some_and(|m| !m.contains("<oversized>")));
+
+                        let unknown_oversized = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"{op}","{oversized_unknown}":true}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(unknown_oversized.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(unknown_oversized.as_deref().is_some_and(|m| m.contains("<oversized>")));
+
+                        let native_with_cap = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"{op}","capability":"{cap}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(native_with_cap.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(native_with_cap.as_deref().is_some_and(|m| m.contains("capability")));
+
+                        let llm_with_op = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"llm","label":"{raw_label}","capability":"{cap}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(llm_with_op.as_deref().is_some_and(|m| m.contains("unknown field")));
+                        prop_assert!(llm_with_op.as_deref().is_some_and(|m| m.contains("operation")));
+
+                        // Unknown kinds, invalid inner values, non-map JSON, and non-string keys.
+                        let bad_kind_short = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"{short_unknown}","label":"{raw_label}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(bad_kind_short.as_deref().is_some_and(|m| m.contains(&short_unknown)));
+
+                        let bad_kind_oversized = serde_json::from_str::<WorkflowAction>(&alloc::format!(
+                            r#"{{"kind":"{oversized_unknown}","label":"{raw_label}","operation":"{op}"}}"#
+                        ))
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(bad_kind_oversized.as_deref().is_some_and(|m| m.contains("<oversized>")));
+
+                        let bad_label_json = alloc::format!(
+                            r#"{{"kind":"native","label":"bad label","operation":"{op}"}}"#
+                        );
+                        prop_assert!(
+                            serde_json::from_str::<WorkflowAction>(&bad_label_json).is_err()
+                        );
+                        let bad_op_json = alloc::format!(
+                            r#"{{"kind":"native","label":"{raw_label}","operation":"bogus"}}"#
+                        );
+                        prop_assert!(serde_json::from_str::<WorkflowAction>(&bad_op_json).is_err());
+                        let bad_cap_json = alloc::format!(
+                            r#"{{"kind":"llm","label":"{raw_label}","capability":"bogus"}}"#
+                        );
+                        prop_assert!(serde_json::from_str::<WorkflowAction>(&bad_cap_json).is_err());
+                        prop_assert!(serde_json::from_str::<WorkflowAction>("123").is_err());
+
+                        let non_string_key =
+                            ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
+                                core::iter::once((1u32, 2u32)),
+                            );
+                        let key_err =
+                            <WorkflowAction as ::serde::Deserialize>::deserialize(non_string_key)
+                                .err()
+                                .map(|e| e.to_string());
+                        prop_assert!(
+                            key_err.as_deref().is_some_and(|m| m.contains("WorkflowAction field"))
+                        );
+
+                        // Compact-mode oversized variant and malformed inner payloads.
+                        let compact_oversized = decode_tokens::<WorkflowAction>(alloc::vec![
+                            BinToken::Str(oversized_unknown),
+                            BinToken::Str(raw_label.clone()),
+                            BinToken::Str(op.to_owned()),
+                        ])
+                        .err()
+                        .map(|e| e.to_string());
+                        prop_assert!(
+                            compact_oversized.as_deref().is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        prop_assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U32(0),
+                                BinToken::Str(raw_label.clone()),
+                                BinToken::Str("bogus".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        prop_assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U32(1),
+                                BinToken::Str(raw_label),
+                                BinToken::Str("bogus".to_owned()),
+                            ])
+                            .is_err()
+                        );
                     }
                 }
             }
