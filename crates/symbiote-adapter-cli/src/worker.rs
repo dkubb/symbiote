@@ -25,8 +25,8 @@ use crate::routing::{
 };
 use crate::runner::{
     BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, FailedProcessExit, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, SpawnedProcess,
-    ThreadedProcessSpawner,
+    ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
+    SpawnedProcess, ThreadedProcessSpawner,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -1206,13 +1206,22 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
             ),
         };
 
-        let run_result = match budget_ms {
-            Some(remaining_ms) => self.runner.run_with_budget(&spec, run_timeout, remaining_ms),
-            None => self.runner.run_with_timeout(&spec, run_timeout),
-        };
+        let run_result =
+            self.runner.run_with_stop_handle(&spec, Some(run_timeout), budget_ms, None);
         let output = match run_result {
-            Ok(output) => output,
-            Err(err @ ProcessError::UnconfirmedTermination(_)) => {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                let diag = diagnostic_from_process_error(&ProcessError::IoFailed(
+                    "process completed without captured output".to_owned(),
+                ));
+                let reason = diag.reason();
+                self.failure_diagnostics.record(job.job_id, diag);
+                return Some(WorkerReport::Failed { job: job.job_id, reason });
+            }
+            Err(ProcessFailure {
+                error: err @ ProcessError::UnconfirmedTermination(_),
+                unconfirmed_stop,
+            }) => {
                 let expired = self.clock.now().has_reached(live_deadline)
                     || job.deadline_epoch_ms.is_some_and(|deadline| {
                         self.clock.now_epoch_millis().has_reached(deadline)
@@ -1222,18 +1231,17 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                 } else {
                     diagnostic_from_process_error(&err)
                 };
-                let handle = self.runner.take_unconfirmed_stop();
                 drop(self.unconfirmed_stops.insert(
                     job.job_id,
                     UnconfirmedCliStop {
-                        handle: UnconfirmedProcessSlot(handle),
+                        handle: UnconfirmedProcessSlot(unconfirmed_stop),
                         diagnostic,
                         _schema_file: schema_file,
                     },
                 ));
                 return None;
             }
-            Err(err) => {
+            Err(ProcessFailure { error: err, .. }) => {
                 let diag = diagnostic_from_process_error(&err);
                 let reason = diag.reason();
                 self.failure_diagnostics.record(job.job_id, diag);
@@ -1882,12 +1890,8 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                         ),
                     };
 
-                    let spawn_result = match budget_ms {
-                        Some(remaining_ms) => {
-                            self.spawner.spawn_with_budget(&spec, spawn_timeout, remaining_ms)
-                        }
-                        None => self.spawner.spawn_with_timeout(&spec, spawn_timeout),
-                    };
+                    let spawn_result =
+                        self.spawner.spawn_with_stop_handle(&spec, Some(spawn_timeout), budget_ms);
                     match spawn_result {
                         Ok(mut handle) => {
                             let retained_schema =
@@ -1900,16 +1904,18 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                                 _schema_file: retained_schema,
                             })
                         }
-                        Err(err @ ProcessError::UnconfirmedTermination(_)) => {
+                        Err(ProcessFailure {
+                            error: err @ ProcessError::UnconfirmedTermination(_),
+                            unconfirmed_stop,
+                        }) => {
                             let diagnostic = diagnostic_from_process_error(&err);
-                            let handle = self.spawner.take_unconfirmed_stop();
                             InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
-                                handle: UnconfirmedProcessSlot(handle),
+                                handle: UnconfirmedProcessSlot(unconfirmed_stop),
                                 diagnostic,
                                 _schema_file: schema_file,
                             })
                         }
-                        Err(err) => {
+                        Err(ProcessFailure { error: err, .. }) => {
                             let diag = diagnostic_from_process_error(&err);
                             let reason = diag.reason();
                             self.failure_diagnostics.record(job.job_id, diag);
@@ -5977,22 +5983,29 @@ mod tests {
                 clock: Arc<ManualClock>,
                 advance_ms: u64,
                 state: Arc<AtomicU8>,
-                retained: Option<crate::runner::BoxedSpawnedProcess>,
             }
 
             impl ProcessRunner for UnconfirmedSyncRunner {
                 fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-                    if self.advance_ms > 0 {
-                        let _ = self.clock.advance_millis(self.advance_ms);
-                    }
-                    self.retained = Some(crate::runner::BoxedSpawnedProcess::new(Box::new(
-                        GatedUnconfirmedHandle(Arc::clone(&self.state)),
-                    )));
                     Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<crate::runner::BoxedSpawnedProcess> {
-                    self.retained.take()
+                fn run_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                    _cancelled: Option<&std::sync::atomic::AtomicBool>,
+                ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+                    if self.advance_ms > 0 {
+                        let _ = self.clock.advance_millis(self.advance_ms);
+                    }
+                    Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                        crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
                 }
             }
 
@@ -6002,7 +6015,6 @@ mod tests {
                 clock: Arc::clone(&clock),
                 advance_ms: 5_000,
                 state: Arc::clone(&state),
-                retained: None,
             };
             let mut sync_port = CliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
@@ -6045,7 +6057,6 @@ mod tests {
                     clock: Arc::clone(&clock_init),
                     advance_ms: 0,
                     state: Arc::clone(&state_init),
-                    retained: None,
                 },
                 Arc::clone(&clock_init),
                 Vec::new(),
@@ -6072,28 +6083,34 @@ mod tests {
 
             struct InitFailSpawner {
                 state: Arc<AtomicU8>,
-                retained: Option<crate::runner::BoxedSpawnedProcess>,
             }
 
             impl ProcessSpawner for InitFailSpawner {
                 type Handle = GatedUnconfirmedHandle;
 
                 fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-                    self.retained = Some(crate::runner::BoxedSpawnedProcess::new(Box::new(
-                        GatedUnconfirmedHandle(Arc::clone(&self.state)),
-                    )));
                     Err(ProcessError::UnconfirmedTermination("init EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<crate::runner::BoxedSpawnedProcess> {
-                    self.retained.take()
+                fn spawn_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+                    Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("init EPERM".to_owned()),
+                        crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
                 }
             }
 
             let init_state = Arc::new(AtomicU8::new(0));
             let mut conc_port = ConcurrentCliWorkerPort::new(
                 CliProviderConfig::agy(),
-                InitFailSpawner { state: Arc::clone(&init_state), retained: None },
+                InitFailSpawner { state: Arc::clone(&init_state) },
                 Vec::new(),
             );
             let init_job = JobId::const_new::<2>();

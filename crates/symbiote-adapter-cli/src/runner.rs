@@ -794,6 +794,33 @@ impl fmt::Display for ProcessError {
 
 impl core::error::Error for ProcessError {}
 
+/// Execution failure carrying an optional retained child handle when
+/// termination could not be confirmed synchronously.
+#[derive(Debug)]
+pub struct ProcessFailure {
+    /// Structured process execution error.
+    pub error: ProcessError,
+    /// Still-live child handle retained atomically alongside `error` when
+    /// termination remains unconfirmed.
+    pub unconfirmed_stop: Option<BoxedSpawnedProcess>,
+}
+
+impl ProcessFailure {
+    /// Wrap a [`ProcessError`] with no retained unconfirmed stop handle.
+    #[inline]
+    #[must_use]
+    pub const fn from_error(error: ProcessError) -> Self {
+        Self { error, unconfirmed_stop: None }
+    }
+
+    /// Wrap a [`ProcessError`] together with its still-live child handle.
+    #[inline]
+    #[must_use]
+    pub const fn with_unconfirmed_stop(error: ProcessError, handle: BoxedSpawnedProcess) -> Self {
+        Self { error, unconfirmed_stop: Some(handle) }
+    }
+}
+
 /// Injectable seam for executing local CLI commands synchronously.
 pub trait ProcessRunner {
     /// Execute `spec` synchronously and return its captured [`ProcessOutput`].
@@ -948,6 +975,35 @@ pub trait ProcessRunner {
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         let _ = budget_ms;
         self.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
+
+    /// Execute `spec` synchronously with optional `timeout`, exact millisecond
+    /// `budget_ms`, and cooperative `cancelled` flag, returning any still-live
+    /// child handle atomically alongside [`ProcessError`] across any lock boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when termination could not be
+    /// confirmed synchronously.
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let result = match (cancelled, timeout, budget_ms) {
+            (Some(flag), Some(limit), Some(ms)) => {
+                self.run_cancellable_with_budget(spec, limit, ms, flag)
+            }
+            (Some(flag), Some(limit), None) => self.run_cancellable_with_timeout(spec, limit, flag),
+            (Some(flag), None, _) => self.run_cancellable(spec, flag),
+            (None, Some(limit), Some(ms)) => self.run_with_budget(spec, limit, ms).map(Some),
+            (None, Some(limit), None) => self.run_with_timeout(spec, limit).map(Some),
+            (None, None, _) => self.run(spec).map(Some),
+        };
+        result.map_err(ProcessFailure::from_error)
     }
 
     /// Take ownership of any still-live child handle retained after an
@@ -1127,6 +1183,29 @@ pub trait ProcessSpawner {
     ) -> Result<Self::Handle, ProcessError> {
         let _ = budget_ms;
         self.spawn_with_timeout(spec, timeout)
+    }
+
+    /// Spawn `spec` without blocking using optional `timeout` and exact
+    /// millisecond `budget_ms`, returning any still-live child handle
+    /// atomically alongside [`ProcessError`] if initialization cleanup fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when initialization cleanup
+    /// leaves an unconfirmed child running.
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        let result = match (timeout, budget_ms) {
+            (Some(limit), Some(ms)) => self.spawn_with_budget(spec, limit, ms),
+            (Some(limit), None) => self.spawn_with_timeout(spec, limit),
+            (None, _) => self.spawn(spec),
+        };
+        result.map_err(ProcessFailure::from_error)
     }
 
     /// Take ownership of any still-live child handle retained after a spawn
@@ -2378,37 +2457,11 @@ fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
 /// Pipes `stdin`, captures `stdout` and `stderr`, enforces a bounded per-process
 /// wall-clock timeout driven by its injected [`ClockPort`], and closes `stdin`
 /// before waiting so headless CLIs never hang reading terminal input.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdProcessRunner<C = SystemClock> {
     clock: C,
     timeout: CliTimeoutSecs,
-    unconfirmed: VecDeque<BoxedSpawnedProcess>,
 }
-
-impl<C: fmt::Debug> fmt::Debug for StdProcessRunner<C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StdProcessRunner")
-            .field("clock", &self.clock)
-            .field("timeout", &self.timeout)
-            .field("unconfirmed_count", &self.unconfirmed.len())
-            .finish()
-    }
-}
-
-impl<C: Clone> Clone for StdProcessRunner<C> {
-    fn clone(&self) -> Self {
-        Self { clock: self.clock.clone(), timeout: self.timeout, unconfirmed: VecDeque::new() }
-    }
-}
-
-impl<C: PartialEq> PartialEq for StdProcessRunner<C> {
-    fn eq(&self, other: &Self) -> bool {
-        self.clock == other.clock
-            && self.timeout == other.timeout
-            && self.unconfirmed.len() == other.unconfirmed.len()
-    }
-}
-
-impl<C: Eq> Eq for StdProcessRunner<C> {}
 
 impl Default for StdProcessRunner<SystemClock> {
     #[inline]
@@ -2422,11 +2475,7 @@ impl StdProcessRunner<SystemClock> {
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            clock: SystemClock::new(),
-            timeout: CliTimeoutSecs::DEFAULT,
-            unconfirmed: VecDeque::new(),
-        }
+        Self { clock: SystemClock::new(), timeout: CliTimeoutSecs::DEFAULT }
     }
 }
 
@@ -2435,14 +2484,14 @@ impl<C> StdProcessRunner<C> {
     #[inline]
     #[must_use]
     pub const fn with_clock(clock: C) -> Self {
-        Self { clock, timeout: CliTimeoutSecs::DEFAULT, unconfirmed: VecDeque::new() }
+        Self { clock, timeout: CliTimeoutSecs::DEFAULT }
     }
 
     /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and wall-clock timeout.
     #[inline]
     #[must_use]
     pub const fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
-        Self { clock, timeout, unconfirmed: VecDeque::new() }
+        Self { clock, timeout }
     }
 
     /// Override the bounded wall-clock timeout enforced by this runner.
@@ -2492,19 +2541,11 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<ProcessOutput, ProcessError> {
-        let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        if budget_ms == 0 {
-            return Err(ProcessError::TimedOut { timeout: effective });
-        }
-        let clamped_ms = effective.as_millis().min(budget_ms);
-        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
-        let result = drive_managed_to_completion(&mut handle.inner, None);
-        if handle.inner.is_active() {
-            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
-        }
-        result?.ok_or_else(|| {
-            ProcessError::IoFailed("process completed without captured output".to_owned())
-        })
+        self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), None)
+            .map_err(|failure| failure.error)?
+            .ok_or_else(|| {
+                ProcessError::IoFailed("process completed without captured output".to_owned())
+            })
     }
 
     fn run_cancellable(
@@ -2532,24 +2573,44 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         budget_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        if budget_ms == 0 {
-            return Err(ProcessError::TimedOut { timeout: effective });
-        }
-        let clamped_ms = effective.as_millis().min(budget_ms);
-        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
-        let result = drive_managed_to_completion(&mut handle.inner, Some(cancelled));
-        if handle.inner.is_active() {
-            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
-        }
-        result
+        self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
-        self.unconfirmed.pop_front()
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let effective = timeout.map_or(self.timeout, |limit| limit.min(self.timeout));
+        let clamped_ms = match budget_ms {
+            Some(0) => {
+                return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                    timeout: effective,
+                }));
+            }
+            Some(ms) => effective.as_millis().min(ms),
+            None => effective.as_millis(),
+        };
+        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
+        match drive_managed_to_completion(&mut handle.inner, cancelled) {
+            Ok(output) => Ok(output),
+            Err(err) => {
+                if handle.inner.is_active() {
+                    Err(ProcessFailure::with_unconfirmed_stop(
+                        err,
+                        BoxedSpawnedProcess::new(Box::new(handle)),
+                    ))
+                } else {
+                    Err(ProcessFailure::from_error(err))
+                }
+            }
+        }
     }
 }
 
@@ -2596,16 +2657,13 @@ impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
 }
 
 impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
-    fn abort_init_handle(
-        &mut self,
-        mut handle: StdSpawnedProcess<C>,
-        init_err: &io::Error,
-    ) -> ProcessError {
+    fn abort_init_handle(mut handle: StdSpawnedProcess<C>, init_err: &io::Error) -> ProcessFailure {
         let err = cleanup_managed_on_init_error(&mut handle.inner, init_err);
         if handle.inner.is_active() {
-            self.unconfirmed.push_back(BoxedSpawnedProcess::new(Box::new(handle)));
+            ProcessFailure::with_unconfirmed_stop(err, BoxedSpawnedProcess::new(Box::new(handle)))
+        } else {
+            ProcessFailure::from_error(err)
         }
-        err
     }
 
     fn spawn_with_effective_budget(
@@ -2613,12 +2671,14 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
         spec: &CommandSpec,
         effective: CliTimeoutSecs,
         budget_ms: u64,
-    ) -> Result<StdSpawnedProcess<C>, ProcessError> {
+    ) -> Result<StdSpawnedProcess<C>, ProcessFailure> {
         let deadline = self.clock.now().saturating_add_millis(budget_ms);
         let mut command = build_std_command(spec);
-        let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
-            program: spec.program.as_str().to_owned(),
-            detail: err.to_string(),
+        let mut child = command.spawn().map_err(|err| {
+            ProcessFailure::from_error(ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: err.to_string(),
+            })
         })?;
 
         let stdin_pipe = child.stdin.take();
@@ -2643,21 +2703,21 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
             let payload = spec.stdin.as_bytes().to_vec();
             match spawn_stdin_writer(pipe, payload) {
                 Ok(rx) => handle.inner.streams.stdin = Some(StreamSlot::Pending(rx)),
-                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
             }
         }
 
         if let Some(pipe) = stdout_pipe {
             match spawn_pipe_reader(pipe) {
                 Ok(slot) => handle.inner.streams.stdout = Some(slot),
-                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
             }
         }
 
         if let Some(pipe) = stderr_pipe {
             match spawn_pipe_reader(pipe) {
                 Ok(slot) => handle.inner.streams.stderr = Some(slot),
-                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
             }
         }
 
@@ -2681,8 +2741,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        self.spawn_with_effective_budget(spec, effective, effective.as_millis())
+        self.spawn_with_stop_handle(spec, Some(timeout), None).map_err(|failure| failure.error)
     }
 
     fn spawn_with_budget(
@@ -2691,16 +2750,27 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        if budget_ms == 0 {
-            return Err(ProcessError::TimedOut { timeout: effective });
-        }
-        let clamped_ms = effective.as_millis().min(budget_ms);
-        self.spawn_with_effective_budget(spec, effective, clamped_ms)
+        self.spawn_with_stop_handle(spec, Some(timeout), Some(budget_ms))
+            .map_err(|failure| failure.error)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
-        self.unconfirmed.pop_front()
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        let effective = timeout.map_or(self.timeout, |limit| limit.min(self.timeout));
+        let clamped_ms = match budget_ms {
+            Some(0) => {
+                return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                    timeout: effective,
+                }));
+            }
+            Some(ms) => effective.as_millis().min(ms),
+            None => effective.as_millis(),
+        };
+        self.spawn_with_effective_budget(spec, effective, clamped_ms)
     }
 }
 
@@ -2968,47 +3038,42 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                let outcome = match timeout {
+                let call_result = match timeout {
                     Some((limit, Some(budget_ms))) => {
                         let remaining_ms = remaining_budget_ms(started_at, budget_ms);
                         if remaining_ms == 0 {
-                            Err(ProcessError::TimedOut { timeout: limit })
+                            Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                                timeout: limit,
+                            }))
                         } else {
-                            match runner.run_cancellable_with_budget(
+                            runner.run_with_stop_handle(
                                 &owned_spec,
-                                limit,
-                                remaining_ms,
-                                &cancelled_worker,
-                            ) {
-                                Ok(Some(output)) => Ok(output),
-                                Ok(None) => return,
-                                Err(err) => Err(err),
-                            }
+                                Some(limit),
+                                Some(remaining_ms),
+                                Some(&cancelled_worker),
+                            )
                         }
                     }
-                    Some((limit, None)) => {
-                        match runner.run_cancellable_with_timeout(
-                            &owned_spec,
-                            limit,
-                            &cancelled_worker,
-                        ) {
-                            Ok(Some(output)) => Ok(output),
-                            Ok(None) => return,
-                            Err(err) => Err(err),
-                        }
-                    }
-                    None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
-                        Ok(Some(output)) => Ok(output),
-                        Ok(None) => return,
-                        Err(err) => Err(err),
-                    },
+                    Some((limit, None)) => runner.run_with_stop_handle(
+                        &owned_spec,
+                        Some(limit),
+                        None,
+                        Some(&cancelled_worker),
+                    ),
+                    None => runner.run_with_stop_handle(
+                        &owned_spec,
+                        None,
+                        None,
+                        Some(&cancelled_worker),
+                    ),
                 };
-                let unconfirmed_stop =
-                    if matches!(outcome, Err(ProcessError::UnconfirmedTermination(_))) {
-                        runner.take_unconfirmed_stop()
-                    } else {
-                        None
-                    };
+                let (outcome, unconfirmed_stop) = match call_result {
+                    Ok(Some(output)) => (Ok(output), None),
+                    Ok(None) => return,
+                    Err(ProcessFailure { error, unconfirmed_stop }) => {
+                        (Err(error), unconfirmed_stop)
+                    }
+                };
                 if unconfirmed_stop.is_some() || !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(ThreadedProcessOutcome { result: outcome, unconfirmed_stop }));
                 }
@@ -3207,8 +3272,38 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         guard.run_cancellable_with_budget(spec, timeout, remaining_ms, cancelled)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedProcess> {
-        self.lock().ok().and_then(|mut guard| guard.take_unconfirmed_stop())
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let started_at = std::time::Instant::now();
+        let mut guard = self.lock().map_err(|_| {
+            ProcessFailure::from_error(ProcessError::IoFailed(
+                "shared process runner lock poisoned".to_owned(),
+            ))
+        })?;
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let adjusted_budget = if let Some(ms) = budget_ms {
+            let remaining_ms = remaining_budget_ms(started_at, ms);
+            if remaining_ms == 0 {
+                let effective = timeout.unwrap_or(CliTimeoutSecs::DEFAULT);
+                return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                    timeout: effective,
+                }));
+            }
+            Some(remaining_ms)
+        } else {
+            None
+        };
+        guard.run_with_stop_handle(spec, timeout, adjusted_budget, cancelled)
     }
 }
 
@@ -6666,30 +6761,32 @@ mod tests {
             #[derive(Clone)]
             struct UnconfirmedRunner {
                 state: Arc<AtomicU8>,
-                retained: Arc<Mutex<Option<super::super::BoxedSpawnedProcess>>>,
             }
 
             impl ProcessRunner for UnconfirmedRunner {
                 fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-                    if let Ok(mut guard) = self.retained.lock() {
-                        *guard = Some(super::super::BoxedSpawnedProcess::new(Box::new(
-                            FlippingStopHandle(Arc::clone(&self.state)),
-                        )));
-                    }
                     Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<super::super::BoxedSpawnedProcess> {
-                    self.retained.lock().ok().and_then(|mut guard| guard.take())
+                fn run_with_stop_handle(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _timeout: Option<CliTimeoutSecs>,
+                    _budget_ms: Option<u64>,
+                    _cancelled: Option<&std::sync::atomic::AtomicBool>,
+                ) -> Result<Option<ProcessOutput>, super::super::ProcessFailure> {
+                    Err(super::super::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                        super::super::BoxedSpawnedProcess::new(Box::new(FlippingStopHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
                 }
             }
 
             let checked = sample_spec("cli-unconfirmed", &[], "").map(|spec| {
                 let state = Arc::new(AtomicU8::new(0));
-                let runner = UnconfirmedRunner {
-                    state: Arc::clone(&state),
-                    retained: Arc::new(Mutex::new(None)),
-                };
+                let runner = UnconfirmedRunner { state: Arc::clone(&state) };
                 let mut spawner = ThreadedProcessSpawner::new(runner);
                 let handle = spawner.spawn(&spec);
                 assert!(handle.is_ok());
@@ -6719,6 +6816,156 @@ mod tests {
                     assert_eq!(h.kill(), Ok(()));
                 }
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct TaggedStopHandle {
+            stopped: Arc<std::sync::atomic::AtomicBool>,
+            kill_count: Arc<std::sync::atomic::AtomicU8>,
+        }
+
+        impl SpawnedProcess for TaggedStopHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kill_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+            }
+
+            fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
+                if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    super::super::ProcessStopStatus::ConfirmedStopped
+                } else {
+                    super::super::ProcessStopStatus::StillRunning
+                }
+            }
+        }
+
+        struct PairUnconfirmedRunner {
+            stopped_a: Arc<std::sync::atomic::AtomicBool>,
+            stopped_b: Arc<std::sync::atomic::AtomicBool>,
+            kills_a: Arc<std::sync::atomic::AtomicU8>,
+            kills_b: Arc<std::sync::atomic::AtomicU8>,
+            a_done_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            b_done_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        }
+
+        impl ProcessRunner for PairUnconfirmedRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::UnconfirmedTermination("pair".to_owned()))
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, super::super::ProcessFailure> {
+                let is_a = spec.program.as_str() == "job-a";
+                let (stopped, kill_count, tx, msg) = if is_a {
+                    (&self.stopped_a, &self.kills_a, self.a_done_tx.take(), "job-a stuck")
+                } else {
+                    (&self.stopped_b, &self.kills_b, self.b_done_tx.take(), "job-b stuck")
+                };
+                if let Some(done_tx) = tx {
+                    let _ = done_tx.send(());
+                }
+                Err(super::super::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::UnconfirmedTermination(msg.to_owned()),
+                    super::super::BoxedSpawnedProcess::new(Box::new(TaggedStopHandle {
+                        stopped: Arc::clone(stopped),
+                        kill_count: Arc::clone(kill_count),
+                    })),
+                ))
+            }
+        }
+
+        #[test]
+        fn shared_runner_never_swaps_unconfirmed_stop_handles_across_concurrent_jobs() {
+            use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+            use std::sync::mpsc;
+
+            let checked = sample_spec("job-a", &[], "").zip(sample_spec("job-b", &[], "")).map(
+                |(spec_a, spec_b)| {
+                    let stopped_a = Arc::new(AtomicBool::new(false));
+                    let stopped_b = Arc::new(AtomicBool::new(false));
+                    let kills_a = Arc::new(AtomicU8::new(0));
+                    let kills_b = Arc::new(AtomicU8::new(0));
+                    let (a_done_tx, a_done_rx) = mpsc::sync_channel::<()>(1);
+                    let (b_done_tx, b_done_rx) = mpsc::sync_channel::<()>(1);
+                    let shared = Arc::new(Mutex::new(PairUnconfirmedRunner {
+                        stopped_a: Arc::clone(&stopped_a),
+                        stopped_b: Arc::clone(&stopped_b),
+                        kills_a: Arc::clone(&kills_a),
+                        kills_b: Arc::clone(&kills_b),
+                        a_done_tx: Some(a_done_tx),
+                        b_done_tx: Some(b_done_tx),
+                    }));
+                    let mut spawner = ThreadedProcessSpawner::new(shared);
+                    let handle_a = spawner.spawn(&spec_a);
+                    assert!(handle_a.is_ok());
+                    assert_eq!(a_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    let handle_b = spawner.spawn(&spec_b);
+                    assert!(handle_b.is_ok());
+                    assert_eq!(b_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+                    if let (Ok(mut a), Ok(mut b)) = (handle_a, handle_b) {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let err_b = loop {
+                            match b.try_wait() {
+                                Ok(None) => {
+                                    assert!(Instant::now() < deadline);
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                other => break other,
+                            }
+                        };
+                        let err_a = loop {
+                            match a.try_wait() {
+                                Ok(None) => {
+                                    assert!(Instant::now() < deadline);
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                other => break other,
+                            }
+                        };
+                        assert_eq!(
+                            err_b,
+                            Err(ProcessError::UnconfirmedTermination("job-b stuck".to_owned()))
+                        );
+                        assert_eq!(
+                            err_a,
+                            Err(ProcessError::UnconfirmedTermination("job-a stuck".to_owned()))
+                        );
+
+                        stopped_a.store(true, Ordering::Release);
+                        assert!(b.kill().is_err());
+                        assert_eq!(kills_b.load(Ordering::Acquire), 1);
+                        assert_eq!(kills_a.load(Ordering::Acquire), 0);
+                        assert_eq!(
+                            b.poll_stop_status(),
+                            super::super::ProcessStopStatus::StillRunning
+                        );
+                        assert_eq!(
+                            a.poll_stop_status(),
+                            super::super::ProcessStopStatus::ConfirmedStopped
+                        );
+
+                        stopped_b.store(true, Ordering::Release);
+                        assert_eq!(
+                            b.poll_stop_status(),
+                            super::super::ProcessStopStatus::ConfirmedStopped
+                        );
+                    }
+                },
+            );
             assert_eq!(checked, Some(()));
         }
 
@@ -6953,6 +7200,49 @@ mod tests {
                     }));
                     assert!(consuming.retain_resource(Box::new(42u32)).is_none());
                 }
+            }
+        }
+    }
+
+    mod process_failure {
+        use super::super::{BoxedSpawnedProcess, ProcessFailure};
+        use super::*;
+
+        struct NoopHandle;
+
+        impl SpawnedProcess for NoopHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        mod from_error {
+            use super::*;
+
+            #[test]
+            fn wraps_error_without_unconfirmed_stop_handle() {
+                let failure = ProcessFailure::from_error(ProcessError::NoScriptedResponse);
+                assert_eq!(failure.error, ProcessError::NoScriptedResponse);
+                assert!(failure.unconfirmed_stop.is_none());
+            }
+        }
+
+        mod with_unconfirmed_stop {
+            use super::*;
+
+            #[test]
+            fn pairs_error_with_retained_stop_handle() {
+                let err = ProcessError::UnconfirmedTermination("stuck".to_owned());
+                let failure = ProcessFailure::with_unconfirmed_stop(
+                    err.clone(),
+                    BoxedSpawnedProcess::new(Box::new(NoopHandle)),
+                );
+                assert_eq!(failure.error, err);
+                assert!(failure.unconfirmed_stop.is_some());
             }
         }
     }
@@ -7257,6 +7547,54 @@ mod proptests {
                         }));
                         prop_assert_eq!(boxed.retain_resource(Box::new(1u8)).is_none(), consume);
                     }
+                }
+            }
+        }
+    }
+
+    mod process_failure {
+        use super::super::{BoxedSpawnedProcess, ProcessFailure, SpawnedProcess};
+        use super::*;
+
+        struct NoopPropHandle;
+
+        impl SpawnedProcess for NoopPropHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+
+        mod from_error {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_error_and_omits_stop_handle(detail in "[a-z0-9 ]{0,24}") {
+                    let err = ProcessError::IoFailed(detail);
+                    let failure = ProcessFailure::from_error(err.clone());
+                    prop_assert_eq!(failure.error, err);
+                    prop_assert!(failure.unconfirmed_stop.is_none());
+                }
+            }
+        }
+
+        mod with_unconfirmed_stop {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_error_and_retains_stop_handle(detail in "[a-z0-9 ]{0,24}") {
+                    let err = ProcessError::UnconfirmedTermination(detail);
+                    let failure = ProcessFailure::with_unconfirmed_stop(
+                        err.clone(),
+                        BoxedSpawnedProcess::new(Box::new(NoopPropHandle)),
+                    );
+                    prop_assert_eq!(failure.error, err);
+                    prop_assert!(failure.unconfirmed_stop.is_some());
                 }
             }
         }
