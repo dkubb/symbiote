@@ -7246,7 +7246,9 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         {
             let line = expr_struct.path.segments.first().map_or(1, |s| s.ident.span().start().line);
             self.ctx.record_match(port, line);
-            return;
+            if self.ctx.violation.is_some() {
+                return;
+            }
         }
         syn::visit::visit_expr_struct(self, expr_struct);
     }
@@ -10639,6 +10641,78 @@ runs:
             err.contains("crates/demo-core/src/child.rs") && err.contains("demo-rt::SystemClock"),
             "unexpected error: {err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn composition_root_isolation_scans_nested_constructors_inside_exempt_struct_literals()
+    -> Result<(), String> {
+        let dir = setup_composition_root_fixture("composition-root-nested-struct")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        for (label, runner_src) in [
+            (
+                "explicit exempt struct literal field",
+                concat!(
+                    "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                    "impl StdProcessRunner {\n",
+                    "    pub fn new() -> Self {\n",
+                    "        crate::StdProcessRunner { clock: demo_rt::SystemClock::new() }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "Self exempt struct literal field",
+                concat!(
+                    "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                    "impl crate::StdProcessRunner {\n",
+                    "    pub fn new() -> Self {\n",
+                    "        Self { clock: demo_rt::SystemClock::new() }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "exempt struct literal rest base expression",
+                concat!(
+                    "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                    "fn mk(_c: demo_rt::SystemClock) -> StdProcessRunner { loop {} }\n",
+                    "impl crate::StdProcessRunner {\n",
+                    "    pub fn new() -> Self {\n",
+                    "        Self { ..mk(demo_rt::SystemClock::new()) }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ] {
+            dir.write("crates/demo-cli/src/runner.rs", runner_src)?;
+            let err =
+                super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+            assert!(
+                err.contains("crates/demo-cli/src/runner.rs")
+                    && err.contains("demo-rt::SystemClock"),
+                "case `{label}` expected runner.rs and SystemClock, got: {err}"
+            );
+        }
 
         Ok(())
     }
