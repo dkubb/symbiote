@@ -10819,6 +10819,7 @@ struct CompletedPlanTask {
     id: String,
     git_head_revision: Option<String>,
     has_evidence_or_waiver: bool,
+    is_decision_record: bool,
 }
 
 /// Enforce that every `completed` task in `plan.yaml` has a resolvable
@@ -10884,6 +10885,7 @@ fn check_plan_yaml_provenance_with(
     let mut observed_broken_oids = BTreeSet::new();
     for task in &completed {
         let oid_problem = match task.git_head_revision.as_deref() {
+            None if task.is_decision_record => None,
             None => Some("missing `git_head_revision`".to_owned()),
             Some(rev) if !is_valid_git_oid_syntax(rev) => {
                 Some(format!("invalid OID syntax `{rev}`"))
@@ -10945,6 +10947,9 @@ fn parse_completed_plan_tasks(
     let rev_key = Yaml::String("git_head_revision".to_owned());
     let ev_key = Yaml::String("evidence".to_owned());
     let waived_key = Yaml::String("evidence_waived".to_owned());
+    let decision_key = Yaml::String("decision".to_owned());
+    let answer_key = Yaml::String("answer".to_owned());
+    let decision_maker_key = Yaml::String("decision_maker".to_owned());
 
     let mut seen_ids = BTreeSet::new();
     let mut completed = Vec::new();
@@ -10979,10 +10984,16 @@ fn parse_completed_plan_tasks(
             .map(str::to_owned);
         let has_evidence = map.get(&ev_key).is_some_and(yaml_value_is_non_empty);
         let has_waiver = map.get(&waived_key).is_some_and(yaml_value_is_non_empty);
+        let is_decision_record = map.get(&decision_key).and_then(Yaml::as_hash).is_some_and(|d| {
+            d.get(&answer_key).is_some_and(yaml_value_is_non_empty)
+                && d.get(&decision_maker_key).is_some_and(yaml_value_is_non_empty)
+                && d.get(&ev_key).is_some_and(yaml_value_is_non_empty)
+        });
         completed.push(CompletedPlanTask {
             id: id.to_owned(),
             git_head_revision,
-            has_evidence_or_waiver: has_evidence || has_waiver,
+            has_evidence_or_waiver: has_evidence || has_waiver || is_decision_record,
+            is_decision_record,
         });
     }
 
@@ -17173,7 +17184,7 @@ runs:
         let head_oid = init_temp_git_repo(&dir.path)?;
         let broken_oid = "0ff7b1d452f00000000000000000000000000000";
 
-        // Positive fixture: valid commit OID + evidence / evidence_waived + allowlisted legacy debt.
+        // Positive fixture: valid commit OID + evidence / evidence_waived + decision record + allowlisted legacy debt.
         dir.write(
             "plan.yaml",
             &format!(
@@ -17187,6 +17198,12 @@ runs:
                     "  status: completed\n",
                     "  git_head_revision: {head_oid}\n",
                     "  evidence_waived: 'docs-only migration'\n",
+                    "- id: T-OK-DECISION\n",
+                    "  status: completed\n",
+                    "  decision:\n",
+                    "    answer: 'Keep single leaf crate'\n",
+                    "    decision_maker: 'Dan Kubb'\n",
+                    "    evidence: 'Recorded in triage'\n",
                     "- id: T-LEGACY-DEBT\n",
                     "  status: completed\n",
                     "  git_head_revision: {broken_oid}\n",
@@ -17205,6 +17222,41 @@ runs:
             ),
             Ok(())
         );
+
+        // Negative: decision task missing decision.evidence fails.
+        dir.write(
+            "plan.yaml",
+            concat!(
+                "tasks:\n",
+                "- id: T-BAD-DECISION\n",
+                "  status: completed\n",
+                "  decision:\n",
+                "    answer: 'Keep'\n",
+                "    decision_maker: 'Dan Kubb'\n",
+            ),
+        )?;
+        let bad_decision = super::check_plan_yaml_provenance_with(&dir.path, &[], &[]);
+        assert!(bad_decision.as_ref().is_err_and(|m| m.contains("T-BAD-DECISION")));
+
+        // Negative: decision task carrying a bogus git_head_revision still fails OID validation.
+        dir.write(
+            "plan.yaml",
+            &format!(
+                concat!(
+                    "tasks:\n",
+                    "- id: T-BAD-DECISION-OID\n",
+                    "  status: completed\n",
+                    "  git_head_revision: {broken_oid}\n",
+                    "  decision:\n",
+                    "    answer: 'Keep'\n",
+                    "    decision_maker: 'Dan Kubb'\n",
+                    "    evidence: 'Recorded'\n",
+                ),
+                broken_oid = broken_oid,
+            ),
+        )?;
+        let bad_decision_oid = super::check_plan_yaml_provenance_with(&dir.path, &[], &[]);
+        assert!(bad_decision_oid.as_ref().is_err_and(|m| m.contains("T-BAD-DECISION-OID")));
 
         // Negative: new completed task missing both evidence and evidence_waived fails.
         dir.write(
