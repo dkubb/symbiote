@@ -941,40 +941,50 @@ mod tests {
     mod splice_error {
         use super::*;
 
-        mod display {
+        mod fmt {
             use super::*;
 
-            mod fmt {
+            mod display {
                 use super::*;
 
-                #[test]
-                fn formats_every_variant_with_diagnostic_details() {
-                    let cases = [
-                        (SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()), "7"),
-                        (SpliceError::PlaceLimitExceeded { total: 257, max: 256 }, "257"),
-                        (SpliceError::TransitionLimitExceeded { total: 258, max: 256 }, "258"),
-                        (
-                            SpliceError::OutputPortLimitExceeded {
-                                transition: TransitionId::const_new::<3>(),
-                                count: 66,
-                                max: 64,
-                            },
-                            "66",
-                        ),
-                        (
-                            SpliceError::TerminalInDegreeExceeded {
-                                place: PlaceId::const_new::<5>(),
-                                in_degree: 2,
-                            },
-                            "in-degree 2",
-                        ),
-                        (SpliceError::EmptyTargetOutputs, "at least one place"),
-                        (SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<9>()), "9"),
-                        (SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()), "entry"),
-                    ];
-                    for (err, needle) in cases {
-                        let rendered = err.to_string();
-                        assert!(rendered.contains(needle));
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn formats_every_variant_with_diagnostic_details() {
+                        let cases = [
+                            (
+                                SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()),
+                                "7",
+                            ),
+                            (SpliceError::PlaceLimitExceeded { total: 257, max: 256 }, "257"),
+                            (SpliceError::TransitionLimitExceeded { total: 258, max: 256 }, "258"),
+                            (
+                                SpliceError::OutputPortLimitExceeded {
+                                    transition: TransitionId::const_new::<3>(),
+                                    count: 66,
+                                    max: 64,
+                                },
+                                "66",
+                            ),
+                            (
+                                SpliceError::TerminalInDegreeExceeded {
+                                    place: PlaceId::const_new::<5>(),
+                                    in_degree: 2,
+                                },
+                                "in-degree 2",
+                            ),
+                            (SpliceError::EmptyTargetOutputs, "at least one place"),
+                            (SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<9>()), "9"),
+                            (
+                                SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()),
+                                "entry",
+                            ),
+                        ];
+                        for (err, needle) in cases {
+                            let rendered = err.to_string();
+                            assert!(rendered.contains(needle));
+                        }
                     }
                 }
             }
@@ -1633,35 +1643,42 @@ mod proptests {
     mod splice_error {
         use super::*;
 
-        mod display {
+        mod fmt {
             use super::*;
 
-            mod fmt {
+            mod display {
                 use super::*;
 
-                proptest! {
-                    #[test]
-                    fn renders_non_empty_messages_with_numeric_ids(
-                        id_raw in 1u16..=4096u16,
-                        count in 2usize..=512usize,
-                    ) {
-                        if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
-                            let variants = [
-                                SpliceError::UnknownTargetTransition(tr),
-                                SpliceError::PlaceLimitExceeded { total: count, max: 256 },
-                                SpliceError::TransitionLimitExceeded { total: count, max: 256 },
-                                SpliceError::OutputPortLimitExceeded {
-                                    transition: tr,
-                                    count,
-                                    max: MAX_OUTPUT_PLACES,
-                                },
-                                SpliceError::TerminalInDegreeExceeded { place, in_degree: count },
-                                SpliceError::EmptyTargetOutputs,
-                                SpliceError::UnknownTargetOutputPlace(place),
-                                SpliceError::TargetOutputTargetsEntry(place),
-                            ];
-                            for err in variants {
-                                prop_assert!(!err.to_string().is_empty());
+                mod fmt {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_non_empty_messages_with_numeric_ids(
+                            id_raw in 1u16..=4096u16,
+                            count in 2usize..=512usize,
+                        ) {
+                            if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
+                                let variants = [
+                                    SpliceError::UnknownTargetTransition(tr),
+                                    SpliceError::PlaceLimitExceeded { total: count, max: 256 },
+                                    SpliceError::TransitionLimitExceeded { total: count, max: 256 },
+                                    SpliceError::OutputPortLimitExceeded {
+                                        transition: tr,
+                                        count,
+                                        max: MAX_OUTPUT_PLACES,
+                                    },
+                                    SpliceError::TerminalInDegreeExceeded {
+                                        place,
+                                        in_degree: count,
+                                    },
+                                    SpliceError::EmptyTargetOutputs,
+                                    SpliceError::UnknownTargetOutputPlace(place),
+                                    SpliceError::TargetOutputTargetsEntry(place),
+                                ];
+                                for err in variants {
+                                    prop_assert!(!err.to_string().is_empty());
+                                }
                             }
                         }
                     }
