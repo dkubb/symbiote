@@ -2932,42 +2932,92 @@ mod proptests {
                 fn matches_flattened_summarize_actions_across_nested_composites(
                     budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
                     prefix_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
-                    child_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
+                    inner_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
+                    sibling_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
                 ) {
                     let built = test_policy(budgets)
                         .zip(build_action_vec(prefix_kinds))
-                        .zip(build_action_vec(child_kinds));
+                        .zip(build_action_vec(inner_kinds))
+                        .zip(build_action_vec(sibling_kinds));
                     prop_assert!(built.is_some());
-                    if let Some(((policy, prefix), child_actions)) = built {
-                        let child_wf = sequence(child_actions.clone()).ok();
-                        let p1 = PlaceId::const_new::<1>();
-                        let p2 = PlaceId::const_new::<2>();
-                        let p3 = PlaceId::const_new::<3>();
-                        let combined = child_wf.and_then(|cwf| {
-                            let t1 = Transition::try_atomic(
-                                TransitionId::const_new::<1>(),
-                                vec![InputPort::dependency(p1, None)],
-                                vec![p2],
-                                prefix[0].clone(),
-                            )
-                            .ok();
-                            let t2 = Transition::try_composite(
-                                TransitionId::const_new::<2>(),
-                                vec![InputPort::dependency(p2, None)],
-                                vec![p3],
-                                cwf,
-                            )
-                            .ok();
-                            t1.zip(t2)
-                                .and_then(|(a, b)| {
-                                    PetriNet::try_new(vec![p1, p2, p3], vec![a, b]).ok()
+                    if let Some((((policy, prefix), inner_actions), sibling_actions)) = built {
+                        let nested_child = sequence(inner_actions.clone())
+                            .ok()
+                            .and_then(|wf| composite_step(wf).ok());
+                        let sibling_wf = sequence(sibling_actions.clone()).ok();
+                        let combined = nested_child.zip(sibling_wf).and_then(|(nested, sibling)| {
+                            let place_count = prefix.len() + 3;
+                            let places = (1..=place_count)
+                                .map(|idx| {
+                                    u16::try_from(idx)
+                                        .ok()
+                                        .and_then(|n| PlaceId::try_new(n).ok())
                                 })
-                                .and_then(|net| WorkflowNet::try_new(net, p1, p3, Vec::new()).ok())
+                                .collect::<Option<Vec<_>>>();
+                            places.and_then(|places| {
+                                let atomic_trs = prefix
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, action)| {
+                                        u16::try_from(idx + 1)
+                                            .ok()
+                                            .and_then(|n| TransitionId::try_new(n).ok())
+                                            .and_then(|tid| {
+                                                Transition::try_atomic(
+                                                    tid,
+                                                    vec![InputPort::dependency(places[idx], None)],
+                                                    vec![places[idx + 1]],
+                                                    action.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                    })
+                                    .collect::<Option<Vec<_>>>();
+                                let nested_tr = u16::try_from(prefix.len() + 1)
+                                    .ok()
+                                    .and_then(|n| TransitionId::try_new(n).ok())
+                                    .and_then(|tid| {
+                                        Transition::try_composite(
+                                            tid,
+                                            vec![InputPort::dependency(places[prefix.len()], None)],
+                                            vec![places[prefix.len() + 1]],
+                                            nested,
+                                        )
+                                        .ok()
+                                    });
+                                let sibling_tr = u16::try_from(prefix.len() + 2)
+                                    .ok()
+                                    .and_then(|n| TransitionId::try_new(n).ok())
+                                    .and_then(|tid| {
+                                        Transition::try_composite(
+                                            tid,
+                                            vec![InputPort::dependency(
+                                                places[prefix.len() + 1],
+                                                None,
+                                            )],
+                                            vec![places[prefix.len() + 2]],
+                                            sibling,
+                                        )
+                                        .ok()
+                                    });
+                                atomic_trs.zip(nested_tr).zip(sibling_tr).and_then(
+                                    |((mut transitions, nested_tr), sibling_tr)| {
+                                        transitions.push(nested_tr);
+                                        transitions.push(sibling_tr);
+                                        let start = places[0];
+                                        let end = places[place_count - 1];
+                                        PetriNet::try_new(places, transitions).ok().and_then(|net| {
+                                            WorkflowNet::try_new(net, start, end, Vec::new()).ok()
+                                        })
+                                    },
+                                )
+                            })
                         });
                         prop_assert!(combined.is_some());
                         if let Some(wf) = combined {
-                            let mut flattened = vec![prefix[0].clone()];
-                            flattened.extend(child_actions);
+                            let mut flattened = prefix;
+                            flattened.extend(inner_actions);
+                            flattened.extend(sibling_actions);
                             let expected = WorkflowCostSummary::summarize_actions(&policy, &flattened);
                             prop_assert_eq!(policy.summarize_workflow(&wf).ok(), expected);
                         }
