@@ -2,10 +2,11 @@ tasks:
 - id: T-BACKFILL-GHERKIN-PARITY
   title: Backfill Gherkin spec scenarios and @EL tag bindings missed during lockstep development
   description: 'Maturity: publishable. Backfill work owned by the main Symbiote worker for Gherkin specification parity that should have been completed in lockstep with implementation under symbiote-sdlc: (1) bind all 13 existing scenarios (@EL-01..@EL-13) in spec/features/event-log.feature to executable tests in crates/symbiote-event-log/ and remove UNBOUND_GHERKIN_TAG_ALLOWLIST from xtask/src/verify_checks.rs (check_gherkin_scenario_tag_parity fails loudly on stale allowlist entries once bound); (2) add missing Gherkin .feature scenarios (in ASD-STE100 Strict prose using approved spec/GLOSSARY.md terms) and @TAG-bound executable tests for public behavioral changes landed after 0ae0b35: ResponseSchemaProfile and OpenAI strict schema rendering in adapter-cli and adapter-llm (bf12b4b, 5a85d73, 770d842), the symbiote binary alias alongside sym (f02a548), the TaskBinding capability upper bound 1001..=1256 (f7b4def), and length-prefixed schema_id plus ColoredToken JsonSchema fixes (961dd25, cc4320a, 5117a0f); (3) pass cargo xtask ci and cargo xtask verify with zero allowlisted Gherkin tags.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/gherkin-parity-backfill
-  git_base_revision: 2cfbe236e89e59cae59c97c04aa39827e24507b1
+  git_base_revision: d8a26f363ea189ccb324045f9e95a294e71f0337
+  git_head_revision: f30822f8bd980e97f187e3ade10620946f782826
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
