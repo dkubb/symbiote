@@ -1132,6 +1132,7 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
 
         let effective_timeout =
             effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
+        let start_mono = self.clock.now();
         let (run_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
             Some(deadline_epoch) => {
                 let now_epoch = self.clock.now_epoch_millis();
@@ -1150,13 +1151,13 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                     .saturating_sub(now_epoch.as_millis())
                     .min(effective_timeout.as_millis());
                 let run_timeout = timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+                let live_deadline = start_mono.saturating_add_millis(remaining_ms);
                 (run_timeout, Some(remaining_ms), live_deadline)
             }
             None => (
                 effective_timeout,
                 None,
-                self.clock.now().saturating_add_millis(effective_timeout.as_millis()),
+                start_mono.saturating_add_millis(effective_timeout.as_millis()),
             ),
         };
 
@@ -1408,10 +1409,21 @@ struct LiveProcess<H> {
     handle: H,
     state: LiveProcessState,
     deadline: MonotonicInstant,
+    deadline_epoch_ms: Option<EpochMillis>,
     _schema_file: Option<Box<dyn core::any::Any + Send>>,
 }
 
 impl<H: SpawnedProcess> LiveProcess<H> {
+    fn is_expired<C: ClockPort>(
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
+        clock: &C,
+    ) -> bool {
+        clock.now().has_reached(deadline)
+            || deadline_epoch_ms
+                .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline))
+    }
+
     fn poll_step<C: ClockPort>(
         &mut self,
         job_id: JobId,
@@ -1433,7 +1445,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         provider: CliProviderKind,
         clock: &C,
     ) -> Option<CompletedCliJob> {
-        if clock.now().has_reached(self.deadline) {
+        if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
             if self.handle.kill().is_ok() {
                 return Some(StopReason::TimedOut.into_confirmed_completion(job_id));
             }
@@ -1446,7 +1458,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.try_wait() {
             Ok(Some(output)) => {
-                if clock.now().has_reached(self.deadline) {
+                if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
                     return Some(StopReason::TimedOut.into_confirmed_completion(job_id));
                 }
                 let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
@@ -1496,23 +1508,23 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput(output) => {
-                let now = clock.now();
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
                     reason,
                     &output,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ));
             }
             ProcessStopStatus::ConfirmedStopped => {
-                let now = clock.now();
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ));
             }
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {}
@@ -1538,33 +1550,37 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput(output) => {
-                let now = clock.now();
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
                     reason,
                     &output,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ))
             }
-            ProcessStopStatus::ConfirmedStopped => {
-                let now = clock.now();
-                Some(Self::complete_after_confirmed_stop(job_id, reason, now, self.deadline))
-            }
+            ProcessStopStatus::ConfirmedStopped => Some(Self::complete_after_confirmed_stop(
+                job_id,
+                reason,
+                clock,
+                self.deadline,
+                self.deadline_epoch_ms,
+            )),
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
         }
     }
 
-    fn complete_after_confirmed_stop(
+    fn complete_after_confirmed_stop<C: ClockPort>(
         job_id: JobId,
         reason: &StopReason,
-        now: MonotonicInstant,
+        clock: &C,
         deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedCliJob {
         match reason {
             StopReason::Cancelled => {
-                if now.has_reached(deadline) {
+                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     StopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     StopReason::Cancelled.into_confirmed_completion(job_id)
@@ -1576,17 +1592,18 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
     }
 
-    fn complete_after_confirmed_exit(
+    fn complete_after_confirmed_exit<C: ClockPort>(
         job_id: JobId,
         provider: CliProviderKind,
         reason: &StopReason,
         output: &ProcessOutput,
-        now: MonotonicInstant,
+        clock: &C,
         deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedCliJob {
         match reason {
             StopReason::Cancelled => {
-                if now.has_reached(deadline) {
+                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     StopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     let (report, diagnostic) = translate_cli_output(provider, job_id, output);
@@ -1777,6 +1794,7 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                 Ok(PreparedCliJob::Command { spec, schema_file }) => {
                     let effective_timeout =
                         effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
+                    let start_mono = self.clock.now();
                     let (spawn_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
                         Some(deadline_epoch) => {
                             let now_epoch = self.clock.now_epoch_millis();
@@ -1797,14 +1815,13 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                                 .min(effective_timeout.as_millis());
                             let spawn_timeout =
                                 timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                            let live_deadline =
-                                self.clock.now().saturating_add_millis(remaining_ms);
+                            let live_deadline = start_mono.saturating_add_millis(remaining_ms);
                             (spawn_timeout, Some(remaining_ms), live_deadline)
                         }
                         None => (
                             effective_timeout,
                             None,
-                            self.clock.now().saturating_add_millis(effective_timeout.as_millis()),
+                            start_mono.saturating_add_millis(effective_timeout.as_millis()),
                         ),
                     };
 
@@ -1822,6 +1839,7 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                                 handle,
                                 state: LiveProcessState::Running,
                                 deadline: live_deadline,
+                                deadline_epoch_ms: job.deadline_epoch_ms,
                                 _schema_file: retained_schema,
                             })
                         }
@@ -5897,6 +5915,124 @@ mod tests {
             );
             assert_eq!(conc_port.in_flight_count(), 0);
             assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
+        }
+
+        struct ScriptedClock {
+            mono: Mutex<VecDeque<u64>>,
+            epoch: Mutex<VecDeque<u64>>,
+        }
+
+        impl ClockPort for ScriptedClock {
+            fn now(&self) -> MonotonicInstant {
+                let ms = self
+                    .mono
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
+                    .unwrap_or(0);
+                MonotonicInstant::from_millis(ms)
+            }
+
+            fn now_epoch_millis(&self) -> symbiote_runtime::EpochMillis {
+                let ms = self
+                    .epoch
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
+                    .unwrap_or(0);
+                symbiote_runtime::EpochMillis::from_millis(ms)
+            }
+
+            fn sleep(&self, _duration: Duration) {}
+        }
+
+        #[test]
+        fn concurrent_cli_worker_rejects_result_after_durable_deadline_and_anchors_monotonic_first()
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            use symbiote_runtime::EpochMillis;
+
+            let valid_output = ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: serde_json::json!({
+                    "status": "SUCCESS",
+                    "conversation_id": "conv-durable",
+                    "structured_output": { "outcome": 1, "context_delta": ["late"] }
+                })
+                .to_string(),
+                stderr: String::new(),
+            };
+
+            // Case 1 (Pass 41 table): durable=1000, dispatch epoch=800, poll mono=950,
+            // poll epoch=1050 -> MUST reject as TimedOut even though mono < 1000.
+            let clock1 = Arc::new(ScriptedClock {
+                mono: Mutex::new(VecDeque::from([800, 950])),
+                epoch: Mutex::new(VecDeque::from([800, 1_050])),
+            });
+            let killed1 = Arc::new(AtomicBool::new(false));
+            let mut spawner1 = ScriptedSpawner::default();
+            spawner1.next.push_back(Ok(ScriptedHandle::new(
+                Some(Ok(valid_output.clone())),
+                Arc::clone(&killed1),
+            )));
+            let mut port1 = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
+                spawner1,
+                clock1,
+                Vec::new(),
+            );
+            let mut job1 =
+                make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            job1.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+            assert_eq!(port1.dispatch(job1), Ok(()));
+            assert_eq!(
+                port1.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port1.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::TimedOut,
+                })
+            );
+            assert!(killed1.load(Ordering::Acquire));
+
+            // Case 2: Preemption between monotonic anchor (800) and epoch sample (950) with
+            // durable=1000 anchors live_deadline=850 (800 + 50), so poll at mono=900,
+            // epoch=999 still rejects as TimedOut without extending the budget.
+            let clock2 = Arc::new(ScriptedClock {
+                mono: Mutex::new(VecDeque::from([800, 900])),
+                epoch: Mutex::new(VecDeque::from([950, 999])),
+            });
+            let killed2 = Arc::new(AtomicBool::new(false));
+            let mut spawner2 = ScriptedSpawner::default();
+            spawner2
+                .next
+                .push_back(Ok(ScriptedHandle::new(Some(Ok(valid_output)), Arc::clone(&killed2))));
+            let mut port2 = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
+                spawner2,
+                clock2,
+                Vec::new(),
+            );
+            let mut job2 =
+                make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+            job2.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+            assert_eq!(port2.dispatch(job2), Ok(()));
+            assert_eq!(
+                port2.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            assert_eq!(
+                port2.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<2>(),
+                    reason: FailureKind::TimedOut,
+                })
+            );
+            assert!(killed2.load(Ordering::Acquire));
         }
     }
 }
