@@ -1234,6 +1234,46 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     Ok(())
 }
 
+fn assert_invalid_isolated_target_outputs_rejected(
+    term_parent: &WorkflowNet<String, GuardTag>,
+    c1: &WorkflowNet<String, GuardTag>,
+) {
+    assert_eq!(
+        term_parent.splice_isolated_with_reservation(
+            t(2),
+            c1,
+            &[p(3), p(3)],
+            &SpliceReservation::empty()
+        ),
+        Err(SpliceError::TerminalInDegreeExceeded { place: p(3), in_degree: 2 })
+    );
+    assert_eq!(
+        term_parent.splice_isolated_with_reservation(t(2), c1, &[], &SpliceReservation::empty()),
+        Err(SpliceError::EmptyTargetOutputs)
+    );
+    assert!(SpliceError::EmptyTargetOutputs.to_string().contains("at least one place"));
+    assert_eq!(
+        term_parent.splice_isolated_with_reservation(
+            t(2),
+            c1,
+            &[p(99)],
+            &SpliceReservation::empty()
+        ),
+        Err(SpliceError::UnknownTargetOutputPlace(p(99)))
+    );
+    assert!(SpliceError::UnknownTargetOutputPlace(p(99)).to_string().contains("99"));
+    assert_eq!(
+        term_parent.splice_isolated_with_reservation(
+            t(2),
+            c1,
+            &[p(1)],
+            &SpliceReservation::empty()
+        ),
+        Err(SpliceError::TargetOutputTargetsEntry(p(1)))
+    );
+    assert!(SpliceError::TargetOutputTargetsEntry(p(1)).to_string().contains("entry"));
+}
+
 fn assert_terminal_target_isolated_splices_valid(
     c1: &WorkflowNet<String, GuardTag>,
     c2: &WorkflowNet<String, GuardTag>,
@@ -1286,6 +1326,7 @@ fn assert_terminal_target_isolated_splices_valid(
         term_parent.splice_isolated(t(2), &two_writer_child),
         Err(SpliceError::TerminalInDegreeExceeded { place: p(3), in_degree: 2 })
     );
+    assert_invalid_isolated_target_outputs_rejected(&term_parent, c1);
     let term_iso_1 = term_parent.splice_isolated(t(2), c1)?;
     let term_iso_1_trs: Vec<TransitionId> =
         term_iso_1.workflow().net().transitions().iter().map(Transition::id).collect();

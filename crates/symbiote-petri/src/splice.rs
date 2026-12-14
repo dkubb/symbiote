@@ -48,6 +48,12 @@ pub enum SpliceError {
         /// Resulting incoming arc count after splicing.
         in_degree: usize,
     },
+    /// Explicit target output slice for an isolated splice was empty.
+    EmptyTargetOutputs,
+    /// Explicit target output `PlaceId` is not declared in the parent `WorkflowNet`.
+    UnknownTargetOutputPlace(PlaceId),
+    /// Explicit target output targets the parent `WorkflowNet`'s unwritten `entry` place.
+    TargetOutputTargetsEntry(PlaceId),
 }
 
 impl fmt::Display for SpliceError {
@@ -70,6 +76,19 @@ impl fmt::Display for SpliceError {
             Self::TerminalInDegreeExceeded { place, in_degree } => write!(
                 f,
                 "spliced terminal place {} would have in-degree {in_degree} instead of 1",
+                place.as_inner()
+            ),
+            Self::EmptyTargetOutputs => {
+                f.write_str("isolated splice target outputs must declare at least one place")
+            }
+            Self::UnknownTargetOutputPlace(place) => write!(
+                f,
+                "isolated splice target output place {} is not declared in workflow net",
+                place.as_inner()
+            ),
+            Self::TargetOutputTargetsEntry(place) => write!(
+                f,
+                "isolated splice target output place {} cannot target workflow entry",
                 place.as_inner()
             ),
         }
@@ -390,11 +409,19 @@ fn validate_splice_bounds_and_terminals<A, G>(
     let child_exit_in_degree =
         count_place_occurrences(&child_outputs_raw, *child.exit().as_inner());
 
+    let mut terminal_target_counts: BTreeMap<PlaceId, usize> = BTreeMap::new();
     for &out_place in target_outputs {
-        if parent.is_terminal(out_place) && child_exit_in_degree != 1 {
+        if parent.is_terminal(out_place) {
+            let count = terminal_target_counts.entry(out_place).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+    for (term_place, occurrences) in terminal_target_counts {
+        let effective_in_degree = occurrences.saturating_mul(child_exit_in_degree);
+        if effective_in_degree != 1 {
             return Err(SpliceError::TerminalInDegreeExceeded {
-                place: out_place,
-                in_degree: child_exit_in_degree,
+                place: term_place,
+                in_degree: effective_in_degree,
             });
         }
     }
@@ -430,6 +457,24 @@ fn validate_splice_bounds_and_terminals<A, G>(
     }
 
     Ok(child_non_exit_places)
+}
+
+fn validate_explicit_target_outputs<A, G>(
+    parent: &WorkflowNet<A, G>,
+    target_outputs: &[PlaceId],
+) -> Result<(), SpliceError> {
+    if target_outputs.is_empty() {
+        return Err(SpliceError::EmptyTargetOutputs);
+    }
+    for &out_place in target_outputs {
+        if !parent.net().has_place(out_place) {
+            return Err(SpliceError::UnknownTargetOutputPlace(out_place));
+        }
+        if out_place == parent.entry() {
+            return Err(SpliceError::TargetOutputTargetsEntry(out_place));
+        }
+    }
+    Ok(())
 }
 
 fn validate_splice_preconditions<'a, A, G>(
@@ -625,9 +670,11 @@ impl<A, G> WorkflowNet<A, G> {
     ///
     /// # Errors
     ///
-    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
-    /// or rewritten output counts exceed bounds, fresh identifier space is
-    /// exhausted, or a `Terminal` target would violate `child_exit_in_degree == 1`.
+    /// Returns [`SpliceError`] when `target` is absent, `target_outputs` is
+    /// empty, names an undeclared place, targets `self.entry()`, combined
+    /// place/transition or rewritten output counts exceed bounds, fresh
+    /// identifier space is exhausted, or a `Terminal` target would violate
+    /// exact in-degree 1 (`occurrences * child_exit_in_degree == 1`).
     pub fn splice_isolated_with_reservation(
         &self,
         target: TransitionId,
@@ -642,6 +689,7 @@ impl<A, G> WorkflowNet<A, G> {
         if self.net().transition(target).is_none() {
             return Err(SpliceError::UnknownTargetTransition(target));
         }
+        validate_explicit_target_outputs(self, target_outputs)?;
         let _child_non_exit_places =
             validate_splice_bounds_and_terminals(self, child, target_outputs, reservation)?;
 

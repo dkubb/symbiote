@@ -227,6 +227,9 @@ pub enum SpliceRejectionReason {
     /// Wiring child `exit` onto a parent `Terminal` would violate exact in-degree 1.
     #[verin(wire = "terminal_in_degree_exceeded")]
     TerminalInDegreeExceeded,
+    /// Explicit isolated-splice target outputs violated parent place or routing invariants.
+    #[verin(wire = "invalid_target_outputs")]
+    InvalidTargetOutputs,
     /// No strictly greater `RevisionId` remains available below `RevisionId::MAX`.
     #[verin(wire = "revision_space_exhausted")]
     RevisionSpaceExhausted,
@@ -243,6 +246,9 @@ impl SpliceRejectionReason {
             SpliceError::TransitionLimitExceeded { .. } => Self::TransitionLimitExceeded,
             SpliceError::OutputPortLimitExceeded { .. } => Self::OutputPortLimitExceeded,
             SpliceError::TerminalInDegreeExceeded { .. } => Self::TerminalInDegreeExceeded,
+            SpliceError::EmptyTargetOutputs
+            | SpliceError::UnknownTargetOutputPlace(_)
+            | SpliceError::TargetOutputTargetsEntry(_) => Self::InvalidTargetOutputs,
         }
     }
 }
@@ -1261,7 +1267,7 @@ mod tests {
 
     #[test]
     fn splice_rejection_reason_closed_set_and_splice_error_mapping() {
-        assert_eq!(SpliceRejectionReason::members().len(), 6);
+        assert_eq!(SpliceRejectionReason::members().len(), 7);
         assert!(RevisionId::const_new::<1>().has_next());
         assert_eq!(RevisionId::const_new::<1>().next(), Some(RevisionId::const_new::<2>()));
         assert!(!RevisionId::MAX.has_next());
@@ -1282,7 +1288,7 @@ mod tests {
             );
             assert_eq!(reason.to_string(), reason.as_str());
         }
-        assert_eq!(SpliceRejectionReason::verus_from_index(6), None);
+        assert_eq!(SpliceRejectionReason::verus_from_index(7), None);
         assert_eq!(SpliceRejectionReason::verus_parse_bytes(b"unknown"), None);
         assert!(SpliceRejectionReason::parse("unknown").is_err());
         assert!(SpliceRejectionReason::from_str("unknown").is_err());
@@ -1318,6 +1324,18 @@ mod tests {
                 in_degree: 2,
             }),
             SpliceRejectionReason::TerminalInDegreeExceeded
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::EmptyTargetOutputs),
+            SpliceRejectionReason::InvalidTargetOutputs
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::UnknownTargetOutputPlace(p1)),
+            SpliceRejectionReason::InvalidTargetOutputs
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::TargetOutputTargetsEntry(p1)),
+            SpliceRejectionReason::InvalidTargetOutputs
         );
     }
 
@@ -1679,9 +1697,9 @@ mod proptests {
         }
 
         #[test]
-        fn splice_rejection_reason_index_round_trips(idx in 0usize..=8) {
+        fn splice_rejection_reason_index_round_trips(idx in 0usize..=9) {
             let parsed = SpliceRejectionReason::verus_from_index(idx);
-            prop_assert_eq!(parsed.is_some(), idx < 6);
+            prop_assert_eq!(parsed.is_some(), idx < 7);
             if let Some(reason) = parsed {
                 prop_assert_eq!(
                     SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
