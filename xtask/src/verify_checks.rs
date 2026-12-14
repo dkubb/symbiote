@@ -6603,6 +6603,15 @@ impl CrateExportGraph {
         crate_ident: &str,
         rel_target: &[String],
     ) -> Vec<Vec<String>> {
+        self.export_paths_for(crate_ident, rel_target, false)
+    }
+
+    fn export_paths_for(
+        &self,
+        crate_ident: &str,
+        rel_target: &[String],
+        include_private_mods: bool,
+    ) -> Vec<Vec<String>> {
         let (explicit_exports, glob_exports) = self.resolve_reexports();
         let mut results = Vec::new();
         let mut queue: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
@@ -6644,11 +6653,22 @@ impl CrateExportGraph {
                         results.push(full);
                     }
                 }
-                if is_pub_edge && self.modules.contains_key(&dest) && public_prefix.len() < 8 {
+                if (is_pub_edge || include_private_mods)
+                    && self.modules.contains_key(&dest)
+                    && public_prefix.len() < 8
+                {
                     let mut next_prefix = public_prefix.clone();
                     next_prefix.push(name);
                     queue.push((next_prefix, dest));
                 }
+            }
+        }
+        if include_private_mods {
+            let mut canonical = Vec::with_capacity(1 + rel_target.len());
+            canonical.push(crate_ident.to_owned());
+            canonical.extend(rel_target.iter().cloned());
+            if !results.contains(&canonical) {
+                results.push(canonical);
             }
         }
         results
@@ -8052,6 +8072,234 @@ impl ConcretePortInfo {
     }
 }
 
+struct ConcretePortCatalog {
+    port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
+    public_paths: BTreeMap<Vec<String>, (String, String)>,
+    internal_paths: BTreeMap<Vec<String>, (String, String)>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "export graph traversal threads repo root, package dir, file, module path, cfg, cycle guard, and concrete type targets"
+)]
+fn collect_concrete_port_exports_in_file(
+    repo_root: &Path,
+    pkg_dir: &Path,
+    file: &Path,
+    is_root_or_path_attr: bool,
+    mod_path: &[String],
+    inherited_cfg: &CfgExpr,
+    wanted_defs: &BTreeSet<(String, String)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateExportGraph,
+    found_targets: &mut BTreeMap<(String, String), Vec<Vec<String>>>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let result = (|| {
+        let content = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+            return Ok(());
+        };
+        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let (path_attr_dir, submod_dir) =
+            module_search_dirs_for_known_root(file, is_root_or_path_attr);
+        let rel_file = normalize_repo_rel_path(repo_root, file);
+        collect_concrete_port_exports_in_items(
+            repo_root,
+            pkg_dir,
+            file,
+            &rel_file,
+            file_dir,
+            &path_attr_dir,
+            &submod_dir,
+            mod_path,
+            &file_cfg,
+            &parsed.items,
+            wanted_defs,
+            active_stack,
+            reexports,
+            found_targets,
+        )
+    })();
+    active_stack.remove(&canonical);
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "export graph item traversal threads module path, dirs, cfg, cycle guard, and concrete type targets"
+)]
+fn collect_concrete_port_exports_in_items(
+    repo_root: &Path,
+    pkg_dir: &Path,
+    source_file: &Path,
+    rel_file: &str,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    mod_path: &[String],
+    inherited_cfg: &CfgExpr,
+    items: &[syn::Item],
+    wanted_defs: &BTreeSet<(String, String)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    reexports: &mut CrateExportGraph,
+    found_targets: &mut BTreeMap<(String, String), Vec<Vec<String>>>,
+) -> Result<(), String> {
+    reexports.record_from_module_items(mod_path, items, inherited_cfg);
+    for item in items {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+            continue;
+        };
+        match item {
+            syn::Item::Struct(syn::ItemStruct { ident, .. })
+            | syn::Item::Enum(syn::ItemEnum { ident, .. }) => {
+                let name = unraw_ident(ident);
+                let key = (rel_file.to_owned(), name.clone());
+                if wanted_defs.contains(&key) {
+                    let mut target = mod_path.to_vec();
+                    target.push(name);
+                    let list = found_targets.entry(key).or_default();
+                    if !list.contains(&target) {
+                        list.push(target);
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                let mut child_mod_path = mod_path.to_vec();
+                child_mod_path.push(unraw_ident(&item_mod.ident));
+                if let Some((_, mod_items)) = &item_mod.content {
+                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                        &item_cfg,
+                    )? {
+                        collect_concrete_port_exports_in_items(
+                            repo_root,
+                            pkg_dir,
+                            source_file,
+                            rel_file,
+                            file_dir,
+                            &inner_dir,
+                            &inner_dir,
+                            &child_mod_path,
+                            &branch_cfg,
+                            mod_items,
+                            wanted_defs,
+                            active_stack,
+                            reexports,
+                            found_targets,
+                        )?;
+                    }
+                } else {
+                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                        &item_cfg,
+                    )? {
+                        collect_concrete_port_exports_in_file(
+                            repo_root,
+                            pkg_dir,
+                            &mod_file,
+                            is_path_attr,
+                            &child_mod_path,
+                            &branch_cfg,
+                            wanted_defs,
+                            active_stack,
+                            reexports,
+                            found_targets,
+                        )?;
+                    }
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                if let Some(inc_file) = resolve_include_macro_file_strict(
+                    &item_macro.mac,
+                    file_dir,
+                    pkg_dir,
+                    source_file,
+                )? {
+                    collect_concrete_port_exports_in_file(
+                        repo_root,
+                        pkg_dir,
+                        &inc_file,
+                        true,
+                        mod_path,
+                        &item_cfg,
+                        wanted_defs,
+                        active_stack,
+                        reexports,
+                        found_targets,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn build_concrete_port_catalog(
+    repo_root: &Path,
+    all_packages: &[(String, PathBuf)],
+    port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
+    ports_by_crate_name: &BTreeMap<&str, Vec<ConcreteRealWorldPort>>,
+) -> Result<ConcretePortCatalog, String> {
+    let mut public_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+    let mut internal_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+    for (pkg_name, pkg_dir) in all_packages {
+        let Some(owned_ports) = ports_by_crate_name.get(pkg_name.as_str()) else {
+            continue;
+        };
+        let crate_ident = pkg_name.replace('-', "_");
+        let wanted_defs: BTreeSet<(String, String)> = owned_ports
+            .iter()
+            .map(|p| (p.defining_file.to_owned(), p.type_name.to_owned()))
+            .collect();
+        let mut reexports = CrateExportGraph::default();
+        let mut found_targets: BTreeMap<(String, String), Vec<Vec<String>>> = BTreeMap::new();
+        let mut active_stack = BTreeSet::new();
+        for entry_file in collect_crate_entry_files(pkg_dir)? {
+            collect_concrete_port_exports_in_file(
+                repo_root,
+                pkg_dir,
+                &entry_file,
+                true,
+                &[],
+                &CfgExpr::True,
+                &wanted_defs,
+                &mut active_stack,
+                &mut reexports,
+                &mut found_targets,
+            )?;
+        }
+        for port in owned_ports {
+            let key = (crate_ident.clone(), port.type_name.to_owned());
+            let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
+            if let Some(rel_targets) = found_targets.get(&def_key) {
+                for rel_target in rel_targets {
+                    for path in reexports.public_export_paths_for(&crate_ident, rel_target) {
+                        public_paths.insert(path, key.clone());
+                    }
+                    for path in reexports.export_paths_for(&crate_ident, rel_target, true) {
+                        internal_paths.insert(path, key.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(ConcretePortCatalog { port_by_key, public_paths, internal_paths })
+}
+
 fn check_composition_root_isolation_with(
     repo_root: &Path,
     concrete_ports: &[ConcreteRealWorldPort],
@@ -8059,6 +8307,7 @@ fn check_composition_root_isolation_with(
 ) -> Result<(), String> {
     let mut port_by_key: BTreeMap<(String, String), ConcretePortInfo> = BTreeMap::new();
     let mut known_type_names: BTreeSet<&str> = BTreeSet::new();
+    let mut ports_by_crate_name: BTreeMap<&str, Vec<ConcreteRealWorldPort>> = BTreeMap::new();
     for &entry in concrete_ports {
         let key = (entry.crate_name.replace('-', "_"), entry.type_name.to_owned());
         if port_by_key.contains_key(&key) {
@@ -8070,6 +8319,7 @@ fn check_composition_root_isolation_with(
         let info = verify_concrete_port_definition_exists(repo_root, entry)?;
         port_by_key.insert(key, info);
         known_type_names.insert(entry.type_name);
+        ports_by_crate_name.entry(entry.crate_name).or_default().push(entry);
     }
 
     let mut allowed_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
@@ -8090,29 +8340,33 @@ fn check_composition_root_isolation_with(
         }
     }
 
-    let mut observed_allowances: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut all_packages: Vec<(String, PathBuf)> = Vec::new();
     for root in ["crates", "apps"] {
-        let packages = discover_package_dirs(&repo_root.join(root))?;
-        for (pkg_name, pkg_dir) in packages {
-            let crate_ident = pkg_name.replace('-', "_");
-            let mut active_stack = BTreeSet::new();
-            for entry in collect_crate_entry_files(&pkg_dir)? {
-                let rel_file = normalize_repo_rel_path(repo_root, &entry);
-                scan_file_for_concrete_ports(
-                    repo_root,
-                    &pkg_dir,
-                    &crate_ident,
-                    &entry,
-                    &rel_file,
-                    true,
-                    None,
-                    &CfgExpr::True,
-                    &port_by_key,
-                    &allowed_pairs,
-                    &mut active_stack,
-                    &mut observed_allowances,
-                )?;
-            }
+        all_packages.extend(discover_package_dirs(&repo_root.join(root))?);
+    }
+    let catalog =
+        build_concrete_port_catalog(repo_root, &all_packages, port_by_key, &ports_by_crate_name)?;
+
+    let mut observed_allowances: BTreeSet<(String, String)> = BTreeSet::new();
+    for (pkg_name, pkg_dir) in &all_packages {
+        let crate_ident = pkg_name.replace('-', "_");
+        let mut active_stack = BTreeSet::new();
+        for entry in collect_crate_entry_files(pkg_dir)? {
+            let rel_file = normalize_repo_rel_path(repo_root, &entry);
+            scan_file_for_concrete_ports(
+                repo_root,
+                pkg_dir,
+                &crate_ident,
+                &entry,
+                &rel_file,
+                true,
+                None,
+                &CfgExpr::True,
+                &catalog,
+                &allowed_pairs,
+                &mut active_stack,
+                &mut observed_allowances,
+            )?;
         }
     }
 
@@ -8524,7 +8778,7 @@ fn scan_file_for_concrete_ports(
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherited_cfg: &CfgExpr,
-    port_by_key: &BTreeMap<(String, String), ConcretePortInfo>,
+    catalog: &ConcretePortCatalog,
     allowed_pairs: &BTreeSet<(&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
     observed_allowances: &mut BTreeSet<(String, String)>,
@@ -8568,7 +8822,7 @@ fn scan_file_for_concrete_ports(
             submod_dir: &submod_dir,
             crate_ident,
             rel_file,
-            port_by_key,
+            catalog,
             allowed_pairs,
             active_stack,
             observed_allowances,
@@ -8593,7 +8847,7 @@ struct ConcretePortScanCtx<'a> {
     submod_dir: &'a Path,
     crate_ident: &'a str,
     rel_file: &'a str,
-    port_by_key: &'a BTreeMap<(String, String), ConcretePortInfo>,
+    catalog: &'a ConcretePortCatalog,
     allowed_pairs: &'a BTreeSet<(&'a str, &'a str)>,
     active_stack: &'a mut BTreeSet<PathBuf>,
     observed_allowances: &'a mut BTreeSet<(String, String)>,
@@ -8620,17 +8874,21 @@ impl ConcretePortScanCtx<'_> {
     }
 
     fn match_resolved_type(&self, resolved: &[String]) -> Option<&ConcretePortInfo> {
-        if resolved.len() >= 2
-            && let (Some(crate_seg), Some(type_seg)) = (resolved.first(), resolved.last())
-            && let Some(info) = self.port_by_key.get(&(crate_seg.clone(), type_seg.clone()))
+        if let Some(key) = self.catalog.public_paths.get(resolved) {
+            return self.catalog.port_by_key.get(key);
+        }
+        if resolved.first().map(String::as_str) == Some(self.crate_ident)
+            && let Some(key) = self.catalog.internal_paths.get(resolved)
         {
-            return Some(info);
+            return self.catalog.port_by_key.get(key);
         }
         None
     }
 
     fn info_for_port(&self, port: ConcreteRealWorldPort) -> Option<&ConcretePortInfo> {
-        self.port_by_key.get(&(port.crate_name.replace('-', "_"), port.type_name.to_owned()))
+        self.catalog
+            .port_by_key
+            .get(&(port.crate_name.replace('-', "_"), port.type_name.to_owned()))
     }
 
     fn match_expr_path(
@@ -8868,7 +9126,7 @@ fn scan_mod_for_concrete_ports(
                 submod_dir: &inner_dir,
                 crate_ident: ctx.crate_ident,
                 rel_file: ctx.rel_file,
-                port_by_key: ctx.port_by_key,
+                catalog: ctx.catalog,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,
                 observed_allowances: ctx.observed_allowances,
@@ -8905,7 +9163,7 @@ fn scan_mod_for_concrete_ports(
             is_path_attr,
             Some(scope),
             &branch_cfg,
-            ctx.port_by_key,
+            ctx.catalog,
             ctx.allowed_pairs,
             ctx.active_stack,
             ctx.observed_allowances,
@@ -9403,7 +9661,7 @@ fn scan_macro_for_concrete_ports(
                 submod_dir: inc_dir,
                 crate_ident: ctx.crate_ident,
                 rel_file: &inc_rel,
-                port_by_key: ctx.port_by_key,
+                catalog: ctx.catalog,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,
                 observed_allowances: ctx.observed_allowances,
@@ -14505,6 +14763,63 @@ runs:
             .err()
             .ok_or_else(|| "expected ambiguous glob reexport at root to fail parity".to_owned())?;
         assert!(ambig_err.contains("demo-rt::ClockPort"), "unexpected error: {ambig_err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_glob_candidates_validate_intermediate_module_paths() -> Result<(), String> {
+        let comp = setup_composition_root_fixture("speculative-glob-intermediate")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        // `demo_rt::other_crate::SystemClock` does NOT exist in `demo_rt`, so speculative glob
+        // expansion must not produce a false positive for `other_crate::SystemClock`.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_rt::*;\n",
+                "type A = other_crate::SystemClock;\n",
+                "pub fn ok() { let _ = A::new(); }\n",
+            ),
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        // Real `demo_rt::clock::SystemClock` via `use demo_rt::*;` still fails isolation.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_rt::*;\n",
+                "type A = clock::SystemClock;\n",
+                "pub fn bad() { let _ = A::new(); }\n",
+            ),
+        )?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| {
+                "expected valid demo_rt::clock::SystemClock glob path to fail".to_owned()
+            })?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }
