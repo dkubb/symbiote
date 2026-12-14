@@ -659,16 +659,20 @@ mod tests {
                 #[test]
                 fn blocks_for_requested_duration_and_advances_monotonic_clock() {
                     let clock = SystemClock::new();
+                    let requested = Duration::from_millis(10);
                     let wall_before = std::time::Instant::now();
                     let before = clock.now();
-                    clock.sleep(Duration::from_millis(10));
+                    clock.sleep(requested);
                     let wall_elapsed = wall_before.elapsed();
                     let after = clock.now();
                     assert!(
-                        wall_elapsed >= Duration::from_millis(5),
-                        "expected sleep to block, elapsed={wall_elapsed:?}"
+                        wall_elapsed >= requested,
+                        "expected sleep to block for at least {requested:?}, elapsed={wall_elapsed:?}"
                     );
-                    assert!(after > before, "expected monotonic clock to advance across sleep");
+                    assert!(
+                        after.saturating_duration_since(before) >= 10,
+                        "expected monotonic clock to advance by at least 10 ms: {before:?} -> {after:?}"
+                    );
                 }
             }
         }
@@ -861,13 +865,14 @@ mod proptests {
                         millis in 5u64..=10,
                     ) {
                         let clock = SystemClock::new();
+                        let requested = Duration::from_millis(millis);
                         let wall_before = std::time::Instant::now();
                         let before = clock.now();
-                        clock.sleep(Duration::from_millis(millis));
+                        clock.sleep(requested);
                         let wall_elapsed = wall_before.elapsed();
                         let after = clock.now();
-                        prop_assert!(wall_elapsed >= Duration::from_millis(millis.saturating_sub(2)));
-                        prop_assert!(after > before);
+                        prop_assert!(wall_elapsed >= requested);
+                        prop_assert!(after.saturating_duration_since(before) >= millis);
                     }
                 }
             }
