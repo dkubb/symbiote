@@ -4216,30 +4216,41 @@ mod tests {
             // Wait until the worker thread is actively inside runner.run().
             let _ = entered.wait();
 
-            // Cancel while the background thread is still executing.
+            // Cancel while the background thread is still executing: capacity and
+            // ownership MUST stay held and no CancelAcknowledged/Failed may be emitted
+            // until the worker thread actually exits.
             port.send_cancel(job_id);
-            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
-            );
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                );
+            }
 
             // Schema file MUST still exist on disk while the worker thread is running.
             let schema_path = captured.lock().ok().and_then(|g| g.clone());
             assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
 
-            // Release the worker thread and wait for both file and directory cleanup on exit.
+            // Release the worker thread: once it exits, cancellation completes and
+            // releases capacity, and the retained schema file/directory are already gone.
             let _ = release.wait();
+            assert_eq!(
+                poll_next_report(&mut port, Duration::from_secs(5)),
+                Some(WorkerReport::CancelAcknowledged { job: job_id })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
             if let Some(path) = schema_path {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while path.exists() || path.parent().is_some_and(std::path::Path::exists) {
-                    assert!(
-                        Instant::now() < deadline,
-                        "schema file or directory was not cleaned up after worker thread exited"
-                    );
-                    thread::sleep(Duration::from_millis(5));
-                }
                 assert!(existed_at_end.load(std::sync::atomic::Ordering::Acquire));
+                assert!(!path.exists());
                 assert!(path.parent().is_some_and(|dir| !dir.exists()));
             }
         }

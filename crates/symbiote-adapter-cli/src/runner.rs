@@ -2182,15 +2182,17 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
 ///
 /// [`SpawnedProcess::kill`] marks the handle cancelled so work that has not yet
 /// entered [`ProcessRunner::run`] (including work waiting on a shared
-/// `Arc<Mutex<_>>` lock) is skipped, and drops the result receiver so any
-/// eventual output is discarded, though it cannot forcibly interrupt an active
-/// blocking [`ProcessRunner::run`] call. Prefer [`StdProcessRunner`]
+/// `Arc<Mutex<_>>` lock) is skipped, and retains its completion signal until
+/// the background thread has actually exited so callers never release scheduler
+/// capacity while execution remains active. Prefer [`StdProcessRunner`]
 /// (`ProcessSpawner`) when real OS process termination is required.
 #[derive(Debug)]
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
+    done_rx: Option<mpsc::Receiver<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
+    completed: bool,
 }
 
 impl ThreadedProcessHandle {
@@ -2200,22 +2202,48 @@ impl ThreadedProcessHandle {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(AtomicOrdering::Acquire)
     }
+
+    fn check_thread_exited(&mut self) -> bool {
+        if self.completed {
+            return true;
+        }
+        let exited = match self.done_rx.as_ref() {
+            None => true,
+            Some(rx) => match rx.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => true,
+                Err(TryRecvError::Empty) => false,
+            },
+        };
+        if exited {
+            self.completed = true;
+            self.done_rx = None;
+            self.resource_tx = None;
+        }
+        exited
+    }
 }
 
 impl SpawnedProcess for ThreadedProcessHandle {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        if self.completed {
+            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        }
         let Some(receiver) = self.receiver.as_ref() else {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         };
         match receiver.try_recv() {
             Ok(result) => {
+                self.completed = true;
                 self.receiver = None;
+                self.done_rx = None;
                 self.resource_tx = None;
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
+                self.completed = true;
                 self.receiver = None;
+                self.done_rx = None;
                 self.resource_tx = None;
                 Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
             }
@@ -2224,9 +2252,23 @@ impl SpawnedProcess for ThreadedProcessHandle {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.cancelled.store(true, AtomicOrdering::Release);
-        self.receiver = None;
-        self.resource_tx = None;
-        Ok(())
+        if self.check_thread_exited() {
+            self.receiver = None;
+            return Ok(());
+        }
+        Err(ProcessError::IoFailed(
+            "cooperative cancellation requested while background thread is still executing"
+                .to_owned(),
+        ))
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        if self.check_thread_exited() {
+            self.receiver = None;
+            ProcessStopStatus::ConfirmedStopped
+        } else {
+            ProcessStopStatus::StillRunning
+        }
     }
 
     fn retain_resource(
@@ -2311,31 +2353,39 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<Result<ProcessOutput, ProcessError>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
 
         let _handle = thread::Builder::new()
             .spawn(move || {
-                let _retained_resources = resource_rx;
-                if cancelled_worker.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                let outcome = match timeout {
-                    Some(limit) => {
-                        match runner.run_cancellable_with_timeout(
-                            &owned_spec,
-                            limit,
-                            &cancelled_worker,
-                        ) {
+                // `_done_tx` is declared first so it drops last — strictly after `runner`
+                // and `_retained_resources` finish dropping (even on early return or panic).
+                let _done_tx = done_tx;
+                let outcome = {
+                    let _retained_resources = resource_rx;
+                    if cancelled_worker.load(AtomicOrdering::Acquire) {
+                        return;
+                    }
+                    let result = match timeout {
+                        Some(limit) => {
+                            match runner.run_cancellable_with_timeout(
+                                &owned_spec,
+                                limit,
+                                &cancelled_worker,
+                            ) {
+                                Ok(Some(output)) => Ok(output),
+                                Ok(None) => return,
+                                Err(err) => Err(err),
+                            }
+                        }
+                        None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
                             Ok(Some(output)) => Ok(output),
                             Ok(None) => return,
                             Err(err) => Err(err),
-                        }
-                    }
-                    None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
-                        Ok(Some(output)) => Ok(output),
-                        Ok(None) => return,
-                        Err(err) => Err(err),
-                    },
+                        },
+                    };
+                    drop(runner);
+                    result
                 };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(outcome));
@@ -2346,7 +2396,13 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 detail: err.to_string(),
             })?;
 
-        Ok(ThreadedProcessHandle { receiver: Some(rx), resource_tx: Some(resource_tx), cancelled })
+        Ok(ThreadedProcessHandle {
+            receiver: Some(rx),
+            done_rx: Some(done_rx),
+            resource_tx: Some(resource_tx),
+            cancelled,
+            completed: false,
+        })
     }
 }
 
@@ -4821,11 +4877,23 @@ mod tests {
                         assert!(handle_a.try_wait().is_err());
                     }
 
-                    // Verify kill marks handle cancelled and rejects subsequent polls.
+                    // Verify kill marks handle cancelled and only confirms stopped once
+                    // the worker thread has actually exited.
                     let mut single_spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
                     if let Ok(mut handle) = single_spawner.spawn(&spec_a) {
-                        assert_eq!(handle.kill(), Ok(()));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.kill().is_err() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for cancelled worker thread to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
                         assert!(handle.is_cancelled());
+                        assert_eq!(
+                            handle.poll_stop_status(),
+                            super::super::ProcessStopStatus::ConfirmedStopped
+                        );
                         assert!(handle.try_wait().is_err());
                         assert!(handle.retain_resource(Box::new(42u8)).is_some());
                     }
@@ -4958,13 +5026,31 @@ mod tests {
                     thread::sleep(Duration::from_millis(20));
 
                     if let Ok(mut handle) = cancelled_handle {
-                        assert_eq!(handle.kill(), Ok(()));
+                        // While the mutex is still held, the worker thread is still active:
+                        // kill() sets cancellation but MUST NOT confirm stop yet.
+                        assert!(handle.kill().is_err());
                         assert!(handle.is_cancelled());
-                    }
-                    drop(guard);
+                        assert_eq!(
+                            handle.poll_stop_status(),
+                            super::super::ProcessStopStatus::StillRunning
+                        );
+                        drop(guard);
 
-                    // Allow the woken cancelled worker to observe cancellation and exit.
-                    thread::sleep(Duration::from_millis(20));
+                        // Once unlocked, the worker observes cancellation and exits cleanly.
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status()
+                            != super::super::ProcessStopStatus::ConfirmedStopped
+                        {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for cancelled mutex worker to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(handle.kill(), Ok(()));
+                    } else {
+                        drop(guard);
+                    }
 
                     let live_handle = spawner.spawn(&live_spec);
                     assert!(live_handle.is_ok());
