@@ -769,6 +769,14 @@ where
         }
     }
 
+    fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
+        self.inner.next_job_deadline(target)
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        self.inner.current_epoch_millis()
+    }
+
     fn session_binding(&self) -> Option<SessionBinding> {
         if let Some(binding) = self.session.binding() {
             return Some(binding);

@@ -4493,6 +4493,71 @@ mod durable_persistence_scenarios {
         assert_eq!(checked, Some(()));
     }
 
+    #[test]
+    fn ordered_worker_port_forwards_durable_job_deadlines_and_current_epoch_millis() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{
+            EpochMillis, InMemoryEventLogStore, ManualClock, MonotonicInstant, OrderedWorkerPort,
+            WorkerPort,
+        };
+
+        let checked = (|| -> Option<()> {
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                OrderedWorkerPort::new(ClockedWorker::new(Arc::clone(&clock), 5_000, None)),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(coord.start_session(SessionId::const_new::<425>(), wf, init, tag).ok()?);
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+
+            let job = JobId::const_new::<1>();
+            let expected_deadline = origin.saturating_add_millis(5_000);
+            assert_eq!(
+                coord.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            assert_eq!(coord.worker().inner().dispatched_deadline, Some(expected_deadline));
+            assert_eq!(coord.worker().current_epoch_millis(), Some(origin));
+
+            let after_clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                origin.saturating_add_millis(5_000),
+            ));
+            let mut recovered = Coordinator::recover(
+                coord.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                OrderedWorkerPort::new(ClockedWorker::new(after_clock, 5_000, None)),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                coord.contexts().clone(),
+            )
+            .ok()?;
+            assert_eq!(
+                recovered.worker().current_epoch_millis(),
+                Some(origin.saturating_add_millis(5_000))
+            );
+            drop(recovered.tick().ok()?);
+            assert_eq!(recovered.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+            assert_eq!(
+                recovered.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     fn make_rt25_mem_coord(
         cap: Capacity,
     ) -> Coordinator<
