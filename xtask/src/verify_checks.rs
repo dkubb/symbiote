@@ -5562,20 +5562,78 @@ fn resolve_include_macro_file(
 fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let src_dir = pkg_dir.join("src");
     let mut roots = Vec::new();
-    for rel in ["lib.rs", "main.rs"] {
-        let candidate = src_dir.join(rel);
+    let mut seen_canonical = BTreeSet::new();
+    let mut push_root = |candidate: PathBuf| {
         if candidate.is_file() {
-            roots.push(candidate);
+            let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if seen_canonical.insert(canonical) {
+                roots.push(candidate);
+            }
+        }
+    };
+
+    let mut explicit_lib_path = false;
+    let mut autobins = true;
+    let manifest_path = pkg_dir.join("Cargo.toml");
+    if manifest_path.is_file() {
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let table: toml::Table = toml::from_str(&raw)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if let Some(flag) = table
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .and_then(|pkg| pkg.get("autobins"))
+            .and_then(toml::Value::as_bool)
+        {
+            autobins = flag;
+        }
+        if let Some(lib_path) = table
+            .get("lib")
+            .and_then(toml::Value::as_table)
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+        {
+            explicit_lib_path = true;
+            push_root(pkg_dir.join(lib_path));
+        }
+        if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
+            for bin in bins {
+                let Some(bin_table) = bin.as_table() else {
+                    continue;
+                };
+                if let Some(path) = bin_table.get("path").and_then(toml::Value::as_str) {
+                    push_root(pkg_dir.join(path));
+                } else if let Some(name) = bin_table.get("name").and_then(toml::Value::as_str) {
+                    push_root(src_dir.join("bin").join(format!("{name}.rs")));
+                    push_root(src_dir.join("bin").join(name).join("main.rs"));
+                    push_root(src_dir.join("main.rs"));
+                }
+            }
         }
     }
-    let bin_dir = src_dir.join("bin");
-    if bin_dir.is_dir() {
-        let mut bin_files = Vec::new();
-        collect_files(&bin_dir, &mut bin_files)?;
-        bin_files.sort();
-        for file in bin_files {
-            if file.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                roots.push(file);
+
+    if !explicit_lib_path {
+        push_root(src_dir.join("lib.rs"));
+    }
+    if autobins {
+        push_root(src_dir.join("main.rs"));
+        let bin_dir = src_dir.join("bin");
+        if bin_dir.is_dir() {
+            let mut bin_entries: Vec<PathBuf> = fs::read_dir(&bin_dir)
+                .map_err(|err| format!("failed to read `{}`: {err}", bin_dir.display()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("failed to read directory entry: {err}"))?
+                .into_iter()
+                .map(|entry| entry.path())
+                .collect();
+            bin_entries.sort();
+            for entry in bin_entries {
+                if entry.is_file() && entry.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    push_root(entry);
+                } else if entry.is_dir() {
+                    push_root(entry.join("main.rs"));
+                }
             }
         }
     }
@@ -5586,29 +5644,12 @@ fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
 struct CrateSourceFiles {
     files: Vec<(PathBuf, bool)>,
     visited: BTreeSet<PathBuf>,
-    cfg_test_files: BTreeSet<PathBuf>,
 }
 
 fn collect_crate_non_test_files(pkg_dir: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
     let mut state = CrateSourceFiles::default();
     for entry in collect_crate_entry_files(pkg_dir)? {
         visit_crate_source_file(pkg_dir, &entry, false, &mut state)?;
-    }
-
-    // Also inspect any remaining `.rs` files in `src/` not declared as `#[cfg(test)] mod`.
-    let src_dir = pkg_dir.join("src");
-    let mut all_src_files = Vec::new();
-    collect_files(&src_dir, &mut all_src_files)?;
-    all_src_files.sort();
-    for file in all_src_files {
-        if file.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-            continue;
-        }
-        let canonical = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-        if state.visited.contains(&canonical) || state.cfg_test_files.contains(&canonical) {
-            continue;
-        }
-        visit_crate_source_file(pkg_dir, &file, false, &mut state)?;
     }
     Ok(state.files)
 }
@@ -5627,6 +5668,9 @@ fn visit_crate_source_file(
         .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
     let parsed = syn::parse_file(&content)
         .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+    if has_cfg_test_attr(&parsed.attrs) {
+        return Ok(());
+    }
     state.files.push((file.to_path_buf(), is_path_attr_mod));
 
     let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
@@ -5650,19 +5694,11 @@ fn discover_nested_module_files(
     state: &mut CrateSourceFiles,
 ) -> Result<(), String> {
     for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
         match item {
             syn::Item::Mod(item_mod) => {
-                if item_is_cfg_test(item) {
-                    if item_mod.content.is_none()
-                        && let Some((mod_file, _)) =
-                            resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
-                    {
-                        let canonical =
-                            fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
-                        state.cfg_test_files.insert(canonical);
-                    }
-                    continue;
-                }
                 if let Some((_, mod_items)) = &item_mod.content {
                     let name = unraw_ident(&item_mod.ident);
                     let inner_dir = extract_mod_path_attr(&item_mod.attrs)
@@ -5676,7 +5712,7 @@ fn discover_nested_module_files(
                     visit_crate_source_file(pkg_dir, &mod_file, is_path_attr, state)?;
                 }
             }
-            syn::Item::Macro(item_macro) if !item_is_cfg_test(item) => {
+            syn::Item::Macro(item_macro) => {
                 if let Some(inc_file) =
                     resolve_include_macro_file(&item_macro.mac, file_dir, pkg_dir)
                     && inc_file.is_file()
@@ -5913,12 +5949,13 @@ fn collect_sim_implemented_ports(
 ) -> Result<BTreeSet<(String, String)>, String> {
     let mut implemented = BTreeSet::new();
     let mut active_stack = BTreeSet::new();
-    let files = collect_crate_non_test_files(sim_dir)?;
-    for (file, _) in files {
+    for entry in collect_crate_entry_files(sim_dir)? {
         collect_sim_impls_in_file(
             sim_dir,
-            &file,
+            &entry,
+            false,
             None,
+            false,
             expected_ports,
             &mut active_stack,
             &mut implemented,
@@ -5927,10 +5964,16 @@ fn collect_sim_implemented_ports(
     Ok(implemented)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-tree traversal threads explicit file, path-attr, parent scope, and cycle-guard state"
+)]
 fn collect_sim_impls_in_file(
     sim_dir: &Path,
     file: &Path,
+    is_path_attr_mod: bool,
     parent_scope: Option<&ImportScope>,
+    inherit_all_from_parent: bool,
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
@@ -5944,16 +5987,22 @@ fn collect_sim_impls_in_file(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        if has_cfg_test_attr(&parsed.attrs) {
+            return Ok(());
+        }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
         let scope = ImportScope::from_items(
             "symbiote_sim",
             parent_scope,
-            parent_scope.is_some(),
+            inherit_all_from_parent,
             &parsed.items,
         );
         collect_sim_impls_in_items(
             sim_dir,
             file_dir,
+            &path_attr_dir,
+            &submod_dir,
             &parsed.items,
             &scope,
             expected_ports,
@@ -5965,9 +6014,15 @@ fn collect_sim_impls_in_file(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-tree traversal threads explicit file/module directories, scope, and cycle-guard state"
+)]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
     file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
     items: &[syn::Item],
     scope: &ImportScope,
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
@@ -5996,13 +6051,31 @@ fn collect_sim_impls_in_items(
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
+                    let name = unraw_ident(&item_mod.ident);
+                    let inner_dir = extract_mod_path_attr(&item_mod.attrs)
+                        .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
                     let child_scope =
                         ImportScope::from_items("symbiote_sim", Some(scope), false, mod_items);
                     collect_sim_impls_in_items(
                         sim_dir,
                         file_dir,
+                        &inner_dir,
+                        &inner_dir,
                         mod_items,
                         &child_scope,
+                        expected_ports,
+                        active_stack,
+                        implemented,
+                    )?;
+                } else if let Some((mod_file, is_path_attr)) =
+                    resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
+                {
+                    collect_sim_impls_in_file(
+                        sim_dir,
+                        &mod_file,
+                        is_path_attr,
+                        Some(scope),
+                        false,
                         expected_ports,
                         active_stack,
                         implemented,
@@ -6017,7 +6090,9 @@ fn collect_sim_impls_in_items(
                     collect_sim_impls_in_file(
                         sim_dir,
                         &inc_file,
+                        false,
                         Some(scope),
+                        true,
                         expected_ports,
                         active_stack,
                         implemented,
@@ -6227,17 +6302,18 @@ fn check_composition_root_isolation_with(
         let packages = discover_package_dirs(&repo_root.join(root))?;
         for (pkg_name, pkg_dir) in packages {
             let crate_ident = pkg_name.replace('-', "_");
-            let files = collect_crate_non_test_files(&pkg_dir)?;
             let mut active_stack = BTreeSet::new();
-            for (file, _) in files {
-                let rel_file = normalize_repo_rel_path(repo_root, &file);
+            for entry in collect_crate_entry_files(&pkg_dir)? {
+                let rel_file = normalize_repo_rel_path(repo_root, &entry);
                 scan_file_for_concrete_ports(
                     repo_root,
                     &pkg_dir,
                     &crate_ident,
-                    &file,
+                    &entry,
                     &rel_file,
+                    false,
                     None,
+                    false,
                     &port_by_key,
                     &allowed_pairs,
                     &mut active_stack,
@@ -6332,7 +6408,9 @@ fn scan_file_for_concrete_ports(
     crate_ident: &str,
     file: &Path,
     rel_file: &str,
+    is_path_attr_mod: bool,
     parent_scope: Option<&ImportScope>,
+    inherit_all_from_parent: bool,
     port_by_key: &BTreeMap<(String, String), ConcreteRealWorldPort>,
     allowed_pairs: &BTreeSet<(&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -6347,11 +6425,15 @@ fn scan_file_for_concrete_ports(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        if has_cfg_test_attr(&parsed.attrs) {
+            return Ok(());
+        }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
         let mut scope = ImportScope::from_items(
             crate_ident,
             parent_scope,
-            parent_scope.is_some(),
+            inherit_all_from_parent,
             &parsed.items,
         );
         extend_scope_with_type_aliases(&mut scope, &parsed.items);
@@ -6359,6 +6441,8 @@ fn scan_file_for_concrete_ports(
             repo_root,
             pkg_dir,
             file_dir,
+            path_attr_dir: &path_attr_dir,
+            submod_dir: &submod_dir,
             crate_ident,
             rel_file,
             port_by_key,
@@ -6381,6 +6465,8 @@ struct ConcretePortScanCtx<'a> {
     repo_root: &'a Path,
     pkg_dir: &'a Path,
     file_dir: &'a Path,
+    path_attr_dir: &'a Path,
+    submod_dir: &'a Path,
     crate_ident: &'a str,
     rel_file: &'a str,
     port_by_key: &'a BTreeMap<(String, String), ConcreteRealWorldPort>,
@@ -6550,10 +6636,50 @@ fn scan_items_for_concrete_ports(
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
+                    let name = unraw_ident(&item_mod.ident);
+                    let inner_dir = extract_mod_path_attr(&item_mod.attrs).map_or_else(
+                        || ctx.submod_dir.join(&name),
+                        |rel| ctx.path_attr_dir.join(rel),
+                    );
                     let mut child_scope =
                         ImportScope::from_items(ctx.crate_ident, Some(scope), false, mod_items);
                     extend_scope_with_type_aliases(&mut child_scope, mod_items);
-                    scan_items_for_concrete_ports(mod_items, &child_scope, None, ctx)?;
+                    let mut child_ctx = ConcretePortScanCtx {
+                        repo_root: ctx.repo_root,
+                        pkg_dir: ctx.pkg_dir,
+                        file_dir: ctx.file_dir,
+                        path_attr_dir: &inner_dir,
+                        submod_dir: &inner_dir,
+                        crate_ident: ctx.crate_ident,
+                        rel_file: ctx.rel_file,
+                        port_by_key: ctx.port_by_key,
+                        allowed_pairs: ctx.allowed_pairs,
+                        active_stack: ctx.active_stack,
+                        observed_allowances: ctx.observed_allowances,
+                        violation: None,
+                    };
+                    scan_items_for_concrete_ports(mod_items, &child_scope, None, &mut child_ctx)?;
+                    if let Some(err) = child_ctx.violation {
+                        ctx.violation = Some(err);
+                    }
+                } else if let Some((mod_file, is_path_attr)) =
+                    resolve_out_of_line_mod_file(item_mod, ctx.path_attr_dir, ctx.submod_dir)
+                {
+                    let mod_rel = normalize_repo_rel_path(ctx.repo_root, &mod_file);
+                    scan_file_for_concrete_ports(
+                        ctx.repo_root,
+                        ctx.pkg_dir,
+                        ctx.crate_ident,
+                        &mod_file,
+                        &mod_rel,
+                        is_path_attr,
+                        Some(scope),
+                        false,
+                        ctx.port_by_key,
+                        ctx.allowed_pairs,
+                        ctx.active_stack,
+                        ctx.observed_allowances,
+                    )?;
                 }
             }
             syn::Item::Macro(item_macro) => {
@@ -6783,7 +6909,9 @@ fn scan_macro_for_concrete_ports(
             ctx.crate_ident,
             &inc_file,
             &inc_rel,
+            false,
             Some(scope),
+            true,
             ctx.port_by_key,
             ctx.allowed_pairs,
             ctx.active_stack,
@@ -9658,6 +9786,71 @@ runs:
     }
 
     #[test]
+    fn port_parity_ignores_disconnected_and_test_only_included_or_inner_cfg_files()
+    -> Result<(), String> {
+        let dir = TempDir::new("port-parity-reachability")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        // Disconnected file in `demo-rt/src/` must not trigger an unclassified pub trait error.
+        dir.write("crates/demo-rt/src/orphan.rs", "pub trait OrphanTrait {}\n")?;
+        // Inner `#![cfg(test)]` module must not register a production trait.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\nmod test_only;\n#[cfg(test)]\nmod test_parent;\n",
+        )?;
+        dir.write(
+            "crates/demo-rt/src/test_only.rs",
+            "#![cfg(test)]\npub trait InnerCfgTrait {}\n",
+        )?;
+        dir.write("crates/demo-rt/src/test_parent.rs", "mod nested_test;\n")?;
+        dir.write(
+            "crates/demo-rt/src/test_parent/nested_test.rs",
+            "pub trait NestedTestTrait {}\n",
+        )?;
+
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        // `#[cfg(test)] include!("test_clock.rs");` and disconnected `orphan_clock.rs` must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "#[cfg(test)]\ninclude!(\"test_clock.rs\");\nmod inner_test_clock;\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/test_clock.rs",
+            "struct FakeClock;\nimpl demo_rt::ClockPort for FakeClock {}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/orphan_clock.rs",
+            "struct OrphanClock;\nimpl demo_rt::ClockPort for OrphanClock {}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/inner_test_clock.rs",
+            "#![cfg(test)]\nstruct InnerClock;\nimpl demo_rt::ClockPort for InnerClock {}\n",
+        )?;
+
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected test-only and disconnected sim files to fail parity".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Out-of-line `mod child;` must inherit parent `use` alias for `use super::RealPort;`.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "use demo_rt::ClockPort as RealPort;\nmod child;\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/child.rs",
+            "use super::RealPort;\nstruct ChildClock;\nimpl RealPort for ChildClock {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+        Ok(())
+    }
+
+    #[test]
     fn concrete_port_manifests_are_sorted_and_unique() {
         for pair in super::CONCRETE_REAL_WORLD_PORTS.windows(2) {
             let a = (pair[0].crate_name, pair[0].type_name);
@@ -9862,6 +10055,69 @@ runs:
             def_err.contains("stale `CONCRETE_REAL_WORLD_PORTS`")
                 && def_err.contains("SystemClock"),
             "unexpected error: {def_err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn composition_root_isolation_inherits_parent_scope_into_out_of_line_child_and_skips_test_files()
+    -> Result<(), String> {
+        let dir = setup_composition_root_fixture("composition-root-out-of-line-parent")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        // Disconnected or `#![cfg(test)]` files under `src/` must not false-positive.
+        dir.write(
+            "crates/demo-core/src/orphan.rs",
+            "pub fn ok_orphan() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        dir.write(
+            "crates/demo-core/src/lib.rs",
+            "mod test_only;\n#[cfg(test)]\ninclude!(\"test_inc.rs\");\n",
+        )?;
+        dir.write(
+            "crates/demo-core/src/test_only.rs",
+            "#![cfg(test)]\npub fn ok() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        dir.write(
+            "crates/demo-core/src/test_inc.rs",
+            "pub fn ok_inc() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        // Out-of-line `mod child;` using `use super::Real;` must detect the concrete constructor.
+        dir.write(
+            "crates/demo-core/src/lib.rs",
+            "use demo_rt::SystemClock as Real;\nmod child;\n",
+        )?;
+        dir.write(
+            "crates/demo-core/src/child.rs",
+            "use super::Real;\npub fn bad() { let _ = Real::new(); }\n",
+        )?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected out-of-line child super alias to fail".to_owned())?;
+        assert!(
+            err.contains("crates/demo-core/src/child.rs") && err.contains("demo-rt::SystemClock"),
+            "unexpected error: {err}"
         );
 
         Ok(())
