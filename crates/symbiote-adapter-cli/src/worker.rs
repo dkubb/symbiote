@@ -1503,7 +1503,13 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         };
 
         if self.handle.kill().is_ok() {
-            return Some(reason.clone().into_confirmed_completion(job_id));
+            return Some(Self::complete_after_confirmed_stop(
+                job_id,
+                reason,
+                clock,
+                self.deadline,
+                self.deadline_epoch_ms,
+            ));
         }
 
         match self.handle.poll_stop_status() {
@@ -1879,44 +1885,57 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        match in_flight_job {
+        let done = match in_flight_job {
             InFlightCliJob::UnconfirmedInitStop(_) => return,
-            InFlightCliJob::Synthetic(_) => {}
-            InFlightCliJob::Process(live) => match live.state {
-                LiveProcessState::Stopping {
-                    reason: StopReason::PollFailure(_) | StopReason::TimedOut,
-                    ..
-                }
-                | LiveProcessState::UnconfirmedStop { .. } => return,
-                LiveProcessState::Stopping {
-                    reason: StopReason::Cancelled,
-                    ref mut attempts_remaining,
-                } => {
-                    if live.handle.kill().is_err() {
-                        *attempts_remaining = attempts_remaining.saturating_sub(1);
-                        if *attempts_remaining == 0 {
-                            live.state =
-                                LiveProcessState::UnconfirmedStop { reason: StopReason::Cancelled };
+            InFlightCliJob::Synthetic(_) => StopReason::Cancelled.into_confirmed_completion(job),
+            InFlightCliJob::Process(live) => {
+                match live.state {
+                    LiveProcessState::Stopping {
+                        reason: StopReason::PollFailure(_) | StopReason::TimedOut,
+                        ..
+                    }
+                    | LiveProcessState::UnconfirmedStop { .. } => return,
+                    LiveProcessState::Stopping {
+                        reason: StopReason::Cancelled,
+                        ref mut attempts_remaining,
+                    } => {
+                        if live.handle.kill().is_err() {
+                            *attempts_remaining = attempts_remaining.saturating_sub(1);
+                            if *attempts_remaining == 0 {
+                                live.state = LiveProcessState::UnconfirmedStop {
+                                    reason: StopReason::Cancelled,
+                                };
+                            }
+                            return;
                         }
-                        return;
+                    }
+                    LiveProcessState::Running => {
+                        if live.handle.kill().is_err() {
+                            live.state = LiveProcessState::Stopping {
+                                reason: StopReason::Cancelled,
+                                attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                            };
+                            return;
+                        }
                     }
                 }
-                LiveProcessState::Running => {
-                    if live.handle.kill().is_err() {
-                        live.state = LiveProcessState::Stopping {
-                            reason: StopReason::Cancelled,
-                            attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
-                        };
-                        return;
-                    }
-                }
-            },
-        }
+                LiveProcess::<S::Handle>::complete_after_confirmed_stop(
+                    job,
+                    &StopReason::Cancelled,
+                    &self.clock,
+                    live.deadline,
+                    live.deadline_epoch_ms,
+                )
+            }
+        };
         drop(self.in_flight.remove(&job));
-        self.failure_diagnostics
-            .record(job, CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None));
-        self.reports.push_back(WorkerReport::CancelAcknowledged { job });
-        self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+        if let Some(diag) = done.diagnostic {
+            self.failure_diagnostics.record(done.job_id, diag);
+        }
+        self.reports.push_back(done.report);
+        if let Some(follow_up) = done.follow_up {
+            self.reports.push_back(follow_up);
+        }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -6033,6 +6052,90 @@ mod tests {
                 })
             );
             assert!(killed2.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn cancel_retry_succeeding_past_deadline_reports_timed_out_consistently() {
+            struct RetryKillHandle {
+                kills: VecDeque<Result<(), ProcessError>>,
+            }
+
+            impl SpawnedProcess for RetryKillHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    self.kills.pop_front().unwrap_or(Ok(()))
+                }
+            }
+
+            struct RetryKillSpawner(VecDeque<RetryKillHandle>);
+
+            impl ProcessSpawner for RetryKillSpawner {
+                type Handle = RetryKillHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.pop_front().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            // Case 1: poll_stopping retry succeeds at 1,001 ms (deadline 1,000 ms) -> TimedOut.
+            let clock1 = Arc::new(ManualClock::new());
+            let mut port1 = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+                RetryKillSpawner(VecDeque::from([RetryKillHandle {
+                    kills: VecDeque::from([
+                        Err(ProcessError::IoFailed("EPERM".to_owned())),
+                        Ok(()),
+                    ]),
+                }])),
+                Arc::clone(&clock1),
+                Vec::new(),
+            );
+            let job1 = JobId::const_new::<1>();
+            assert_eq!(
+                port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
+            assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
+            port1.send_cancel(job1);
+            assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
+            assert_eq!(
+                port1.poll_report(),
+                Some(WorkerReport::Failed { job: job1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port1.poll_report(), None);
+
+            // Case 2: send_cancel retry succeeds at 1,001 ms (deadline 1,000 ms) -> TimedOut.
+            let clock2 = Arc::new(ManualClock::new());
+            let mut port2 = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+                RetryKillSpawner(VecDeque::from([RetryKillHandle {
+                    kills: VecDeque::from([
+                        Err(ProcessError::IoFailed("EPERM".to_owned())),
+                        Ok(()),
+                    ]),
+                }])),
+                Arc::clone(&clock2),
+                Vec::new(),
+            );
+            let job2 = JobId::const_new::<2>();
+            assert_eq!(
+                port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
+            assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
+            port2.send_cancel(job2);
+            assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
+            port2.send_cancel(job2);
+            assert_eq!(
+                port2.poll_report(),
+                Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port2.poll_report(), None);
         }
     }
 }
