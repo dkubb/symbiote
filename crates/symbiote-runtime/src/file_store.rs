@@ -944,6 +944,19 @@ struct MaterializedLogPair {
 }
 
 impl MaterializedLogPair {
+    fn verify_identities(
+        &self,
+        dir_anchor: &DirAnchor,
+        dir: &Path,
+        event_path: &Path,
+        context_path: &Path,
+    ) -> Result<(), StoreError> {
+        dir_anchor.ensure_matches(dir)?;
+        ensure_locked_file_still_at_path(self.event_file.as_file(), event_path)?;
+        ensure_locked_file_still_at_path(self.context_file.as_file(), context_path)?;
+        Ok(())
+    }
+
     fn rollback_created_with<R, S>(
         &self,
         dir_anchor: &DirAnchor,
@@ -1167,6 +1180,7 @@ impl LockedFile {
         )))
     }
 
+    #[cfg(test)]
     fn try_open_existing_locked_with_hook<F>(
         path: &Path,
         op: &str,
@@ -1184,10 +1198,6 @@ impl LockedFile {
             op,
             before_lock,
         )
-    }
-
-    fn try_open_existing_locked(path: &Path, op: &str) -> Result<Option<Self>, StoreError> {
-        Self::try_open_existing_locked_with_hook(path, op, || {})
     }
 
     #[expect(
@@ -1305,6 +1315,7 @@ impl LockedFile {
         }
     }
 
+    #[cfg(test)]
     fn create_new_locked_result_with_ops<F, L, H, R>(
         path: &Path,
         op: &str,
@@ -1333,6 +1344,7 @@ impl LockedFile {
         )
     }
 
+    #[cfg(test)]
     fn create_new_locked_with_ops<F, L, R>(
         path: &Path,
         op: &str,
@@ -1356,6 +1368,7 @@ impl LockedFile {
         .map_err(CreateLockedError::into_store_error)
     }
 
+    #[cfg(test)]
     fn create_new_locked_with_hook<F>(
         path: &Path,
         op: &str,
@@ -1367,6 +1380,26 @@ impl LockedFile {
         Self::create_new_locked_with_ops(path, op, before_publish, Self::lock_ref, remove_path)
     }
 
+    fn create_new_locked_in_dir(
+        dir_anchor: &DirAnchor,
+        parent_dir: &Path,
+        path: &Path,
+        op: &str,
+    ) -> Result<Self, StoreError> {
+        Self::create_new_locked_in_dir_result_with_ops(
+            dir_anchor,
+            parent_dir,
+            path,
+            op,
+            |_| {},
+            Self::lock_ref,
+            hard_link_path,
+            remove_path,
+        )
+        .map_err(CreateLockedError::into_store_error)
+    }
+
+    #[cfg(test)]
     fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
         Self::create_new_locked_with_hook(path, op, |_| {})
     }
@@ -1460,27 +1493,101 @@ impl LockedFile {
         Self::open_or_create_locked_with_hooks(path, op, || {}, |_| {})
     }
 
-    fn materialize_and_repair_pair_with_ops<S, T, R>(
+    fn repair_pair_torn_tails_with_ops<S, T, R>(
+        pair: &mut MaterializedLogPair,
+        spec: &PairMaterializeSpec<'_>,
+        dir_anchor: &DirAnchor,
+        ops: &mut PairMaterializeOps<S, T, R>,
+    ) -> Result<(), StoreError>
+    where
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
+        if (spec.event_truncate_len.is_some() || spec.context_truncate_len.is_some())
+            && let Err(err) =
+                pair.verify_identities(dir_anchor, spec.dir, spec.event_path, spec.context_path)
+        {
+            return Err(rollback_pair_error(
+                pair,
+                dir_anchor,
+                spec,
+                err,
+                &mut ops.remove,
+                &mut ops.sync_dir,
+            ));
+        }
+        if let Some(len) = spec.event_truncate_len
+            && let Err(err) = (ops.truncate)(pair.event_file.as_file_mut(), len)
+        {
+            let primary = io_backend_error(
+                "truncate incomplete trailing event log line",
+                spec.event_path,
+                &err,
+            );
+            return Err(rollback_pair_error(
+                pair,
+                dir_anchor,
+                spec,
+                primary,
+                &mut ops.remove,
+                &mut ops.sync_dir,
+            ));
+        }
+        if let Some(len) = spec.context_truncate_len
+            && let Err(err) = (ops.truncate)(pair.context_file.as_file_mut(), len)
+        {
+            let primary = io_backend_error(
+                "truncate incomplete trailing context log line",
+                spec.context_path,
+                &err,
+            );
+            return Err(rollback_pair_error(
+                pair,
+                dir_anchor,
+                spec,
+                primary,
+                &mut ops.remove,
+                &mut ops.sync_dir,
+            ));
+        }
+        Ok(())
+    }
+
+    fn materialize_and_repair_pair_with_ops<S, T, R, B>(
         spec: &PairMaterializeSpec<'_>,
         dir_anchor: &DirAnchor,
         event_existing: Option<Self>,
         context_existing: Option<Self>,
+        before_context_create: B,
         ops: &mut PairMaterializeOps<S, T, R>,
     ) -> Result<MaterializedLogPair, StoreError>
     where
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
+        B: FnOnce(&Path),
     {
         let created_event = event_existing.is_none();
         let created_context = context_existing.is_none();
         let event_file = match event_existing {
             Some(file) => file,
-            None => Self::create_new_locked(spec.event_path, "create event log")?,
+            None => Self::create_new_locked_in_dir(
+                dir_anchor,
+                spec.dir,
+                spec.event_path,
+                "create event log",
+            )?,
         };
+        before_context_create(spec.dir);
         let context_file = match context_existing {
             Some(file) => file,
-            None => match Self::create_new_locked(spec.context_path, "create context log") {
+            None => match Self::create_new_locked_in_dir(
+                dir_anchor,
+                spec.dir,
+                spec.context_path,
+                "create context log",
+            ) {
                 Ok(locked) => locked,
                 Err(err) => {
                     return Err(if created_event {
@@ -1511,36 +1618,15 @@ impl LockedFile {
                 &mut ops.sync_dir,
             ));
         }
-        if let Some(len) = spec.event_truncate_len
-            && let Err(err) = (ops.truncate)(pair.event_file.as_file_mut(), len)
+        Self::repair_pair_torn_tails_with_ops(&mut pair, spec, dir_anchor, ops)?;
+        if let Err(err) =
+            pair.verify_identities(dir_anchor, spec.dir, spec.event_path, spec.context_path)
         {
-            let primary = io_backend_error(
-                "truncate incomplete trailing event log line",
-                spec.event_path,
-                &err,
-            );
             return Err(rollback_pair_error(
                 &pair,
                 dir_anchor,
                 spec,
-                primary,
-                &mut ops.remove,
-                &mut ops.sync_dir,
-            ));
-        }
-        if let Some(len) = spec.context_truncate_len
-            && let Err(err) = (ops.truncate)(pair.context_file.as_file_mut(), len)
-        {
-            let primary = io_backend_error(
-                "truncate incomplete trailing context log line",
-                spec.context_path,
-                &err,
-            );
-            return Err(rollback_pair_error(
-                &pair,
-                dir_anchor,
-                spec,
-                primary,
+                err,
                 &mut ops.remove,
                 &mut ops.sync_dir,
             ));
@@ -2858,10 +2944,12 @@ struct PreparedSessionLogs<Item> {
 
 impl<Item> PreparedSessionLogs<Item> {
     fn verify_identities(&self) -> Result<(), StoreError> {
-        self.dir_anchor.ensure_matches(&self.canonical_dir)?;
-        ensure_locked_file_still_at_path(self.pair.event_file.as_file(), &self.event_path)?;
-        ensure_locked_file_still_at_path(self.pair.context_file.as_file(), &self.context_path)?;
-        Ok(())
+        self.pair.verify_identities(
+            &self.dir_anchor,
+            &self.canonical_dir,
+            &self.event_path,
+            &self.context_path,
+        )
     }
 }
 
@@ -3098,6 +3186,26 @@ impl SessionPersistence {
         Ok(prepared.into_stores())
     }
 
+    #[cfg(test)]
+    fn open_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
+        &self,
+        guard: F,
+        before_context_create: B,
+        mut ops: PairMaterializeOps<S, T, R>,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        B: FnOnce(&Path),
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
+        self.prepare_session_logs_with_hook_and_ops(guard, before_context_create, &mut ops)
+            .map(PreparedSessionLogs::into_stores)
+    }
+
     fn open_session_logs_with_ops<Item, E, F, S, T, R>(
         &self,
         guard: F,
@@ -3127,17 +3235,46 @@ impl SessionPersistence {
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
+        self.prepare_session_logs_with_hook_and_ops(guard, |_| {}, ops)
+    }
+
+    fn prepare_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
+        &self,
+        guard: F,
+        before_context_create: B,
+        ops: &mut PairMaterializeOps<S, T, R>,
+    ) -> Result<PreparedSessionLogs<Item>, E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        B: FnOnce(&Path),
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
         ensure_session_dir(&self.dir).map_err(E::from)?;
         let (canonical_dir, dir_anchor) =
             canonicalize_and_anchor_dir(&self.dir).map_err(E::from)?;
         let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
         let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
 
-        let event_existing =
-            LockedFile::try_open_existing_locked(&event_path, "open event log").map_err(E::from)?;
-        let context_existing =
-            LockedFile::try_open_existing_locked(&context_path, "open context log")
-                .map_err(E::from)?;
+        let event_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
+            &dir_anchor,
+            &canonical_dir,
+            &event_path,
+            "open event log",
+            || {},
+        )
+        .map_err(E::from)?;
+        let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
+            &dir_anchor,
+            &canonical_dir,
+            &context_path,
+            "open context log",
+            || {},
+        )
+        .map_err(E::from)?;
 
         let replayed_events = match &event_existing {
             Some(file) => parse_event_log_reader_with_policy(
@@ -3172,6 +3309,12 @@ impl SessionPersistence {
         };
         guard(&canonical_dir, &snapshot, &replayed_contexts.store)?;
         dir_anchor.ensure_matches(&canonical_dir).map_err(E::from)?;
+        if let Some(ref file) = event_existing {
+            ensure_locked_file_still_at_path(file.as_file(), &event_path).map_err(E::from)?;
+        }
+        if let Some(ref file) = context_existing {
+            ensure_locked_file_still_at_path(file.as_file(), &context_path).map_err(E::from)?;
+        }
 
         let spec = PairMaterializeSpec {
             dir: &canonical_dir,
@@ -3191,6 +3334,7 @@ impl SessionPersistence {
             &dir_anchor,
             event_existing,
             context_existing,
+            before_context_create,
             ops,
         )
         .map_err(E::from)?;
@@ -5761,6 +5905,169 @@ mod tests {
                     assert!(!dir_b.join(EVENT_LOG_FILE_NAME).exists());
                     assert!(!dir_b.join(CONTEXT_LOG_FILE_NAME).exists());
                     drop((ev_store, ctx_log));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn guard_only_open_rejects_replaced_logs_and_directory_between_creations() {
+                use super::super::super::{
+                    DirAnchor, PairMaterializeOps, remove_path, truncate_and_sync_file,
+                };
+
+                let checked = (|| -> Option<()> {
+                    // 1. Pass 54 P1 #1a: replacing an existing torn event log during guard while
+                    //    retaining the directory MUST fail closed BEFORE torn-tail truncation or
+                    //    partner creation, preserving both moved original and replacement untouched.
+                    let d1 = TempSessionDir::new("guard-replace-ev").ok()?;
+                    let b1 = SessionPersistence::open(d1.path()).ok()?;
+                    let torn_orig = b"{\"kind\":\"accepted\",\"torn_ev";
+                    let rep_ev = b"{\"kind\":\"replacement-ev\"}\n";
+                    fs::write(b1.event_log_path(), torn_orig).ok()?;
+                    let moved_ev = d1.path().join("event_log.orig");
+                    let res1 = b1.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                        fs::rename(b1.event_log_path(), &moved_ev)
+                            .and_then(|()| fs::write(b1.event_log_path(), rep_ev))
+                            .map_err(|err| StoreError::Backend(err.to_string()))
+                    });
+                    assert!(matches!(
+                        res1,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                    ));
+                    assert_eq!(fs::read(&moved_ev).ok().as_deref(), Some(&torn_orig[..]));
+                    assert_eq!(fs::read(b1.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
+                    assert!(!b1.context_log_path().exists());
+
+                    // 2. Symmetric: replacing an existing context log during guard fails closed.
+                    let d2 = TempSessionDir::new("guard-replace-ctx").ok()?;
+                    let b2 = SessionPersistence::open(d2.path()).ok()?;
+                    let rep_ctx = b"{\"kind\":\"replacement-ctx\"}\n";
+                    fs::write(b2.context_log_path(), b"").ok()?;
+                    let res2 = b2.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                        fs::remove_file(b2.context_log_path())
+                            .and_then(|()| fs::write(b2.context_log_path(), rep_ctx))
+                            .map_err(|err| StoreError::Backend(err.to_string()))
+                    });
+                    assert!(matches!(
+                        res2,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                    ));
+                    assert_eq!(fs::read(b2.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
+                    assert!(!b2.event_log_path().exists());
+
+                    // 3. Pass 54 P1 #1b: replacing the directory between event creation and context
+                    //    creation MUST fail closed instead of returning split-directory stores!
+                    let d3 = TempSessionDir::new("guard-swap-between-creates").ok()?;
+                    let state3 = d3.path().join("state");
+                    let old3 = d3.path().join("old");
+                    let other3 = d3.path().join("other");
+                    fs::create_dir_all(&state3).ok()?;
+                    fs::create_dir_all(&other3).ok()?;
+                    let b3 = SessionPersistence::open(&state3).ok()?;
+                    let res3 = b3
+                        .open_session_logs_with_hook_and_ops::<String, StoreError, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |canonical_dir| {
+                                drop(fs::rename(canonical_dir, &old3));
+                                drop(fs::rename(&other3, canonical_dir));
+                            },
+                            PairMaterializeOps {
+                                sync_dir: DirAnchor::sync_all,
+                                truncate: truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                        );
+                    assert!(matches!(
+                        res3,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    ));
+                    assert!(!state3.join(EVENT_LOG_FILE_NAME).exists());
+                    assert!(!state3.join(CONTEXT_LOG_FILE_NAME).exists());
+                    assert!(old3.join(EVENT_LOG_FILE_NAME).is_file());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn guard_only_open_verifies_identities_after_dir_sync() {
+                use super::super::super::{
+                    DirAnchor, PairMaterializeOps, remove_path, truncate_and_sync_file,
+                };
+
+                let checked = (|| -> Option<()> {
+                    let torn_orig = b"{\"kind\":\"accepted\",\"torn_ev";
+                    let rep_ev = b"{\"kind\":\"replacement-ev\"}\n";
+
+                    // 1. Replacing a torn event log during dir sync fails closed BEFORE truncation
+                    //    and rolls back the newly created partner context log.
+                    let d4 = TempSessionDir::new("sync-replace-torn-ev").ok()?;
+                    let b4 = SessionPersistence::open(d4.path()).ok()?;
+                    fs::write(b4.event_log_path(), torn_orig).ok()?;
+                    let moved_ev4 = d4.path().join("event_log.moved");
+                    let mut sync_count4 = 0usize;
+                    let res4 = b4.open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                        |_, _, _| Ok(()),
+                        PairMaterializeOps {
+                            sync_dir: |anchor: &DirAnchor, dir: &Path| {
+                                sync_count4 += 1;
+                                anchor.sync_all(dir)?;
+                                if sync_count4 == 1 {
+                                    fs::rename(dir.join(EVENT_LOG_FILE_NAME), &moved_ev4)
+                                        .and_then(|()| {
+                                            fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev)
+                                        })
+                                        .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                }
+                                Ok(())
+                            },
+                            truncate: truncate_and_sync_file,
+                            remove: remove_path,
+                        },
+                    );
+                    assert!(matches!(
+                        res4,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                    ));
+                    assert_eq!(fs::read(&moved_ev4).ok().as_deref(), Some(&torn_orig[..]));
+                    assert_eq!(fs::read(b4.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
+                    assert!(!b4.context_log_path().exists());
+
+                    // 2. Replacing a freshly created event log during dir sync (no torn tails)
+                    //    fails closed BEFORE guard-only open returns and rolls back contexts.jsonl.
+                    let d5 = TempSessionDir::new("sync-replace-fresh-ev").ok()?;
+                    let b5 = SessionPersistence::open(d5.path()).ok()?;
+                    let mut sync_count5 = 0usize;
+                    let res5 = b5.open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                        |_, _, _| Ok(()),
+                        PairMaterializeOps {
+                            sync_dir: |anchor: &DirAnchor, dir: &Path| {
+                                sync_count5 += 1;
+                                anchor.sync_all(dir)?;
+                                if sync_count5 == 1 {
+                                    fs::remove_file(dir.join(EVENT_LOG_FILE_NAME))
+                                        .and_then(|()| {
+                                            fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev)
+                                        })
+                                        .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                }
+                                Ok(())
+                            },
+                            truncate: truncate_and_sync_file,
+                            remove: remove_path,
+                        },
+                    );
+                    assert!(matches!(
+                        res5,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("unlinked or replaced")
+                                && msg.contains("refused to roll back replaced log")
+                    ));
+                    assert_eq!(fs::read(b5.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
+                    assert!(!b5.context_log_path().exists());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
