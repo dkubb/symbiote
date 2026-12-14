@@ -80,6 +80,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_no_oracle_fingerprint_sort(repo_root)?;
     check_skills_artifacts(repo_root)?;
     check_gherkin_scenario_tag_parity(repo_root)?;
+    check_gherkin_no_implementation_leakage(repo_root)?;
     check_generic_json_schema_id(repo_root)?;
     check_github_workflows_pinned(repo_root)?;
     check_verin_pin_parity(repo_root)?;
@@ -4792,6 +4793,94 @@ fn extract_scenario_tags(line: &str) -> Vec<String> {
     }
 
     tags
+}
+
+/// Gherkin step keywords audited for Rust symbol and test-double leakage.
+const GHERKIN_STEP_KEYWORDS: &[&str] = &["Given", "When", "Then", "And", "But"];
+
+/// Forbidden test-double identifier prefixes in Gherkin step lines.
+const FORBIDDEN_GHERKIN_TEST_DOUBLE_PREFIXES: &[&str] =
+    &["Fake", "InMemory", "Scripted", "Deterministic"];
+
+/// Enforce contract-level Gherkin steps across `spec/features/*.feature` by
+/// rejecting Rust `Type::path` separators (`::`) and test-double prefixes
+/// (`Fake`, `InMemory`, `Scripted`, `Deterministic`) on step lines
+/// (`Given`, `When`, `Then`, `And`, `But`).
+pub(crate) fn check_gherkin_no_implementation_leakage(repo_root: &Path) -> Result<(), String> {
+    let features_dir = repo_root.join("spec/features");
+    let mut feature_files = Vec::new();
+    collect_files(&features_dir, &mut feature_files)?;
+    feature_files.sort();
+
+    for file in feature_files {
+        if file.extension().and_then(|e| e.to_str()) != Some("feature") {
+            continue;
+        }
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        for (line_idx, line) in content.lines().enumerate() {
+            let Some(step_text) = extract_gherkin_step_text(line) else {
+                continue;
+            };
+            if let Some(violation) = find_gherkin_implementation_leakage_in_step(step_text) {
+                return Err(format!(
+                    "Gherkin implementation leakage ({violation}) found in `{}:{}`",
+                    file.display(),
+                    line_idx + 1,
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Return the step body after a Gherkin step keyword (`Given`, `When`, `Then`,
+/// `And`, or `But` followed by horizontal whitespace), or `None` for non-step
+/// lines.
+fn extract_gherkin_step_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    for keyword in GHERKIN_STEP_KEYWORDS {
+        if let Some(rest) = trimmed.strip_prefix(keyword)
+            && rest.as_bytes().first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+/// Detect Rust path separators (`::`) or forbidden test-double prefixes in one
+/// Gherkin step line.
+fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Option<String> {
+    if step_text.contains("::") {
+        return Some("Rust path separator `::`".to_owned());
+    }
+
+    let bytes = step_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let token = &step_text[start..i];
+        for prefix in FORBIDDEN_GHERKIN_TEST_DOUBLE_PREFIXES {
+            if token.starts_with(prefix) {
+                return Some(format!(
+                    "test-double identifier `{token}` with forbidden prefix `{prefix}`"
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 const VERIN_PACKAGES: &[&str] = &["verin", "verin-core", "verin-macros", "verin-macros-impl"];
@@ -11363,13 +11452,15 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, GlossaryScope, check_gherkin_scenario_tag_parity,
-        check_glossary_forbidden_synonyms, check_no_load_snapshot_unwrap_or_default,
-        check_no_oracle_fingerprint_sort, check_no_oracle_fingerprint_sort_in_source,
-        check_no_personal_paths, check_skills_artifacts, check_tests_before_proptests,
+        CONTEXT_SENSITIVE_SYNONYMS, GlossaryScope, check_gherkin_no_implementation_leakage,
+        check_gherkin_scenario_tag_parity, check_glossary_forbidden_synonyms,
+        check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
+        check_no_oracle_fingerprint_sort_in_source, check_no_personal_paths,
+        check_skills_artifacts, check_tests_before_proptests,
         check_tests_before_proptests_in_source, check_verin_crates_enable_verus_with_allowlist,
-        check_verus_feature_forwarding, extract_relative_markdown_links,
-        extract_rust_doc_comment_line, extract_scenario_tags, find_glossary_synonym_in_line,
+        check_verus_feature_forwarding, extract_gherkin_step_text, extract_relative_markdown_links,
+        extract_rust_doc_comment_line, extract_scenario_tags,
+        find_gherkin_implementation_leakage_in_step, find_glossary_synonym_in_line,
         find_load_snapshot_unwrap_or_default, find_personal_path_in_line,
         parse_crate_verus_manifest, parse_glossary_forbidden_synonyms, parse_skill_frontmatter,
     };
@@ -17459,6 +17550,97 @@ rt_alias = { package = \"symbiote-rt\", path = \"../symbiote-rt\" }
         // Missing tier metadata fails.
         dir.write("crates/symbiote-t1a/Cargo.toml", "[package]\nname = \"symbiote-t1a\"\n")?;
         assert!(super::check_crate_tier_dependencies_with(&dir.path, &design, &[]).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn gherkin_implementation_leakage_check_extracts_steps_and_rejects_symbols_and_test_doubles()
+    -> Result<(), String> {
+        assert_eq!(
+            extract_gherkin_step_text("    Given an empty EventLog"),
+            Some("an empty EventLog")
+        );
+        assert_eq!(
+            extract_gherkin_step_text("\tWhen\tadmitting Proposal 1:1"),
+            Some("admitting Proposal 1:1")
+        );
+        assert_eq!(
+            extract_gherkin_step_text("  Then admission succeeds"),
+            Some("admission succeeds")
+        );
+        assert_eq!(
+            extract_gherkin_step_text("  And EventId 1:1 is stored"),
+            Some("EventId 1:1 is stored")
+        );
+        assert_eq!(
+            extract_gherkin_step_text("  But rejected history stays empty"),
+            Some("rejected history stays empty")
+        );
+        assert_eq!(extract_gherkin_step_text("Feature: Deterministic Simulation Testing"), None);
+        assert_eq!(extract_gherkin_step_text("  Scenario: Clean scenario"), None);
+        assert_eq!(extract_gherkin_step_text("  Givenness is not a step keyword"), None);
+
+        assert_eq!(
+            find_gherkin_implementation_leakage_in_step(
+                "admission records EventId 1:1 in event_log.jsonl under --resume with deterministic order",
+            ),
+            None
+        );
+
+        let dir = TempDir::new("gherkin-leakage")?;
+        dir.write(
+            "spec/features/clean.feature",
+            concat!(
+                "Feature: Deterministic Simulation Testing\n",
+                "  Rule: EventLog admission stays contract-level\n",
+                "    @DEMO-01\n",
+                "    Scenario: Admit root Proposal\n",
+                "      Given an empty EventLog with deterministic ordering\n",
+                "      When a producer submits Proposal 1:1 via --resume on event_log.jsonl\n",
+                "      Then admission returns a sealed Accepted fact with EventId 1:1\n",
+                "      And EventLog contains EventId 1:1\n",
+                "      But rejected history stays empty\n",
+            ),
+        )?;
+        assert_eq!(check_gherkin_no_implementation_leakage(&dir.path), Ok(()));
+
+        for (label, bad_step, expected_fragment) in [
+            ("rust path in Given", "      Given EventLog::new is empty\n", "::"),
+            ("rust path in When", "      When EventLog::admit runs\n", "::"),
+            ("rust path in Then", "      Then Refusal::MissingCause is returned\n", "::"),
+            ("rust path in And", "      And TickOutcome::Completed finishes\n", "::"),
+            ("rust path in But", "      But JobPhase::Cancelled is excluded\n", "::"),
+            (
+                "Fake prefix",
+                "      Given a Coordinator over FakeProcessRunner\n",
+                "FakeProcessRunner",
+            ),
+            (
+                "quoted Fake prefix",
+                "      When `FakeHttpTransport` responds\n",
+                "FakeHttpTransport",
+            ),
+            ("InMemory prefix", "      Given an InMemoryEventLogStore\n", "InMemoryEventLogStore"),
+            (
+                "Scripted prefix",
+                "      Given a ScriptedWorker with two responses\n",
+                "ScriptedWorker",
+            ),
+            ("Deterministic prefix", "      And DeterministicEnv advances\n", "DeterministicEnv"),
+        ] {
+            dir.write(
+                "spec/features/leak.feature",
+                &format!("Feature: Leak\n  @DEMO-02\n  Scenario: Bad\n{bad_step}"),
+            )?;
+            let err = check_gherkin_no_implementation_leakage(&dir.path)
+                .err()
+                .ok_or_else(|| format!("expected `{label}` fixture to fail leakage check"))?;
+            assert!(
+                err.contains("leak.feature:4") && err.contains(expected_fragment),
+                "fixture `{label}` produced unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
