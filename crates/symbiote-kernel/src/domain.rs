@@ -227,12 +227,12 @@ pub enum SpliceRejectionReason {
     /// Wiring child `exit` onto a parent `Terminal` would violate exact in-degree 1.
     #[verin(wire = "terminal_in_degree_exceeded")]
     TerminalInDegreeExceeded,
-    /// Explicit isolated-splice target outputs violated parent place or routing invariants.
-    #[verin(wire = "invalid_target_outputs")]
-    InvalidTargetOutputs,
     /// No strictly greater `RevisionId` remains available below `RevisionId::MAX`.
     #[verin(wire = "revision_space_exhausted")]
     RevisionSpaceExhausted,
+    /// Explicit isolated-splice target outputs violated parent place or routing invariants.
+    #[verin(wire = "invalid_target_outputs")]
+    InvalidTargetOutputs,
 }
 
 impl SpliceRejectionReason {
@@ -1267,7 +1267,20 @@ mod tests {
 
     #[test]
     fn splice_rejection_reason_closed_set_and_splice_error_mapping() {
-        assert_eq!(SpliceRejectionReason::members().len(), 7);
+        assert_eq!(
+            SpliceRejectionReason::members(),
+            &[
+                SpliceRejectionReason::UnknownTargetTransition,
+                SpliceRejectionReason::PlaceLimitExceeded,
+                SpliceRejectionReason::TransitionLimitExceeded,
+                SpliceRejectionReason::OutputPortLimitExceeded,
+                SpliceRejectionReason::TerminalInDegreeExceeded,
+                SpliceRejectionReason::RevisionSpaceExhausted,
+                SpliceRejectionReason::InvalidTargetOutputs,
+            ]
+        );
+        assert_eq!(SpliceRejectionReason::RevisionSpaceExhausted.index(), 5);
+        assert_eq!(SpliceRejectionReason::InvalidTargetOutputs.index(), 6);
         assert!(RevisionId::const_new::<1>().has_next());
         assert_eq!(RevisionId::const_new::<1>().next(), Some(RevisionId::const_new::<2>()));
         assert!(!RevisionId::MAX.has_next());
@@ -1276,6 +1289,7 @@ mod tests {
             SpliceRejectionReason::RevisionSpaceExhausted.as_str(),
             "revision_space_exhausted"
         );
+        assert_eq!(SpliceRejectionReason::InvalidTargetOutputs.as_str(), "invalid_target_outputs");
         for (idx, &reason) in SpliceRejectionReason::members().iter().enumerate() {
             assert_eq!(reason.index(), idx);
             assert_eq!(*reason.refined_index().as_inner(), idx);
