@@ -557,13 +557,17 @@ mod tests {
                 #[test]
                 fn allocates_strictly_increasing_event_ids_per_producer() -> Result<(), String> {
                     let mut env = SimEnv::new();
-                    let producer = ProducerId::const_new::<1>();
-                    let expected_1 =
-                        EventId::try_new(1, 1).map_err(|err| format!("event 1: {err}"))?;
-                    let expected_2 =
-                        EventId::try_new(1, 2).map_err(|err| format!("event 2: {err}"))?;
-                    assert_eq!(env.next_event_id(producer), Ok(expected_1));
-                    assert_eq!(env.next_event_id(producer), Ok(expected_2));
+                    let primary = ProducerId::const_new::<7>();
+                    let secondary = ProducerId::const_new::<2>();
+                    let primary_first =
+                        EventId::try_new(7, 1).map_err(|err| format!("event 7:1: {err}"))?;
+                    let primary_second =
+                        EventId::try_new(7, 2).map_err(|err| format!("event 7:2: {err}"))?;
+                    let secondary_first =
+                        EventId::try_new(2, 1).map_err(|err| format!("event 2:1: {err}"))?;
+                    assert_eq!(env.next_event_id(primary), Ok(primary_first));
+                    assert_eq!(env.next_event_id(primary), Ok(primary_second));
+                    assert_eq!(env.next_event_id(secondary), Ok(secondary_first));
                     Ok(())
                 }
             }
@@ -1401,6 +1405,7 @@ mod proptests {
                             let Ok(ev) = env.next_event_id(producer) else {
                                 return Err(TestCaseError::fail("expected event id"));
                             };
+                            prop_assert_eq!(*ev.producer(), producer_raw);
                             prop_assert_eq!(*ev.seq(), prev_seq + 1);
                             prev_seq = *ev.seq();
                         }
