@@ -158,6 +158,113 @@ struct RawPattern<A, G = GuardTag> {
 }
 
 #[cfg(feature = "serde")]
+const MAX_SERDE_DIAGNOSTIC_BYTES: usize = 64;
+
+#[cfg(feature = "serde")]
+const PATTERN_FIELDS: &[&str] = &["id", "version", "workflow"];
+
+#[cfg(feature = "serde")]
+const fn bounded_serde_label(raw: &str) -> &str {
+    if raw.len() <= MAX_SERDE_DIAGNOSTIC_BYTES { raw } else { "<oversized>" }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Clone, Copy)]
+enum PatternField {
+    Id,
+    Version,
+    Workflow,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PatternField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PatternFieldVisitor;
+
+        impl serde::de::Visitor<'_> for PatternFieldVisitor {
+            type Value = PatternField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Pattern field (`id`, `version`, or `workflow`)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "id" => Ok(PatternField::Id),
+                    "version" => Ok(PatternField::Version),
+                    "workflow" => Ok(PatternField::Workflow),
+                    other => Err(serde::de::Error::unknown_field(
+                        bounded_serde_label(other),
+                        PATTERN_FIELDS,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(PatternFieldVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct PatternVisitor<A, G>(core::marker::PhantomData<fn() -> (A, G)>);
+
+#[cfg(feature = "serde")]
+impl<'de, A, G> serde::de::Visitor<'de> for PatternVisitor<A, G>
+where
+    A: serde::Deserialize<'de>,
+    G: serde::Deserialize<'de> + Eq,
+{
+    type Value = Pattern<A, G>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Pattern JSON object")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: serde::de::MapAccess<'de>,
+    {
+        let mut id: Option<PatternId> = None;
+        let mut version: Option<PatternVersion> = None;
+        let mut workflow: Option<WorkflowNet<A, G>> = None;
+
+        while let Some(field) = map.next_key::<PatternField>()? {
+            match field {
+                PatternField::Id => {
+                    if id.is_some() {
+                        return Err(serde::de::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value()?);
+                }
+                PatternField::Version => {
+                    if version.is_some() {
+                        return Err(serde::de::Error::duplicate_field("version"));
+                    }
+                    version = Some(map.next_value()?);
+                }
+                PatternField::Workflow => {
+                    if workflow.is_some() {
+                        return Err(serde::de::Error::duplicate_field("workflow"));
+                    }
+                    workflow = Some(map.next_value()?);
+                }
+            }
+        }
+
+        let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+        let version = version.ok_or_else(|| serde::de::Error::missing_field("version"))?;
+        let workflow = workflow.ok_or_else(|| serde::de::Error::missing_field("workflow"))?;
+        Ok(Pattern::new(id, version, workflow))
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de, A, G> serde::Deserialize<'de> for Pattern<A, G>
 where
     A: serde::Deserialize<'de>,
@@ -167,60 +274,6 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        struct PatternVisitor<A, G>(core::marker::PhantomData<fn() -> (A, G)>);
-
-        impl<'de, A, G> serde::de::Visitor<'de> for PatternVisitor<A, G>
-        where
-            A: serde::Deserialize<'de>,
-            G: serde::Deserialize<'de> + Eq,
-        {
-            type Value = Pattern<A, G>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Pattern JSON object")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: serde::de::MapAccess<'de>,
-            {
-                const FIELDS: &[&str] = &["id", "version", "workflow"];
-                let mut id: Option<PatternId> = None;
-                let mut version: Option<PatternVersion> = None;
-                let mut workflow: Option<WorkflowNet<A, G>> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "id" => {
-                            if id.is_some() {
-                                return Err(serde::de::Error::duplicate_field("id"));
-                            }
-                            id = Some(map.next_value()?);
-                        }
-                        "version" => {
-                            if version.is_some() {
-                                return Err(serde::de::Error::duplicate_field("version"));
-                            }
-                            version = Some(map.next_value()?);
-                        }
-                        "workflow" => {
-                            if workflow.is_some() {
-                                return Err(serde::de::Error::duplicate_field("workflow"));
-                            }
-                            workflow = Some(map.next_value()?);
-                        }
-                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
-                    }
-                }
-
-                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
-                let version = version.ok_or_else(|| serde::de::Error::missing_field("version"))?;
-                let workflow =
-                    workflow.ok_or_else(|| serde::de::Error::missing_field("workflow"))?;
-                Ok(Pattern::new(id, version, workflow))
-            }
-        }
-
         deserializer.deserialize_map(PatternVisitor(core::marker::PhantomData))
     }
 }
@@ -489,6 +542,27 @@ mod tests {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn json_deserialization_bounds_oversized_and_non_string_field_keys() {
+            let oversized_key = "k".repeat(256);
+            let oversized_json = alloc::format!(r#"{{"{oversized_key}":true}}"#);
+            let key_err = serde_json::from_str::<Pattern<String>>(&oversized_json)
+                .err()
+                .map(|err| err.to_string());
+            assert!(key_err.as_deref().is_some_and(|msg| msg.contains("<oversized>")));
+            assert!(key_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_key)));
+
+            let non_string_key =
+                serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                    core::iter::once((1u32, 2u32)),
+                );
+            let non_str_err = <Pattern<String> as serde::Deserialize>::deserialize(non_string_key)
+                .err()
+                .map(|err| err.to_string());
+            assert!(non_str_err.as_deref().is_some_and(|msg| msg.contains("Pattern field")));
         }
 
         #[cfg(feature = "serde")]
