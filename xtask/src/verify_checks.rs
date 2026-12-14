@@ -6837,12 +6837,12 @@ const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRootAllowance] = &[
     // CLI `run-plan` composition-root boundary opening durable on-disk session persistence.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/plan_runner.rs",
-        allowed_ports: &["FileContextLog", "SessionPersistence"],
+        allowed_ports: &["SessionPersistence"],
     },
     // CLI `reconcile` composition-root boundary opening durable on-disk session persistence.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/reconcile.rs",
-        allowed_ports: &["FileContextLog", "SessionPersistence"],
+        allowed_ports: &["SessionPersistence"],
     },
     // CLI `status` composition-root boundary opening read-only durable session persistence.
     CompositionRootAllowance {
@@ -6891,23 +6891,54 @@ pub(crate) fn check_composition_root_isolation(repo_root: &Path) -> Result<(), S
     )
 }
 
+#[derive(Debug, Clone)]
+struct ConcretePortInfo {
+    port: ConcreteRealWorldPort,
+    constructors: BTreeSet<String>,
+    non_constructors: BTreeSet<String>,
+}
+
+impl ConcretePortInfo {
+    fn is_constructing_assoc(&self, assoc_name: &str) -> bool {
+        if self.constructors.contains(assoc_name) {
+            return true;
+        }
+        if self.non_constructors.contains(assoc_name) {
+            return false;
+        }
+        true
+    }
+
+    fn is_constructing_qualified_trait_item(
+        &self,
+        trait_last_seg: Option<&str>,
+        item_name: &str,
+    ) -> bool {
+        if matches!(trait_last_seg, Some("Default" | "From" | "TryFrom" | "FromStr")) {
+            return true;
+        }
+        self.constructors.contains(item_name)
+    }
+}
+
 fn check_composition_root_isolation_with(
     repo_root: &Path,
     concrete_ports: &[ConcreteRealWorldPort],
     allowlist: &[CompositionRootAllowance],
 ) -> Result<(), String> {
-    let mut port_by_key: BTreeMap<(String, String), ConcreteRealWorldPort> = BTreeMap::new();
+    let mut port_by_key: BTreeMap<(String, String), ConcretePortInfo> = BTreeMap::new();
     let mut known_type_names: BTreeSet<&str> = BTreeSet::new();
     for &entry in concrete_ports {
         let key = (entry.crate_name.replace('-', "_"), entry.type_name.to_owned());
-        if port_by_key.insert(key, entry).is_some() {
+        if port_by_key.contains_key(&key) {
             return Err(format!(
                 "duplicate `CONCRETE_REAL_WORLD_PORTS` entry `{}::{}`",
                 entry.crate_name, entry.type_name
             ));
         }
+        let info = verify_concrete_port_definition_exists(repo_root, entry)?;
+        port_by_key.insert(key, info);
         known_type_names.insert(entry.type_name);
-        verify_concrete_port_definition_exists(repo_root, entry)?;
     }
 
     let mut allowed_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
@@ -6972,7 +7003,7 @@ fn normalize_repo_rel_path(repo_root: &Path, file: &Path) -> String {
 fn verify_concrete_port_definition_exists(
     repo_root: &Path,
     entry: ConcreteRealWorldPort,
-) -> Result<(), String> {
+) -> Result<ConcretePortInfo, String> {
     let full_path = repo_root.join(entry.defining_file);
     let content = fs::read_to_string(&full_path).map_err(|err| {
         format!(
@@ -6988,7 +7019,112 @@ fn verify_concrete_port_definition_exists(
             entry.defining_file, entry.type_name
         ));
     }
-    Ok(())
+    let mut constructors: BTreeSet<String> =
+        ["default", "from", "try_from", "from_str"].into_iter().map(str::to_owned).collect();
+    let mut non_constructors = BTreeSet::new();
+    collect_type_associated_api(
+        &parsed.items,
+        entry.type_name,
+        &mut constructors,
+        &mut non_constructors,
+    );
+    Ok(ConcretePortInfo { port: entry, constructors, non_constructors })
+}
+
+struct TypeMentionsSelfOrName<'a> {
+    type_name: &'a str,
+    found: bool,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for TypeMentionsSelfOrName<'_> {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if self.found {
+            return;
+        }
+        if let Some(last) = path.segments.last() {
+            let ident = unraw_ident(&last.ident);
+            if ident == "Self" || ident == self.type_name {
+                self.found = true;
+                return;
+            }
+        }
+        syn::visit::visit_path(self, path);
+    }
+}
+
+fn type_mentions_self_or_name(ty: &syn::Type, type_name: &str) -> bool {
+    let mut visitor = TypeMentionsSelfOrName { type_name, found: false };
+    syn::visit::Visit::visit_type(&mut visitor, ty);
+    visitor.found
+}
+
+fn impl_targets_type_name(self_ty: &syn::Type, type_name: &str) -> bool {
+    match self_ty {
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            tp.path.segments.last().is_some_and(|seg| unraw_ident(&seg.ident) == type_name)
+        }
+        _ => false,
+    }
+}
+
+fn collect_type_associated_api(
+    items: &[syn::Item],
+    type_name: &str,
+    constructors: &mut BTreeSet<String>,
+    non_constructors: &mut BTreeSet<String>,
+) {
+    for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        match item {
+            syn::Item::Impl(item_impl) if impl_targets_type_name(&item_impl.self_ty, type_name) => {
+                for impl_item in &item_impl.items {
+                    match impl_item {
+                        syn::ImplItem::Fn(method) if !has_cfg_test_attr(&method.attrs) => {
+                            let name = unraw_ident(&method.sig.ident);
+                            let has_receiver = method
+                                .sig
+                                .inputs
+                                .iter()
+                                .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
+                            let returns_self = match &method.sig.output {
+                                syn::ReturnType::Default => false,
+                                syn::ReturnType::Type(_, ret_ty) => {
+                                    type_mentions_self_or_name(ret_ty, type_name)
+                                }
+                            };
+                            if !has_receiver && returns_self {
+                                constructors.insert(name);
+                            } else {
+                                non_constructors.insert(name);
+                            }
+                        }
+                        syn::ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                            let name = unraw_ident(&c.ident);
+                            if type_mentions_self_or_name(&c.ty, type_name) {
+                                constructors.insert(name);
+                            } else {
+                                non_constructors.insert(name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, mod_items)) = &m.content {
+                    collect_type_associated_api(
+                        mod_items,
+                        type_name,
+                        constructors,
+                        non_constructors,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
@@ -7063,7 +7199,7 @@ fn scan_file_for_concrete_ports(
     is_path_attr_mod: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
-    port_by_key: &BTreeMap<(String, String), ConcreteRealWorldPort>,
+    port_by_key: &BTreeMap<(String, String), ConcretePortInfo>,
     allowed_pairs: &BTreeSet<(&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
     observed_allowances: &mut BTreeSet<(String, String)>,
@@ -7123,7 +7259,7 @@ struct ConcretePortScanCtx<'a> {
     submod_dir: &'a Path,
     crate_ident: &'a str,
     rel_file: &'a str,
-    port_by_key: &'a BTreeMap<(String, String), ConcreteRealWorldPort>,
+    port_by_key: &'a BTreeMap<(String, String), ConcretePortInfo>,
     allowed_pairs: &'a BTreeSet<(&'a str, &'a str)>,
     active_stack: &'a mut BTreeSet<PathBuf>,
     observed_allowances: &'a mut BTreeSet<(String, String)>,
@@ -7149,14 +7285,18 @@ impl ConcretePortScanCtx<'_> {
         ));
     }
 
-    fn match_resolved_type(&self, resolved: &[String]) -> Option<ConcreteRealWorldPort> {
+    fn match_resolved_type(&self, resolved: &[String]) -> Option<&ConcretePortInfo> {
         if resolved.len() >= 2
             && let (Some(crate_seg), Some(type_seg)) = (resolved.first(), resolved.last())
-            && let Some(&port) = self.port_by_key.get(&(crate_seg.clone(), type_seg.clone()))
+            && let Some(info) = self.port_by_key.get(&(crate_seg.clone(), type_seg.clone()))
         {
-            return Some(port);
+            return Some(info);
         }
         None
+    }
+
+    fn info_for_port(&self, port: ConcreteRealWorldPort) -> Option<&ConcretePortInfo> {
+        self.port_by_key.get(&(port.crate_name.replace('-', "_"), port.type_name.to_owned()))
     }
 
     fn match_expr_path(
@@ -7171,17 +7311,27 @@ impl ConcretePortScanCtx<'_> {
             && raw_segs.first().is_some_and(|s| s == "Self")
             && let Some(port) = self_port
         {
-            return Some(port);
+            if raw_segs.len() == 1 {
+                return Some(port);
+            }
+            if let Some(assoc) = raw_segs.last()
+                && self.info_for_port(port).is_none_or(|info| info.is_constructing_assoc(assoc))
+            {
+                return Some(port);
+            }
+            return None;
         }
         for candidate in scope.resolve_path(path) {
-            if let Some(port) = self.match_resolved_type(&candidate) {
-                return Some(port);
+            if let Some(info) = self.match_resolved_type(&candidate) {
+                return Some(info.port);
             }
             // Associated function/const call: `ConcretePort::new` or `crate::mod::ConcretePort::open`.
             if candidate.len() >= 3
-                && let Some(port) = self.match_resolved_type(&candidate[..candidate.len() - 1])
+                && let Some(assoc) = candidate.last()
+                && let Some(info) = self.match_resolved_type(&candidate[..candidate.len() - 1])
+                && info.is_constructing_assoc(assoc)
             {
-                return Some(port);
+                return Some(info.port);
             }
         }
         None
@@ -7202,8 +7352,8 @@ impl ConcretePortScanCtx<'_> {
             return Some(port);
         }
         for candidate in scope.resolve_path(path) {
-            if let Some(port) = self.match_resolved_type(&candidate) {
-                return Some(port);
+            if let Some(info) = self.match_resolved_type(&candidate) {
+                return Some(info.port);
             }
         }
         None
@@ -7461,13 +7611,40 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if let Some(qself) = &expr_path.qself
-            && let syn::Type::Path(tp) = qself.ty.as_ref()
-            && tp.qself.is_none()
-            && let Some(port) = self.ctx.match_type_path(&tp.path, self.scope, self.self_port)
-        {
-            let line = tp.path.segments.first().map_or(1, |s| s.ident.span().start().line);
-            self.ctx.record_match(port, line);
+        if let Some(qself) = &expr_path.qself {
+            if let syn::Type::Path(tp) = qself.ty.as_ref()
+                && tp.qself.is_none()
+                && let Some(port) = self.ctx.match_type_path(&tp.path, self.scope, self.self_port)
+            {
+                let item_name = expr_path.path.segments.last().map(|s| unraw_ident(&s.ident));
+                let is_constructing = if let Some(item_name) = item_name.as_deref() {
+                    if qself.position == 0 {
+                        self.ctx
+                            .info_for_port(port)
+                            .is_none_or(|info| info.is_constructing_assoc(item_name))
+                    } else {
+                        let trait_last = qself
+                            .position
+                            .checked_sub(1)
+                            .and_then(|idx| expr_path.path.segments.iter().nth(idx))
+                            .map(|s| unraw_ident(&s.ident));
+                        self.ctx.info_for_port(port).is_none_or(|info| {
+                            info.is_constructing_qualified_trait_item(
+                                trait_last.as_deref(),
+                                item_name,
+                            )
+                        })
+                    }
+                } else {
+                    true
+                };
+                if is_constructing {
+                    let line = tp.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+                    self.ctx.record_match(port, line);
+                    return;
+                }
+            }
+            syn::visit::visit_expr_path(self, expr_path);
             return;
         }
         if let Some(port) = self.ctx.match_expr_path(&expr_path.path, self.scope, self.self_port) {
@@ -10784,7 +10961,17 @@ runs:
         dir.write("crates/demo-rt/src/lib.rs", "pub mod clock;\npub use clock::SystemClock;\n")?;
         dir.write(
             "crates/demo-rt/src/clock.rs",
-            "pub struct SystemClock;\nimpl SystemClock { pub fn new() -> Self { SystemClock } }\n",
+            concat!(
+                "pub trait ClockPort { fn now(&self) -> u64; }\n",
+                "pub struct SystemClock;\n",
+                "impl SystemClock {\n",
+                "    pub fn new() -> Self { SystemClock }\n",
+                "    pub fn read_readonly() -> u64 { 0 }\n",
+                "}\n",
+                "impl ClockPort for SystemClock {\n",
+                "    fn now(&self) -> u64 { 0 }\n",
+                "}\n",
+            ),
         )?;
         dir.write("crates/demo-cli/Cargo.toml", "[package]\nname = \"demo-cli\"\n")?;
         dir.write(
@@ -10801,7 +10988,10 @@ runs:
             concat!(
                 "use demo_rt::SystemClock;\n",
                 "pub struct Service<C = SystemClock>(C);\n",
-                "pub fn accept_clock(_clock: SystemClock) {}\n",
+                "pub fn accept_clock(clock: &SystemClock) -> u64 {\n",
+                "    let _ = SystemClock::read_readonly();\n",
+                "    <SystemClock as demo_rt::clock::ClockPort>::now(clock)\n",
+                "}\n",
                 "#[cfg(test)]\n",
                 "mod tests {\n",
                 "    use demo_rt::SystemClock;\n",
