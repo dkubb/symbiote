@@ -2819,6 +2819,42 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use proptest::prelude::Arbitrary;
+                use proptest::strategy::{Strategy, ValueTree};
+                use proptest::test_runner::TestRunner;
+
+                use super::super::*;
+
+                #[test]
+                fn generates_zero_llm_and_positive_llm_summaries_deterministically() {
+                    let strategy = <WorkflowCostSummary as Arbitrary>::arbitrary_with(());
+                    let mut runner = TestRunner::deterministic();
+                    let mut saw_zero_llm = false;
+                    let mut saw_positive_llm = false;
+                    for _ in 0..32 {
+                        let generated = strategy.new_tree(&mut runner).map(|tree| {
+                            let (native, llm, total, budget) = tree.current().into_parts();
+                            assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
+                            if llm == 0 {
+                                assert_eq!(budget, 0);
+                                saw_zero_llm = true;
+                            } else {
+                                assert!(budget >= u64::from(llm));
+                                assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                                saw_positive_llm = true;
+                            }
+                        });
+                        assert_eq!(generated, Ok(()));
+                    }
+                    assert!(saw_zero_llm);
+                    assert!(saw_positive_llm);
+                }
+            }
+        }
     }
 }
 
@@ -3559,7 +3595,11 @@ mod proptests {
 
         #[cfg(feature = "proptest")]
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(512))]
+            #![proptest_config(ProptestConfig {
+                cases: 512,
+                max_local_rejects: 0,
+                ..ProptestConfig::default()
+            })]
 
             #[test]
             fn arbitrary_generates_valid_summaries_without_rejections(
@@ -3575,6 +3615,35 @@ mod proptests {
                 } else {
                     prop_assert!(budget >= u64::from(llm));
                     prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        mod arbitrary {
+            mod arbitrary_with {
+                use super::super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig {
+                        cases: 512,
+                        max_local_rejects: 0,
+                        ..ProptestConfig::default()
+                    })]
+
+                    #[test]
+                    fn generates_valid_summaries_with_zero_local_rejects(
+                        summary in <WorkflowCostSummary as Arbitrary>::arbitrary_with(()),
+                    ) {
+                        let (native, llm, total, budget) = summary.into_parts();
+                        prop_assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
+                        if llm == 0 {
+                            prop_assert_eq!(budget, 0);
+                        } else {
+                            prop_assert!(budget >= u64::from(llm));
+                            prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                        }
+                    }
                 }
             }
         }
