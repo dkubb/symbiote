@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
+    CapabilityTaskRouter, ChildEnvPolicy, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
     CliProviderConfig, CliProviderKind, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs,
     CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
     ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText,
@@ -2222,4 +2222,165 @@ fn acli_15_workers_embed_exact_response_schema_profile() {
 
     assert_agy_schema_parity(&job, &standard_schema, marker);
     assert_codex_schema_parity(&job, &strict_schema, marker);
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-16`).
+#[test]
+fn acli_16_default_std_process_runner_strips_secrets_and_keeps_minimal_baseline() {
+    use std::process::Command;
+
+    const SECRET_CANARY: &str = "sk-acli16-secret-canary-9182";
+    const PROXY_CANARY: &str = "http://user:acli16-proxy-pass@proxy.local:8080";
+
+    if std::env::var_os("SYMBIOTE_ACLI16_CHILD").is_some() {
+        let mut runner = StdProcessRunner::new();
+        assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+
+        let spec = ProgramName::from_str("/bin/sh")
+            .ok()
+            .zip(CommandArgs::try_new(vec!["-c".to_owned(), "printenv".to_owned()]).ok())
+            .map(|(program, args)| CommandSpec {
+                program,
+                args,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            });
+        assert!(spec.is_some());
+        if let Some(spec) = spec {
+            let output = runner.run(&spec);
+            assert!(output.as_ref().is_ok_and(|o| {
+                o.exit.is_success()
+                    && o.stdout.contains("PATH=")
+                    && !o.stdout.contains("HTTPS_PROXY=")
+                    && !o.stdout.contains("SSL_CERT_FILE=")
+                    && !o.stdout.contains("OPENAI_API_KEY=")
+                    && !o.stdout.contains("ANTHROPIC_API_KEY=")
+                    && !o.stdout.contains("OPENRESPONSES_API_KEY=")
+                    && !o.stdout.contains("AWS_SECRET_ACCESS_KEY=")
+                    && !o.stdout.contains(SECRET_CANARY)
+                    && !o.stdout.contains(PROXY_CANARY)
+            }));
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe();
+    assert!(exe.is_ok());
+    if let Ok(exe_path) = exe {
+        let status = Command::new(exe_path)
+            .args([
+                "--exact",
+                "acli_16_default_std_process_runner_strips_secrets_and_keeps_minimal_baseline",
+            ])
+            .env("SYMBIOTE_ACLI16_CHILD", "1")
+            .env("HTTPS_PROXY", PROXY_CANARY)
+            .env("SSL_CERT_FILE", "/etc/ssl/corp.pem")
+            .env("OPENAI_API_KEY", SECRET_CANARY)
+            .env("ANTHROPIC_API_KEY", SECRET_CANARY)
+            .env("OPENRESPONSES_API_KEY", SECRET_CANARY)
+            .env("AWS_SECRET_ACCESS_KEY", SECRET_CANARY)
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-17`).
+#[test]
+fn acli_17_operational_policy_forwards_proxy_and_ca_while_stripping_secrets() {
+    use std::process::Command;
+
+    const PROXY_CRED_CANARY: &str = "http://corp:acli17-pxy-secret-7711@proxy.local:8443";
+    const SECRET_CANARY: &str = "sk-acli17-undeclared-secret-3399";
+
+    if std::env::var_os("SYMBIOTE_ACLI17_CHILD").is_some() {
+        let mut runner = StdProcessRunner::new();
+        let policy = ChildEnvPolicy::network_proxy_and_ca();
+
+        let spec = ProgramName::from_str("/bin/sh")
+            .ok()
+            .zip(CommandArgs::try_new(vec!["-c".to_owned(), "printenv".to_owned()]).ok())
+            .map(|(program, args)| CommandSpec {
+                program,
+                args,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            });
+        assert!(spec.is_some());
+        if let Some(spec) = spec {
+            let dbg_runner = format!("{runner:?}");
+            let dbg_policy = format!("{policy:?}");
+            let dbg_spec = format!("{spec:?}");
+            for surface in [&dbg_runner, &dbg_policy, &dbg_spec] {
+                assert!(!surface.contains(PROXY_CRED_CANARY));
+                assert!(!surface.contains(SECRET_CANARY));
+            }
+
+            let output = runner.run_with_env_policy(
+                &spec,
+                &policy,
+                Some(CliTimeoutSecs::const_new::<5>()),
+                None,
+                None,
+            );
+            assert!(output.as_ref().is_ok_and(|opt| {
+                opt.as_ref().is_some_and(|o| {
+                    o.exit.is_success()
+                        && o.stdout.contains(&format!("HTTPS_PROXY={PROXY_CRED_CANARY}"))
+                        && o.stdout.contains(&format!("https_proxy={PROXY_CRED_CANARY}"))
+                        && o.stdout.contains("NO_PROXY=localhost,127.0.0.1")
+                        && o.stdout.contains("SSL_CERT_FILE=/etc/ssl/corp-ca.pem")
+                        && o.stdout.contains("CURL_CA_BUNDLE=/etc/ssl/curl-ca.pem")
+                        && !o.stdout.contains("OPENAI_API_KEY=")
+                        && !o.stdout.contains("ANTHROPIC_API_KEY=")
+                        && !o.stdout.contains("AWS_SECRET_ACCESS_KEY=")
+                        && !o.stdout.contains(SECRET_CANARY)
+                })
+            }));
+
+            // Verify spawn errors also never leak forwarded env values.
+            if let Ok(missing_prog) = ProgramName::from_str("symbiote-missing-acli17-bin") {
+                let missing_spec = CommandSpec {
+                    program: missing_prog,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let err = runner.run_with_env_policy(
+                    &missing_spec,
+                    &policy,
+                    Some(CliTimeoutSecs::const_new::<5>()),
+                    None,
+                    None,
+                );
+                assert!(err.is_err());
+                if let Err(failure) = err {
+                    let dbg_err = format!("{failure:?}");
+                    assert!(!dbg_err.contains(PROXY_CRED_CANARY));
+                    assert!(!dbg_err.contains(SECRET_CANARY));
+                }
+            }
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe();
+    assert!(exe.is_ok());
+    if let Ok(exe_path) = exe {
+        let status = Command::new(exe_path)
+            .args([
+                "--exact",
+                "acli_17_operational_policy_forwards_proxy_and_ca_while_stripping_secrets",
+            ])
+            .env("SYMBIOTE_ACLI17_CHILD", "1")
+            .env("HTTPS_PROXY", PROXY_CRED_CANARY)
+            .env("https_proxy", PROXY_CRED_CANARY)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .env("SSL_CERT_FILE", "/etc/ssl/corp-ca.pem")
+            .env("CURL_CA_BUNDLE", "/etc/ssl/curl-ca.pem")
+            .env("OPENAI_API_KEY", SECRET_CANARY)
+            .env("ANTHROPIC_API_KEY", SECRET_CANARY)
+            .env("AWS_SECRET_ACCESS_KEY", SECRET_CANARY)
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+    }
 }

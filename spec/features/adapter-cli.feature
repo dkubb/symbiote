@@ -147,3 +147,18 @@ Feature: Local CLI provider adapter for agy and codex
       And agy workers embed the Standard schema matching --json-schema
       And codex workers embed OpenAiStrict matching --output-schema
       And OpenAiStrict requires nullable InputPort.guard unlike Standard
+
+    @ACLI-16
+    Scenario: Default StdProcessRunner strips secrets and keeps baseline
+      Given a parent environment with secret keys and proxy variables
+      When StdProcessRunner executes a child with default ChildEnvPolicy
+      Then the child receives only minimal non-secret baseline variables
+      And the child does not receive proxy, CA, or secret variables
+
+    @ACLI-17
+    Scenario: Operational ChildEnvPolicy forwards proxy and CA safely
+      Given a parent environment with proxy URLs, CA paths, and secrets
+      When StdProcessRunner runs a child with proxy and CA profiles
+      Then the child receives proxy and CA bundle environment variables
+      And the child does not receive undeclared secret variables
+      And no forwarded value appears in Debug, Display, or errors

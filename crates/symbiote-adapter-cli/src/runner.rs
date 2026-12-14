@@ -21,6 +21,8 @@ use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
+use crate::env_policy::ChildEnvPolicy;
+
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
 pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
 
@@ -1097,6 +1099,32 @@ pub trait ProcessRunner {
         };
         result.map_err(ProcessFailure::from_error)
     }
+
+    /// Execute `spec` synchronously under an explicit scoped [`ChildEnvPolicy`],
+    /// optional `timeout`, exact millisecond `budget_ms`, and cooperative
+    /// `cancelled` flag.
+    ///
+    /// Defaults to ignoring `env_policy` and delegating to
+    /// [`ProcessRunner::run_with_stop_handle`] for custom scripted runners.
+    /// [`StdProcessRunner`], [`SharedProcessRunner`], and [`FakeProcessRunner`]
+    /// override this to enforce or record the scoped `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when termination could not be
+    /// confirmed synchronously.
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let _ = env_policy;
+        self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+    }
 }
 
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
@@ -1299,41 +1327,48 @@ pub trait ProcessSpawner {
         };
         result.map_err(ProcessFailure::from_error)
     }
+
+    /// Spawn `spec` without blocking under an explicit scoped [`ChildEnvPolicy`],
+    /// optional `timeout`, and exact millisecond `budget_ms`.
+    ///
+    /// Defaults to ignoring `env_policy` and delegating to
+    /// [`ProcessSpawner::spawn_with_stop_handle`] for custom scripted spawners.
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so the
+    /// spawned child inherits only variables permitted by `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when initialization cleanup
+    /// leaves an unconfirmed child running.
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        let _ = env_policy;
+        self.spawn_with_stop_handle(spec, timeout, budget_ms)
+    }
 }
 
-const ALLOWED_CHILD_ENV_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TERM",
-    "LANG",
-    "TMPDIR",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "LC_ALL",
-    "LC_CTYPE",
-    "LC_MESSAGES",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-];
-
-fn is_allowed_child_env_key(key: &std::ffi::OsStr) -> bool {
+fn is_allowed_child_env_key(key: &std::ffi::OsStr, policy: &ChildEnvPolicy) -> bool {
     let Some(name) = key.to_str() else {
         return false;
     };
-    ALLOWED_CHILD_ENV_EXACT.contains(&name)
+    policy.allows_raw_name(name)
 }
 
-fn build_std_command(spec: &CommandSpec) -> Command {
-    build_std_command_with_env(spec, std::env::vars_os())
+fn build_std_command(spec: &CommandSpec, policy: &ChildEnvPolicy) -> Command {
+    build_std_command_with_env(spec, policy, std::env::vars_os())
 }
 
-fn build_std_command_with_env<I>(spec: &CommandSpec, parent_env: I) -> Command
+fn build_std_command_with_env<I>(
+    spec: &CommandSpec,
+    policy: &ChildEnvPolicy,
+    parent_env: I,
+) -> Command
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
@@ -1345,7 +1380,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in parent_env {
-        if is_allowed_child_env_key(&key) {
+        if is_allowed_child_env_key(&key, policy) {
             let _ = command.env(key, value);
         }
     }
@@ -2627,6 +2662,7 @@ fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
 pub struct StdProcessRunner<C = SystemClock> {
     clock: C,
     timeout: CliTimeoutSecs,
+    env_policy: ChildEnvPolicy,
 }
 
 impl Default for StdProcessRunner<SystemClock> {
@@ -2637,34 +2673,51 @@ impl Default for StdProcessRunner<SystemClock> {
 }
 
 impl StdProcessRunner<SystemClock> {
-    /// Construct a new [`StdProcessRunner`] using [`SystemClock`] and [`CliTimeoutSecs::DEFAULT`].
+    /// Construct a new [`StdProcessRunner`] using [`SystemClock`],
+    /// [`CliTimeoutSecs::DEFAULT`], and [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
-        Self { clock: SystemClock::new(), timeout: CliTimeoutSecs::DEFAULT }
+    pub fn new() -> Self {
+        Self {
+            clock: SystemClock::new(),
+            timeout: CliTimeoutSecs::DEFAULT,
+            env_policy: ChildEnvPolicy::minimal(),
+        }
     }
 }
 
 impl<C> StdProcessRunner<C> {
-    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and [`CliTimeoutSecs::DEFAULT`].
+    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`],
+    /// [`CliTimeoutSecs::DEFAULT`], and [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
-    pub const fn with_clock(clock: C) -> Self {
-        Self { clock, timeout: CliTimeoutSecs::DEFAULT }
+    pub fn with_clock(clock: C) -> Self {
+        Self { clock, timeout: CliTimeoutSecs::DEFAULT, env_policy: ChildEnvPolicy::minimal() }
     }
 
-    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and wall-clock timeout.
+    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`],
+    /// wall-clock timeout, and [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
-    pub const fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
-        Self { clock, timeout }
+    pub fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
+        Self { clock, timeout, env_policy: ChildEnvPolicy::minimal() }
     }
 
     /// Override the bounded wall-clock timeout enforced by this runner.
     #[inline]
     #[must_use]
-    pub const fn with_timeout(mut self, timeout: CliTimeoutSecs) -> Self {
+    pub fn with_timeout(mut self, timeout: CliTimeoutSecs) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Override the default [`ChildEnvPolicy`] used when callers invoke
+    /// [`ProcessRunner::run`] or [`ProcessSpawner::spawn`] without a scoped
+    /// policy override.
+    #[inline]
+    #[must_use]
+    pub fn with_env_policy(mut self, env_policy: ChildEnvPolicy) -> Self {
+        self.env_policy = env_policy;
         self
     }
 
@@ -2673,6 +2726,13 @@ impl<C> StdProcessRunner<C> {
     #[must_use]
     pub const fn timeout(&self) -> CliTimeoutSecs {
         self.timeout
+    }
+
+    /// Borrow the default [`ChildEnvPolicy`] enforced by this runner.
+    #[inline]
+    #[must_use]
+    pub const fn env_policy(&self) -> &ChildEnvPolicy {
+        &self.env_policy
     }
 
     /// Borrow the injected [`ClockPort`].
@@ -2750,6 +2810,18 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let policy = self.env_policy.clone();
+        self.run_with_env_policy(spec, &policy, timeout, budget_ms, cancelled)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
@@ -2763,7 +2835,8 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
             Some(ms) => effective.as_millis().min(ms),
             None => effective.as_millis(),
         };
-        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
+        let mut handle =
+            self.spawn_with_effective_budget(spec, env_policy, effective, clamped_ms)?;
         match drive_managed_to_completion(&mut handle.inner, cancelled) {
             Ok(output) => Ok(output),
             Err(err) => {
@@ -2855,11 +2928,12 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
     fn spawn_with_effective_budget(
         &mut self,
         spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
         effective: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<StdSpawnedProcess<C>, ProcessFailure> {
         let deadline = self.clock.now().saturating_add_millis(budget_ms);
-        let mut command = build_std_command(spec);
+        let mut command = build_std_command(spec, env_policy);
         let mut child = command.spawn().map_err(|err| {
             ProcessFailure::from_error(ProcessError::SpawnFailed {
                 program: spec.program.as_str().to_owned(),
@@ -2946,6 +3020,17 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, ProcessFailure> {
+        let policy = self.env_policy.clone();
+        self.spawn_with_env_policy(spec, &policy, timeout, budget_ms)
+    }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
         let effective = timeout.map_or(self.timeout, |limit| limit.min(self.timeout));
         let clamped_ms = match budget_ms {
             Some(0) => {
@@ -2956,7 +3041,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
             Some(ms) => effective.as_millis().min(ms),
             None => effective.as_millis(),
         };
-        self.spawn_with_effective_budget(spec, effective, clamped_ms)
+        self.spawn_with_effective_budget(spec, env_policy, effective, clamped_ms)
     }
 }
 
@@ -3197,7 +3282,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, None, None)
+        self.spawn_inner(spec, None, None, None)
     }
 
     fn spawn_with_timeout(
@@ -3205,7 +3290,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, Some(timeout), None)
+        self.spawn_inner(spec, None, Some(timeout), None)
     }
 
     fn spawn_with_budget(
@@ -3214,7 +3299,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, Some(timeout), Some(budget_ms))
+        self.spawn_inner(spec, None, Some(timeout), Some(budget_ms))
     }
 
     fn spawn_with_stop_handle(
@@ -3223,7 +3308,33 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, ProcessFailure> {
-        self.spawn_inner(spec, timeout, budget_ms).map_err(ProcessFailure::from_error)
+        self.spawn_inner(spec, None, timeout, budget_ms).map_err(ProcessFailure::from_error)
+    }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        self.spawn_inner(spec, Some(env_policy), timeout, budget_ms)
+            .map_err(ProcessFailure::from_error)
+    }
+}
+
+fn dispatch_runner_with_optional_env_policy<R: ProcessRunner>(
+    runner: &mut R,
+    spec: &CommandSpec,
+    env_policy: Option<&ChildEnvPolicy>,
+    timeout: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<ProcessOutput>, ProcessFailure> {
+    if let Some(policy) = env_policy {
+        runner.run_with_env_policy(spec, policy, timeout, budget_ms, cancelled)
+    } else {
+        runner.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
     }
 }
 
@@ -3256,6 +3367,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
     fn spawn_inner(
         &mut self,
         spec: &CommandSpec,
+        env_policy: Option<&ChildEnvPolicy>,
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
@@ -3263,6 +3375,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         let effective_limit = shortest_cli_limit(timeout, self.runner.max_timeout(), budget_ms);
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
+        let owned_env_policy = env_policy.cloned();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<ThreadedProcessOutcome>(1);
@@ -3291,16 +3404,20 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                                 timeout: limit,
                             }))
                         } else {
-                            runner.run_with_stop_handle(
+                            dispatch_runner_with_optional_env_policy(
+                                &mut runner,
                                 &owned_spec,
+                                owned_env_policy.as_ref(),
                                 Some(limit),
                                 Some(remaining_ms),
                                 Some(&cancelled_worker),
                             )
                         }
                     }
-                    None => runner.run_with_stop_handle(
+                    None => dispatch_runner_with_optional_env_policy(
+                        &mut runner,
                         &owned_spec,
+                        owned_env_policy.as_ref(),
                         None,
                         None,
                         Some(&cancelled_worker),
@@ -3344,6 +3461,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
 pub struct FakeProcessRunner {
     responses: VecDeque<Result<ProcessOutput, ProcessError>>,
     recorded: Vec<CommandSpec>,
+    recorded_env_policies: Vec<ChildEnvPolicy>,
 }
 
 impl FakeProcessRunner {
@@ -3351,7 +3469,7 @@ impl FakeProcessRunner {
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self { responses: VecDeque::new(), recorded: Vec::new() }
+        Self { responses: VecDeque::new(), recorded: Vec::new(), recorded_env_policies: Vec::new() }
     }
 
     /// Construct a [`FakeProcessRunner`] preloaded with `responses`.
@@ -3360,7 +3478,11 @@ impl FakeProcessRunner {
     where
         I: IntoIterator<Item = Result<ProcessOutput, ProcessError>>,
     {
-        Self { responses: responses.into_iter().collect(), recorded: Vec::new() }
+        Self {
+            responses: responses.into_iter().collect(),
+            recorded: Vec::new(),
+            recorded_env_policies: Vec::new(),
+        }
     }
 
     /// Enqueue a successful zero-exit [`ProcessOutput`] with `stdout` and empty `stderr`.
@@ -3389,6 +3511,14 @@ impl FakeProcessRunner {
         &self.recorded
     }
 
+    /// Return all [`ChildEnvPolicy`] values recorded via
+    /// [`ProcessRunner::run_with_env_policy`] in exact call order.
+    #[inline]
+    #[must_use]
+    pub fn recorded_env_policies(&self) -> &[ChildEnvPolicy] {
+        &self.recorded_env_policies
+    }
+
     /// Return the number of scripted responses remaining in the queue.
     #[inline]
     #[must_use]
@@ -3411,6 +3541,18 @@ impl ProcessRunner for FakeProcessRunner {
 
     fn prepare_threaded_with(&mut self, spec: &CommandSpec, _fallback: Self) -> Self {
         self.prepare_threaded(spec)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.recorded_env_policies.push(env_policy.clone());
+        self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
     }
 }
 
@@ -3524,6 +3666,56 @@ impl<R> SharedProcessRunner<R> {
 }
 
 impl<R: ProcessRunner> SharedProcessRunner<R> {
+    fn run_locked_stop_handle(
+        &self,
+        spec: &CommandSpec,
+        env_policy: Option<&ChildEnvPolicy>,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let anchor = self.start_anchor();
+        #[cfg(test)]
+        self.notify_after_pre_lock();
+        let mut guard = self.inner.lock().map_err(|_| {
+            ProcessFailure::from_error(ProcessError::IoFailed(
+                "shared process runner lock poisoned".to_owned(),
+            ))
+        })?;
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        match shortest_cli_limit(timeout, self.max_timeout, budget_ms) {
+            Some((limit, limit_ms)) => {
+                let remaining_ms = anchor.remaining_ms(limit_ms);
+                if remaining_ms == 0 {
+                    return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                        timeout: limit,
+                    }));
+                }
+                dispatch_runner_with_optional_env_policy(
+                    &mut *guard,
+                    spec,
+                    env_policy,
+                    Some(limit),
+                    Some(remaining_ms),
+                    cancelled,
+                )
+            }
+            None => dispatch_runner_with_optional_env_policy(
+                &mut *guard,
+                spec,
+                env_policy,
+                None,
+                None,
+                cancelled,
+            ),
+        }
+    }
+
     fn run_locked_output(
         &self,
         spec: &CommandSpec,
@@ -3625,32 +3817,18 @@ impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
-        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
-            return Ok(None);
-        }
-        let anchor = self.start_anchor();
-        #[cfg(test)]
-        self.notify_after_pre_lock();
-        let mut guard = self.inner.lock().map_err(|_| {
-            ProcessFailure::from_error(ProcessError::IoFailed(
-                "shared process runner lock poisoned".to_owned(),
-            ))
-        })?;
-        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
-            return Ok(None);
-        }
-        match shortest_cli_limit(timeout, self.max_timeout, budget_ms) {
-            Some((limit, limit_ms)) => {
-                let remaining_ms = anchor.remaining_ms(limit_ms);
-                if remaining_ms == 0 {
-                    return Err(ProcessFailure::from_error(ProcessError::TimedOut {
-                        timeout: limit,
-                    }));
-                }
-                guard.run_with_stop_handle(spec, Some(limit), Some(remaining_ms), cancelled)
-            }
-            None => guard.run_with_stop_handle(spec, None, None, cancelled),
-        }
+        self.run_locked_stop_handle(spec, None, timeout, budget_ms, cancelled)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.run_locked_stop_handle(spec, Some(env_policy), timeout, budget_ms, cancelled)
     }
 }
 
@@ -3663,6 +3841,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant};
+
+    use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName};
 
     use super::{
         CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, DEFAULT_CLI_TIMEOUT_SECS, ExitCode,
@@ -3951,6 +4131,29 @@ mod tests {
                 );
                 assert_eq!(manual.timeout(), CliTimeoutSecs::const_new::<5>());
                 assert_eq!(manual.clock().now(), MonotonicInstant::ZERO);
+                assert_eq!(manual.env_policy(), &ChildEnvPolicy::minimal());
+            }
+        }
+
+        mod with_env_policy {
+            use super::*;
+
+            #[test]
+            fn updates_default_runner_env_policy() {
+                let policy = ChildEnvPolicy::network_proxy_and_ca();
+                let runner = StdProcessRunner::new().with_env_policy(policy.clone());
+                assert_eq!(runner.env_policy(), &policy);
+            }
+        }
+
+        mod env_policy {
+            use super::*;
+
+            #[test]
+            fn defaults_to_minimal_zero_secret_policy() {
+                let runner = StdProcessRunner::new();
+                assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+                assert!(!runner.env_policy().allows_any_secret());
             }
         }
 
@@ -4184,11 +4387,13 @@ mod tests {
 
                     // Also exercise build_std_command_with_env across every allowlist prefix
                     // and a non-UTF-8 Unix key.
+                    let minimal_policy = ChildEnvPolicy::minimal();
                     #[cfg(unix)]
                     {
                         use std::os::unix::ffi::OsStrExt as _;
                         assert!(!super::super::super::super::is_allowed_child_env_key(
-                            OsStr::from_bytes(b"\xff")
+                            OsStr::from_bytes(b"\xff"),
+                            &minimal_policy,
                         ));
                     }
 
@@ -4210,6 +4415,7 @@ mod tests {
                     let checked = sample_spec("/bin/sh", &["-c", "printenv"], "").map(|spec| {
                         let mut cmd = super::super::super::super::build_std_command_with_env(
                             &spec,
+                            &minimal_policy,
                             synthetic_env,
                         );
                         let out = cmd.output();
@@ -4234,6 +4440,7 @@ mod tests {
                 fn strips_unlisted_lc_and_xdg_keys_while_forwarding_explicit_safe_list() {
                     use std::ffi::OsString;
 
+                    let minimal_policy = ChildEnvPolicy::minimal();
                     let real_path =
                         std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
                     let synthetic_env: Vec<(OsString, OsString)> = vec![
@@ -4252,6 +4459,7 @@ mod tests {
                     let checked = sample_spec("/bin/sh", &["-c", "printenv"], "").map(|spec| {
                         let mut cmd = super::super::super::super::build_std_command_with_env(
                             &spec,
+                            &minimal_policy,
                             synthetic_env,
                         );
                         let out = cmd.output();
@@ -4272,6 +4480,116 @@ mod tests {
                                 && !text.contains("sk-xdg-must-not-leak")
                         }));
                     });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod run_with_env_policy {
+                use super::*;
+
+                #[test]
+                fn forwards_scoped_proxy_ca_and_declared_secrets_without_leaking_values() {
+                    use std::ffi::OsString;
+
+                    const PROXY_CRED_CANARY: &str = "http://svc:PXY_CANARY_9821@proxy.local:8080";
+                    const OPENAI_CANARY: &str = "sk-openai-canary-4411";
+                    const GEMINI_CANARY: &str = "gm-gemini-canary-7733";
+                    const UNDECLARED_CANARY: &str = "aws-undeclared-canary-5509";
+
+                    let real_path =
+                        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+                    let parent_env: Vec<(OsString, OsString)> = vec![
+                        (OsString::from("PATH"), real_path),
+                        (OsString::from("HTTPS_PROXY"), OsString::from(PROXY_CRED_CANARY)),
+                        (OsString::from("https_proxy"), OsString::from(PROXY_CRED_CANARY)),
+                        (OsString::from("NO_PROXY"), OsString::from("localhost,127.0.0.1")),
+                        (OsString::from("SSL_CERT_FILE"), OsString::from("/etc/ssl/corp.pem")),
+                        (OsString::from("CURL_CA_BUNDLE"), OsString::from("/etc/ssl/curl.pem")),
+                        (OsString::from("CODEX_HOME"), OsString::from("/tmp/codex-home")),
+                        (OsString::from("NODE_EXTRA_CA_CERTS"), OsString::from("/tmp/node-ca.pem")),
+                        (OsString::from("OPENAI_API_KEY"), OsString::from(OPENAI_CANARY)),
+                        (OsString::from("GEMINI_API_KEY"), OsString::from(GEMINI_CANARY)),
+                        (
+                            OsString::from("AWS_SECRET_ACCESS_KEY"),
+                            OsString::from(UNDECLARED_CANARY),
+                        ),
+                    ];
+
+                    let checked = sample_spec("/bin/sh", &["-c", "printenv"], "")
+                        .zip(OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS").ok())
+                        .zip(SecretEnvVarName::try_new("OPENAI_API_KEY").ok())
+                        .map(|((spec, node_ca), openai_key)| {
+                            let proxy_ca = ChildEnvPolicy::network_proxy_and_ca();
+                            let out_proxy = super::super::super::super::build_std_command_with_env(
+                                &spec,
+                                &proxy_ca,
+                                parent_env.clone(),
+                            )
+                            .output();
+                            assert!(out_proxy.as_ref().is_ok_and(|o| {
+                                let text = String::from_utf8_lossy(&o.stdout);
+                                o.status.success()
+                                    && text.contains(&format!("HTTPS_PROXY={PROXY_CRED_CANARY}"))
+                                    && text.contains(&format!("https_proxy={PROXY_CRED_CANARY}"))
+                                    && text.contains("NO_PROXY=localhost,127.0.0.1")
+                                    && text.contains("SSL_CERT_FILE=/etc/ssl/corp.pem")
+                                    && text.contains("CURL_CA_BUNDLE=/etc/ssl/curl.pem")
+                                    && !text.contains("CODEX_HOME")
+                                    && !text.contains("OPENAI_API_KEY")
+                                    && !text.contains("GEMINI_API_KEY")
+                                    && !text.contains("AWS_SECRET_ACCESS_KEY")
+                                    && !text.contains(OPENAI_CANARY)
+                                    && !text.contains(GEMINI_CANARY)
+                                    && !text.contains(UNDECLARED_CANARY)
+                            }));
+
+                            let provider_a = ChildEnvPolicy::codex_operational()
+                                .try_with_operational_var(node_ca)
+                                .and_then(|p| p.try_with_secret_var(openai_key));
+                            assert!(provider_a.is_ok());
+                            let out_a = provider_a.as_ref().ok().and_then(|policy| {
+                                // Debug/Display/CommandSpec must never contain parent secret or proxy values
+                                let dbg_policy = format!("{policy:?}");
+                                let dbg_spec = format!("{spec:?}");
+                                assert!(!dbg_policy.contains(OPENAI_CANARY));
+                                assert!(!dbg_policy.contains(PROXY_CRED_CANARY));
+                                assert!(!dbg_spec.contains(OPENAI_CANARY));
+                                assert!(!dbg_spec.contains(PROXY_CRED_CANARY));
+
+                                super::super::super::super::build_std_command_with_env(
+                                    &spec,
+                                    policy,
+                                    parent_env.clone(),
+                                )
+                                .output()
+                                .ok()
+                            });
+                            assert!(out_a.as_ref().is_some_and(|o| {
+                                let text = String::from_utf8_lossy(&o.stdout);
+                                o.status.success()
+                                    && text.contains("CODEX_HOME=/tmp/codex-home")
+                                    && text.contains("NODE_EXTRA_CA_CERTS=/tmp/node-ca.pem")
+                                    && text.contains(&format!("OPENAI_API_KEY={OPENAI_CANARY}"))
+                                    && !text.contains("GEMINI_API_KEY")
+                                    && !text.contains(GEMINI_CANARY)
+                                    && !text.contains(UNDECLARED_CANARY)
+                            }));
+
+                            let mut runner = StdProcessRunner::new();
+                            let direct = runner.run_with_env_policy(
+                                &spec,
+                                &proxy_ca,
+                                Some(CliTimeoutSecs::const_new::<5>()),
+                                None,
+                                None,
+                            );
+                            assert!(direct.as_ref().is_ok_and(|opt| {
+                                opt.as_ref().is_some_and(|o| {
+                                    o.exit.is_success() && o.stdout.contains("PATH=")
+                                })
+                            }));
+                            assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+                        });
                     assert_eq!(checked, Some(()));
                 }
             }
@@ -4372,6 +4690,35 @@ mod tests {
                     },
                 );
                 assert_eq!(checked, Some(()));
+            }
+
+            mod spawn_with_env_policy {
+                use super::*;
+
+                #[test]
+                fn spawns_under_scoped_env_policy_without_mutating_default_policy() {
+                    let mut spawner = StdProcessRunner::new();
+                    let policy = ChildEnvPolicy::network_proxy_and_ca();
+                    let checked =
+                        sample_spec("/bin/sh", &["-c", "printenv PATH"], "").map(|spec| {
+                            let out = spawner
+                                .spawn_with_env_policy(
+                                    &spec,
+                                    &policy,
+                                    Some(CliTimeoutSecs::const_new::<5>()),
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|mut handle| {
+                                    poll_until_done(&mut handle, Duration::from_secs(5)).ok()
+                                });
+                            assert!(out.as_ref().is_some_and(|o| {
+                                o.exit.is_success() && !o.stdout.trim().is_empty()
+                            }));
+                            assert_eq!(spawner.env_policy(), &ChildEnvPolicy::minimal());
+                        });
+                    assert_eq!(checked, Some(()));
+                }
             }
 
             #[test]
@@ -7891,6 +8238,37 @@ mod tests {
             })]);
             assert_eq!(preloaded.remaining(), 1);
         }
+
+        mod recorded_env_policies {
+            use super::*;
+
+            #[test]
+            fn records_scoped_env_policies_in_call_order() {
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout("one");
+                runner.push_stdout("two");
+                let policy_a = ChildEnvPolicy::network_proxy_and_ca();
+                let policy_b = ChildEnvPolicy::codex_operational();
+                let checked = sample_spec("curl", &[], "").zip(sample_spec("codex", &[], "")).map(
+                    |(spec_a, spec_b)| {
+                        let out_a =
+                            runner.run_with_env_policy(&spec_a, &policy_a, None, None, None);
+                        let out_b =
+                            runner.run_with_env_policy(&spec_b, &policy_b, None, None, None);
+                        assert_eq!(
+                            out_a.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                            Some("one")
+                        );
+                        assert_eq!(
+                            out_b.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                            Some("two")
+                        );
+                        assert_eq!(runner.recorded_env_policies(), &[policy_a, policy_b]);
+                    },
+                );
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 
     mod boxed_spawned_process {
@@ -8421,6 +8799,48 @@ mod tests {
                     assert_eq!(checked, Some(()));
                 }
             }
+
+            mod run_with_env_policy {
+                use super::*;
+
+                #[test]
+                fn forwards_scoped_env_policy_through_shared_and_threaded_spawner() {
+                    let checked = sample_spec("shared-env", &[], "").map(|spec| {
+                        let mut fake = FakeProcessRunner::new();
+                        fake.push_stdout("direct-env");
+                        fake.push_stdout("threaded-env");
+                        let mut shared = SharedProcessRunner::new(fake);
+                        let policy_direct = ChildEnvPolicy::network_proxy_and_ca();
+                        let policy_threaded = ChildEnvPolicy::codex_operational();
+
+                        let ok =
+                            shared.run_with_env_policy(&spec, &policy_direct, None, None, None);
+                        assert_eq!(
+                            ok.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                            Some("direct-env")
+                        );
+
+                        let mut threaded = ThreadedProcessSpawner::new(shared.clone());
+                        let out = threaded
+                            .spawn_with_env_policy(
+                                &spec,
+                                &policy_threaded,
+                                Some(CliTimeoutSecs::const_new::<5>()),
+                                Some(5_000),
+                            )
+                            .ok()
+                            .and_then(|mut handle| {
+                                poll_until_done(&mut handle, Duration::from_secs(5)).ok()
+                            });
+                        assert_eq!(out.as_ref().map(|p| p.stdout.as_str()), Some("threaded-env"));
+
+                        let recorded =
+                            shared.inspect(|inner| inner.recorded_env_policies().to_vec()).ok();
+                        assert_eq!(recorded, Some(vec![policy_direct, policy_threaded]));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
         }
     }
 
@@ -8540,6 +8960,25 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod run_with_env_policy {
+            use super::*;
+
+            #[test]
+            fn default_impl_delegates_to_run_with_stop_handle() {
+                let checked = sample_spec("default-env-runner", &[], "").map(|spec| {
+                    let mut spy = BudgetOnlyDefaultSpyRunner::default();
+                    let policy = ChildEnvPolicy::network_proxy_and_ca();
+                    let ok = spy.run_with_env_policy(&spec, &policy, None, Some(250), None);
+                    assert_eq!(
+                        ok.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
+                        Some("budget")
+                    );
+                    assert_eq!(spy.last_budget_ms, Some(250));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 
     mod process_spawner {
@@ -8616,6 +9055,21 @@ mod tests {
                     assert!(spy.spawn_with_stop_handle(&spec, None, Some(5_000)).is_ok());
                     assert_eq!(spy.last_budget_ms, Some(5_000));
                     assert_eq!(spy.last_timeout, Some(ceiling));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_env_policy {
+            use super::*;
+
+            #[test]
+            fn default_impl_delegates_to_spawn_with_stop_handle() {
+                let checked = sample_spec("default-env-spawner", &[], "").map(|spec| {
+                    let mut spy = BudgetOnlyDefaultSpySpawner::default();
+                    let policy = ChildEnvPolicy::network_proxy_and_ca();
+                    assert!(spy.spawn_with_env_policy(&spec, &policy, None, Some(300)).is_ok());
+                    assert_eq!(spy.last_budget_ms, Some(300));
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -9407,6 +9861,39 @@ mod proptests {
                 }
             }
         }
+
+        mod run_with_env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn default_delegates_to_run_with_stop_handle_for_any_profile_mask(
+                    mask in 0u8..8,
+                    budget_ms in 1u64..=10_000,
+                ) {
+                    let mut policy = crate::env_policy::ChildEnvPolicy::minimal();
+                    for (idx, &profile) in
+                        crate::env_policy::OperationalEnvProfile::members().iter().enumerate()
+                    {
+                        if (mask & (1u8 << idx)) != 0 {
+                            policy = policy.with_profile(profile);
+                        }
+                    }
+                    if let Ok(program) = ProgramName::try_new("prop-env-run".to_owned()) {
+                        let spec = CommandSpec {
+                            program,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        let mut spy = PropBudgetDefaultRunner::default();
+                        let res = spy.run_with_env_policy(&spec, &policy, None, Some(budget_ms), None);
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(spy.last_budget_ms, Some(budget_ms));
+                    }
+                }
+            }
+        }
     }
 
     mod process_spawner {
@@ -9480,6 +9967,39 @@ mod proptests {
                             prop_assert!(res.is_ok());
                             prop_assert_eq!(spy.last_budget_ms, Some(budget_ms));
                         }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn default_delegates_to_spawn_with_stop_handle_for_any_profile_mask(
+                    mask in 0u8..8,
+                    budget_ms in 1u64..=10_000,
+                ) {
+                    let mut policy = crate::env_policy::ChildEnvPolicy::minimal();
+                    for (idx, &profile) in
+                        crate::env_policy::OperationalEnvProfile::members().iter().enumerate()
+                    {
+                        if (mask & (1u8 << idx)) != 0 {
+                            policy = policy.with_profile(profile);
+                        }
+                    }
+                    if let Ok(program) = ProgramName::try_new("prop-env-spawn".to_owned()) {
+                        let spec = CommandSpec {
+                            program,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        let mut spy = PropBudgetDefaultSpawner::default();
+                        let res = spy.spawn_with_env_policy(&spec, &policy, None, Some(budget_ms));
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(spy.last_budget_ms, Some(budget_ms));
                     }
                 }
             }
