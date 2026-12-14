@@ -51,6 +51,7 @@ const fn map_transport_error(error: &TransportError) -> FailureKind {
         TransportError::InsecureAuthorizationEndpoint
         | TransportError::RequestBodyTooLarge { .. } => FailureKind::ValidationRejected,
         TransportError::IoFailed(_)
+        | TransportError::UnconfirmedTermination(_)
         | TransportError::InvalidResponse(_)
         | TransportError::NoScriptedResponse => FailureKind::CapabilityError,
     }
@@ -115,6 +116,32 @@ fn http_timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: TimeoutSecs) -
     TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
 }
 
+struct UnconfirmedHttpSlot(Option<Box<dyn SpawnedHttpRequest>>);
+
+impl core::fmt::Debug for UnconfirmedHttpSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("UnconfirmedHttpSlot").field(&self.0.is_some()).finish()
+    }
+}
+
+#[derive(Debug)]
+struct UnconfirmedHttpStop {
+    handle: UnconfirmedHttpSlot,
+    reason: FailureKind,
+}
+
+impl UnconfirmedHttpStop {
+    fn poll_confirmed(&mut self, job_id: JobId) -> Option<WorkerReport<String>> {
+        let handle = self.handle.0.as_mut()?;
+        match handle.poll_stop_status() {
+            HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
+                Some(WorkerReport::Failed { job: job_id, reason: self.reason })
+            }
+            HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingHttpJob {
     job: DispatchedJob<String>,
@@ -134,6 +161,7 @@ pub struct OpenResponsesWorkerPort<T, C = SystemClock> {
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
     pending: VecDeque<PendingHttpJob>,
+    unconfirmed_stops: BTreeMap<JobId, UnconfirmedHttpStop>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
 }
@@ -167,6 +195,7 @@ impl<T, C> OpenResponsesWorkerPort<T, C> {
             catalog_ids,
             session: WorkerSessionSlot::new(),
             pending: VecDeque::new(),
+            unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
         }
@@ -221,11 +250,11 @@ impl<T, C> OpenResponsesWorkerPort<T, C> {
 }
 
 impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
-    fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
+    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>> {
         let mut request =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, job) {
                 Ok(req) => req,
-                Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
+                Err(reason) => return Some(WorkerReport::Failed { job: job.job_id, reason }),
             };
 
         let effective_timeout =
@@ -233,7 +262,10 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
         let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms {
             let now_epoch = self.clock.now_epoch_millis();
             if now_epoch.has_reached(deadline_epoch) {
-                return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+                return Some(WorkerReport::Failed {
+                    job: job.job_id,
+                    reason: FailureKind::TimedOut,
+                });
             }
             let remaining_ms = deadline_epoch
                 .as_millis()
@@ -254,8 +286,25 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
         };
         let response = match response {
             Ok(resp) => resp,
+            Err(TransportError::UnconfirmedTermination(_)) => {
+                let expired = self.clock.now().has_reached(live_deadline)
+                    || job.deadline_epoch_ms.is_some_and(|deadline| {
+                        self.clock.now_epoch_millis().has_reached(deadline)
+                    });
+                let reason =
+                    if expired { FailureKind::TimedOut } else { FailureKind::CapabilityError };
+                let handle = self.transport.take_unconfirmed_stop();
+                drop(self.unconfirmed_stops.insert(
+                    job.job_id,
+                    UnconfirmedHttpStop { handle: UnconfirmedHttpSlot(handle), reason },
+                ));
+                return None;
+            }
             Err(err) => {
-                return WorkerReport::Failed { job: job.job_id, reason: map_transport_error(&err) };
+                return Some(WorkerReport::Failed {
+                    job: job.job_id,
+                    reason: map_transport_error(&err),
+                });
             }
         };
 
@@ -264,10 +313,23 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
                 .deadline_epoch_ms
                 .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
         if expired_after_call {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+            return Some(WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut });
         }
 
-        translate_http_response(job.job_id, &response)
+        Some(translate_http_response(job.job_id, &response))
+    }
+
+    fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
+        let mut confirmed: Option<(JobId, WorkerReport<String>)> = None;
+        for (&job_id, stop) in &mut self.unconfirmed_stops {
+            if let Some(report) = stop.poll_confirmed(job_id) {
+                confirmed = Some((job_id, report));
+                break;
+            }
+        }
+        let (job_id, report) = confirmed?;
+        drop(self.unconfirmed_stops.remove(&job_id));
+        Some(report)
     }
 }
 
@@ -293,6 +355,9 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
         }
+        if let Some(report) = self.poll_unconfirmed_stops() {
+            return Some(report);
+        }
 
         let entry = self.pending.pop_front()?;
         if entry.cancelled {
@@ -303,7 +368,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
             return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
         }
 
-        Some(self.execute_job(&entry.job))
+        self.execute_job(&entry.job)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -329,6 +394,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.pending.iter().any(|entry| entry.job.job_id == job)
+            || self.unconfirmed_stops.contains_key(&job)
         {
             WorkerJobOwnership::Owned
         } else {
@@ -341,7 +407,11 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.pending.is_empty() {
+        if self.unacked_report.is_some()
+            || !self.reports.is_empty()
+            || !self.pending.is_empty()
+            || !self.unconfirmed_stops.is_empty()
+        {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -587,6 +657,12 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     }
 }
 
+#[derive(Debug)]
+enum InFlightHttpJob<H> {
+    Exchange(LiveExchange<H>),
+    UnconfirmedInitStop(UnconfirmedHttpStop),
+}
+
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
 /// over an `OpenResponses` `/responses` endpoint via an injectable
 /// [`HttpTransportSpawner`] and monotonic [`ClockPort`].
@@ -613,7 +689,7 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = System
     clock: C,
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
-    in_flight: BTreeMap<JobId, LiveExchange<S::Handle>>,
+    in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
 }
@@ -769,11 +845,18 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                         None => self.spawner.spawn_post_json(&request),
                     };
                     match spawn_result {
-                        Ok(handle) => LiveExchange {
+                        Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
                             handle,
                             state: LiveExchangeState::Running,
                             deadline: live_deadline,
-                        },
+                        }),
+                        Err(TransportError::UnconfirmedTermination(_)) => {
+                            let handle = self.spawner.take_unconfirmed_stop();
+                            InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
+                                handle: UnconfirmedHttpSlot(handle),
+                                reason: FailureKind::CapabilityError,
+                            })
+                        }
                         Err(err) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,
@@ -795,7 +878,10 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let Some(live) = self.in_flight.get_mut(&job) else {
+        let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
+            return;
+        };
+        let InFlightHttpJob::Exchange(live) = in_flight_job else {
             return;
         };
         match live.state {
@@ -842,8 +928,14 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         }
 
         let mut completed: Option<(JobId, CompletedHttpJob)> = None;
-        for (&job_id, live) in &mut self.in_flight {
-            if let Some(done) = live.poll_step(job_id, &self.clock) {
+        for (&job_id, in_flight_job) in &mut self.in_flight {
+            let maybe_done = match in_flight_job {
+                InFlightHttpJob::Exchange(live) => live.poll_step(job_id, &self.clock),
+                InFlightHttpJob::UnconfirmedInitStop(stop) => stop
+                    .poll_confirmed(job_id)
+                    .map(|report| CompletedHttpJob { report, follow_up: None }),
+            };
+            if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
                 break;
             }
@@ -3051,6 +3143,155 @@ mod tests {
                     }
                     assert_eq!(port.in_flight_count(), 0);
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct GatedUnconfirmedHttpHandle(Arc<std::sync::atomic::AtomicU8>);
+
+        impl SpawnedHttpRequest for GatedUnconfirmedHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Err(TransportError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+                match self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => crate::transport::HttpStopStatus::StillRunning,
+                    1 => crate::transport::HttpStopStatus::Inconclusive,
+                    _ => crate::transport::HttpStopStatus::ConfirmedStopped,
+                }
+            }
+        }
+
+        #[test]
+        fn sync_open_responses_worker_retains_capacity_until_unconfirmed_stop_confirms() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct UnconfirmedSyncTransport {
+                clock: Arc<ManualClock>,
+                advance_ms: u64,
+                state: Arc<AtomicU8>,
+                retained: Option<Box<dyn SpawnedHttpRequest>>,
+            }
+
+            impl HttpTransport for UnconfirmedSyncTransport {
+                fn post_json(
+                    &mut self,
+                    _req: &HttpRequest,
+                ) -> Result<HttpResponse, TransportError> {
+                    if self.advance_ms > 0 {
+                        let _ = self.clock.advance_millis(self.advance_ms);
+                    }
+                    self.retained =
+                        Some(Box::new(GatedUnconfirmedHttpHandle(Arc::clone(&self.state))));
+                    Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+                    self.retained.take()
+                }
+            }
+
+            let checked =
+                sample_config(false).zip(TimeoutSecs::try_new(2).ok()).map(|(cfg, timeout)| {
+                    let clock = Arc::new(ManualClock::new());
+                    let state = Arc::new(AtomicU8::new(0));
+                    let mut port = OpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(timeout),
+                        UnconfirmedSyncTransport {
+                            clock: Arc::clone(&clock),
+                            advance_ms: 5_000,
+                            state: Arc::clone(&state),
+                            retained: None,
+                        },
+                        Arc::clone(&clock),
+                        Vec::new(),
+                    );
+                    let job = JobId::const_new::<1>();
+                    assert_eq!(
+                        port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                    assert_eq!(port.poll_report(), None);
+                    assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                    assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                    port.send_cancel(job);
+                    assert_eq!(port.poll_report(), None);
+                    state.store(1, Ordering::Release);
+                    assert_eq!(port.poll_report(), None);
+
+                    state.store(2, Ordering::Release);
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                    assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn concurrent_open_responses_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct InitFailHttpSpawner {
+                state: Arc<AtomicU8>,
+                retained: Option<Box<dyn SpawnedHttpRequest>>,
+            }
+
+            impl HttpTransportSpawner for InitFailHttpSpawner {
+                type Handle = GatedUnconfirmedHttpHandle;
+
+                fn spawn_post_json(
+                    &mut self,
+                    _req: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.retained =
+                        Some(Box::new(GatedUnconfirmedHttpHandle(Arc::clone(&self.state))));
+                    Err(TransportError::UnconfirmedTermination("init EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+                    self.retained.take()
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let state = Arc::new(AtomicU8::new(0));
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    InitFailHttpSpawner { state: Arc::clone(&state), retained: None },
+                    Vec::new(),
+                );
+                let job = JobId::const_new::<2>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                port.send_cancel(job);
+                assert_eq!(port.poll_report(), None);
+
+                state.store(2, Ordering::Release);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+                );
+                assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+            });
             assert_eq!(checked, Some(()));
         }
     }
