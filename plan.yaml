@@ -1166,20 +1166,22 @@ tasks:
 - id: T-BUG-CONTEXT-PLAN-PASS38
   title: Harden provenance cache validation, byte-overflow terminal handling, and multiline YAML flow
   description: 'Follow-up from Codex Pass 38 on T-BUG-CONTEXT-AND-PLAN-BOUNDS (2 P1, 6+ P2, P3): (1) P1: validate or key VerifiedContributions memoization against the supplied ContextStore (including missing ancestor checks) so checked and unchecked replay stay 100% confluent under @KERNEL-16, and retain the checked replay state in Coordinator replay_store so recovery preserves memoization; (2) P1: handle permanent MAX_CONTEXT_TOTAL_BYTES overflows on worker reports and atomic fan-in deterministically without stranding Coordinator pending_report or blocking cancellation/sibling progress; (3) P2: accumulate borrowed contribution payload bytes before cloning on fan-in (preventing 128 MiB pre-check clones), establish shared raw vs escaped serialized byte parity between in-memory and FileContextLog, support next-line indented flow-sequence opener and multiline quoted scalar continuation in symbiote-plan parser (preserving physical line numbers and cap order), reject explicit JSON null catalog in plan_bindings.json, validate catalog/worker-mode conflicts on programmatic dry-run, tighten @RT-25 exact-count and @APP-17 post-resume PatternRef tests, and check PlanJoin wiring order in plan_chaos.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-CONTEXT-AND-PLAN-BOUNDS
   git_branch: dkubb/fix/context-plan-pass38
-  git_base_revision: 4c84b5d4a8f56eb87fbfd4fb191c331bc42622f1
+  git_base_revision: 48d261de36367dc443551f452416edbbc759566b
+  git_head_revision: 110b718bc19393bcf6c94bd135d56b08ef968109
 - id: T-BUG-COORD-RECOVERY-PASS46
   title: Fix coordinator recovery pending-report capture, cancel/retry fencing, sequence cursor persistence, and digest collision safety
   description: 'Follow-up from Codex Pass 46 on T-BUG-COORD-RECOVERY-PASS36 (7 P1, 5 P2): (1) P1: capture unresolved unacknowledged worker report into pending_report during recovery so replacing the worker before the first tick never drops the success; (2) P1: register orphaned CancelObserved jobs into recovered_jobs when a buffered CancelAcknowledged commits after worker replacement; (3) P1: fence retired Failed-after-CancelObserved and superseded Retried jobs against reattached queued workers before polling; (4) P1: persist consumed OrderedWorkerPort sequence cursors (including permanently refused and capped/dropped reports) and retire consumed sequences across ready + unacknowledged queues inside PerJobReportOrderer::restore_job; (5) P1: persist original report expansion identity atomically with accepted events in FileEventLogStore (not no-op defaults) AND always enforce exact context/outcome equality alongside digest equality (never trust hash equality alone against hash-colliding items); (6) P2: align OrderedWorkerPort dirty-state preflight with bind_session, share completion check when drop-budget exhaustion sees Waiting on an already-completed session, use an immediately-rejecting DeserializeSeed in EventLogIdSnapshot visitor to avoid consuming excess values, and close mirrored RTI unit+proptest gaps in worker.rs, coordinator.rs, event_store.rs, log.rs, and sim/worker.rs.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-RECOVERY-PASS36
   - T-BUG-CONTEXT-PLAN-PASS38
+  git_branch: dkubb/fix/coord-recovery-pass46
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
@@ -1326,3 +1328,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-COV-ARGS
+- id: T-BUG-VERIFY-PORT-PARITY-PASS51
+  title: Fix port-parity module reachability, import/alias/macro scanning, simulator fidelity, and RTI isolation
+  description: 'Follow-up from Codex Pass 51 on T-VERIFY-PORT-PARITY (6 P1, 6 P2, 1 P3): (1) P1: traverse reachable production modules with inherited cfg in xtask/src/verify_checks.rs instead of fallback-scanning disconnected/test-only src/*.rs files; (2) P1: let local trait declarations shadow glob-imported traits so local shadowing cannot satisfy parity; (3) P1: preserve module-qualified trait identity (or reject ambiguous duplicate names across modules) in trait discovery and simulator matching; (4) P1: expand multi-segment glob paths (use crate::*; Type::new()), fixpoint-resolve out-of-order type aliases, and inherit parent scopes across out-of-line mod/super:: imports; (5) P1: continue visiting field expressions inside exempt outer struct literals (including Self { ... }) and parse repeat-form macro arguments like vec![SystemClock::new(); 2]; (6) P1: restructure crates/symbiote-sim/src/ports.rs into method-level mirrored RTI unit+proptest modules covering all 7 simulator ports (including ::new, SimProcessRunner, and SimHttpTransport); (7) P2: handle #[cfg(any())], #[cfg_attr(all(), cfg(test))], numeric concat!() include literals, #[cfg_attr(..., path = ...)], and macro-generated pub traits; separate concrete construction from non-constructing associated calls (FileContextLog::load_readonly, <SystemClock as ClockPort>::now); enter visit_expr via self so #[cfg(test)] expressions do not false-positive; delegate prepare_threaded/prepare_threaded_with in SimProcessRunner and SimHttpTransport; reject duplicate values and repeated IDs in SimContextStoreSink to match FileContextLog; tighten SimEventLogStore::advance_past_state, SimRanker::rank, and intermediate fault-percent proptests; and derive Default on SystemClock in the qualified-default fixture (P3).'
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-PORT-PARITY
+  git_branch: dkubb/fix/verify-port-parity-pass51
