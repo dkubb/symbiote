@@ -6162,11 +6162,13 @@ tasks:
                 let dir1 = tmp.path.join("swap-tmp");
                 fs::create_dir(&dir1).ok()?;
                 let anchor1 = super::super::PlanDirAnchor::open(&dir1).ok()?;
+                let mut captured_tmp: Option<PathBuf> = None;
                 let res1 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
                     &dir1,
                     &anchor1,
                     &encoded,
                     |tmp_path| {
+                        captured_tmp = Some(tmp_path.to_path_buf());
                         drop(fs::remove_file(tmp_path));
                         drop(fs::write(tmp_path, replacement));
                     },
@@ -6182,6 +6184,8 @@ tasks:
                         if detail.contains("unlinked or replaced")
                 ));
                 assert!(!dir1.join("plan_bindings.json").exists());
+                let replaced_tmp = captured_tmp?;
+                assert_eq!(fs::read(&replaced_tmp).ok().as_deref(), Some(&replacement[..]));
 
                 // 2. Post-link replacement during tmp unlink fails closed without unlinking target.
                 let dir2 = tmp.path.join("swap-post-link");
