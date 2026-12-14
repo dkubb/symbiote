@@ -21,7 +21,8 @@ mod workflow;
 
 pub use crate::fire::{FireError, FireOutcome};
 pub use crate::id::{
-    GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
+    ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints,
+    WorkflowEndpointsError,
 };
 pub use crate::marking::Marking;
 pub use crate::net::{
