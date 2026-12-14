@@ -3518,6 +3518,42 @@ mod proptests {
             })
         }
 
+        fn build_two_revision_continuation_fingerprint(
+            first_cap: u16,
+            second_cap: u16,
+            first_ctx: u64,
+            second_ctx: u64,
+        ) -> Option<StateFingerprint> {
+            let mut fp = build_fingerprint(1, false, false, 0, 0)?;
+            let eid1 = EventId::try_new(1, 1).ok()?;
+            let eid2 = EventId::try_new(1, 2).ok()?;
+            let rev2 = RevisionId::const_new::<2>();
+            let rev3 = RevisionId::const_new::<3>();
+            let wf1 = sequence(vec![CapabilityId::try_new(first_cap).ok()?]).ok()?;
+            let wf2 = sequence(vec![CapabilityId::try_new(second_cap).ok()?]).ok()?;
+            drop(fp.scope_continuations.insert(ROOT_SCOPE_ID, vec![(rev2, wf1), (rev3, wf2)]));
+            let m1 = Marking::with_token(
+                PlaceId::const_new::<1>(),
+                KernelToken::new(
+                    eid1,
+                    ContextId::try_new(first_ctx).ok()?,
+                    GuardTag::const_new::<1>(),
+                ),
+            );
+            let m2 = Marking::with_token(
+                PlaceId::const_new::<1>(),
+                KernelToken::new(
+                    eid2,
+                    ContextId::try_new(second_ctx).ok()?,
+                    GuardTag::const_new::<1>(),
+                ),
+            );
+            drop(
+                fp.scope_continuation_markings.insert(ROOT_SCOPE_ID, vec![(rev2, m1), (rev3, m2)]),
+            );
+            Some(fp)
+        }
+
         proptest! {
             #[test]
             fn matches_equality_on_admission_and_exit_flags(
@@ -3543,19 +3579,47 @@ mod proptests {
 
             #[test]
             fn detects_scope_continuation_and_marking_mismatches(
-                lhs_cont in 0u16..=3,
-                rhs_cont in 0u16..=3,
-                lhs_mark in 0u64..=3,
-                rhs_mark in 0u64..=3,
+                first_cap in 1u16..=4,
+                lhs_second_cap in 11u16..=13,
+                rhs_second_cap in 11u16..=13,
+                first_ctx in 1u64..=4,
+                lhs_second_ctx in 11u64..=13,
+                rhs_second_ctx in 11u64..=13,
             ) {
-                let lhs = build_fingerprint(1, false, false, lhs_cont, lhs_mark);
-                let rhs = build_fingerprint(1, false, false, rhs_cont, rhs_mark);
+                let lhs = build_two_revision_continuation_fingerprint(
+                    first_cap,
+                    lhs_second_cap,
+                    first_ctx,
+                    lhs_second_ctx,
+                );
+                let rhs = build_two_revision_continuation_fingerprint(
+                    first_cap,
+                    rhs_second_cap,
+                    first_ctx,
+                    rhs_second_ctx,
+                );
                 prop_assert!(lhs.is_some());
                 prop_assert!(rhs.is_some());
                 if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
-                    let expected = if lhs_cont != rhs_cont {
+                    let lhs_conts = lhs.scope_continuations.get(&ROOT_SCOPE_ID);
+                    let rhs_conts = rhs.scope_continuations.get(&ROOT_SCOPE_ID);
+                    let lhs_marks = lhs.scope_continuation_markings.get(&ROOT_SCOPE_ID);
+                    let rhs_marks = rhs.scope_continuation_markings.get(&ROOT_SCOPE_ID);
+                    prop_assert_eq!(lhs_conts.map(Vec::len), Some(2));
+                    prop_assert_eq!(rhs_conts.map(Vec::len), Some(2));
+                    prop_assert_eq!(
+                        lhs_conts.and_then(|v| v.first()),
+                        rhs_conts.and_then(|v| v.first())
+                    );
+                    prop_assert_eq!(lhs_marks.map(Vec::len), Some(2));
+                    prop_assert_eq!(rhs_marks.map(Vec::len), Some(2));
+                    prop_assert_eq!(
+                        lhs_marks.and_then(|v| v.first()),
+                        rhs_marks.and_then(|v| v.first())
+                    );
+                    let expected = if lhs_second_cap != rhs_second_cap {
                         Err(OracleError::StateMismatch { field: "scope_continuations" })
-                    } else if lhs_mark != rhs_mark {
+                    } else if lhs_second_ctx != rhs_second_ctx {
                         Err(OracleError::StateMismatch { field: "scope_continuation_markings" })
                     } else {
                         Ok(())
