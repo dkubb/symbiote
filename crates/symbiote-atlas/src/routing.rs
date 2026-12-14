@@ -1,7 +1,5 @@
 //! Deterministic per-capability [`RoutingPolicy`] and Verus-verified [`WorkflowCostSummary`] accounting.
 
-#[cfg(feature = "serde")]
-use alloc::string::String;
 use core::fmt;
 
 use symbiote_petri::{TransitionBody, WorkflowNet};
@@ -755,112 +753,191 @@ impl serde::Serialize for ActionExecutionPlan {
 }
 
 #[cfg(feature = "serde")]
+const MAX_SERDE_DIAGNOSTIC_BYTES: usize = 64;
+
+#[cfg(feature = "serde")]
+const EXECUTION_PLAN_FIELDS: &[&str] = &["kind", "operation", "capability", "route"];
+
+#[cfg(feature = "serde")]
+const fn bounded_serde_label(raw: &str) -> &str {
+    if raw.len() <= MAX_SERDE_DIAGNOSTIC_BYTES { raw } else { "<oversized>" }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Clone, Copy)]
+enum PlanField {
+    Kind,
+    Operation,
+    Capability,
+    Route,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PlanField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PlanFieldVisitor;
+
+        impl serde::de::Visitor<'_> for PlanFieldVisitor {
+            type Value = PlanField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "an ActionExecutionPlan field (`kind`, `operation`, `capability`, or `route`)",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "kind" => Ok(PlanField::Kind),
+                    "operation" => Ok(PlanField::Operation),
+                    "capability" => Ok(PlanField::Capability),
+                    "route" => Ok(PlanField::Route),
+                    other => Err(serde::de::Error::unknown_field(
+                        bounded_serde_label(other),
+                        EXECUTION_PLAN_FIELDS,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(PlanFieldVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Clone, Copy)]
+enum PlanKind {
+    Native,
+    Llm,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PlanKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PlanKindVisitor;
+
+        impl serde::de::Visitor<'_> for PlanKindVisitor {
+            type Value = PlanKind;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ActionExecutionPlan kind (`native` or `llm`)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "native" => Ok(PlanKind::Native),
+                    "llm" => Ok(PlanKind::Llm),
+                    other => Err(serde::de::Error::unknown_variant(
+                        bounded_serde_label(other),
+                        &["native", "llm"],
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(PlanKindVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct ActionExecutionPlanVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanVisitor {
+    type Value = ActionExecutionPlan;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a tagged ActionExecutionPlan JSON object with kind `native` or `llm`")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: serde::de::MapAccess<'de>,
+    {
+        let mut kind: Option<PlanKind> = None;
+        let mut operation: Option<NativeOperation> = None;
+        let mut capability: Option<CapabilityClass> = None;
+        let mut route: Option<ModelRoute> = None;
+
+        while let Some(field) = map.next_key::<PlanField>()? {
+            match field {
+                PlanField::Kind => {
+                    if kind.is_some() {
+                        return Err(serde::de::Error::duplicate_field("kind"));
+                    }
+                    kind = Some(map.next_value::<PlanKind>()?);
+                }
+                PlanField::Operation => {
+                    if operation.is_some() {
+                        return Err(serde::de::Error::duplicate_field("operation"));
+                    }
+                    operation = Some(map.next_value()?);
+                }
+                PlanField::Capability => {
+                    if capability.is_some() {
+                        return Err(serde::de::Error::duplicate_field("capability"));
+                    }
+                    capability = Some(map.next_value()?);
+                }
+                PlanField::Route => {
+                    if route.is_some() {
+                        return Err(serde::de::Error::duplicate_field("route"));
+                    }
+                    route = Some(map.next_value()?);
+                }
+            }
+        }
+
+        let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            PlanKind::Native => {
+                if capability.is_some() {
+                    return Err(serde::de::Error::unknown_field(
+                        "capability",
+                        &["kind", "operation"],
+                    ));
+                }
+                if route.is_some() {
+                    return Err(serde::de::Error::unknown_field("route", &["kind", "operation"]));
+                }
+                let operation =
+                    operation.ok_or_else(|| serde::de::Error::missing_field("operation"))?;
+                Ok(ActionExecutionPlan::Native { operation })
+            }
+            PlanKind::Llm => {
+                if operation.is_some() {
+                    return Err(serde::de::Error::unknown_field(
+                        "operation",
+                        &["kind", "capability", "route"],
+                    ));
+                }
+                let capability =
+                    capability.ok_or_else(|| serde::de::Error::missing_field("capability"))?;
+                let route = route.ok_or_else(|| serde::de::Error::missing_field("route"))?;
+                Ok(ActionExecutionPlan::Llm { capability, route })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for ActionExecutionPlan {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Clone, Copy)]
-        enum PlanKind {
-            Native,
-            Llm,
-        }
-
-        struct ActionExecutionPlanVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanVisitor {
-            type Value = ActionExecutionPlan;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a tagged ActionExecutionPlan JSON object with kind `native` or `llm`")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: serde::de::MapAccess<'de>,
-            {
-                const FIELDS: &[&str] = &["kind", "operation", "capability", "route"];
-                let mut kind: Option<PlanKind> = None;
-                let mut operation: Option<NativeOperation> = None;
-                let mut capability: Option<CapabilityClass> = None;
-                let mut route: Option<ModelRoute> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "kind" => {
-                            if kind.is_some() {
-                                return Err(serde::de::Error::duplicate_field("kind"));
-                            }
-                            let raw_kind: String = map.next_value()?;
-                            kind = Some(match raw_kind.as_str() {
-                                "native" => PlanKind::Native,
-                                "llm" => PlanKind::Llm,
-                                other => {
-                                    return Err(serde::de::Error::unknown_variant(
-                                        other,
-                                        &["native", "llm"],
-                                    ));
-                                }
-                            });
-                        }
-                        "operation" => {
-                            if operation.is_some() {
-                                return Err(serde::de::Error::duplicate_field("operation"));
-                            }
-                            operation = Some(map.next_value()?);
-                        }
-                        "capability" => {
-                            if capability.is_some() {
-                                return Err(serde::de::Error::duplicate_field("capability"));
-                            }
-                            capability = Some(map.next_value()?);
-                        }
-                        "route" => {
-                            if route.is_some() {
-                                return Err(serde::de::Error::duplicate_field("route"));
-                            }
-                            route = Some(map.next_value()?);
-                        }
-                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
-                    }
-                }
-
-                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
-                match kind {
-                    PlanKind::Native => {
-                        if capability.is_some() {
-                            return Err(serde::de::Error::unknown_field(
-                                "capability",
-                                &["kind", "operation"],
-                            ));
-                        }
-                        if route.is_some() {
-                            return Err(serde::de::Error::unknown_field(
-                                "route",
-                                &["kind", "operation"],
-                            ));
-                        }
-                        let operation = operation
-                            .ok_or_else(|| serde::de::Error::missing_field("operation"))?;
-                        Ok(ActionExecutionPlan::Native { operation })
-                    }
-                    PlanKind::Llm => {
-                        if operation.is_some() {
-                            return Err(serde::de::Error::unknown_field(
-                                "operation",
-                                &["kind", "capability", "route"],
-                            ));
-                        }
-                        let capability = capability
-                            .ok_or_else(|| serde::de::Error::missing_field("capability"))?;
-                        let route =
-                            route.ok_or_else(|| serde::de::Error::missing_field("route"))?;
-                        Ok(ActionExecutionPlan::Llm { capability, route })
-                    }
-                }
-            }
-        }
-
         deserializer.deserialize_map(ActionExecutionPlanVisitor)
     }
 }
@@ -1103,6 +1180,46 @@ mod tests {
                                 "expected invalid ActionExecutionPlan JSON to be rejected: {payload}"
                             );
                         }
+
+                        let oversized_key = "k".repeat(256);
+                        let oversized_key_json = alloc::format!(
+                            r#"{{"kind":"native","operation":"verify_gate","{oversized_key}":1}}"#
+                        );
+                        let key_err =
+                            serde_json::from_str::<ActionExecutionPlan>(&oversized_key_json)
+                                .err()
+                                .map(|err| err.to_string());
+                        assert!(key_err.as_deref().is_some_and(|msg| msg.contains("<oversized>")));
+                        assert!(
+                            key_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_key))
+                        );
+
+                        let oversized_kind = "x".repeat(256);
+                        let oversized_kind_json = alloc::format!(
+                            r#"{{"kind":"{oversized_kind}","operation":"verify_gate"}}"#
+                        );
+                        let kind_err =
+                            serde_json::from_str::<ActionExecutionPlan>(&oversized_kind_json)
+                                .err()
+                                .map(|err| err.to_string());
+                        assert!(kind_err.as_deref().is_some_and(|msg| msg.contains("<oversized>")));
+                        assert!(
+                            kind_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_kind))
+                        );
+
+                        let non_string_key =
+                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                                core::iter::once((1u32, 2u32)),
+                            );
+                        let non_str_err =
+                            <ActionExecutionPlan as serde::Deserialize>::deserialize(non_string_key)
+                                .err()
+                                .map(|err| err.to_string());
+                        assert!(
+                            non_str_err
+                                .as_deref()
+                                .is_some_and(|msg| msg.contains("ActionExecutionPlan field"))
+                        );
                     });
             assert_eq!(checked, Some(()));
         }
