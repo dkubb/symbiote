@@ -612,9 +612,30 @@ impl TransportFailure {
     }
 }
 
-fn transport_failure_error(failure: TransportFailure) -> TransportError {
+const ORPHAN_HTTP_REAPER_POLL_MS: u64 = 10;
+
+fn adopt_orphan_http_stop_handle(mut handle: BoxedSpawnedHttpRequest) {
+    drop(thread::Builder::new().name("symbiote-http-orphan-reaper".to_owned()).spawn(move || {
+        while handle.cancel().is_err()
+            && !matches!(
+                handle.poll_stop_status(),
+                HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_)
+            )
+        {
+            thread::sleep(core::time::Duration::from_millis(ORPHAN_HTTP_REAPER_POLL_MS));
+        }
+    }));
+}
+
+fn adopt_transport_failure_stop_handle(failure: TransportFailure) -> TransportError {
     match failure {
-        TransportFailure::Terminal(error) | TransportFailure::Unconfirmed { error, .. } => error,
+        TransportFailure::Terminal(error) => error,
+        TransportFailure::Unconfirmed { error, stop_handle } => {
+            if let Some(handle) = stop_handle {
+                adopt_orphan_http_stop_handle(handle);
+            }
+            error
+        }
     }
 }
 
@@ -1153,7 +1174,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
         self.post_json_with_stop_handle(request, None, Some(cancelled))
-            .map_err(transport_failure_error)
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1163,7 +1184,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
         self.post_json_with_stop_handle(request, Some(budget_ms), Some(cancelled))
-            .map_err(transport_failure_error)
+            .map_err(adopt_transport_failure_stop_handle)
     }
 
     fn post_json_with_stop_handle(
@@ -4760,6 +4781,81 @@ mod tests {
                                 .map(|r| r.as_ref().map(|resp| resp.body.as_str())),
                             Ok(Some(r#"{"res":3}"#))
                         );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn legacy_post_json_cancellable_adopts_unconfirmed_stop_handle_in_reaper() {
+                    use std::sync::mpsc;
+
+                    struct OrphanedHttpHandle {
+                        allow_stop: Arc<AtomicBool>,
+                        stopped_tx: Option<mpsc::SyncSender<()>>,
+                    }
+
+                    impl SpawnedHttpRequest for OrphanedHttpHandle {
+                        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                            Ok(None)
+                        }
+
+                        fn cancel(&mut self) -> Result<(), TransportError> {
+                            if self.allow_stop.load(AtomicOrdering::Acquire) {
+                                if let Some(tx) = self.stopped_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                Ok(())
+                            } else {
+                                Err(TransportError::IoFailed("EPERM".to_owned()))
+                            }
+                        }
+                    }
+
+                    struct UnconfirmedTransport {
+                        allow_stop: Arc<AtomicBool>,
+                        stopped_tx: Option<mpsc::SyncSender<()>>,
+                    }
+
+                    impl HttpTransport for UnconfirmedTransport {
+                        fn post_json(
+                            &mut self,
+                            _request: &HttpRequest,
+                        ) -> Result<HttpResponse, TransportError> {
+                            Err(TransportError::UnconfirmedTermination("stuck".to_owned()))
+                        }
+
+                        fn post_json_with_stop_handle(
+                            &mut self,
+                            _request: &HttpRequest,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure>
+                        {
+                            Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+                                TransportError::UnconfirmedTermination("stuck".to_owned()),
+                                crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                                    OrphanedHttpHandle {
+                                        allow_stop: Arc::clone(&self.allow_stop),
+                                        stopped_tx: self.stopped_tx.take(),
+                                    },
+                                )),
+                            ))
+                        }
+                    }
+
+                    let checked = sample_request(Vec::new(), r#"{"orphan":true}"#).map(|req| {
+                        let allow_stop = Arc::new(AtomicBool::new(false));
+                        let (stopped_tx, stopped_rx) = mpsc::sync_channel::<()>(1);
+                        let mut shared = SharedHttpTransport::new(UnconfirmedTransport {
+                            allow_stop: Arc::clone(&allow_stop),
+                            stopped_tx: Some(stopped_tx),
+                        });
+                        assert_eq!(
+                            shared.post_json_cancellable(&req, &AtomicBool::new(false)),
+                            Err(TransportError::UnconfirmedTermination("stuck".to_owned()))
+                        );
+                        allow_stop.store(true, AtomicOrdering::Release);
+                        assert_eq!(stopped_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
                     });
                     assert_eq!(checked, Some(()));
                 }
