@@ -15,6 +15,7 @@ mod combinators;
 mod id;
 mod pattern;
 mod routing;
+mod sdlc;
 
 pub use crate::action::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
@@ -35,4 +36,9 @@ pub use crate::pattern::{MAX_PATTERN_JSON_BYTES, Pattern, PatternJson};
 pub use crate::routing::{
     ActionExecutionPlan, CostSummaryError, MAX_WORKFLOW_TOKEN_BUDGET, ModelRoute, RoutingPolicy,
     WorkflowCostSummary, WorkflowCostSummaryError,
+};
+pub use crate::sdlc::{
+    GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS,
+    builtin_sdlc_patterns, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
+    sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
 };

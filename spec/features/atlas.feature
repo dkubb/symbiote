@@ -131,3 +131,20 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       Then native_transitions plus llm_transitions equals total_transitions for both workflows
       And the pure native WorkflowNet reports zero llm_transitions and zero max_llm_token_budget
       And converting an LlmTransition to a NativeTransition strictly reduces max_llm_token_budget
+
+  Rule: Built-in SDLC patterns provide validated reusable WorkflowNets for PatternCatalog
+
+    @ATLAS-18
+    Scenario: Built-in SDLC patterns satisfy WorkflowNet soundness, JSON round-trip, and cost invariants
+      When all four built-in SDLC Pattern constructors run
+      Then core/sdlc-implement-gate contains five native and one LLM Transition
+      And core/sdlc-review-fixup routes clean and findings branches with conflict-resolved guards
+      And core/sdlc-integrate contains three native and zero LLM Transitions with zero max_llm_token_budget
+      And core/sdlc-full-pipeline contains more native Transitions than LLM Transitions and round-trips through PatternJson
+
+    @ATLAS-19
+    Scenario: register_builtin_sdlc_patterns seeds a PatternCatalog deterministically and rejects duplicate seeding
+      Given an empty InMemoryPatternCatalog for WorkflowAction
+      When register_builtin_sdlc_patterns runs once and then runs a second time
+      Then the first call registers all four version 1 SDLC Patterns in sorted PatternId order
+      And the second call fails with CatalogError::DuplicateVersion

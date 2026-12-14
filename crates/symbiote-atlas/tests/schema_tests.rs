@@ -5,6 +5,8 @@
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
+#[cfg(feature = "serde")]
+use symbiote_atlas::builtin_sdlc_patterns;
 use symbiote_atlas::{Pattern, WorkflowAction, pattern_json_schema};
 use symbiote_petri::GuardTag;
 
@@ -379,4 +381,16 @@ fn workflow_action_pattern_schema_validates_native_and_llm_and_rejects_extra_fie
         None,
     );
     assert!(!validate_schema(&schema, &llm_with_operation));
+
+    #[cfg(feature = "serde")]
+    {
+        for pattern in builtin_sdlc_patterns() {
+            let encoded = serde_json::to_value(&pattern);
+            assert!(
+                encoded.is_ok_and(|val| validate_schema(&schema, &val)),
+                "built-in SDLC pattern `{}` must satisfy closed WorkflowAction Pattern JSON Schema",
+                pattern.id().as_str()
+            );
+        }
+    }
 }

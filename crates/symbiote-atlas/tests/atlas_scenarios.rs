@@ -11,12 +11,14 @@ use symbiote_atlas::PatternJson;
 #[cfg(feature = "schemars")]
 use symbiote_atlas::pattern_json_schema;
 use symbiote_atlas::{
-    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, InMemoryPatternCatalog,
-    JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName, ModelRoute, NativeOperation, Pattern,
-    PatternCatalog, PatternId, PatternVersion, ProviderFamily, RoutingPolicy, StepLabel,
-    TokenBudget, WorkflowAction, composite_step, fan_out_join, fan_out_join_place_count,
-    guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
-    with_terminal_branch,
+    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, GUARD_REVIEW_CLEAN,
+    GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName,
+    ModelRoute, NativeOperation, Pattern, PatternCatalog, PatternId, PatternVersion,
+    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction, builtin_sdlc_patterns,
+    composite_step, fan_out_join, fan_out_join_place_count, guarded_branch,
+    guarded_branch_place_count, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
+    sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
+    sequence, sequence_place_count, with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, MAX_PLACES, PlaceId, PortKind, TransitionBody, TransitionId,
@@ -589,5 +591,100 @@ fn atlas_17_workflow_cost_summary_proves_zero_native_cost_and_monotonic_reductio
     assert_eq!(*mixed_summary.max_llm_token_budget(), 128_000 + 96_000);
     assert_eq!(*reduced_summary.max_llm_token_budget(), 128_000);
     assert!(*reduced_summary.max_llm_token_budget() < *mixed_summary.max_llm_token_budget());
+    Ok(())
+}
+
+/// Scenario `@ATLAS-18`: Built-in SDLC patterns satisfy `WorkflowNet` soundness, JSON round-trip, and cost invariants.
+#[test]
+fn atlas_18_builtin_sdlc_patterns_satisfy_soundness_round_trip_and_cost_invariants() -> TestResult {
+    let policy = sample_routing_policy()?;
+
+    let impl_gate = sdlc_implement_and_gate_pattern();
+    assert_eq!(impl_gate.id().as_str(), "core/sdlc-implement-gate");
+    let impl_summary = policy.summarize_workflow(impl_gate.workflow())?;
+    assert_eq!(*impl_summary.native_transitions(), 5);
+    assert_eq!(*impl_summary.llm_transitions(), 1);
+
+    let review_fixup = sdlc_review_and_fixup_pattern();
+    assert_eq!(review_fixup.id().as_str(), "core/sdlc-review-fixup");
+    let review_wf = review_fixup.workflow();
+    let clean_tok = ColoredToken::new(1u64, 1u64, GUARD_REVIEW_CLEAN);
+    let m1 = review_wf.fire(
+        &review_wf.initial_marking(clean_tok),
+        TransitionId::const_new::<1>(),
+        &[0],
+        &clean_tok,
+    )?;
+    assert!(!review_wf.is_enabled(m1.marking(), TransitionId::const_new::<3>(), &[0]));
+    let m2 = review_wf.fire(m1.marking(), TransitionId::const_new::<2>(), &[0], &clean_tok)?;
+    assert_eq!(m2.marking().count_at(review_wf.exit()), 1);
+
+    let findings_tok = ColoredToken::new(2u64, 2u64, GUARD_REVIEW_FINDINGS);
+    let f1 = review_wf.fire(
+        &review_wf.initial_marking(findings_tok),
+        TransitionId::const_new::<1>(),
+        &[0],
+        &findings_tok,
+    )?;
+    assert!(!review_wf.is_enabled(f1.marking(), TransitionId::const_new::<2>(), &[0]));
+    let f2 = review_wf.fire(f1.marking(), TransitionId::const_new::<3>(), &[0], &findings_tok)?;
+    let f3 = review_wf.fire(f2.marking(), TransitionId::const_new::<4>(), &[0], &findings_tok)?;
+    let f4 = review_wf.fire(f3.marking(), TransitionId::const_new::<5>(), &[0], &findings_tok)?;
+    assert_eq!(f4.marking().count_at(review_wf.exit()), 1);
+
+    let integrate = sdlc_integrate_pattern();
+    assert_eq!(integrate.id().as_str(), "core/sdlc-integrate");
+    let integrate_summary = policy.summarize_workflow(integrate.workflow())?;
+    assert_eq!(*integrate_summary.native_transitions(), 3);
+    assert_eq!(*integrate_summary.llm_transitions(), 0);
+    assert_eq!(*integrate_summary.max_llm_token_budget(), 0);
+
+    let full = sdlc_full_pipeline_pattern();
+    assert_eq!(full.id().as_str(), "core/sdlc-full-pipeline");
+    let full_summary = policy.summarize_workflow(full.workflow())?;
+    assert!(*full_summary.native_transitions() > *full_summary.llm_transitions());
+
+    #[cfg(feature = "serde")]
+    {
+        for pattern in builtin_sdlc_patterns() {
+            let json = pattern.to_json()?;
+            let decoded = Pattern::<WorkflowAction, GuardTag>::from_json(&json)?;
+            assert_eq!(decoded, pattern);
+        }
+    }
+    Ok(())
+}
+
+/// Scenario `@ATLAS-19`: `register_builtin_sdlc_patterns` seeds a `PatternCatalog` deterministically and rejects duplicate seeding.
+#[test]
+fn atlas_19_register_builtin_sdlc_patterns_seeds_sorted_and_rejects_duplicates() -> TestResult {
+    let mut catalog: InMemoryPatternCatalog<WorkflowAction, GuardTag> =
+        InMemoryPatternCatalog::new();
+    register_builtin_sdlc_patterns(&mut catalog)?;
+    assert_eq!(catalog.len(), 4);
+
+    let ids: Vec<String> = catalog.list_ids().into_iter().map(PatternId::into_inner).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "core/sdlc-full-pipeline",
+            "core/sdlc-implement-gate",
+            "core/sdlc-integrate",
+            "core/sdlc-review-fixup",
+        ]
+    );
+    for pattern in builtin_sdlc_patterns() {
+        assert_eq!(catalog.get(pattern.id(), PatternVersion::const_new::<1>()), Some(&pattern));
+        assert_eq!(catalog.latest(pattern.id()), Some(&pattern));
+    }
+
+    let dup_err = register_builtin_sdlc_patterns(&mut catalog);
+    assert_eq!(
+        dup_err,
+        Err(CatalogError::DuplicateVersion {
+            id: PatternId::try_new("core/sdlc-full-pipeline".to_owned())?,
+            version: PatternVersion::const_new::<1>(),
+        })
+    );
     Ok(())
 }
