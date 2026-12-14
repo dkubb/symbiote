@@ -4864,6 +4864,13 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
         check_member_verin_inheritance(&table, &manifest_path)?;
     }
 
+    for lock_rel in ["Cargo.lock", "xtask/Cargo.lock"] {
+        let lock_path = repo_root.join(lock_rel);
+        let lock_raw = fs::read_to_string(&lock_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", lock_path.display()))?;
+        check_lockfile_verin_pin(&lock_path, &lock_raw, &root_rev)?;
+    }
+
     let docs_path = repo_root.join("docs/verification.md");
     let docs_md = fs::read_to_string(&docs_path)
         .map_err(|err| format!("failed to read `{}`: {err}", docs_path.display()))?;
@@ -5128,6 +5135,50 @@ fn contains_hex_bounded_token(text: &str, token: &str) -> bool {
         }
     }
     false
+}
+
+fn check_lockfile_verin_pin(
+    lock_path: &Path,
+    lock_raw: &str,
+    expected_rev: &str,
+) -> Result<(), String> {
+    let lock_table: toml::Table = toml::from_str(lock_raw)
+        .map_err(|err| format!("failed to parse `{}`: {err}", lock_path.display()))?;
+    let Some(packages) = lock_table.get("package").and_then(toml::Value::as_array) else {
+        return Err(format!("lockfile `{}` is missing `[[package]]` entries", lock_path.display()));
+    };
+    let expected_source = format!("git+{VERIN_GIT_URL}?rev={expected_rev}#{expected_rev}");
+    let mut found_verin = false;
+    for pkg_val in packages {
+        let Some(pkg) = pkg_val.as_table() else {
+            continue;
+        };
+        let name = pkg.get("name").and_then(toml::Value::as_str);
+        let source = pkg.get("source").and_then(toml::Value::as_str);
+        let is_verin_entry =
+            name.is_some_and(is_verin_package_name) || source.is_some_and(is_verin_git_url);
+        if !is_verin_entry {
+            continue;
+        }
+        if name == Some("verin") {
+            found_verin = true;
+        }
+        if source != Some(expected_source.as_str()) {
+            let pkg_label = name.unwrap_or("<unnamed>");
+            let actual = source.unwrap_or("<local path / missing source>");
+            return Err(format!(
+                "lockfile `{}` resolves `{pkg_label}` from `{actual}` instead of `{expected_source}`",
+                lock_path.display(),
+            ));
+        }
+    }
+    if !found_verin {
+        return Err(format!(
+            "lockfile `{}` does not contain a resolved `verin` package entry",
+            lock_path.display(),
+        ));
+    }
+    Ok(())
 }
 
 fn check_verification_doc_verin_pin(
@@ -5722,6 +5773,8 @@ petri = { package = "symbiote-petri", path = "../symbiote-petri" }
             "docs/verification.md",
             &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
         )?;
+        dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
+        dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
         dir.write(
             "crates/symbiote-petri/Cargo.toml",
             "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n[dependencies]\nverin = { workspace = true }\n",
@@ -7419,6 +7472,13 @@ runs:
         }
     }
 
+    fn sample_verin_lockfile(rev: &str) -> String {
+        let src = format!("git+https://github.com/dkubb/verin.git?rev={rev}#{rev}");
+        format!(
+            "version = 4\n\n[[package]]\nname = \"verin\"\nversion = \"0.0.0\"\nsource = \"{src}\"\n\n[[package]]\nname = \"verin-core\"\nversion = \"0.0.0\"\nsource = \"{src}\"\n\n[[package]]\nname = \"verin-macros\"\nversion = \"0.0.0\"\nsource = \"{src}\"\n\n[[package]]\nname = \"verin-macros-impl\"\nversion = \"0.0.0\"\nsource = \"{src}\"\n"
+        )
+    }
+
     #[test]
     fn verin_pin_parity_enforces_root_xtask_members_and_docs() -> Result<(), String> {
         const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
@@ -7442,6 +7502,8 @@ runs:
             "[package]\nname = \"symbiote\"\n[dependencies]\nverin = { workspace = true }\n",
         )?;
         dir.write("docs/verification.md", &docs_ok)?;
+        dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
+        dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
         assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
 
         // 7-char short SHA prefix alone in docs/verification.md must NOT pass.
@@ -7573,6 +7635,8 @@ runs:
             "docs/verification.md",
             "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
         )?;
+        dir.write("Cargo.lock", &sample_verin_lockfile("125026e"))?;
+        dir.write("xtask/Cargo.lock", &sample_verin_lockfile("125026e"))?;
         let short_err = super::check_verin_pin_parity(&dir.path)
             .err()
             .ok_or_else(|| "expected short SHA to fail 40-char validation".to_owned())?;
@@ -7605,6 +7669,8 @@ runs:
             "docs/verification.md",
             &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
         )?;
+        dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
+        dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
         assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
 
         // Unrelated `[patch.crates-io]` override must still be allowed.
@@ -7668,6 +7734,90 @@ runs:
             .err()
             .ok_or_else(|| "expected xtask patch override to fail".to_owned())?;
         assert!(xtask_err.contains("forbids `[patch."), "unexpected error: {xtask_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn verin_pin_parity_verifies_root_and_xtask_lockfiles() -> Result<(), String> {
+        const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
+        const OTHER_REV: &str = "125026ed390ff25d6d20344377719a699ed61cb9";
+        let root_ok = format!(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"xtask\"]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+        let xtask_ok = format!(
+            "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+        let lock_ok = sample_verin_lockfile(REV);
+
+        let dir = TempDir::new("verin-pin-lockfiles")?;
+        dir.write("Cargo.toml", &root_ok)?;
+        dir.write("xtask/Cargo.toml", &xtask_ok)?;
+        dir.write(
+            "crates/symbiote-petri/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\n",
+        )?;
+        dir.write(
+            "docs/verification.md",
+            &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
+        )?;
+        dir.write("Cargo.lock", &lock_ok)?;
+        dir.write("xtask/Cargo.lock", &lock_ok)?;
+        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+
+        for lock_rel in ["Cargo.lock", "xtask/Cargo.lock"] {
+            for (label, bad_lock, expected_err) in [
+                (
+                    "local path without source",
+                    "version = 4\n\n[[package]]\nname = \"verin\"\nversion = \"0.0.0\"\n"
+                        .to_owned(),
+                    "local path / missing source",
+                ),
+                ("drifted rev", sample_verin_lockfile(OTHER_REV), "instead of"),
+                (
+                    "branch source instead of rev",
+                    format!(
+                        "version = 4\n\n[[package]]\nname = \"verin\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/dkubb/verin.git?branch=main#{REV}\"\n"
+                    ),
+                    "instead of",
+                ),
+                (
+                    "url missing .git suffix",
+                    format!(
+                        "version = 4\n\n[[package]]\nname = \"verin\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/dkubb/verin?rev={REV}#{REV}\"\n"
+                    ),
+                    "instead of",
+                ),
+                (
+                    "extra verin-core from local path",
+                    format!("{lock_ok}\n[[package]]\nname = \"verin-core\"\nversion = \"0.0.1\"\n"),
+                    "resolves `verin-core`",
+                ),
+                (
+                    "missing verin entry",
+                    "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n"
+                        .to_owned(),
+                    "does not contain a resolved `verin` package entry",
+                ),
+            ] {
+                dir.write(lock_rel, &bad_lock)?;
+                let err = super::check_verin_pin_parity(&dir.path)
+                    .err()
+                    .ok_or_else(|| format!("expected `{lock_rel}` failure for `{label}`"))?;
+                assert!(
+                    err.contains(expected_err),
+                    "`{lock_rel}` case `{label}` expected `{expected_err}`, got: {err}"
+                );
+            }
+            dir.write(lock_rel, &lock_ok)?;
+        }
+
+        // Missing lockfile itself must fail closed.
+        fs::remove_file(dir.path.join("xtask/Cargo.lock"))
+            .map_err(|err| format!("failed to remove xtask/Cargo.lock: {err}"))?;
+        let missing_err = super::check_verin_pin_parity(&dir.path)
+            .err()
+            .ok_or_else(|| "expected missing xtask/Cargo.lock to fail".to_owned())?;
+        assert!(missing_err.contains("xtask/Cargo.lock"), "unexpected error: {missing_err}");
         Ok(())
     }
 }
