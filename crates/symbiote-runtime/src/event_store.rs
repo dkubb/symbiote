@@ -1,10 +1,11 @@
 //! Port 1 (`EventLogStore`) contract, snapshot, and pure in-memory store.
 
 use core::fmt;
-use std::collections::BTreeSet;
 
 use symbiote_context::{Context, ContextId};
-use symbiote_event_log::{Accepted, DEFAULT_MAX_REJECTED, EventId};
+use symbiote_event_log::{
+    Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventId, EventLog, Proposal,
+};
 use symbiote_kernel::Fact;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
@@ -210,14 +211,12 @@ impl<Item> ContextStoreSink<Item> for NoopContextSink {
 
 /// Pure, deterministic in-memory [`EventLogStore`] for tests and simulation.
 ///
-/// Enforces the exact same [`MAX_REJECTED_EVENTS`] and
-/// [`MAX_REJECTED_REASON_TOTAL_BYTES`] rejection bounds as durable file storage.
+/// Enforces the exact same causal admission, [`MAX_REJECTED_EVENTS`], and
+/// [`MAX_REJECTED_REASON_TOTAL_BYTES`] bounds as durable file storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryEventLogStore {
-    accepted: Vec<Accepted<Fact>>,
-    accepted_ids: BTreeSet<EventId>,
+    causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
-    rejected_ids: BTreeSet<EventId>,
     rejected_reason_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
@@ -247,10 +246,8 @@ impl InMemoryEventLogStore {
         max_rejected_reason_bytes: usize,
     ) -> Self {
         Self {
-            accepted: Vec::new(),
-            accepted_ids: BTreeSet::new(),
+            causal_log: EventLog::with_limits(DEFAULT_MAX_EVENTS, max_rejected_events),
             rejected: Vec::new(),
-            rejected_ids: BTreeSet::new(),
             rejected_reason_bytes: 0,
             max_rejected_events,
             max_rejected_reason_bytes,
@@ -261,7 +258,7 @@ impl InMemoryEventLogStore {
     #[inline]
     #[must_use]
     pub fn accepted(&self) -> &[Accepted<Fact>] {
-        &self.accepted
+        self.causal_log.accepted()
     }
 
     /// Borrow all persisted `(EventId, reason)` refusal pairs in append order.
@@ -275,33 +272,54 @@ impl InMemoryEventLogStore {
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.accepted.is_empty() && self.rejected.is_empty()
+        self.causal_log.is_empty() && self.rejected.is_empty()
     }
 }
 
 impl EventLogStore for InMemoryEventLogStore {
     fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
         Ok(EventLogSnapshot {
-            accepted: self.accepted.clone(),
+            accepted: self.causal_log.accepted().to_vec(),
             rejected: self.rejected.iter().map(|(id, _)| *id).collect(),
         })
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
         let id = event.id();
-        if self.accepted_ids.contains(&id) || self.rejected_ids.contains(&id) {
+        if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        let _ = self.accepted_ids.insert(id);
-        self.accepted.push(event.clone());
-        Ok(())
+        let expected_depth = event.depth();
+        match self.causal_log.admit_with_persist(
+            Proposal::new(id, event.payload().clone()),
+            |_, _| Ok::<(), core::convert::Infallible>(()),
+            |decision| match decision {
+                Ok(validated) => {
+                    if validated.depth() != expected_depth {
+                        return Err(StoreError::Backend(format!(
+                            "causal depth mismatch for {id} in in-memory event log store: expected {}, got {expected_depth}",
+                            validated.depth(),
+                        )));
+                    }
+                    Ok(())
+                }
+                Err((_, refusal)) => Err(StoreError::Backend(format!(
+                    "invalid causal event {id} in in-memory event log store: {refusal}",
+                ))),
+            },
+        )? {
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(StoreError::Backend(format!(
+                "invalid causal event {id} in in-memory event log store: {refusal}",
+            ))),
+        }
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
-        if self.accepted_ids.contains(&id) {
+        if self.causal_log.contains_accepted(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        if self.rejected_ids.contains(&id) {
+        if self.causal_log.contains_rejected(id) {
             return Ok(());
         }
         let bounded_reason = bound_rejected_reason(reason);
@@ -312,7 +330,7 @@ impl EventLogStore for InMemoryEventLogStore {
             self.max_rejected_events,
             self.max_rejected_reason_bytes,
         )?;
-        let _ = self.rejected_ids.insert(id);
+        let _ = self.causal_log.record_rejected(id);
         self.rejected.push((id, bounded_reason.to_owned()));
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
@@ -483,6 +501,71 @@ mod tests {
                     assert_eq!(byte_capped.persist_rejected(e2, "ef"), Ok(()));
                     assert_eq!(byte_capped.rejected_reasons().len(), 2);
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persist_accepted_fails_closed_on_missing_cause_even_at_rejected_cap() {
+            let checked = (|| -> Option<()> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                let mut state = ExecutionState::new();
+                let start = state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?;
+                let created = state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Command::CreateJob {
+                            scope: symbiote_kernel::ROOT_SCOPE_ID,
+                            job: symbiote_kernel::JobId::const_new::<1>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .ok()?;
+                assert_eq!(start.id(), EventId::try_new(1, 1).ok()?);
+
+                // Exhaust rejection capacity (0 slots), then attempt to persist `created`
+                // without first persisting its causal parent `start`.
+                let mut store = InMemoryEventLogStore::with_rejected_limits(0, 0);
+                assert!(matches!(store.persist_accepted(&created), Err(StoreError::Backend(_))));
+                assert_eq!(store.accepted(), []);
+
+                // With open rejection slots, missing cause still fails closed without persisting.
+                let mut open_store = InMemoryEventLogStore::new();
+                assert!(matches!(
+                    open_store.persist_accepted(&created),
+                    Err(StoreError::Backend(_))
+                ));
+                assert_eq!(open_store.accepted(), []);
+                assert_eq!(open_store.rejected_reasons(), []);
+
+                // Persisting in valid causal order succeeds cleanly.
+                assert_eq!(open_store.persist_accepted(&start), Ok(()));
+                assert_eq!(open_store.persist_accepted(&created), Ok(()));
+                assert_eq!(open_store.accepted().len(), 2);
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
     }
