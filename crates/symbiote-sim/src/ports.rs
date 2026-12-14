@@ -157,13 +157,17 @@ impl<Item: Clone + PartialEq> ContextStoreSink<Item> for SimContextStoreSink<Ite
         if self.rng.chance_percent(self.fault_pct.as_u8()) {
             return Err(StoreError::Backend("injected simulated context sink fault".to_owned()));
         }
-        if let Some(existing) = self.persisted.get(&id) {
-            if existing != context {
-                return Err(StoreError::Backend(
-                    "simulated context sink binding conflict".to_owned(),
-                ));
-            }
-            return Ok(());
+        if self.persisted.contains_key(&id) {
+            return Err(StoreError::Backend(format!(
+                "simulated context sink id {id} is already persisted"
+            )));
+        }
+        if let Some((&existing_id, _)) =
+            self.persisted.iter().find(|(_, stored)| *stored == context)
+        {
+            return Err(StoreError::Backend(format!(
+                "simulated context sink duplicate context value already persisted under id {existing_id}"
+            )));
         }
         drop(self.persisted.insert(id, context.clone()));
         Ok(())
@@ -427,26 +431,36 @@ mod tests {
         use super::*;
 
         #[test]
-        fn enforces_idempotent_persistence_conflicts_and_faults() -> Result<(), String> {
+        fn rejects_duplicate_ids_duplicate_values_conflicts_and_faults() -> Result<(), String> {
             let ctx_a = Context::try_new(vec!["a".to_owned()])
                 .map_err(|err| format!("valid context a: {err}"))?;
             let ctx_b = Context::try_new(vec!["b".to_owned()])
                 .map_err(|err| format!("valid context b: {err}"))?;
-            let id = ContextId::const_new::<1>();
+            let id_1 = ContextId::const_new::<1>();
+            let id_2 = ContextId::const_new::<2>();
 
             let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
             assert_eq!(sink.persisted_count(), 0);
-            assert!(matches!(sink.ensure_persisted(id, &ctx_a), Err(StoreError::Backend(_))));
+            assert!(matches!(sink.ensure_persisted(id_1, &ctx_a), Err(StoreError::Backend(_))));
 
-            assert_eq!(sink.persist_context(id, &ctx_a), Ok(()));
+            assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
             assert_eq!(sink.persisted_count(), 1);
-            assert_eq!(sink.persist_context(id, &ctx_a), Ok(()));
-            assert_eq!(sink.ensure_persisted(id, &ctx_a), Ok(()));
-            assert!(matches!(sink.persist_context(id, &ctx_b), Err(StoreError::Backend(_))));
-            assert!(matches!(sink.ensure_persisted(id, &ctx_b), Err(StoreError::Backend(_))));
+            // Repeated persistence of the same id is rejected, matching FileContextLog.
+            assert!(matches!(sink.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
+            assert!(matches!(sink.persist_context(id_1, &ctx_b), Err(StoreError::Backend(_))));
+            // Duplicate context value under a distinct id is rejected, matching FileContextLog.
+            assert!(matches!(sink.persist_context(id_2, &ctx_a), Err(StoreError::Backend(_))));
+            assert_eq!(sink.persisted_count(), 1);
+            assert!(matches!(sink.ensure_persisted(id_2, &ctx_a), Err(StoreError::Backend(_))));
+            // Distinct context value under a distinct id succeeds.
+            assert_eq!(sink.persist_context(id_2, &ctx_b), Ok(()));
+            assert_eq!(sink.persisted_count(), 2);
+            assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
+            assert_eq!(sink.ensure_persisted(id_2, &ctx_b), Ok(()));
+            assert!(matches!(sink.ensure_persisted(id_1, &ctx_b), Err(StoreError::Backend(_))));
 
             let mut faulty = SimContextStoreSink::new(SimSeed::new(7), Percent::HUNDRED);
-            assert!(matches!(faulty.persist_context(id, &ctx_a), Err(StoreError::Backend(_))));
+            assert!(matches!(faulty.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
             assert_eq!(faulty.persisted_count(), 0);
             Ok(())
         }
@@ -704,21 +718,31 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn zero_fault_persists_and_verifies_arbitrary_items(
+            fn rejects_duplicate_id_and_duplicate_value_across_distinct_ids(
                 seed in any::<u64>(),
                 id_raw in 1u64..=10_000,
                 item in "[a-z0-9]{1,16}",
             ) {
-                let Ok(id) = ContextId::try_new(id_raw) else {
-                    return Err(TestCaseError::fail("valid context id"));
+                let Ok(id_a) = ContextId::try_new(id_raw) else {
+                    return Err(TestCaseError::fail("valid context id a"));
                 };
-                let Ok(ctx) = Context::try_new(vec![item]) else {
-                    return Err(TestCaseError::fail("valid context"));
+                let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
+                    return Err(TestCaseError::fail("valid context id b"));
+                };
+                let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {
+                    return Err(TestCaseError::fail("valid context a"));
+                };
+                let Ok(ctx_b) = Context::try_new(vec![format!("b-{item}")]) else {
+                    return Err(TestCaseError::fail("valid context b"));
                 };
                 let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
-                prop_assert_eq!(sink.persist_context(id, &ctx), Ok(()));
-                prop_assert_eq!(sink.ensure_persisted(id, &ctx), Ok(()));
-                prop_assert_eq!(sink.persisted_count(), 1);
+                prop_assert_eq!(sink.persist_context(id_a, &ctx_a), Ok(()));
+                prop_assert!(sink.persist_context(id_a, &ctx_a).is_err());
+                prop_assert!(sink.persist_context(id_b, &ctx_a).is_err());
+                prop_assert_eq!(sink.persist_context(id_b, &ctx_b), Ok(()));
+                prop_assert_eq!(sink.ensure_persisted(id_a, &ctx_a), Ok(()));
+                prop_assert_eq!(sink.ensure_persisted(id_b, &ctx_b), Ok(()));
+                prop_assert_eq!(sink.persisted_count(), 2);
             }
         }
     }
