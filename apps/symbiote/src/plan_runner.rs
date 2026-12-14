@@ -1488,24 +1488,38 @@ const fn sync_plan_bindings_dir(_dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn save_plan_bindings_with_dir_sync<F>(
+struct SerializedPlanBindings {
+    bytes: Vec<u8>,
+}
+
+impl SerializedPlanBindings {
+    fn try_encode(bindings: &PersistedPlanBindings) -> Result<Self, AppError> {
+        let bytes = serde_json::to_vec(bindings).map_err(|err| AppError::InvalidConfig {
+            field: "plan_bindings",
+            detail: format!("failed to serialize plan bindings: {err}"),
+        })?;
+        if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
+            return Err(AppError::InvalidConfig {
+                field: "plan_bindings",
+                detail: format!("plan bindings exceed maximum {MAX_PLAN_BINDINGS_BYTES} bytes"),
+            });
+        }
+        Ok(Self { bytes })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn save_plan_bindings_bytes_with_dir_sync<F>(
     state_dir: &Path,
-    bindings: &PersistedPlanBindings,
+    encoded: &SerializedPlanBindings,
     sync_dir_fn: F,
 ) -> Result<(), AppError>
 where
     F: FnOnce(&Path) -> Result<(), AppError>,
 {
-    let bytes = serde_json::to_vec(bindings).map_err(|err| AppError::InvalidConfig {
-        field: "plan_bindings",
-        detail: format!("failed to serialize plan bindings: {err}"),
-    })?;
-    if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
-        return Err(AppError::InvalidConfig {
-            field: "plan_bindings",
-            detail: format!("plan bindings exceed maximum {MAX_PLAN_BINDINGS_BYTES} bytes"),
-        });
-    }
     let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path =
         state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
@@ -1517,7 +1531,7 @@ where
                 detail: format!("`{}`: {err}", tmp_path.display()),
             }
         })?;
-    let write_res = tmp_file.write_all(&bytes).and_then(|()| tmp_file.sync_all());
+    let write_res = tmp_file.write_all(encoded.as_bytes()).and_then(|()| tmp_file.sync_all());
     drop(tmp_file);
     if let Err(err) = write_res {
         drop(fs::remove_file(&tmp_path));
@@ -1536,6 +1550,20 @@ where
     sync_dir_fn(state_dir)
 }
 
+#[cfg(test)]
+fn save_plan_bindings_with_dir_sync<F>(
+    state_dir: &Path,
+    bindings: &PersistedPlanBindings,
+    sync_dir_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path) -> Result<(), AppError>,
+{
+    let encoded = SerializedPlanBindings::try_encode(bindings)?;
+    save_plan_bindings_bytes_with_dir_sync(state_dir, &encoded, sync_dir_fn)
+}
+
+#[cfg(test)]
 fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
     save_plan_bindings_with_dir_sync(state_dir, bindings, sync_plan_bindings_dir)
 }
@@ -1817,6 +1845,7 @@ fn validate_initial_context_for_store(
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_bindings_if_initial_context_fits(
     state_dir: &Path,
     bindings: &PersistedPlanBindings,
@@ -1880,6 +1909,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
+    let encoded_bindings = SerializedPlanBindings::try_encode(bindings)?;
     let initial_context = initial_plan_context(params.options)?;
     initial_context
         .check_byte_limit()
@@ -1901,11 +1931,10 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
             Ok(())
         })
         .map_err(|err| err.0)?;
-    persist_bindings_if_initial_context_fits(
+    save_plan_bindings_bytes_with_dir_sync(
         Path::new(state_dir.as_str()),
-        bindings,
-        &contexts,
-        &initial_context,
+        &encoded_bindings,
+        sync_plan_bindings_dir,
     )?;
     let mut coord = Coordinator::with_context_sink(
         store,
@@ -4332,6 +4361,81 @@ tasks:
 
                 drop(ctx_lock.unlock());
                 drop(ctx_lock);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn oversized_escaped_plan_bindings_fail_closed_before_creating_session_logs() {
+            use core::fmt::Write as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("oversized-escaped-bindings").ok()?;
+                let control_payload = "\u{0001}".repeat(15_000);
+                let mut yaml = String::from("tasks:\n");
+                for idx in 1..=50 {
+                    let _ = writeln!(yaml, "- id: T-{idx}");
+                    let _ = writeln!(yaml, "  title: Task {idx}");
+                    let _ = writeln!(yaml, "  status: pending");
+                    let _ = writeln!(yaml, "  description: '{control_payload}'");
+                    if idx > 1 {
+                        let _ = writeln!(yaml, "  depends_on:");
+                        let _ = writeln!(yaml, "  - T-{}", idx - 1);
+                    }
+                }
+                let oversized_plan = tmp.write_plan("oversized.yaml", &yaml)?;
+
+                // 1. Existing empty state directory stays empty and reusable after refusal.
+                let empty_dir = tmp.path.join("empty-state");
+                fs::create_dir(&empty_dir).ok()?;
+                let empty_state = tmp.state_dir("empty-state")?;
+                let mut oversized_opts = base_options(oversized_plan.clone());
+                oversized_opts.state_dir = Some(empty_state.clone());
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &oversized_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "plan_bindings", ref detail })
+                        if detail.contains("exceed maximum")
+                ));
+                assert_eq!(snapshot_dir_contents(&empty_dir)?, std::collections::BTreeMap::new());
+
+                // 2. Non-existent state directory is never created on refusal.
+                let missing_dir = tmp.path.join("never-created");
+                let missing_state = tmp.state_dir("never-created")?;
+                oversized_opts.state_dir = Some(missing_state);
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &oversized_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "plan_bindings", .. })
+                ));
+                assert!(!missing_dir.exists());
+
+                // 3. Corrected fresh run immediately reuses empty_state cleanly!
+                let small_plan = tmp.write_plan(
+                    "small.yaml",
+                    "tasks:\n- id: T-1\n  title: Small\n  status: pending\n",
+                )?;
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("done"));
+                let mut good_opts = base_options(small_plan);
+                good_opts.state_dir = Some(empty_state);
+                let out = execute_plan_with_spawner(
+                    &good_opts,
+                    ThreadedProcessSpawner::new(fake),
+                    |_| {},
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(out, PlanExecutionOutput::Executed(_)));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
