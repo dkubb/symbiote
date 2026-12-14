@@ -6853,17 +6853,27 @@ mod proptests {
                         let opened = FileContextLog::<String>::open(dir.path());
                         prop_assert!(opened.is_ok());
                         if let Ok((mut log, mut store)) = opened {
+                            let mut expected_contexts = Vec::new();
                             for items in entries {
                                 let ctx = Context::try_new(items);
                                 prop_assert!(ctx.is_ok());
                                 if let Ok(ctx) = ctx {
-                                    let interned = store.intern_with_persist(ctx, |id, c| {
+                                    let interned = store.intern_with_persist(ctx.clone(), |id, c| {
                                         log.persist_context(id, c)
                                     });
-                                    prop_assert!(interned.is_ok());
+                                    let Ok(Ok(id)) = interned else {
+                                        return Err(TestCaseError::fail(format!(
+                                            "intern_with_persist failed: {interned:?}"
+                                        )));
+                                    };
+                                    prop_assert_eq!(store.get(id), Some(&ctx));
+                                    if !expected_contexts.contains(&ctx) {
+                                        expected_contexts.push(ctx);
+                                    }
                                 }
                             }
                             let expected_entries = store.entries();
+                            prop_assert_eq!(expected_entries.len(), expected_contexts.len());
                             prop_assert!(matches!(
                                 FileContextLog::<String>::open(dir.path()),
                                 Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
@@ -7033,10 +7043,15 @@ mod proptests {
                     let Ok(ctx) = Context::try_new(ctx_items) else {
                         return Err(TestCaseError::fail("invalid Context"));
                     };
-                    let interned =
-                        ctxs.intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
-                    prop_assert!(interned.is_ok());
-                    let expected_ctx_len = ctxs.len();
+                    let interned = ctxs
+                        .intern_with_persist(ctx.clone(), |id, c| ctx_log.persist_context(id, c));
+                    let Ok(Ok(ctx_id)) = interned else {
+                        return Err(TestCaseError::fail(format!(
+                            "intern_with_persist failed: {interned:?}"
+                        )));
+                    };
+                    prop_assert_eq!(ctxs.get(ctx_id), Some(&ctx));
+                    prop_assert_eq!(ctxs.len(), 1);
                     drop((ev_store, ctx_log));
 
                     let Ok(ev_clean_bytes) = fs::read(bundle.event_log_path()) else {
@@ -7100,7 +7115,8 @@ mod proptests {
                         ev_after.load_snapshot().map(|s| s.rejected),
                         Ok(expected_rejected)
                     );
-                    prop_assert_eq!(ctx_after.len(), expected_ctx_len);
+                    prop_assert_eq!(ctx_after.len(), 1);
+                    prop_assert_eq!(ctx_after.get(ctx_id), Some(&ctx));
                     drop((ev_after, ctx_log_after));
 
                     let Ok(ev_after_bytes) = fs::read(bundle.event_log_path()) else {
@@ -7169,9 +7185,14 @@ mod proptests {
                         return Err(TestCaseError::fail("invalid Context"));
                     };
                     let interned = ctxs
-                        .intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
-                    prop_assert!(interned.is_ok());
-                    let expected_ctx_len = ctxs.len();
+                        .intern_with_persist(ctx.clone(), |id, c| ctx_log.persist_context(id, c));
+                    let Ok(Ok(ctx_id)) = interned else {
+                        return Err(TestCaseError::fail(format!(
+                            "intern_with_persist failed: {interned:?}"
+                        )));
+                    };
+                    prop_assert_eq!(ctxs.get(ctx_id), Some(&ctx));
+                    prop_assert_eq!(ctxs.len(), 1);
                     drop((ev_store, ctx_log));
 
                     let Ok(ev_clean_bytes) = fs::read(bundle.event_log_path()) else {
@@ -7193,10 +7214,12 @@ mod proptests {
 
                     let mut observed_rejected = None;
                     let mut observed_ctx_len = None;
+                    let mut observed_ctx = None;
                     let res = bundle.open_session_logs_with_guard::<String, StoreError, _>(
-                        |snap, ctx| {
+                        |snap, stored_ctx| {
                             observed_rejected = Some(snap.rejected.clone());
-                            observed_ctx_len = Some(ctx.len());
+                            observed_ctx_len = Some(stored_ctx.len());
+                            observed_ctx = stored_ctx.get(ctx_id).cloned();
                             if accept_guard {
                                 Ok(())
                             } else {
@@ -7205,7 +7228,8 @@ mod proptests {
                         },
                     );
                     prop_assert_eq!(observed_rejected, Some(expected_rejected));
-                    prop_assert_eq!(observed_ctx_len, Some(expected_ctx_len));
+                    prop_assert_eq!(observed_ctx_len, Some(1));
+                    prop_assert_eq!(observed_ctx, Some(ctx));
                     if accept_guard {
                         prop_assert!(res.is_ok());
                         drop(res);
