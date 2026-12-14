@@ -956,9 +956,15 @@ pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
     path: impl AsRef<Path>,
     store: &ContextStore<Item>,
 ) -> Result<(), StoreError> {
-    let path = path.as_ref();
+    save_context_store_with_limit(path.as_ref(), store, MAX_CONTEXTS_FILE_BYTES)
+}
+
+fn save_context_store_with_limit<Item: Clone + Eq + serde::Serialize>(
+    path: &Path,
+    store: &ContextStore<Item>,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
     let (parent, file_name) = resolve_context_target(path)?;
-    ensure_dir_durable_with(parent, "create context store directory", sync_dir)?;
 
     let snapshot = ContextStoreSnapshotWire {
         next_id: store.next_id(),
@@ -968,7 +974,8 @@ pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
             .map(|(id, context)| ContextEntryWire { id, context })
             .collect(),
     };
-    let bytes = encode_context_snapshot(&snapshot, MAX_CONTEXTS_FILE_BYTES)?;
+    let bytes = encode_context_snapshot(&snapshot, max_bytes)?;
+    ensure_dir_durable_with(parent, "create context store directory", sync_dir)?;
     let tmp_path = next_temp_path(parent, file_name);
     write_temp_and_rename(&tmp_path, path, &bytes)
 }
@@ -2288,8 +2295,14 @@ mod tests {
         EventLogReplayLimits { line_bytes, rejected_events: 1024, rejected_reason_bytes: 64 * 1024 }
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
     struct FailingSerialize;
+
+    impl symbiote_context::ContextItemBytes for FailingSerialize {
+        fn context_item_bytes(&self) -> usize {
+            1
+        }
+    }
 
     impl serde::Serialize for FailingSerialize {
         fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
@@ -3197,6 +3210,48 @@ mod tests {
                     "expected fail-closed Backend error at rejected cap, got {res:?}"
                 );
                 assert_eq!(store.accepted(), []);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod save_context_store {
+        use super::*;
+
+        #[test]
+        fn validates_encoding_before_creating_parent_directory_and_saves_valid_snapshots() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("save-ctx-preencode").ok()?;
+                let never_dir = dir.path().join("never-created-dir");
+                let never_path = never_dir.join(CONTEXTS_FILE_NAME);
+
+                // Non-serializable snapshot fails before creating missing parent dir.
+                let mut failing_store = ContextStore::<FailingSerialize>::new();
+                let fail_ctx = Context::try_new(vec![FailingSerialize]).ok()?;
+                let _ = failing_store.intern(fail_ctx).ok()?;
+                assert!(matches!(
+                    save_context_store(&never_path, &failing_store),
+                    Err(StoreError::InvalidRecord(_))
+                ));
+                assert!(!never_dir.exists());
+
+                // Oversized snapshot fails with RecordTooLarge before creating missing parent dir.
+                let mut large_store = ContextStore::<String>::new();
+                let ctx =
+                    Context::try_new(vec!["payload-exceeding-small-limit".to_owned()]).ok()?;
+                let _ = large_store.intern(ctx).ok()?;
+                assert!(matches!(
+                    super::super::save_context_store_with_limit(&never_path, &large_store, 16),
+                    Err(StoreError::RecordTooLarge { limit: 16, .. })
+                ));
+                assert!(!never_dir.exists());
+
+                // Valid snapshot creates parent dir and round-trips cleanly.
+                let valid_path = dir.path().join("created-dir").join(CONTEXTS_FILE_NAME);
+                assert_eq!(save_context_store(&valid_path, &large_store), Ok(()));
+                let loaded: ContextStore<String> = load_context_store(&valid_path).ok()?;
+                assert_eq!(loaded, large_store);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4918,6 +4973,47 @@ mod proptests {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    mod save_context_store {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            #[test]
+            fn rejects_oversized_snapshot_without_creating_parent_dir_and_saves_valid(
+                items in prop::collection::vec("[a-z]{4,12}", 1..=4),
+            ) {
+                let dir = PropTempDir::new();
+                prop_assert!(dir.is_ok());
+                if let Ok(dir) = dir {
+                    let ctx = Context::try_new(items);
+                    prop_assert!(ctx.is_ok());
+                    if let Ok(ctx) = ctx {
+                        let mut store = ContextStore::<String>::new();
+                        prop_assert!(store.intern(ctx).is_ok());
+
+                        let missing_parent = dir.path().join("oversized-parent");
+                        let oversized_path = missing_parent.join(CONTEXTS_FILE_NAME);
+                        let is_too_large = matches!(
+                            super::super::save_context_store_with_limit(
+                                &oversized_path,
+                                &store,
+                                8,
+                            ),
+                            Err(StoreError::RecordTooLarge { limit: 8, .. })
+                        );
+                        prop_assert!(is_too_large);
+                        prop_assert!(!missing_parent.exists());
+
+                        let valid_path = dir.path().join("valid-parent").join(CONTEXTS_FILE_NAME);
+                        prop_assert_eq!(save_context_store(&valid_path, &store), Ok(()));
+                        prop_assert_eq!(load_context_store::<String>(&valid_path), Ok(store));
                     }
                 }
             }
