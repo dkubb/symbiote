@@ -9946,5 +9946,62 @@ mod proptests {
                 }
             }
         }
+
+        mod start_session {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn rejects_any_non_empty_store_even_after_unstarted_refusal(
+                    cap_raw in 1u16..=16,
+                    session_raw in 1u64..=16,
+                    rejected_seq in 1u64..=8,
+                    use_rejected_only in any::<bool>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(session_id) = SessionId::try_new(session_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                        && let Ok(rej_id) = EventId::try_new(1, rejected_seq)
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let store = if use_rejected_only {
+                            let mut s = InMemoryEventLogStore::new();
+                            prop_assert_eq!(s.persist_rejected(rej_id, "prior"), Ok(()));
+                            s
+                        } else {
+                            let mut seed = Coordinator::new(
+                                InMemoryEventLogStore::new(),
+                                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                                AutoWorker::default(),
+                                DeterministicEnv::new(),
+                                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                                ContextStore::<u16>::new(),
+                            );
+                            prop_assert!(
+                                seed.start_session(session_id, wf.clone(), Context::empty(), tag)
+                                    .is_ok()
+                            );
+                            seed.store().clone()
+                        };
+
+                        let mut fresh = Coordinator::new(
+                            store,
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        drop(fresh.request_cancel(JobId::const_new::<99>()));
+                        prop_assert_eq!(
+                            fresh.start_session(session_id, wf, Context::empty(), tag),
+                            Err(RuntimeError::StoreNotEmpty)
+                        );
+                    }
+                }
+            }
+        }
     }
 }
