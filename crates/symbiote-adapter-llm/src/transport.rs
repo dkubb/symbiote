@@ -567,23 +567,38 @@ impl fmt::Display for TransportError {
 
 impl core::error::Error for TransportError {}
 
-/// Execution failure carrying an optional retained HTTP exchange handle when
-/// termination could not be confirmed synchronously.
+/// Execution failure separating confirmed terminal errors from unconfirmed
+/// terminations that may carry a still-live HTTP exchange handle.
 #[derive(Debug)]
-pub struct TransportFailure {
-    /// Structured HTTP transport error.
-    pub error: TransportError,
-    /// Still-live exchange handle retained atomically alongside `error` when
-    /// termination remains unconfirmed.
-    pub unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
+pub enum TransportFailure {
+    /// Request failed with confirmed termination and no live stop handle.
+    Terminal(TransportError),
+    /// Termination remains unconfirmed; callers must retain capacity until any
+    /// attached stop handle confirms termination.
+    Unconfirmed {
+        /// Structured HTTP transport error.
+        error: TransportError,
+        /// Still-live exchange handle retained atomically alongside `error`
+        /// when termination remains unconfirmed.
+        stop_handle: Option<BoxedSpawnedHttpRequest>,
+    },
 }
 
 impl TransportFailure {
     /// Wrap a [`TransportError`] with no retained unconfirmed stop handle.
+    ///
+    /// [`TransportError::UnconfirmedTermination`] maps to [`Self::Unconfirmed`]
+    /// with `stop_handle: None`; all other errors map to [`Self::Terminal`].
     #[inline]
     #[must_use]
-    pub const fn from_error(error: TransportError) -> Self {
-        Self { error, unconfirmed_stop: None }
+    pub fn from_error(error: TransportError) -> Self {
+        match error {
+            TransportError::UnconfirmedTermination(detail) => Self::Unconfirmed {
+                error: TransportError::UnconfirmedTermination(detail),
+                stop_handle: None,
+            },
+            other => Self::Terminal(other),
+        }
     }
 
     /// Wrap a [`TransportError`] together with its still-live exchange handle.
@@ -593,7 +608,13 @@ impl TransportFailure {
         error: TransportError,
         handle: BoxedSpawnedHttpRequest,
     ) -> Self {
-        Self { error, unconfirmed_stop: Some(handle) }
+        Self::Unconfirmed { error, stop_handle: Some(handle) }
+    }
+}
+
+fn transport_failure_error(failure: TransportFailure) -> TransportError {
+    match failure {
+        TransportFailure::Terminal(error) | TransportFailure::Unconfirmed { error, .. } => error,
     }
 }
 
@@ -1086,7 +1107,7 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
         self.post_json_with_stop_handle(request, None, Some(cancelled))
-            .map_err(|failure| failure.error)
+            .map_err(transport_failure_error)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1096,7 +1117,7 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
         self.post_json_with_stop_handle(request, Some(budget_ms), Some(cancelled))
-            .map_err(|failure| failure.error)
+            .map_err(transport_failure_error)
     }
 
     fn post_json_with_stop_handle(
@@ -1277,7 +1298,7 @@ fn map_process_failure(failure: ProcessFailure) -> TransportFailure {
                     mapped,
                     BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })),
                 ),
-                None => TransportFailure::from_error(mapped),
+                None => TransportFailure::Unconfirmed { error: mapped, stop_handle: None },
             }
         }
     }
@@ -1785,8 +1806,9 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                 let (outcome, unconfirmed_stop) = match call_result {
                     Ok(Some(response)) => (Ok(response), None),
                     Ok(None) => return,
-                    Err(TransportFailure { error, unconfirmed_stop }) => {
-                        (Err(error), unconfirmed_stop)
+                    Err(TransportFailure::Terminal(error)) => (Err(error), None),
+                    Err(TransportFailure::Unconfirmed { error, stop_handle }) => {
+                        (Err(error), stop_handle)
                     }
                 };
                 let must_deliver = unconfirmed_stop.is_some()
@@ -3575,10 +3597,7 @@ mod tests {
 
                 assert!(matches!(
                     curl.spawn_post_json_with_stop_handle(&req, Some(0)),
-                    Err(super::super::TransportFailure {
-                        error: TransportError::TimedOut(_),
-                        unconfirmed_stop: None
-                    })
+                    Err(super::super::TransportFailure::Terminal(TransportError::TimedOut(_)))
                 ));
                 let ok_spawn = curl.spawn_post_json_with_stop_handle(&req, Some(10_000));
                 assert!(ok_spawn.is_ok());
@@ -3588,9 +3607,9 @@ mod tests {
                 curl.runner_mut().fail_with_stop = true;
                 assert!(matches!(
                     curl.spawn_post_json_with_stop_handle(&req, None),
-                    Err(super::super::TransportFailure {
+                    Err(super::super::TransportFailure::Unconfirmed {
                         error: TransportError::UnconfirmedTermination(_),
-                        unconfirmed_stop: Some(_)
+                        stop_handle: Some(_)
                     })
                 ));
             });
@@ -3672,13 +3691,13 @@ mod tests {
                 let err = curl.post_json_with_stop_handle(&req, None, None);
                 assert!(matches!(
                     err,
-                    Err(super::super::TransportFailure {
+                    Err(super::super::TransportFailure::Unconfirmed {
                         error: TransportError::UnconfirmedTermination(ref detail),
-                        unconfirmed_stop: Some(_),
+                        stop_handle: Some(_),
                     }) if detail.contains("EPERM")
                 ));
-                if let Err(super::super::TransportFailure {
-                    unconfirmed_stop: Some(mut handle),
+                if let Err(super::super::TransportFailure::Unconfirmed {
+                    stop_handle: Some(mut handle),
                     ..
                 }) = err
                 {
@@ -4514,9 +4533,21 @@ mod tests {
 
             #[test]
             fn wraps_error_without_unconfirmed_stop_handle() {
-                let failure = TransportFailure::from_error(TransportError::NoScriptedResponse);
-                assert_eq!(failure.error, TransportError::NoScriptedResponse);
-                assert!(failure.unconfirmed_stop.is_none());
+                let terminal = TransportFailure::from_error(TransportError::NoScriptedResponse);
+                assert!(matches!(
+                    terminal,
+                    TransportFailure::Terminal(TransportError::NoScriptedResponse)
+                ));
+                let unconfirmed = TransportFailure::from_error(
+                    TransportError::UnconfirmedTermination("still alive".to_owned()),
+                );
+                assert!(matches!(
+                    unconfirmed,
+                    TransportFailure::Unconfirmed {
+                        error: TransportError::UnconfirmedTermination(ref detail),
+                        stop_handle: None,
+                    } if detail == "still alive"
+                ));
             }
         }
 
@@ -4525,13 +4556,15 @@ mod tests {
 
             #[test]
             fn pairs_error_with_retained_stop_handle() {
-                let err = TransportError::UnconfirmedTermination("stuck".to_owned());
+                let err = TransportError::IoFailed("pipe".to_owned());
                 let failure = TransportFailure::with_unconfirmed_stop(
                     err.clone(),
                     BoxedSpawnedHttpRequest::new(Box::new(NoopHttpHandle)),
                 );
-                assert_eq!(failure.error, err);
-                assert!(failure.unconfirmed_stop.is_some());
+                assert!(matches!(
+                    failure,
+                    TransportFailure::Unconfirmed { error, stop_handle: Some(_) } if error == err
+                ));
             }
         }
     }
@@ -4864,11 +4897,28 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn preserves_error_and_omits_stop_handle(detail in "[a-z0-9 ]{0,24}") {
-                    let err = TransportError::IoFailed(detail);
-                    let failure = TransportFailure::from_error(err.clone());
-                    prop_assert_eq!(failure.error, err);
-                    prop_assert!(failure.unconfirmed_stop.is_none());
+                fn preserves_error_and_omits_stop_handle(
+                    detail in "[a-z0-9 ]{0,24}",
+                    is_unconfirmed in any::<bool>(),
+                ) {
+                    if is_unconfirmed {
+                        let err = TransportError::UnconfirmedTermination(detail);
+                        let failure = TransportFailure::from_error(err.clone());
+                        let is_unconfirmed_failure = matches!(
+                            failure,
+                            TransportFailure::Unconfirmed { error, stop_handle: None }
+                                if error == err
+                        );
+                        prop_assert!(is_unconfirmed_failure);
+                    } else {
+                        let err = TransportError::IoFailed(detail);
+                        let failure = TransportFailure::from_error(err.clone());
+                        let is_terminal = matches!(
+                            failure,
+                            TransportFailure::Terminal(error) if error == err
+                        );
+                        prop_assert!(is_terminal);
+                    }
                 }
             }
         }
@@ -4878,14 +4928,25 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn preserves_error_and_retains_stop_handle(detail in "[a-z0-9 ]{0,24}") {
-                    let err = TransportError::UnconfirmedTermination(detail);
+                fn preserves_error_and_retains_stop_handle(
+                    detail in "[a-z0-9 ]{0,24}",
+                    is_io in any::<bool>(),
+                ) {
+                    let err = if is_io {
+                        TransportError::IoFailed(detail)
+                    } else {
+                        TransportError::UnconfirmedTermination(detail)
+                    };
                     let failure = TransportFailure::with_unconfirmed_stop(
                         err.clone(),
                         BoxedSpawnedHttpRequest::new(Box::new(NoopPropHttpHandle)),
                     );
-                    prop_assert_eq!(failure.error, err);
-                    prop_assert!(failure.unconfirmed_stop.is_some());
+                    let retains_handle = matches!(
+                        failure,
+                        TransportFailure::Unconfirmed { error, stop_handle: Some(_) }
+                            if error == err
+                    );
+                    prop_assert!(retains_handle);
                 }
             }
         }
