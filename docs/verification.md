@@ -60,3 +60,19 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
 - **Rust standard library and `vstd`:** Standard Verus runtime and `alloc`
     specifications.
 - **No additional local TCB escapes** are recorded at this time.
+
+## 4. Test Execution
+
+- **Unit, integration, and `xtask` suites:** `cargo xtask test` runs all
+    non-doc test binaries through `cargo nextest run` using
+    `.config/nextest.toml` (`retries = 0`).
+- **Doctests:** `cargo-nextest` does not execute doctests, so
+    `cargo xtask test` continues running `cargo test --workspace --doc` for
+    default and unified optional features.
+- **Coverage suites:** `cargo xtask coverage` runs
+    `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
+    under the pinned nightly toolchain (`nightly-2026-12-09`) and gates all
+    four axes (regions, functions, lines, branches). `cargo xtask dst-cov`
+    runs `symbiote-sim` `sim_scenarios` via `cargo llvm-cov nextest`.
+- **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
+    runs with `NEXTEST_PROFILE=ci`.
