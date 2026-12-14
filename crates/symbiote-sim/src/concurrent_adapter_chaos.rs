@@ -1354,7 +1354,7 @@ mod tests {
     };
     use crate::fault::FaultProfile;
 
-    mod concurrent_cli_adapter_chaos {
+    mod run_concurrent_cli_adapter_chaos {
         use super::*;
 
         #[test]
@@ -1392,44 +1392,6 @@ mod tests {
                 assert!(total_crashes > 0);
                 assert!(total_blocked > 0);
             }
-        }
-    }
-
-    mod concurrent_llm_adapter_chaos {
-        use super::*;
-
-        #[test]
-        fn exercises_parallel_http_exchanges_cancel_pending_retries_and_recovery() {
-            let expected: Vec<String> =
-                EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-            let mut max_in_flight = 0usize;
-            let mut total_cancel_retries = 0usize;
-            let mut total_cancelled = 0usize;
-            let mut total_failed = 0usize;
-            let mut total_crashes = 0usize;
-            let mut total_blocked = 0usize;
-
-            for seed in 1u64..=16 {
-                let res = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
-                assert!(res.is_ok(), "concurrent llm seed {seed} failed: {res:?}");
-                if let Ok(rep) = res {
-                    assert_eq!(rep.final_context_items, expected);
-                    assert!(rep.threaded_spawner_verified);
-                    assert_eq!(rep.confluence_trials_passed, 8);
-                    max_in_flight = max_in_flight.max(rep.peak_in_flight);
-                    total_cancel_retries += rep.cancel_retry_faults_injected;
-                    total_cancelled += rep.cancelled_jobs;
-                    total_failed += rep.failed_jobs;
-                    total_crashes += rep.crashes_recovered;
-                    total_blocked += rep.blocked_ticks;
-                }
-            }
-            assert!(max_in_flight >= 2, "expected concurrent in-flight HTTP exchanges");
-            assert!(total_cancel_retries > 0);
-            assert!(total_cancelled > 0);
-            assert!(total_failed > 0);
-            assert!(total_crashes > 0);
-            assert!(total_blocked > 0);
         }
 
         #[test]
@@ -1493,19 +1455,15 @@ mod tests {
         }
 
         #[test]
-        fn seeded_concurrent_cli_and_llm_chaos_persist_identical_deadlines_across_wall_time() {
+        fn seeded_concurrent_cli_chaos_persists_identical_deadlines_across_wall_time() {
             let cli_a =
                 run_concurrent_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
-            let llm_a = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
             std::thread::sleep(std::time::Duration::from_millis(15));
             let cli_b =
                 run_concurrent_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
-            let llm_b = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
 
             assert!(cli_a.is_ok(), "first concurrent CLI chaos run failed: {cli_a:?}");
             assert!(cli_b.is_ok(), "second concurrent CLI chaos run failed: {cli_b:?}");
-            assert!(llm_a.is_ok(), "first concurrent LLM chaos run failed: {llm_a:?}");
-            assert!(llm_b.is_ok(), "second concurrent LLM chaos run failed: {llm_b:?}");
             if let (Ok(rep_a), Ok(rep_b)) = (cli_a, cli_b) {
                 assert_eq!(rep_a, rep_b);
                 assert_ne!(rep_a.submitted_deadlines.len(), 0);
@@ -1513,6 +1471,54 @@ mod tests {
                 assert!(rep_a.submitted_deadlines.iter().any(Option::is_some));
                 assert!(rep_a.submitted_deadlines.iter().any(Option::is_none));
             }
+        }
+    }
+
+    mod run_concurrent_llm_adapter_chaos {
+        use super::*;
+
+        #[test]
+        fn exercises_parallel_http_exchanges_cancel_pending_retries_and_recovery() {
+            let expected: Vec<String> =
+                EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+            let mut max_in_flight = 0usize;
+            let mut total_cancel_retries = 0usize;
+            let mut total_cancelled = 0usize;
+            let mut total_failed = 0usize;
+            let mut total_crashes = 0usize;
+            let mut total_blocked = 0usize;
+
+            for seed in 1u64..=16 {
+                let res = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
+                assert!(res.is_ok(), "concurrent llm seed {seed} failed: {res:?}");
+                if let Ok(rep) = res {
+                    assert_eq!(rep.final_context_items, expected);
+                    assert!(rep.threaded_spawner_verified);
+                    assert_eq!(rep.confluence_trials_passed, 8);
+                    max_in_flight = max_in_flight.max(rep.peak_in_flight);
+                    total_cancel_retries += rep.cancel_retry_faults_injected;
+                    total_cancelled += rep.cancelled_jobs;
+                    total_failed += rep.failed_jobs;
+                    total_crashes += rep.crashes_recovered;
+                    total_blocked += rep.blocked_ticks;
+                }
+            }
+            assert!(max_in_flight >= 2, "expected concurrent in-flight HTTP exchanges");
+            assert!(total_cancel_retries > 0);
+            assert!(total_cancelled > 0);
+            assert!(total_failed > 0);
+            assert!(total_crashes > 0);
+            assert!(total_blocked > 0);
+        }
+
+        #[test]
+        fn seeded_concurrent_llm_chaos_persists_identical_deadlines_across_wall_time() {
+            let llm_a = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let llm_b = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
+
+            assert!(llm_a.is_ok(), "first concurrent LLM chaos run failed: {llm_a:?}");
+            assert!(llm_b.is_ok(), "second concurrent LLM chaos run failed: {llm_b:?}");
             if let (Ok(rep_a), Ok(rep_b)) = (llm_a, llm_b) {
                 assert_eq!(rep_a, rep_b);
                 assert_ne!(rep_a.submitted_deadlines.len(), 0);
@@ -1530,7 +1536,7 @@ mod proptests {
     use super::{run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos};
     use crate::fault::FaultProfile;
 
-    mod concurrent_adapters {
+    mod run_concurrent_cli_adapter_chaos {
         use super::*;
 
         proptest! {
@@ -1551,6 +1557,14 @@ mod proptests {
                 prop_assert_eq!(&first, &second);
                 prop_assert!(first.is_ok());
             }
+        }
+    }
+
+    mod run_concurrent_llm_adapter_chaos {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
 
             #[test]
             fn concurrent_llm_is_seed_deterministic(seed in any::<u64>()) {
