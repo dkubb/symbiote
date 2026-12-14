@@ -5116,7 +5116,7 @@ mod tests {
         }
     }
 
-    mod execution_view {
+    pub(super) mod execution_view {
         use super::*;
         use crate::domain::{RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId};
 
@@ -6006,6 +6006,256 @@ mod tests {
                             None
                         );
                     });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        fn build_sibling_root_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let net = PetriNet::try_new(
+                vec![p1, p2, p3, p4, p5],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<3>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p5],
+                        CapabilityId::const_new::<4>(),
+                    )
+                    .ok()?,
+                ],
+            )
+            .ok()?;
+            WorkflowNet::try_new(net, p1, p5, Vec::new()).ok()
+        }
+
+        fn build_single_cap_child(
+            cap: CapabilityId,
+        ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let tr = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                cap,
+            )
+            .ok()?;
+            let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+            WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+        }
+
+        pub(in crate::state) fn seed_sibling_continuation_state(
+            first_cap: CapabilityId,
+            second_cap: CapabilityId,
+            ctx_b: ContextId,
+            tag_b: GuardTag,
+        ) -> Option<(ExecutionState, EventId)> {
+            use crate::domain::RevisionId;
+
+            let root_wf = build_sibling_root_workflow()?;
+            let first_child = build_single_cap_child(first_cap)?;
+            let second_child = build_single_cap_child(second_cap)?;
+            let g1 = GuardTag::const_new::<1>();
+            let ctx1 = ContextId::const_new::<1>();
+            let mut state = ExecutionState::new();
+            let mut seq = 1u64;
+            let mut step = |cmd: Command| -> Option<EventId> {
+                let eid = EventId::try_new(1, seq).ok()?;
+                seq += 1;
+                state.apply(Proposal::new(eid, cmd)).ok().map(|acc| acc.id())
+            };
+            let _ = step(Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: root_wf,
+                initial_context_id: ctx1,
+                entry_outcome: g1,
+                run_salt: None,
+            })?;
+            for (job, tr, ctx) in [
+                (JobId::const_new::<1>(), TransitionId::const_new::<1>(), ctx1),
+                (
+                    JobId::const_new::<2>(),
+                    TransitionId::const_new::<2>(),
+                    ContextId::const_new::<2>(),
+                ),
+                (
+                    JobId::const_new::<3>(),
+                    TransitionId::const_new::<3>(),
+                    ContextId::const_new::<3>(),
+                ),
+            ] {
+                let _ = step(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job,
+                    transition: tr,
+                    selected_indices: vec![0],
+                })?;
+                let _ = step(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                let _ = step(Command::MarkRunning { job })?;
+                let _ = step(Command::ReportSuccess {
+                    job,
+                    outcome: g1,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                })?;
+            }
+            let first_job = JobId::const_new::<4>();
+            let second_job = JobId::const_new::<5>();
+            for job in [first_job, second_job] {
+                let _ = step(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job,
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0],
+                })?;
+                let _ = step(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                let _ = step(Command::MarkRunning { job })?;
+            }
+            let first_res = step(Command::ReportSuccess {
+                job: first_job,
+                outcome: g1,
+                output_context_id: ContextId::const_new::<10>(),
+                proposed_expansion: Some(first_child),
+            })?;
+            let second_res = step(Command::ReportSuccess {
+                job: second_job,
+                outcome: tag_b,
+                output_context_id: ctx_b,
+                proposed_expansion: Some(second_child),
+            })?;
+            let _ = step(Command::AdmitSplice {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: first_res,
+                new_revision: RevisionId::const_new::<2>(),
+            })?;
+            let _ = step(Command::AdmitSplice {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: second_res,
+                new_revision: RevisionId::const_new::<3>(),
+            })?;
+            Some((state, second_res))
+        }
+
+        mod scope_continuations {
+            use symbiote_petri::TransitionBody;
+
+            use super::*;
+            use crate::domain::RevisionId;
+
+            #[test]
+            fn returns_isolated_continuations_in_revision_order_and_empty_for_unknown() {
+                let empty = ExecutionState::new();
+                assert_eq!(empty.view().scope_continuations(ROOT_SCOPE_ID), Vec::new());
+
+                let first_cap = CapabilityId::const_new::<101>();
+                let second_cap = CapabilityId::const_new::<102>();
+                let checked = seed_sibling_continuation_state(
+                    first_cap,
+                    second_cap,
+                    ContextId::const_new::<20>(),
+                    GuardTag::const_new::<1>(),
+                )
+                .map(|(state, _)| {
+                    let view = state.view();
+                    let conts = view.scope_continuations(ROOT_SCOPE_ID);
+                    assert_eq!(conts.len(), 1);
+                    assert_eq!(conts[0].0, RevisionId::const_new::<3>());
+                    let cont_caps: Vec<CapabilityId> = conts[0]
+                        .1
+                        .net()
+                        .transitions()
+                        .iter()
+                        .filter_map(|tr| match tr.body() {
+                            TransitionBody::Atomic(cap) => Some(*cap),
+                            TransitionBody::Composite(_) => None,
+                        })
+                        .collect();
+                    assert_eq!(cont_caps, vec![second_cap]);
+                    assert_eq!(
+                        view.scope_continuations(ScopeInstanceId::const_new::<99>()),
+                        Vec::new()
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod scope_continuation_marking {
+            use super::*;
+            use crate::domain::{KernelToken, RevisionId};
+
+            #[test]
+            fn returns_continuation_marking_for_active_revision_and_none_otherwise() {
+                let empty = ExecutionState::new();
+                assert_eq!(
+                    empty.view().scope_continuation_marking(ROOT_SCOPE_ID, INITIAL_REVISION_ID),
+                    None
+                );
+
+                let ctx_b = ContextId::const_new::<20>();
+                let tag_b = GuardTag::const_new::<2>();
+                let checked = seed_sibling_continuation_state(
+                    CapabilityId::const_new::<101>(),
+                    CapabilityId::const_new::<102>(),
+                    ctx_b,
+                    tag_b,
+                )
+                .map(|(state, second_res)| {
+                    let view = state.view();
+                    let cont_wf = view.scope_continuations(ROOT_SCOPE_ID)[0].1;
+                    let expected_tok = KernelToken::new(second_res, ctx_b, tag_b);
+                    assert_eq!(
+                        view.scope_continuation_marking(ROOT_SCOPE_ID, INITIAL_REVISION_ID),
+                        None
+                    );
+                    assert_eq!(
+                        view.scope_continuation_marking(
+                            ROOT_SCOPE_ID,
+                            RevisionId::const_new::<2>()
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        view.scope_continuation_marking(
+                            ROOT_SCOPE_ID,
+                            RevisionId::const_new::<3>()
+                        )
+                        .map(|m| m.tokens_at(cont_wf.entry())),
+                        Some(&[expected_tok][..])
+                    );
+                    assert_eq!(
+                        view.scope_continuation_marking(
+                            ScopeInstanceId::const_new::<99>(),
+                            RevisionId::const_new::<3>()
+                        ),
+                        None
+                    );
+                });
                 assert_eq!(checked, Some(()));
             }
         }
@@ -7509,6 +7759,100 @@ mod proptests {
                         } else {
                             prop_assert_eq!(view.scope_workflow(other_scope), None);
                             prop_assert_eq!(view.scope_output_state(other_scope), None);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn prop_seed_sibling_continuation(
+            first_cap_raw: u16,
+            second_cap_raw: u16,
+            ctx_b_raw: u64,
+            tag_b_raw: u16,
+        ) -> Option<(ExecutionState, EventId, CapabilityId, ContextId, GuardTag)> {
+            let first_cap = CapabilityId::try_new(first_cap_raw).ok()?;
+            let second_cap = CapabilityId::try_new(second_cap_raw).ok()?;
+            let ctx_b = ContextId::try_new(ctx_b_raw).ok()?;
+            let tag_b = GuardTag::try_new(tag_b_raw).ok()?;
+            let (state, second_res) =
+                crate::state::tests::execution_view::seed_sibling_continuation_state(
+                    first_cap, second_cap, ctx_b, tag_b,
+                )?;
+            Some((state, second_res, second_cap, ctx_b, tag_b))
+        }
+
+        mod scope_continuations {
+            use symbiote_petri::TransitionBody;
+
+            use super::*;
+            use crate::domain::RevisionId;
+
+            proptest! {
+                #[test]
+                fn returns_continuation_workflow_for_root_and_empty_for_unknown_scope(
+                    first_cap_raw in 10u16..=500,
+                    second_cap_raw in 10u16..=500,
+                    other_scope_raw in 2u64..=10_000,
+                ) {
+                    if let (Some((state, _, second_cap, _, _)), Ok(other_scope)) = (
+                        prop_seed_sibling_continuation(first_cap_raw, second_cap_raw, 20, 1),
+                        ScopeInstanceId::try_new(other_scope_raw),
+                    ) {
+                        let view = state.view();
+                        let conts = view.scope_continuations(ROOT_SCOPE_ID);
+                        prop_assert_eq!(conts.len(), 1);
+                        prop_assert_eq!(conts[0].0, RevisionId::const_new::<3>());
+                        let caps: Vec<CapabilityId> = conts[0]
+                            .1
+                            .net()
+                            .transitions()
+                            .iter()
+                            .filter_map(|tr| match tr.body() {
+                                TransitionBody::Atomic(cap) => Some(*cap),
+                                TransitionBody::Composite(_) => None,
+                            })
+                            .collect();
+                        prop_assert_eq!(caps, vec![second_cap]);
+                        prop_assert!(view.scope_continuations(other_scope).is_empty());
+                    }
+                }
+            }
+        }
+
+        mod scope_continuation_marking {
+            use super::*;
+            use crate::domain::{KernelToken, RevisionId};
+
+            proptest! {
+                #[test]
+                fn returns_exact_forwarded_token_iff_matching_scope_and_revision(
+                    ctx_b_raw in 10u64..=5_000,
+                    tag_b_raw in 1u16..=1024,
+                    query_rev_raw in 1u64..=10,
+                    query_root in any::<bool>(),
+                    other_scope_raw in 2u64..=10_000,
+                ) {
+                    if let (
+                        Some((state, second_res, _, ctx_b, tag_b)),
+                        Ok(query_rev),
+                        Ok(other_scope),
+                    ) = (
+                        prop_seed_sibling_continuation(101, 102, ctx_b_raw, tag_b_raw),
+                        RevisionId::try_new(query_rev_raw),
+                        ScopeInstanceId::try_new(other_scope_raw),
+                    ) {
+                        let view = state.view();
+                        let scope = if query_root { ROOT_SCOPE_ID } else { other_scope };
+                        let marking = view.scope_continuation_marking(scope, query_rev);
+                        let expected_some = query_root && query_rev == RevisionId::const_new::<3>();
+                        prop_assert_eq!(marking.is_some(), expected_some);
+                        if let Some(m) = marking {
+                            let entry = view.scope_continuations(ROOT_SCOPE_ID)[0].1.entry();
+                            prop_assert_eq!(
+                                m.tokens_at(entry),
+                                &[KernelToken::new(second_res, ctx_b, tag_b)]
+                            );
                         }
                     }
                 }
