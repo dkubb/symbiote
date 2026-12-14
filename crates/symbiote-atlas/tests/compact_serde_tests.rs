@@ -1223,14 +1223,20 @@ fn action_execution_plans_reject_invalid_compact_and_numeric_discriminators() {
         ])
         .is_err()
     );
+    let valid_llm_tokens = vec![
+        BinToken::U32(1),
+        BinToken::Str("review".to_owned()),
+        BinToken::Str("gemini".to_owned()),
+        BinToken::Str("gemini-2.5-pro".to_owned()),
+        BinToken::U32(96_000),
+    ];
+    let mut bad_llm_capability = valid_llm_tokens.clone();
+    bad_llm_capability[1] = BinToken::Str("bogus".to_owned());
+    let mut bad_llm_provider = valid_llm_tokens;
+    bad_llm_provider[2] = BinToken::U32(99);
+
     assert!(from_arity_tokens::<ActionExecutionPlan>(vec![BinToken::U32(1)]).is_err());
-    assert!(
-        from_arity_tokens::<ActionExecutionPlan>(vec![
-            BinToken::U32(1),
-            BinToken::Str("bogus".to_owned()),
-        ])
-        .is_err()
-    );
+    assert!(from_arity_tokens::<ActionExecutionPlan>(bad_llm_capability).is_err());
     assert!(
         from_arity_tokens::<ActionExecutionPlan>(vec![
             BinToken::U32(1),
@@ -1238,12 +1244,5 @@ fn action_execution_plans_reject_invalid_compact_and_numeric_discriminators() {
         ])
         .is_err()
     );
-    assert!(
-        from_arity_tokens::<ActionExecutionPlan>(vec![
-            BinToken::U32(1),
-            BinToken::Str("review".to_owned()),
-            BinToken::U32(99),
-        ])
-        .is_err()
-    );
+    assert!(from_arity_tokens::<ActionExecutionPlan>(bad_llm_provider).is_err());
 }
