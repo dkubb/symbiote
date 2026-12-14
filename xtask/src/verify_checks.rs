@@ -5680,6 +5680,9 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
 fn parse_cfg_expr_tokens(tokens: TokenStream) -> Option<CfgExpr> {
     let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<CfgExpr> {
         let expr = parse_cfg_expr(input)?;
+        if input.peek(syn::Token![,]) {
+            let _comma: syn::Token![,] = input.parse()?;
+        }
         if !input.is_empty() {
             return Err(input.error("unexpected trailing tokens in `cfg` predicate"));
         }
@@ -13411,6 +13414,57 @@ runs:
                 "case `{label}` got unexpected error: {err}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn cfg_parser_accepts_trailing_comma_in_literal_cfg_predicates() -> Result<(), String> {
+        let dir = TempDir::new("cfg-trailing-comma")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        for (label, sim_src) in [
+            (
+                "literal false with trailing comma",
+                "struct Sim;\n#[cfg(false,)]\nimpl demo_rt::ClockPort for Sim {}\n",
+            ),
+            (
+                "cfg(test,) with trailing comma",
+                "struct Sim;\n#[cfg(test,)]\nimpl demo_rt::ClockPort for Sim {}\n",
+            ),
+            (
+                "cfg_attr nested cfg(false,) with trailing comma",
+                "struct Sim;\n#[cfg_attr(all(), cfg(false,))]\nimpl demo_rt::ClockPort for Sim {}\n",
+            ),
+        ] {
+            dir.write("crates/symbiote-sim/src/lib.rs", sim_src)?;
+            let err = super::check_port_parity_with(&dir.path, &manifest)
+                .err()
+                .ok_or_else(|| format!("expected `{label}` not to satisfy parity"))?;
+            assert!(
+                err.contains("demo-rt::ClockPort"),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
+
+        // `#[cfg(true,)]` remains reachable and satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\n#[cfg(true,)]\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Malformed trailing tokens after the comma are still rejected by `parse_cfg_expr_tokens`.
+        let extra_tokens: proc_macro2::TokenStream =
+            "false, extra".parse().map_err(|err| format!("failed to lex test tokens: {err}"))?;
+        assert_eq!(super::parse_cfg_expr_tokens(extra_tokens), None);
 
         Ok(())
     }
