@@ -173,7 +173,7 @@ pub enum Command {
     },
 }
 
-/// Minimal domain `Fact` committed to the `EventLog` after a `WitnessedTransition` fires.
+/// Minimal domain `Fact` recorded in the `EventLog` after a `WitnessedTransition` fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]

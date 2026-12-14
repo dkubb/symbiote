@@ -553,7 +553,7 @@ verin::verus! {
     }
 
     /// Return `true` when two accepted histories contain the same `(id, causes)`
-    /// causal DAG (possibly in different valid causal linearizations).
+    /// causal history (possibly in different valid causal linearizations).
     pub open spec fn spec_same_causal_dag(
         a: Seq<SpecAccepted>,
         b: Seq<SpecAccepted>,
@@ -569,7 +569,7 @@ verin::verus! {
     }
 
     /// Helper lemma proving view-independent `causal_depth` directly from
-    /// uniqueness, causal closure, exact depths, and DAG equivalence.
+    /// uniqueness, causal closure, exact depths, and causal-history equivalence.
     proof fn lemma_depth_view_independent_seq(
         a: Seq<SpecAccepted>,
         b: Seq<SpecAccepted>,
@@ -636,7 +636,7 @@ verin::verus! {
     }
 
     /// Law: `causal_depth` is view-independent across all valid causal
-    /// linearizations of the same causal DAG.
+    /// linearizations of the same causal history.
     pub proof fn depth_view_independent(
         log_a: SpecEventLog,
         log_b: SpecEventLog,
