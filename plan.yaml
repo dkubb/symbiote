@@ -1147,6 +1147,15 @@ tasks:
   git_branch: dkubb/fix/atlas-codex
   git_base_revision: e498cb1ec4460026a1e19ff99f6ffe18c3ba4726
   git_head_revision: 9024cc51d8fe9058cc997f30e8b22b8fc64f4e4f
+- id: T-EFF-ATLAS-PASS42
+  title: Fix Atlas arity-driven compact serde, RTI trait test isolation, and bounded workflow projection
+  description: 'Follow-up from Codex Pass 42 on T-EFF-ATLAS-CODEX (2 P1, 4 P2, 3 P3): (1) P1: make WorkflowAction and ActionExecutionPlan compact binary serde genuinely symmetric and arity-driven (bincode-compatible, without deserialize_struct mismatching serialized field count) and test with an arity-driven decoder in compact_serde_tests.rs; (2) P1: add mirrored RTI unit+property test modules for changed trait implementations (Serialize/Deserialize/Arbitrary) on WorkflowAction, ActionExecutionPlan, and WorkflowCostSummary (avoiding overlapping schemars module paths); (3) P2: bound workflow_to_action_nodes projection at u16::MAX + 1 with early overflow exit and avoid cloning StepLabel strings unnecessarily; (4) P2: add atomic register_batch or accurately scope PatternCatalog duplicate-preflight semantics in register_builtin_sdlc_patterns; (5) P2+P3: add deterministic u16::MAX (65,535) boundary tests to summarize_actions and merge, consume full prefix_kinds with nested/sibling composites in recursive correspondence proptest, supply full payload in numeric-discriminator negative tests, and set max_local_rejects=0 in constructive WorkflowCostSummary proptest.'
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-ATLAS-CODEX
+  git_branch: dkubb/fix/atlas-pass42
+  git_base_revision: d8fa42e7ec5da91ea70d844535fea717d11ac893
 - id: T-MODEL-STATE-SPACE-CODEX
   title: Align provider prompt/strict schemas, length-prefix schema_id, and tighten plan/scheduler invariants
   description: 'Codex Trailing Review Pass 23 follow-up on T-MODEL-STATE-SPACE-MINIMIZE: (1) P1: render provider_response_openai_strict_schema() in prompts for Codex and OpenResponses (matching --output-schema / text.format) and provider_response_json_schema() for Agy so prompts never contradict enforced schemas on InputPort.guard; (2) length-prefix generic parameter IDs in schema_id() across all 6 multi-parameter types (Pattern, WorkflowNet, PetriNet, Transition, TransitionBody, ColoredToken) so comma-bearing IDs cannot collide; (3) align ColoredToken Deserialize and JsonSchema required-field semantics for Option<T> fields; (4) cap TaskBinding capability to 1001..=1256, preserve JoinedLeaves/validated task payload in CompiledStepSummary, and tighten CompiledBudget/PlanTopology consistency (1-task -> 2 places); (5) eliminate Blocked/Waiting silent fallback on SelectedBatch/UnmatchedTokenBatch construction in symbiote-scheduler/src/plan.rs; (6) fix port.rs proptest PlaceId range (1..=4096), petri_scenarios.rs positional InputPort test [1,"dependency",1], and format.rs dry-run fixture consistency.'
@@ -1170,12 +1179,13 @@ tasks:
 - id: T-BUG-RECONCILE-PASS39
   title: Harden fresh state-dir creation atomicity, reconcile ID preflight, and CancelObserved status
   description: 'Follow-up from Codex Pass 39 on T-BUG-RECOVERY-RECONCILE-CODEX (2 P1, 5 P2): (1) P1: revalidate directory emptiness AFTER create_dir_all (and canonicalize/reject missing/../existing tricks) inside the fresh-start guard before creating or truncating logs; (2) P1: serialize fresh state-dir initialization or lock before publishing empty event_log.jsonl/contexts.jsonl so a concurrent sym status shared lock cannot leave an orphaned empty log that permanently bricks fresh start and resume; (3) P2: preflight remaining EventId and replacement JobId headroom across all selected reconcile targets using the recovered DeterministicEnv before writing any event; (4) P2: serialize and size-check plan_bindings.json before opening writable session logs; (5) P2: align sym status classification for CancelObserved sessions with automatic cancellation recovery (or allow reconcile to finalize CancelObserved); (6) P2: move new SessionPersistence, reconcile, status, and Coordinator regressions into mirrored RTI unit/proptest module paths.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-RECOVERY-RECONCILE-CODEX
   git_branch: dkubb/fix/reconcile-pass39
-  git_base_revision: 84d912b472734c8f9ccd2938ea0500e258f459b0
+  git_base_revision: 409e0bcf0331d0e503e82836300ebaffebd925f8
+  git_head_revision: d8fa42e7ec5da91ea70d844535fea717d11ac893
 - id: T-DST-GEN-AND-ORACLE-HARDENING
   title: Upstream 3-seed separation, high-coverage generators, app/file-store tracks, and strict DST oracles
   description: 'Opus DST Ledger APPROACH-001..039, APPROACH-042 + DST-WEAKNESS-001..051: upstream the proven DST generator and oracle upgrades into crates/symbiote-sim: (1) APPROACH-042: split single seed into independent (workflow_seed, schedule_seed, fault_seed) streams with reproducible 3-tuple reporting and per-dimension shrinking; (2) promote structured plan-DAG shapes + exact context oracle, hostile YAML exact-error classifier, grammar-aware valid YAML round-tripper, Atlas combinator/catalog track, Tier 0 direct Petri/EventLog/Context/Scheduler model tracks, guided 70/30 kernel command synthesis + targeted refusal fuzzer with expected-refusal assertions, budget-aware boundary-mode generated worlds (fixing DST-WEAKNESS-050), and distinct generator-construction vs liveness errors (DST-WEAKNESS-051); (3) add durable file-store multi-crash track, ambiguous-commit + worker-amnesia faults, real-process fake provider track, and app-layer run-plan + CLI surface fuzzer track; (4) enable cancel-lineage, splice-isolation, worker-ownership, in-doubt/stranded-status, secret-echo, working-dir, and minimum fault-fired oracles by default, plus debug-assertions + overflow-checks DST verification profile.'
