@@ -5409,39 +5409,88 @@ fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, PathBuf)>, Stri
     Ok(dirs)
 }
 
-fn is_cfg_test_meta(meta: &syn::Meta) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProductionCfgTruth {
+    AlwaysTrue,
+    AlwaysFalse,
+    Unknown,
+}
+
+fn eval_production_cfg_meta(meta: &syn::Meta) -> ProductionCfgTruth {
     match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::Path(path) if path.is_ident("test") => ProductionCfgTruth::AlwaysFalse,
         syn::Meta::List(list) => {
             let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
             let Ok(nested) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
-                return false;
+                return ProductionCfgTruth::Unknown;
             };
             if list.path.is_ident("all") {
-                nested.iter().any(is_cfg_test_meta)
+                let mut all_true = true;
+                for item in &nested {
+                    match eval_production_cfg_meta(item) {
+                        ProductionCfgTruth::AlwaysFalse => return ProductionCfgTruth::AlwaysFalse,
+                        ProductionCfgTruth::Unknown => all_true = false,
+                        ProductionCfgTruth::AlwaysTrue => {}
+                    }
+                }
+                if all_true { ProductionCfgTruth::AlwaysTrue } else { ProductionCfgTruth::Unknown }
             } else if list.path.is_ident("any") {
-                !nested.is_empty() && nested.iter().all(is_cfg_test_meta)
+                let mut all_false = true;
+                for item in &nested {
+                    match eval_production_cfg_meta(item) {
+                        ProductionCfgTruth::AlwaysTrue => return ProductionCfgTruth::AlwaysTrue,
+                        ProductionCfgTruth::Unknown => all_false = false,
+                        ProductionCfgTruth::AlwaysFalse => {}
+                    }
+                }
+                if all_false {
+                    ProductionCfgTruth::AlwaysFalse
+                } else {
+                    ProductionCfgTruth::Unknown
+                }
+            } else if list.path.is_ident("not") && nested.len() == 1 {
+                match eval_production_cfg_meta(&nested[0]) {
+                    ProductionCfgTruth::AlwaysTrue => ProductionCfgTruth::AlwaysFalse,
+                    ProductionCfgTruth::AlwaysFalse => ProductionCfgTruth::AlwaysTrue,
+                    ProductionCfgTruth::Unknown => ProductionCfgTruth::Unknown,
+                }
             } else {
-                false
+                ProductionCfgTruth::Unknown
             }
         }
-        syn::Meta::NameValue(_) => false,
+        syn::Meta::Path(_) | syn::Meta::NameValue(_) => ProductionCfgTruth::Unknown,
     }
 }
 
-fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let segs: Vec<String> =
-            attr.meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        if !matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
-            return false;
-        }
-        let syn::Meta::List(list) = &attr.meta else {
+fn meta_excludes_production(meta: &syn::Meta) -> bool {
+    let segs: Vec<String> =
+        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
+        return syn::parse2::<syn::Meta>(list.tokens.clone())
+            .is_ok_and(|pred| eval_production_cfg_meta(&pred) == ProductionCfgTruth::AlwaysFalse);
+    }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]) {
+        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        let Ok(args) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
             return false;
         };
-        syn::parse2::<syn::Meta>(list.tokens.clone()).is_ok_and(|meta| is_cfg_test_meta(&meta))
-    })
+        let mut iter = args.iter();
+        let Some(pred) = iter.next() else {
+            return false;
+        };
+        if eval_production_cfg_meta(pred) == ProductionCfgTruth::AlwaysTrue {
+            return iter.any(meta_excludes_production);
+        }
+    }
+    false
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| meta_excludes_production(&attr.meta))
 }
 
 fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
@@ -5470,15 +5519,67 @@ fn item_is_cfg_test(item: &syn::Item) -> bool {
 }
 
 fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> Option<String> {
+    eval_static_str_tokens_inner(stream, manifest_dir, false)
+}
+
+fn eval_concat_literal_tokens(tokens: &[TokenTree], allow_concat_literals: bool) -> Option<String> {
+    if tokens.len() == 1 && matches!(tokens[0], TokenTree::Literal(_)) {
+        let single: TokenStream = tokens.iter().cloned().collect();
+        if let Ok(lit) = syn::parse2::<syn::LitStr>(single.clone()) {
+            return Some(lit.value());
+        }
+        if allow_concat_literals && let Ok(lit) = syn::parse2::<syn::Lit>(single) {
+            return match lit {
+                syn::Lit::Str(s) => Some(s.value()),
+                syn::Lit::Char(c) => Some(c.value().to_string()),
+                syn::Lit::Int(i) => Some(
+                    i.base10_parse::<u128>()
+                        .map_or_else(|_| i.base10_digits().to_owned(), |v| v.to_string()),
+                ),
+                syn::Lit::Float(f) => Some(f.base10_digits().to_owned()),
+                syn::Lit::Bool(b) => Some(b.value.to_string()),
+                _ => None,
+            };
+        }
+    }
+    if allow_concat_literals && tokens.len() == 1 && matches!(tokens[0], TokenTree::Ident(_)) {
+        let single: TokenStream = tokens.iter().cloned().collect();
+        if let Ok(lit) = syn::parse2::<syn::LitBool>(single) {
+            return Some(lit.value.to_string());
+        }
+    }
+    if allow_concat_literals
+        && tokens.len() == 2
+        && matches!(&tokens[0], TokenTree::Punct(p) if p.as_char() == '-')
+        && matches!(tokens[1], TokenTree::Literal(_))
+    {
+        let lit_stream: TokenStream = std::iter::once(tokens[1].clone()).collect();
+        if let Ok(lit) = syn::parse2::<syn::Lit>(lit_stream) {
+            return match lit {
+                syn::Lit::Int(i) => Some(format!(
+                    "-{}",
+                    i.base10_parse::<u128>()
+                        .map_or_else(|_| i.base10_digits().to_owned(), |v| v.to_string())
+                )),
+                syn::Lit::Float(f) => Some(format!("-{}", f.base10_digits())),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn eval_static_str_tokens_inner(
+    stream: TokenStream,
+    manifest_dir: Option<&Path>,
+    allow_concat_literals: bool,
+) -> Option<String> {
     let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
     if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
         drop(tokens.pop());
     }
-    if tokens.len() == 1
-        && matches!(tokens[0], TokenTree::Literal(_))
-        && let Ok(lit) = syn::parse2::<syn::LitStr>(tokens.iter().cloned().collect())
-    {
-        return Some(lit.value());
+    if let Some(lit) = eval_concat_literal_tokens(&tokens, allow_concat_literals) {
+        return Some(lit);
     }
     let mut idx = 0;
     if matches!(
@@ -5512,9 +5613,10 @@ fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> O
             for tt in group.stream() {
                 if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
                     if !part.is_empty() {
-                        out.push_str(&eval_static_str_tokens(
+                        out.push_str(&eval_static_str_tokens_inner(
                             part.drain(..).collect(),
                             manifest_dir,
+                            true,
                         )?);
                     }
                 } else {
@@ -5522,7 +5624,11 @@ fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> O
                 }
             }
             if !part.is_empty() {
-                out.push_str(&eval_static_str_tokens(part.into_iter().collect(), manifest_dir)?);
+                out.push_str(&eval_static_str_tokens_inner(
+                    part.into_iter().collect(),
+                    manifest_dir,
+                    true,
+                )?);
             }
             Some(out)
         }
@@ -5534,7 +5640,8 @@ fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> O
                 }
                 first_arg.push(tt);
             }
-            let var = eval_static_str_tokens(first_arg.into_iter().collect(), manifest_dir)?;
+            let var =
+                eval_static_str_tokens_inner(first_arg.into_iter().collect(), manifest_dir, false)?;
             if var == "CARGO_MANIFEST_DIR" {
                 manifest_dir.and_then(Path::to_str).map(str::to_owned)
             } else {
@@ -5545,18 +5652,236 @@ fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> O
     }
 }
 
-fn resolve_include_macro_file(
+fn is_include_macro_path(path: &syn::Path) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(seg_refs.as_slice(), ["include"] | ["core" | "std", "include"])
+}
+
+fn resolve_include_macro_file_strict(
     mac: &syn::Macro,
     file_dir: &Path,
     manifest_dir: &Path,
-) -> Option<PathBuf> {
-    let segs: Vec<String> = mac.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if !matches!(seg_refs.as_slice(), ["include"] | ["core" | "std", "include"]) {
-        return None;
+    source_file: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if !is_include_macro_path(&mac.path) {
+        return Ok(None);
     }
-    let rel = eval_static_str_tokens(mac.tokens.clone(), Some(manifest_dir))?;
-    Some(file_dir.join(rel))
+    let line = mac.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+    let Some(rel) = eval_static_str_tokens(mac.tokens.clone(), Some(manifest_dir)) else {
+        return Err(format!(
+            "unsupported `include!` path expression in `{}:{line}`: fail-closed discovery requires string/concat/CARGO_MANIFEST_DIR literals",
+            source_file.display(),
+        ));
+    };
+    let resolved = file_dir.join(rel);
+    if !resolved.is_file() {
+        return Err(format!(
+            "`include!` target `{}` referenced from `{}:{line}` does not exist",
+            resolved.display(),
+            source_file.display(),
+        ));
+    }
+    Ok(Some(resolved))
+}
+
+fn collect_mod_path_candidates_from_meta(
+    meta: &syn::Meta,
+    inherited_truth: ProductionCfgTruth,
+    source_file: &Path,
+    out: &mut Vec<(ProductionCfgTruth, String)>,
+) -> Result<(), String> {
+    if inherited_truth == ProductionCfgTruth::AlwaysFalse {
+        return Ok(());
+    }
+    let segs: Vec<String> =
+        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if seg_refs.as_slice() == ["path"] {
+        if let syn::Meta::NameValue(nv) = meta
+            && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
+        {
+            out.push((inherited_truth, lit.value()));
+            return Ok(());
+        }
+        return Err(format!(
+            "unsupported `#[path = ...]` attribute form in `{}`: expected string literal",
+            source_file.display()
+        ));
+    }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        && let syn::Meta::List(list) = meta
+    {
+        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        let Ok(args) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
+            return Ok(());
+        };
+        let mut iter = args.iter();
+        let Some(pred) = iter.next() else {
+            return Ok(());
+        };
+        let combined = match (inherited_truth, eval_production_cfg_meta(pred)) {
+            (_, ProductionCfgTruth::AlwaysFalse) | (ProductionCfgTruth::AlwaysFalse, _) => {
+                ProductionCfgTruth::AlwaysFalse
+            }
+            (ProductionCfgTruth::AlwaysTrue, ProductionCfgTruth::AlwaysTrue) => {
+                ProductionCfgTruth::AlwaysTrue
+            }
+            _ => ProductionCfgTruth::Unknown,
+        };
+        for nested in iter {
+            collect_mod_path_candidates_from_meta(nested, combined, source_file, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_all_mod_path_attrs(
+    attrs: &[syn::Attribute],
+    source_file: &Path,
+) -> Result<Vec<(ProductionCfgTruth, String)>, String> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        collect_mod_path_candidates_from_meta(
+            &attr.meta,
+            ProductionCfgTruth::AlwaysTrue,
+            source_file,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+fn resolve_out_of_line_mod_files_all(
+    item_mod: &syn::ItemMod,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    source_file: &Path,
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, source_file)?;
+    let has_unconditional_path =
+        path_attrs.iter().any(|(truth, _)| *truth == ProductionCfgTruth::AlwaysTrue);
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_if_file = |candidate: PathBuf, is_path_attr: bool| {
+        if candidate.is_file() {
+            let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if seen.insert((canonical, is_path_attr)) {
+                resolved.push((candidate, is_path_attr));
+            }
+        }
+    };
+    for (_, rel) in &path_attrs {
+        push_if_file(path_attr_dir.join(rel), true);
+    }
+    if !has_unconditional_path {
+        let name = unraw_ident(&item_mod.ident);
+        let direct = submod_dir.join(format!("{name}.rs"));
+        if direct.is_file() {
+            push_if_file(direct, false);
+        } else {
+            let nested = submod_dir.join(&name).join("mod.rs");
+            if nested.is_file() {
+                push_if_file(nested, false);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_inline_mod_dirs(
+    item_mod: &syn::ItemMod,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    source_file: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let path_attrs = extract_all_mod_path_attrs(&item_mod.attrs, source_file)?;
+    let has_unconditional_path =
+        path_attrs.iter().any(|(truth, _)| *truth == ProductionCfgTruth::AlwaysTrue);
+    let mut dirs = Vec::new();
+    for (_, rel) in &path_attrs {
+        let dir = path_attr_dir.join(rel);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if !has_unconditional_path {
+        let default_dir = submod_dir.join(unraw_ident(&item_mod.ident));
+        if !dirs.contains(&default_dir) {
+            dirs.push(default_dir);
+        }
+    }
+    Ok(dirs)
+}
+
+fn is_verus_item_macro_path(path: &syn::Path) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        seg_refs.as_slice(),
+        ["verus"] | ["verin" | "builtin_macros", "verus"] | ["vstd", "prelude", "verus"]
+    )
+}
+
+fn is_compile_error_macro_path(path: &syn::Path) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(seg_refs.as_slice(), ["compile_error"] | ["core" | "std", "compile_error"])
+}
+
+fn token_stream_may_emit_trait_or_mod(stream: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tt) in tokens.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(ident) => {
+                let text = unraw_ident(ident);
+                if matches!(text.as_str(), "trait" | "mod" | "include") {
+                    return true;
+                }
+                if matches!(tokens.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    return true;
+                }
+            }
+            TokenTree::Group(group) => {
+                if token_stream_may_emit_trait_or_mod(group.stream()) {
+                    return true;
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
+fn token_stream_has_pub_trait_or_mod_or_include(stream: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tt) in tokens.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(ident) => {
+                let text = unraw_ident(ident);
+                if text == "pub"
+                    && matches!(tokens.get(idx + 1), Some(TokenTree::Ident(next)) if unraw_ident(next) == "trait")
+                {
+                    return true;
+                }
+                if text == "include"
+                    && matches!(tokens.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                {
+                    return true;
+                }
+                if text == "mod" && matches!(tokens.get(idx + 1), Some(TokenTree::Ident(_))) {
+                    return true;
+                }
+            }
+            TokenTree::Group(group) => {
+                if token_stream_has_pub_trait_or_mod_or_include(group.stream()) {
+                    return true;
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    false
 }
 
 fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -5677,6 +6002,7 @@ fn visit_crate_source_file(
     let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
     discover_nested_module_files(
         pkg_dir,
+        file,
         file_dir,
         &path_attr_dir,
         &submod_dir,
@@ -5687,6 +6013,7 @@ fn visit_crate_source_file(
 
 fn discover_nested_module_files(
     pkg_dir: &Path,
+    source_file: &Path,
     file_dir: &Path,
     path_attr_dir: &Path,
     submod_dir: &Path,
@@ -5700,23 +6027,37 @@ fn discover_nested_module_files(
         match item {
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let name = unraw_ident(&item_mod.ident);
-                    let inner_dir = extract_mod_path_attr(&item_mod.attrs)
-                        .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
-                    discover_nested_module_files(
-                        pkg_dir, file_dir, &inner_dir, &inner_dir, mod_items, state,
-                    )?;
-                } else if let Some((mod_file, is_path_attr)) =
-                    resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
-                {
-                    visit_crate_source_file(pkg_dir, &mod_file, is_path_attr, state)?;
+                    for inner_dir in
+                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file)?
+                    {
+                        discover_nested_module_files(
+                            pkg_dir,
+                            source_file,
+                            file_dir,
+                            &inner_dir,
+                            &inner_dir,
+                            mod_items,
+                            state,
+                        )?;
+                    }
+                } else {
+                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                    )? {
+                        visit_crate_source_file(pkg_dir, &mod_file, is_path_attr, state)?;
+                    }
                 }
             }
             syn::Item::Macro(item_macro) => {
-                if let Some(inc_file) =
-                    resolve_include_macro_file(&item_macro.mac, file_dir, pkg_dir)
-                    && inc_file.is_file()
-                {
+                if let Some(inc_file) = resolve_include_macro_file_strict(
+                    &item_macro.mac,
+                    file_dir,
+                    pkg_dir,
+                    source_file,
+                )? {
                     visit_crate_source_file(pkg_dir, &inc_file, false, state)?;
                 }
             }
@@ -5730,12 +6071,13 @@ fn collect_crate_pub_traits(
     pkg_dir: &Path,
     out: &mut Vec<(String, PathBuf, usize)>,
 ) -> Result<(), String> {
+    let mut safe_macro_rules = BTreeSet::new();
     for (file, _) in collect_crate_non_test_files(pkg_dir)? {
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        collect_pub_traits_in_items(&parsed.items, &file, out);
+        collect_pub_traits_in_items(&parsed.items, &file, &mut safe_macro_rules, out)?;
     }
     Ok(())
 }
@@ -5743,8 +6085,9 @@ fn collect_crate_pub_traits(
 fn collect_pub_traits_in_items(
     items: &[syn::Item],
     file: &Path,
+    safe_macro_rules: &mut BTreeSet<String>,
     out: &mut Vec<(String, PathBuf, usize)>,
-) {
+) -> Result<(), String> {
     for item in items {
         if item_is_cfg_test(item) {
             continue;
@@ -5758,12 +6101,70 @@ fn collect_pub_traits_in_items(
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    collect_pub_traits_in_items(mod_items, file, out);
+                    collect_pub_traits_in_items(mod_items, file, safe_macro_rules, out)?;
                 }
+            }
+            syn::Item::Macro(item_macro) => {
+                if is_macro_rules_path(&item_macro.mac.path) {
+                    if let Some(name) = &item_macro.ident {
+                        let bodies =
+                            extract_macro_rules_expansion_bodies(item_macro.mac.tokens.clone());
+                        if !bodies.is_empty()
+                            && bodies
+                                .into_iter()
+                                .all(|body| !token_stream_may_emit_trait_or_mod(body))
+                        {
+                            safe_macro_rules.insert(unraw_ident(name));
+                        }
+                    }
+                    continue;
+                }
+                if is_include_macro_path(&item_macro.mac.path)
+                    || is_compile_error_macro_path(&item_macro.mac.path)
+                {
+                    continue;
+                }
+                if is_verus_item_macro_path(&item_macro.mac.path) {
+                    if token_stream_has_pub_trait_or_mod_or_include(item_macro.mac.tokens.clone()) {
+                        let line = item_macro
+                            .mac
+                            .path
+                            .segments
+                            .first()
+                            .map_or(1, |s| s.ident.span().start().line);
+                        return Err(format!(
+                            "unsupported `verus!` block containing `pub trait`, `mod`, or `include!` in `{}:{line}`",
+                            file.display()
+                        ));
+                    }
+                    continue;
+                }
+                if item_macro.mac.path.leading_colon.is_none()
+                    && item_macro.mac.path.segments.len() == 1
+                    && let Some(first) = item_macro.mac.path.segments.first()
+                    && safe_macro_rules.contains(&unraw_ident(&first.ident))
+                {
+                    continue;
+                }
+                let macro_name = item_macro
+                    .mac
+                    .path
+                    .segments
+                    .iter()
+                    .map(|seg| unraw_ident(&seg.ident))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let line =
+                    item_macro.mac.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+                return Err(format!(
+                    "unsupported item macro invocation `{macro_name}!` in `{}:{line}` could hide `pub trait` or `mod` declarations",
+                    file.display()
+                ));
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -6000,6 +6401,7 @@ fn collect_sim_impls_in_file(
         );
         collect_sim_impls_in_items(
             sim_dir,
+            file,
             file_dir,
             &path_attr_dir,
             &submod_dir,
@@ -6020,6 +6422,7 @@ fn collect_sim_impls_in_file(
 )]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
+    source_file: &Path,
     file_dir: &Path,
     path_attr_dir: &Path,
     submod_dir: &Path,
@@ -6051,42 +6454,51 @@ fn collect_sim_impls_in_items(
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let name = unraw_ident(&item_mod.ident);
-                    let inner_dir = extract_mod_path_attr(&item_mod.attrs)
-                        .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
                     let child_scope =
                         ImportScope::from_items("symbiote_sim", Some(scope), false, mod_items);
-                    collect_sim_impls_in_items(
-                        sim_dir,
-                        file_dir,
-                        &inner_dir,
-                        &inner_dir,
-                        mod_items,
-                        &child_scope,
-                        expected_ports,
-                        active_stack,
-                        implemented,
-                    )?;
-                } else if let Some((mod_file, is_path_attr)) =
-                    resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
-                {
-                    collect_sim_impls_in_file(
-                        sim_dir,
-                        &mod_file,
-                        is_path_attr,
-                        Some(scope),
-                        false,
-                        expected_ports,
-                        active_stack,
-                        implemented,
-                    )?;
+                    for inner_dir in
+                        resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file)?
+                    {
+                        collect_sim_impls_in_items(
+                            sim_dir,
+                            source_file,
+                            file_dir,
+                            &inner_dir,
+                            &inner_dir,
+                            mod_items,
+                            &child_scope,
+                            expected_ports,
+                            active_stack,
+                            implemented,
+                        )?;
+                    }
+                } else {
+                    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                    )? {
+                        collect_sim_impls_in_file(
+                            sim_dir,
+                            &mod_file,
+                            is_path_attr,
+                            Some(scope),
+                            false,
+                            expected_ports,
+                            active_stack,
+                            implemented,
+                        )?;
+                    }
                 }
             }
             syn::Item::Macro(item_macro) => {
-                if let Some(inc_file) =
-                    resolve_include_macro_file(&item_macro.mac, file_dir, sim_dir)
-                    && inc_file.is_file()
-                {
+                if let Some(inc_file) = resolve_include_macro_file_strict(
+                    &item_macro.mac,
+                    file_dir,
+                    sim_dir,
+                    source_file,
+                )? {
                     collect_sim_impls_in_file(
                         sim_dir,
                         &inc_file,
@@ -6440,6 +6852,7 @@ fn scan_file_for_concrete_ports(
         let mut ctx = ConcretePortScanCtx {
             repo_root,
             pkg_dir,
+            source_file: file,
             file_dir,
             path_attr_dir: &path_attr_dir,
             submod_dir: &submod_dir,
@@ -6464,6 +6877,7 @@ fn scan_file_for_concrete_ports(
 struct ConcretePortScanCtx<'a> {
     repo_root: &'a Path,
     pkg_dir: &'a Path,
+    source_file: &'a Path,
     file_dir: &'a Path,
     path_attr_dir: &'a Path,
     submod_dir: &'a Path,
@@ -6635,58 +7049,73 @@ fn scan_items_for_concrete_ports(
                 }
             }
             syn::Item::Mod(item_mod) => {
-                if let Some((_, mod_items)) = &item_mod.content {
-                    let name = unraw_ident(&item_mod.ident);
-                    let inner_dir = extract_mod_path_attr(&item_mod.attrs).map_or_else(
-                        || ctx.submod_dir.join(&name),
-                        |rel| ctx.path_attr_dir.join(rel),
-                    );
-                    let mut child_scope =
-                        ImportScope::from_items(ctx.crate_ident, Some(scope), false, mod_items);
-                    extend_scope_with_type_aliases(&mut child_scope, mod_items);
-                    let mut child_ctx = ConcretePortScanCtx {
-                        repo_root: ctx.repo_root,
-                        pkg_dir: ctx.pkg_dir,
-                        file_dir: ctx.file_dir,
-                        path_attr_dir: &inner_dir,
-                        submod_dir: &inner_dir,
-                        crate_ident: ctx.crate_ident,
-                        rel_file: ctx.rel_file,
-                        port_by_key: ctx.port_by_key,
-                        allowed_pairs: ctx.allowed_pairs,
-                        active_stack: ctx.active_stack,
-                        observed_allowances: ctx.observed_allowances,
-                        violation: None,
-                    };
-                    scan_items_for_concrete_ports(mod_items, &child_scope, None, &mut child_ctx)?;
-                    if let Some(err) = child_ctx.violation {
-                        ctx.violation = Some(err);
-                    }
-                } else if let Some((mod_file, is_path_attr)) =
-                    resolve_out_of_line_mod_file(item_mod, ctx.path_attr_dir, ctx.submod_dir)
-                {
-                    let mod_rel = normalize_repo_rel_path(ctx.repo_root, &mod_file);
-                    scan_file_for_concrete_ports(
-                        ctx.repo_root,
-                        ctx.pkg_dir,
-                        ctx.crate_ident,
-                        &mod_file,
-                        &mod_rel,
-                        is_path_attr,
-                        Some(scope),
-                        false,
-                        ctx.port_by_key,
-                        ctx.allowed_pairs,
-                        ctx.active_stack,
-                        ctx.observed_allowances,
-                    )?;
-                }
+                scan_mod_for_concrete_ports(item_mod, scope, ctx)?;
             }
             syn::Item::Macro(item_macro) => {
                 scan_macro_for_concrete_ports(&item_macro.mac, scope, self_port, ctx)?;
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn scan_mod_for_concrete_ports(
+    item_mod: &syn::ItemMod,
+    scope: &ImportScope,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    if let Some((_, mod_items)) = &item_mod.content {
+        let mut child_scope =
+            ImportScope::from_items(ctx.crate_ident, Some(scope), false, mod_items);
+        extend_scope_with_type_aliases(&mut child_scope, mod_items);
+        for inner_dir in
+            resolve_inline_mod_dirs(item_mod, ctx.path_attr_dir, ctx.submod_dir, ctx.source_file)?
+        {
+            let mut child_ctx = ConcretePortScanCtx {
+                repo_root: ctx.repo_root,
+                pkg_dir: ctx.pkg_dir,
+                source_file: ctx.source_file,
+                file_dir: ctx.file_dir,
+                path_attr_dir: &inner_dir,
+                submod_dir: &inner_dir,
+                crate_ident: ctx.crate_ident,
+                rel_file: ctx.rel_file,
+                port_by_key: ctx.port_by_key,
+                allowed_pairs: ctx.allowed_pairs,
+                active_stack: ctx.active_stack,
+                observed_allowances: ctx.observed_allowances,
+                violation: None,
+            };
+            scan_items_for_concrete_ports(mod_items, &child_scope, None, &mut child_ctx)?;
+            if let Some(err) = child_ctx.violation {
+                ctx.violation = Some(err);
+                break;
+            }
+        }
+        return Ok(());
+    }
+    for (mod_file, is_path_attr) in resolve_out_of_line_mod_files_all(
+        item_mod,
+        ctx.path_attr_dir,
+        ctx.submod_dir,
+        ctx.source_file,
+    )? {
+        let mod_rel = normalize_repo_rel_path(ctx.repo_root, &mod_file);
+        scan_file_for_concrete_ports(
+            ctx.repo_root,
+            ctx.pkg_dir,
+            ctx.crate_ident,
+            &mod_file,
+            &mod_rel,
+            is_path_attr,
+            Some(scope),
+            false,
+            ctx.port_by_key,
+            ctx.allowed_pairs,
+            ctx.active_stack,
+            ctx.observed_allowances,
+        )?;
     }
     Ok(())
 }
@@ -6899,8 +7328,8 @@ fn scan_macro_for_concrete_ports(
     if is_inert_macro_path(&mac.path) || is_macro_rules_path(&mac.path) {
         return Ok(());
     }
-    if let Some(inc_file) = resolve_include_macro_file(mac, ctx.file_dir, ctx.pkg_dir)
-        && inc_file.is_file()
+    if let Some(inc_file) =
+        resolve_include_macro_file_strict(mac, ctx.file_dir, ctx.pkg_dir, ctx.source_file)?
     {
         let inc_rel = normalize_repo_rel_path(ctx.repo_root, &inc_file);
         return scan_file_for_concrete_ports(
@@ -9847,6 +10276,97 @@ runs:
             "use super::RealPort;\nstruct ChildClock;\nimpl RealPort for ChildClock {}\n",
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn port_parity_handles_cfg_any_cfg_attr_concat_literals_and_macro_rules_fail_closed()
+    -> Result<(), String> {
+        let dir = TempDir::new("port-parity-cfg-and-include")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // `#[cfg(any())]` and `#[cfg_attr(all(), cfg(test))]` must NOT credit production parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg(any())]\n",
+                "impl demo_rt::ClockPort for () {}\n",
+                "#[cfg_attr(all(), cfg(test))]\n",
+                "impl demo_rt::ClockPort for u8 {}\n",
+                "#[cfg_attr(not(test), cfg_attr(all(), cfg(any())))]\n",
+                "impl demo_rt::ClockPort for u16 {}\n",
+            ),
+        )?;
+        let cfg_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected cfg(any()) and cfg_attr(all(), cfg(test)) to fail".to_owned()
+            })?;
+        assert!(cfg_err.contains("demo-rt::ClockPort"), "unexpected error: {cfg_err}");
+
+        // Valid sim impl for the remaining trait-discovery checks.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct SimClock;\nimpl demo_rt::ClockPort for SimClock {}\n",
+        )?;
+
+        // Numeric/char/bool literals inside `include!(concat!(...))` must be discovered.
+        dir.write("crates/demo-rt/src/ports1xtrue.inc", "pub trait ConcatPort {}\n")?;
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\ninclude!(concat!(\"ports\", 1, 'x', true, \".inc\"));\n",
+        )?;
+        let concat_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected concat literal include pub trait to fail".to_owned())?;
+        assert!(concat_err.contains("ConcatPort"), "unexpected error: {concat_err}");
+
+        // `#[cfg_attr(feature = "alternate", path = "alternate.inc")] mod ports;` must be discovered.
+        dir.write("crates/demo-rt/src/ports.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/demo-rt/src/alternate.inc", "pub trait AlternatePort {}\n")?;
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "#[cfg_attr(feature = \"alternate\", path = \"alternate.inc\")]\nmod ports;\n",
+        )?;
+        let alt_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected cfg_attr path alternate module pub trait to fail".to_owned()
+            })?;
+        assert!(alt_err.contains("AlternatePort"), "unexpected error: {alt_err}");
+
+        // Unsupported `include!` expression must fail closed.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\ninclude!(env!(\"OUT_DIR\"));\n",
+        )?;
+        let inc_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected unsupported include! to fail closed".to_owned())?;
+        assert!(inc_err.contains("unsupported `include!`"), "unexpected error: {inc_err}");
+
+        // `macro_rules!` generating a `pub trait` must fail closed.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub trait ClockPort {}\n",
+                "macro_rules! mk_port { () => { pub trait HiddenPort {} }; }\n",
+                "mk_port!();\n",
+            ),
+        )?;
+        let mac_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected macro_rules! trait generator to fail closed".to_owned())?;
+        assert!(
+            mac_err.contains("unsupported item macro invocation `mk_port!`"),
+            "unexpected error: {mac_err}"
+        );
+
         Ok(())
     }
 
