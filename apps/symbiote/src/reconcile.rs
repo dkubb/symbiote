@@ -205,7 +205,7 @@ fn derive_retry_witness_id(
     evidence: &ReconcileEvidence,
 ) -> RetryWitnessId {
     // Deterministic 64-bit FNV-1a digest over (session_id, job_id, evidence),
-    // mapped into 1..=u64::MAX so RetryWitnessId is always valid and non-zero.
+    // masked to 63 bits (1..=i64::MAX) so high-bit hashes never collapse to 1.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in session_id.as_u64().to_le_bytes() {
         hash ^= u64::from(byte);
@@ -219,7 +219,8 @@ fn derive_retry_witness_id(
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let raw = if hash == 0 { 1 } else { hash };
+    let masked = hash & 0x7fff_ffff_ffff_ffff;
+    let raw = if masked == 0 { 1 } else { masked };
     RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
 }
 
@@ -638,6 +639,13 @@ mod tests {
             let w1 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
             let w2 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
             assert_eq!(w1, w2);
+            let dead = ReconcileEvidence::from_str("dead").ok()?;
+            let exited = ReconcileEvidence::from_str("process exited").ok()?;
+            let w_dead = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &dead);
+            let w_exited = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &exited);
+            assert_ne!(w_dead, symbiote_kernel::RetryWitnessId::const_new::<1>());
+            assert_ne!(w_exited, symbiote_kernel::RetryWitnessId::const_new::<1>());
+            assert_ne!(w_dead, w_exited);
             assert!(ReconciledJobList::try_new(Vec::new()).is_ok());
             let mut rw = ReconcileWorker::default();
             assert!(rw.poll_report().is_none());
