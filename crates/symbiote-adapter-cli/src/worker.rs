@@ -476,7 +476,9 @@ fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let kind = match err {
         ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
         ProcessError::TimedOut { .. } => CliFailureKind::TimedOut,
-        ProcessError::IoFailed(_) | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
+        ProcessError::IoFailed(_)
+        | ProcessError::UnconfirmedTermination(_)
+        | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
     };
     CliFailureDiagnostic::from_kind(kind, None)
 }
@@ -950,6 +952,33 @@ fn timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: CliTimeoutSecs) -> 
         .unwrap_or(ceiling)
 }
 
+struct UnconfirmedProcessSlot(Option<Box<dyn SpawnedProcess>>);
+
+impl core::fmt::Debug for UnconfirmedProcessSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("UnconfirmedProcessSlot").field(&self.0.is_some()).finish()
+    }
+}
+
+#[derive(Debug)]
+struct UnconfirmedCliStop {
+    handle: UnconfirmedProcessSlot,
+    reason: StopReason,
+    _schema_file: Option<CodexSchemaTempFile>,
+}
+
+impl UnconfirmedCliStop {
+    fn poll_confirmed(&mut self, job_id: JobId) -> Option<CompletedCliJob> {
+        let handle = self.handle.0.as_mut()?;
+        match handle.poll_stop_status() {
+            ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
+                Some(self.reason.clone().into_confirmed_completion(job_id))
+            }
+            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingCliJob {
     job: DispatchedJob<String>,
@@ -971,6 +1000,7 @@ pub struct CliWorkerPort<R, C = SystemClock> {
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
     pending: VecDeque<PendingCliJob>,
+    unconfirmed_stops: BTreeMap<JobId, UnconfirmedCliStop>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
     failure_diagnostics: FailureDiagnosticCache,
@@ -1002,6 +1032,7 @@ impl<R, C> CliWorkerPort<R, C> {
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
             pending: VecDeque::new(),
+            unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
             failure_diagnostics: FailureDiagnosticCache::new(),
@@ -1085,17 +1116,17 @@ impl<R, C> CliWorkerPort<R, C> {
 }
 
 impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
-    fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let (spec, _schema_file) =
+    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>> {
+        let (spec, schema_file) =
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => {
-                    return synthetic_report(job.job_id, &outcome);
+                    return Some(synthetic_report(job.job_id, &outcome));
                 }
                 Ok(PreparedCliJob::Command { spec, schema_file }) => (spec, schema_file),
                 Err(diag) => {
                     let reason = diag.reason();
                     self.failure_diagnostics.record(job.job_id, diag);
-                    return WorkerReport::Failed { job: job.job_id, reason };
+                    return Some(WorkerReport::Failed { job: job.job_id, reason });
                 }
             };
 
@@ -1109,7 +1140,10 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                         job.job_id,
                         CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
                     );
-                    return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+                    return Some(WorkerReport::Failed {
+                        job: job.job_id,
+                        reason: FailureKind::TimedOut,
+                    });
                 }
                 let remaining_ms = deadline_epoch
                     .as_millis()
@@ -1132,11 +1166,32 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
         };
         let output = match run_result {
             Ok(output) => output,
+            Err(err @ ProcessError::UnconfirmedTermination(_)) => {
+                let expired = self.clock.now().has_reached(live_deadline)
+                    || job.deadline_epoch_ms.is_some_and(|deadline| {
+                        self.clock.now_epoch_millis().has_reached(deadline)
+                    });
+                let stop_reason = if expired {
+                    StopReason::TimedOut
+                } else {
+                    StopReason::PollFailure(diagnostic_from_process_error(&err))
+                };
+                let handle = self.runner.take_unconfirmed_stop();
+                drop(self.unconfirmed_stops.insert(
+                    job.job_id,
+                    UnconfirmedCliStop {
+                        handle: UnconfirmedProcessSlot(handle),
+                        reason: stop_reason,
+                        _schema_file: schema_file,
+                    },
+                ));
+                return None;
+            }
             Err(err) => {
                 let diag = diagnostic_from_process_error(&err);
                 let reason = diag.reason();
                 self.failure_diagnostics.record(job.job_id, diag);
-                return WorkerReport::Failed { job: job.job_id, reason };
+                return Some(WorkerReport::Failed { job: job.job_id, reason });
             }
         };
 
@@ -1149,14 +1204,33 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                 job.job_id,
                 CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
             );
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+            return Some(WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut });
         }
 
         let (report, diagnostic) = translate_cli_output(self.config.provider, job.job_id, &output);
         if let Some(diag) = diagnostic {
             self.failure_diagnostics.record(job.job_id, diag);
         }
-        report
+        Some(report)
+    }
+
+    fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
+        let mut confirmed: Option<(JobId, CompletedCliJob)> = None;
+        for (&job_id, stop) in &mut self.unconfirmed_stops {
+            if let Some(done) = stop.poll_confirmed(job_id) {
+                confirmed = Some((job_id, done));
+                break;
+            }
+        }
+        let (job_id, done) = confirmed?;
+        drop(self.unconfirmed_stops.remove(&job_id));
+        if let Some(diag) = done.diagnostic {
+            self.failure_diagnostics.record(done.job_id, diag);
+        }
+        if let Some(follow_up) = done.follow_up {
+            self.reports.push_back(follow_up);
+        }
+        Some(done.report)
     }
 }
 
@@ -1182,6 +1256,9 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
         }
+        if let Some(report) = self.poll_unconfirmed_stops() {
+            return Some(report);
+        }
 
         let entry = self.pending.pop_front()?;
         if entry.cancelled {
@@ -1196,7 +1273,7 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
             return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
         }
 
-        Some(self.execute_job(&entry.job))
+        self.execute_job(&entry.job)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1222,6 +1299,7 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.pending.iter().any(|entry| entry.job.job_id == job)
+            || self.unconfirmed_stops.contains_key(&job)
         {
             WorkerJobOwnership::Owned
         } else {
@@ -1234,7 +1312,11 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.pending.is_empty() {
+        if self.unacked_report.is_some()
+            || !self.reports.is_empty()
+            || !self.pending.is_empty()
+            || !self.unconfirmed_stops.is_empty()
+        {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -1521,6 +1603,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 #[derive(Debug)]
 enum InFlightCliJob<H> {
     Process(LiveProcess<H>),
+    UnconfirmedInitStop(UnconfirmedCliStop),
     Synthetic(SyntheticOutcome),
 }
 
@@ -1742,6 +1825,15 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                                 _schema_file: retained_schema,
                             })
                         }
+                        Err(err @ ProcessError::UnconfirmedTermination(_)) => {
+                            let diag = diagnostic_from_process_error(&err);
+                            let handle = self.spawner.take_unconfirmed_stop();
+                            InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
+                                handle: UnconfirmedProcessSlot(handle),
+                                reason: StopReason::PollFailure(diag),
+                                _schema_file: schema_file,
+                            })
+                        }
                         Err(err) => {
                             let diag = diagnostic_from_process_error(&err);
                             let reason = diag.reason();
@@ -1769,8 +1861,10 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightCliJob::Process(live) = in_flight_job {
-            match live.state {
+        match in_flight_job {
+            InFlightCliJob::UnconfirmedInitStop(_) => return,
+            InFlightCliJob::Synthetic(_) => {}
+            InFlightCliJob::Process(live) => match live.state {
                 LiveProcessState::Stopping {
                     reason: StopReason::PollFailure(_) | StopReason::TimedOut,
                     ..
@@ -1798,7 +1892,7 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                         return;
                     }
                 }
-            }
+            },
         }
         drop(self.in_flight.remove(&job));
         self.failure_diagnostics
@@ -1827,6 +1921,7 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                 InFlightCliJob::Process(live) => {
                     live.poll_step(job_id, self.config.provider, &self.clock)
                 }
+                InFlightCliJob::UnconfirmedInitStop(stop) => stop.poll_confirmed(job_id),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -5666,6 +5761,142 @@ mod tests {
                 }
             }
             assert_eq!(port.in_flight_count(), 0);
+        }
+
+        struct GatedUnconfirmedHandle(Arc<std::sync::atomic::AtomicU8>);
+
+        impl SpawnedProcess for GatedUnconfirmedHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+                match self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => crate::runner::ProcessStopStatus::StillRunning,
+                    1 => crate::runner::ProcessStopStatus::Inconclusive,
+                    _ => crate::runner::ProcessStopStatus::ConfirmedStopped,
+                }
+            }
+        }
+
+        #[test]
+        fn sync_cli_worker_retains_capacity_until_unconfirmed_stop_confirms() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct UnconfirmedSyncRunner {
+                clock: Arc<ManualClock>,
+                advance_ms: u64,
+                state: Arc<AtomicU8>,
+                retained: Option<Box<dyn SpawnedProcess>>,
+            }
+
+            impl ProcessRunner for UnconfirmedSyncRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if self.advance_ms > 0 {
+                        let _ = self.clock.advance_millis(self.advance_ms);
+                    }
+                    self.retained = Some(Box::new(GatedUnconfirmedHandle(Arc::clone(&self.state))));
+                    Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                    self.retained.take()
+                }
+            }
+
+            let clock = Arc::new(ManualClock::new());
+            let state = Arc::new(AtomicU8::new(0));
+            let runner = UnconfirmedSyncRunner {
+                clock: Arc::clone(&clock),
+                advance_ms: 5_000,
+                state: Arc::clone(&state),
+                retained: None,
+            };
+            let mut sync_port = CliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                runner,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                sync_port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(sync_port.poll_report(), None);
+            assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(sync_port.retention_state(), WorkerRetentionState::RetainingWork);
+            sync_port.send_cancel(job);
+            assert_eq!(sync_port.poll_report(), None);
+            state.store(1, Ordering::Release);
+            assert_eq!(sync_port.poll_report(), None);
+            assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Owned);
+
+            state.store(2, Ordering::Release);
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+        }
+
+        #[test]
+        fn concurrent_cli_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            use symbiote_runtime::WorkerRetentionState;
+
+            struct InitFailSpawner {
+                state: Arc<AtomicU8>,
+                retained: Option<Box<dyn SpawnedProcess>>,
+            }
+
+            impl ProcessSpawner for InitFailSpawner {
+                type Handle = GatedUnconfirmedHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.retained = Some(Box::new(GatedUnconfirmedHandle(Arc::clone(&self.state))));
+                    Err(ProcessError::UnconfirmedTermination("init EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                    self.retained.take()
+                }
+            }
+
+            let init_state = Arc::new(AtomicU8::new(0));
+            let mut conc_port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                InitFailSpawner { state: Arc::clone(&init_state), retained: None },
+                Vec::new(),
+            );
+            let init_job = JobId::const_new::<2>();
+            assert_eq!(
+                conc_port.dispatch(make_job(init_job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: init_job }));
+            assert_eq!(conc_port.in_flight_count(), 1);
+            assert_eq!(conc_port.job_ownership(init_job), WorkerJobOwnership::Owned);
+            assert_eq!(conc_port.retention_state(), WorkerRetentionState::RetainingWork);
+            conc_port.send_cancel(init_job);
+            assert_eq!(conc_port.poll_report(), None);
+
+            init_state.store(2, Ordering::Release);
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Failed { job: init_job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(conc_port.in_flight_count(), 0);
+            assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
         }
     }
 }

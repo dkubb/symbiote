@@ -1039,6 +1039,9 @@ fn map_process_error(err: &ProcessError) -> TransportError {
             TransportError::IoFailed("curl process failed to spawn".to_owned())
         }
         ProcessError::IoFailed(_) => TransportError::IoFailed("curl process I/O failed".to_owned()),
+        ProcessError::UnconfirmedTermination(detail) => {
+            TransportError::IoFailed(format!("curl process termination unconfirmed: {detail}"))
+        }
         ProcessError::NoScriptedResponse => {
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         }

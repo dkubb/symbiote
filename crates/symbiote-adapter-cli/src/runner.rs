@@ -767,6 +767,9 @@ pub enum ProcessError {
         /// Enforced wall-clock timeout bound.
         timeout: CliTimeoutSecs,
     },
+    /// Child process termination could not be confirmed after bounded cleanup
+    /// retries; callers must retain scheduler capacity until stop is confirmed.
+    UnconfirmedTermination(String),
     /// Scripted [`FakeProcessRunner`] had no queued outcome for the invocation.
     NoScriptedResponse,
 }
@@ -780,6 +783,9 @@ impl fmt::Display for ProcessError {
             Self::IoFailed(detail) => write!(f, "process stream I/O failed: {detail}"),
             Self::TimedOut { timeout } => {
                 write!(f, "process exceeded wall-clock timeout of {}s", timeout.as_u16())
+            }
+            Self::UnconfirmedTermination(detail) => {
+                write!(f, "unconfirmed process termination: {detail}")
             }
             Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
         }
@@ -943,6 +949,14 @@ pub trait ProcessRunner {
         let _ = budget_ms;
         self.run_cancellable_with_timeout(spec, timeout, cancelled)
     }
+
+    /// Take ownership of any still-live child handle retained after an
+    /// [`ProcessError::UnconfirmedTermination`] failure so callers can keep
+    /// polling [`SpawnedProcess::poll_stop_status`] without dropping the child.
+    #[must_use]
+    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+        None
+    }
 }
 
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
@@ -1015,6 +1029,27 @@ pub trait SpawnedProcess: Send {
     }
 }
 
+impl SpawnedProcess for Box<dyn SpawnedProcess> {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        (**self).try_wait()
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        (**self).kill()
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        (**self).poll_stop_status()
+    }
+
+    fn retain_resource(
+        &mut self,
+        resource: Box<dyn core::any::Any + Send>,
+    ) -> Option<Box<dyn core::any::Any + Send>> {
+        (**self).retain_resource(resource)
+    }
+}
+
 /// Injectable non-blocking seam for spawning concurrent local CLI processes.
 pub trait ProcessSpawner {
     /// Concrete [`SpawnedProcess`] handle returned for each spawned command.
@@ -1073,6 +1108,13 @@ pub trait ProcessSpawner {
     ) -> Result<Self::Handle, ProcessError> {
         let _ = budget_ms;
         self.spawn_with_timeout(spec, timeout)
+    }
+
+    /// Take ownership of any still-live child handle retained after a spawn
+    /// initialization failure returned [`ProcessError::UnconfirmedTermination`].
+    #[must_use]
+    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+        None
     }
 }
 
@@ -2082,7 +2124,7 @@ const MAX_SYNC_CLEANUP_RETRIES: usize = 16;
 fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
     managed: &mut ManagedProcess<C, Clk>,
     primary_err: Option<&ProcessError>,
-) -> Result<(), ProcessError> {
+) -> Result<(), String> {
     let mut last_err = primary_err.cloned();
     for attempt in 0..=MAX_SYNC_CLEANUP_RETRIES {
         if !managed.is_active() {
@@ -2105,9 +2147,7 @@ fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
         }
     }
     let detail = last_err.map_or_else(|| "unknown error".to_owned(), |err| err.to_string());
-    Err(ProcessError::IoFailed(format!(
-        "unconfirmed process termination after cleanup retries: {detail}"
-    )))
+    Err(format!("cleanup retries exhausted: {detail}"))
 }
 
 fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
@@ -2117,7 +2157,7 @@ fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
     let mut yields = 0u8;
     loop {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
-            confirm_managed_abort(managed, None)?;
+            confirm_managed_abort(managed, None).map_err(ProcessError::UnconfirmedTermination)?;
             return Ok(None);
         }
         match managed.try_wait() {
@@ -2135,7 +2175,8 @@ fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
                     return Err(err);
                 }
                 let hit_deadline = managed.clock.now().has_reached(managed.deadline);
-                confirm_managed_abort(managed, Some(&err))?;
+                confirm_managed_abort(managed, Some(&err))
+                    .map_err(ProcessError::UnconfirmedTermination)?;
                 if hit_deadline {
                     return Err(ProcessError::TimedOut { timeout: managed.timeout });
                 }
@@ -2145,25 +2186,14 @@ fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
     }
 }
 
-fn cleanup_child_on_init_error<C: ManagedChild, Clk: ClockPort>(
-    child: &mut C,
-    clock: &Clk,
+fn cleanup_managed_on_init_error<C: ManagedChild, Clk: ClockPort>(
+    managed: &mut ManagedProcess<C, Clk>,
     init_err: &io::Error,
 ) -> ProcessError {
-    let mut last_err: Option<ProcessError> = None;
-    for attempt in 0..=MAX_SYNC_CLEANUP_RETRIES {
-        match try_kill_and_reap(child, clock) {
-            Ok(()) => return ProcessError::IoFailed(init_err.to_string()),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt < MAX_SYNC_CLEANUP_RETRIES {
-                    clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));
-                }
-            }
-        }
+    match confirm_managed_abort(managed, None) {
+        Ok(()) => ProcessError::IoFailed(init_err.to_string()),
+        Err(detail) => ProcessError::UnconfirmedTermination(format!("{init_err}; {detail}")),
     }
-    let detail = last_err.map_or_else(|| "unknown error".to_owned(), |err| err.to_string());
-    ProcessError::IoFailed(format!("{init_err}; unconfirmed process termination: {detail}"))
 }
 
 #[cfg(test)]
@@ -2176,11 +2206,37 @@ fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
 /// Pipes `stdin`, captures `stdout` and `stderr`, enforces a bounded per-process
 /// wall-clock timeout driven by its injected [`ClockPort`], and closes `stdin`
 /// before waiting so headless CLIs never hang reading terminal input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StdProcessRunner<C = SystemClock> {
     clock: C,
     timeout: CliTimeoutSecs,
+    unconfirmed: VecDeque<Box<dyn SpawnedProcess>>,
 }
+
+impl<C: fmt::Debug> fmt::Debug for StdProcessRunner<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdProcessRunner")
+            .field("clock", &self.clock)
+            .field("timeout", &self.timeout)
+            .field("unconfirmed_count", &self.unconfirmed.len())
+            .finish()
+    }
+}
+
+impl<C: Clone> Clone for StdProcessRunner<C> {
+    fn clone(&self) -> Self {
+        Self { clock: self.clock.clone(), timeout: self.timeout, unconfirmed: VecDeque::new() }
+    }
+}
+
+impl<C: PartialEq> PartialEq for StdProcessRunner<C> {
+    fn eq(&self, other: &Self) -> bool {
+        self.clock == other.clock
+            && self.timeout == other.timeout
+            && self.unconfirmed.len() == other.unconfirmed.len()
+    }
+}
+
+impl<C: Eq> Eq for StdProcessRunner<C> {}
 
 impl Default for StdProcessRunner<SystemClock> {
     #[inline]
@@ -2194,7 +2250,11 @@ impl StdProcessRunner<SystemClock> {
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self { clock: SystemClock::new(), timeout: CliTimeoutSecs::DEFAULT }
+        Self {
+            clock: SystemClock::new(),
+            timeout: CliTimeoutSecs::DEFAULT,
+            unconfirmed: VecDeque::new(),
+        }
     }
 }
 
@@ -2203,14 +2263,14 @@ impl<C> StdProcessRunner<C> {
     #[inline]
     #[must_use]
     pub const fn with_clock(clock: C) -> Self {
-        Self { clock, timeout: CliTimeoutSecs::DEFAULT }
+        Self { clock, timeout: CliTimeoutSecs::DEFAULT, unconfirmed: VecDeque::new() }
     }
 
     /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and wall-clock timeout.
     #[inline]
     #[must_use]
     pub const fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
-        Self { clock, timeout }
+        Self { clock, timeout, unconfirmed: VecDeque::new() }
     }
 
     /// Override the bounded wall-clock timeout enforced by this runner.
@@ -2266,7 +2326,11 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         }
         let clamped_ms = effective.as_millis().min(budget_ms);
         let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
-        drive_managed_to_completion(&mut handle.inner, None)?.ok_or_else(|| {
+        let result = drive_managed_to_completion(&mut handle.inner, None);
+        if handle.inner.is_active() {
+            self.unconfirmed.push_back(Box::new(handle));
+        }
+        result?.ok_or_else(|| {
             ProcessError::IoFailed("process completed without captured output".to_owned())
         })
     }
@@ -2305,7 +2369,15 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         }
         let clamped_ms = effective.as_millis().min(budget_ms);
         let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
-        drive_managed_to_completion(&mut handle.inner, Some(cancelled))
+        let result = drive_managed_to_completion(&mut handle.inner, Some(cancelled));
+        if handle.inner.is_active() {
+            self.unconfirmed.push_back(Box::new(handle));
+        }
+        result
+    }
+
+    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+        self.unconfirmed.pop_front()
     }
 }
 
@@ -2352,8 +2424,20 @@ impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
 }
 
 impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
+    fn abort_init_handle(
+        &mut self,
+        mut handle: StdSpawnedProcess<C>,
+        init_err: &io::Error,
+    ) -> ProcessError {
+        let err = cleanup_managed_on_init_error(&mut handle.inner, init_err);
+        if handle.inner.is_active() {
+            self.unconfirmed.push_back(Box::new(handle));
+        }
+        err
+    }
+
     fn spawn_with_effective_budget(
-        &self,
+        &mut self,
         spec: &CommandSpec,
         effective: CliTimeoutSecs,
         budget_ms: u64,
@@ -2365,43 +2449,13 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
             detail: err.to_string(),
         })?;
 
-        let stdin_state = match child.stdin.take() {
-            Some(stdin_pipe) if !spec.stdin.is_empty() => {
-                let payload = spec.stdin.as_bytes().to_vec();
-                let rx = spawn_stdin_writer(stdin_pipe, payload)
-                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?;
-                Some(StreamSlot::Pending(rx))
-            }
-            other => {
-                drop(other);
-                None
-            }
-        };
-
-        let stdout_state = match child.stdout.take() {
-            Some(pipe) => Some(
-                spawn_pipe_reader(pipe)
-                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?,
-            ),
-            None => None,
-        };
-
-        let stderr_state = match child.stderr.take() {
-            Some(pipe) => Some(
-                spawn_pipe_reader(pipe)
-                    .map_err(|err| cleanup_child_on_init_error(&mut child, &self.clock, &err))?,
-            ),
-            None => None,
-        };
-
-        Ok(StdSpawnedProcess {
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let mut handle = StdSpawnedProcess {
             inner: ManagedProcess {
                 lifecycle: Some(ActiveChild::Running(child)),
-                streams: StreamSlots {
-                    stdin: stdin_state,
-                    stdout: stdout_state,
-                    stderr: stderr_state,
-                },
+                streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                 clock: self.clock.clone(),
                 deadline,
                 timeout: effective,
@@ -2409,7 +2463,33 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
                 leader_probe_interval_ms: LEADER_STATE_PROBE_INTERVAL_MS,
                 last_leader_probe: None,
             },
-        })
+        };
+
+        if let Some(pipe) = stdin_pipe
+            && !spec.stdin.is_empty()
+        {
+            let payload = spec.stdin.as_bytes().to_vec();
+            match spawn_stdin_writer(pipe, payload) {
+                Ok(rx) => handle.inner.streams.stdin = Some(StreamSlot::Pending(rx)),
+                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+            }
+        }
+
+        if let Some(pipe) = stdout_pipe {
+            match spawn_pipe_reader(pipe) {
+                Ok(slot) => handle.inner.streams.stdout = Some(slot),
+                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+            }
+        }
+
+        if let Some(pipe) = stderr_pipe {
+            match spawn_pipe_reader(pipe) {
+                Ok(slot) => handle.inner.streams.stderr = Some(slot),
+                Err(err) => return Err(self.abort_init_handle(handle, &err)),
+            }
+        }
+
+        Ok(handle)
     }
 }
 
@@ -2446,6 +2526,15 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         let clamped_ms = effective.as_millis().min(budget_ms);
         self.spawn_with_effective_budget(spec, effective, clamped_ms)
     }
+
+    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+        self.unconfirmed.pop_front()
+    }
+}
+
+struct ThreadedProcessOutcome {
+    result: Result<ProcessOutput, ProcessError>,
+    unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
 }
 
 /// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
@@ -2456,13 +2545,23 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
 /// the background thread has actually exited so callers never release scheduler
 /// capacity while execution remains active. Prefer [`StdProcessRunner`]
 /// (`ProcessSpawner`) when real OS process termination is required.
-#[derive(Debug)]
 pub struct ThreadedProcessHandle {
-    receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
+    receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
+    unconfirmed_stop: Option<Box<dyn SpawnedProcess>>,
     join_handle: Option<thread::JoinHandle<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
+}
+
+impl fmt::Debug for ThreadedProcessHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadedProcessHandle")
+            .field("cancelled", &self.is_cancelled())
+            .field("completed", &self.completed)
+            .field("has_unconfirmed_stop", &self.unconfirmed_stop.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ThreadedProcessHandle {
@@ -2483,6 +2582,14 @@ impl ThreadedProcessHandle {
         self.resource_tx = None;
         true
     }
+
+    fn absorb_unconfirmed_stop_from_receiver(&mut self) {
+        if let Some(outcome) = self.receiver.take().and_then(|rx| rx.try_recv().ok())
+            && let Some(stop) = outcome.unconfirmed_stop
+        {
+            self.unconfirmed_stop = Some(stop);
+        }
+    }
 }
 
 impl SpawnedProcess for ThreadedProcessHandle {
@@ -2490,37 +2597,68 @@ impl SpawnedProcess for ThreadedProcessHandle {
         if self.completed {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         }
+        if self.unconfirmed_stop.is_some() {
+            return Err(ProcessError::UnconfirmedTermination(
+                "process termination remains unconfirmed".to_owned(),
+            ));
+        }
         if !self.check_thread_exited() {
             return Ok(None);
         }
-        self.completed = true;
         match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(result) => result.map(Some),
-            None => Err(ProcessError::IoFailed("worker thread exited without output".to_owned())),
+            Some(ThreadedProcessOutcome { result, unconfirmed_stop: Some(stop) }) => {
+                self.unconfirmed_stop = Some(stop);
+                result.map(Some)
+            }
+            Some(ThreadedProcessOutcome { result, unconfirmed_stop: None }) => {
+                self.completed = true;
+                result.map(Some)
+            }
+            None => {
+                self.completed = true;
+                Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
+            }
         }
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.cancelled.store(true, AtomicOrdering::Release);
-        if self.check_thread_exited() {
-            self.completed = true;
-            self.receiver = None;
-            return Ok(());
+        if !self.check_thread_exited() {
+            return Err(ProcessError::IoFailed(
+                "cooperative cancellation requested while background thread is still executing"
+                    .to_owned(),
+            ));
         }
-        Err(ProcessError::IoFailed(
-            "cooperative cancellation requested while background thread is still executing"
-                .to_owned(),
-        ))
+        self.absorb_unconfirmed_stop_from_receiver();
+        if let Some(stop) = self.unconfirmed_stop.as_mut() {
+            stop.kill()?;
+            self.unconfirmed_stop = None;
+        }
+        self.completed = true;
+        Ok(())
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        if self.check_thread_exited() {
-            self.completed = true;
-            self.receiver = None;
-            ProcessStopStatus::ConfirmedStopped
-        } else {
-            ProcessStopStatus::StillRunning
+        if self.completed {
+            return ProcessStopStatus::ConfirmedStopped;
         }
+        if !self.check_thread_exited() {
+            return ProcessStopStatus::StillRunning;
+        }
+        self.absorb_unconfirmed_stop_from_receiver();
+        if let Some(stop) = self.unconfirmed_stop.as_mut() {
+            return match stop.poll_stop_status() {
+                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
+                    self.unconfirmed_stop = None;
+                    self.completed = true;
+                    ProcessStopStatus::ConfirmedStopped
+                }
+                ProcessStopStatus::StillRunning => ProcessStopStatus::StillRunning,
+                ProcessStopStatus::Inconclusive => ProcessStopStatus::Inconclusive,
+            };
+        }
+        self.completed = true;
+        ProcessStopStatus::ConfirmedStopped
     }
 
     fn retain_resource(
@@ -2628,7 +2766,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         let owned_spec = spec.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
-        let (tx, rx) = mpsc::sync_channel::<Result<ProcessOutput, ProcessError>>(1);
+        let (tx, rx) = mpsc::sync_channel::<ThreadedProcessOutcome>(1);
         let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
 
         let join_handle = thread::Builder::new()
@@ -2672,8 +2810,14 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                         Err(err) => Err(err),
                     },
                 };
-                if !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(outcome));
+                let unconfirmed_stop =
+                    if matches!(outcome, Err(ProcessError::UnconfirmedTermination(_))) {
+                        runner.take_unconfirmed_stop()
+                    } else {
+                        None
+                    };
+                if unconfirmed_stop.is_some() || !cancelled_worker.load(AtomicOrdering::Acquire) {
+                    drop(tx.send(ThreadedProcessOutcome { result: outcome, unconfirmed_stop }));
                 }
             })
             .map_err(|err| ProcessError::SpawnFailed {
@@ -2683,6 +2827,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
 
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
+            unconfirmed_stop: None,
             join_handle: Some(join_handle),
             resource_tx: Some(resource_tx),
             cancelled,
@@ -2866,6 +3011,10 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
             return Err(ProcessError::TimedOut { timeout });
         }
         guard.run_cancellable_with_budget(spec, timeout, remaining_ms, cancelled)
+    }
+
+    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+        self.lock().ok().and_then(|mut guard| guard.take_unconfirmed_stop())
     }
 }
 
@@ -3134,6 +3283,7 @@ mod tests {
                 },
                 ProcessError::IoFailed("broken pipe".to_owned()),
                 ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT },
+                ProcessError::UnconfirmedTermination("EPERM".to_owned()),
                 ProcessError::NoScriptedResponse,
             ];
             for err in variants {
@@ -4946,8 +5096,8 @@ mod tests {
                 assert_eq!(clock2.advance_millis(2_000), MonotonicInstant::from_millis(2_000));
                 assert!(matches!(
                     drive_managed_to_completion(&mut managed2, None),
-                    Err(ProcessError::IoFailed(ref detail))
-                        if detail.contains("unconfirmed process termination")
+                    Err(ProcessError::UnconfirmedTermination(ref detail))
+                        if detail.contains("cleanup retries exhausted")
                 ));
                 assert!(managed2.is_active());
                 assert_eq!(reaps2.load(Ordering::Acquire), 0);
@@ -4960,7 +5110,7 @@ mod tests {
 
                 use super::super::super::{
                     ActiveChild, LeaderPoll, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
-                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, cleanup_child_on_init_error,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, cleanup_managed_on_init_error,
                     drive_managed_to_completion,
                 };
 
@@ -4992,39 +5142,57 @@ mod tests {
                 assert!(!managed3.is_active());
                 assert_eq!(reaps3.load(Ordering::Acquire), 1);
 
-                // Case 4: Stream init cleanup retries and reports unconfirmed termination loudly.
+                // Case 4: Stream init cleanup retries and retains active managed ownership on failure.
                 let init_err = io::Error::other("pipe thread spawn failed");
                 let reaps4 = Arc::new(AtomicUsize::new(0));
-                let mut init_child = FakeManagedChild::new(
+                let init_child = FakeManagedChild::new(
                     vec![],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
                     Arc::clone(&reaps4),
                 );
+                let mut managed4 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(init_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(2_000),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
                 assert_eq!(
-                    cleanup_child_on_init_error(&mut init_child, &ManualClock::new(), &init_err),
+                    cleanup_managed_on_init_error(&mut managed4, &init_err),
                     ProcessError::IoFailed("pipe thread spawn failed".to_owned())
                 );
+                assert!(!managed4.is_active());
                 assert_eq!(reaps4.load(Ordering::Acquire), 1);
 
                 let reaps5 = Arc::new(AtomicUsize::new(0));
-                let mut stuck_init_child = FakeManagedChild::new(
-                    vec![],
+                let stuck_init_child = FakeManagedChild::new(
+                    (0..MAX_SYNC_CLEANUP_RETRIES + 4).map(|_| Ok(LeaderPoll::Running)).collect(),
                     vec![],
                     (0..=MAX_SYNC_CLEANUP_RETRIES + 1)
                         .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
                         .collect(),
                     Arc::clone(&reaps5),
                 );
+                let mut managed5 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(stuck_init_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(2_000),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
                 assert!(matches!(
-                    cleanup_child_on_init_error(
-                        &mut stuck_init_child,
-                        &ManualClock::new(),
-                        &init_err
-                    ),
-                    ProcessError::IoFailed(ref detail)
-                        if detail.contains("unconfirmed process termination")
+                    cleanup_managed_on_init_error(&mut managed5, &init_err),
+                    ProcessError::UnconfirmedTermination(ref detail)
+                        if detail.contains("pipe thread spawn failed")
                 ));
+                assert!(managed5.is_active());
                 assert_eq!(reaps5.load(Ordering::Acquire), 0);
             }
 
@@ -5934,6 +6102,91 @@ mod tests {
                         h.try_wait(),
                         Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() })
                     );
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_handle_preserves_unconfirmed_stop_from_runner() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            struct FlippingStopHandle(Arc<AtomicU8>);
+
+            impl SpawnedProcess for FlippingStopHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    if self.0.load(Ordering::Acquire) >= 2 {
+                        Ok(())
+                    } else {
+                        Err(ProcessError::IoFailed("EPERM".to_owned()))
+                    }
+                }
+
+                fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
+                    match self.0.load(Ordering::Acquire) {
+                        0 => super::super::ProcessStopStatus::StillRunning,
+                        1 => super::super::ProcessStopStatus::Inconclusive,
+                        _ => super::super::ProcessStopStatus::ConfirmedStopped,
+                    }
+                }
+            }
+
+            #[derive(Clone)]
+            struct UnconfirmedRunner {
+                state: Arc<AtomicU8>,
+                retained: Arc<Mutex<Option<Box<dyn SpawnedProcess>>>>,
+            }
+
+            impl ProcessRunner for UnconfirmedRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if let Ok(mut guard) = self.retained.lock() {
+                        *guard = Some(Box::new(FlippingStopHandle(Arc::clone(&self.state))));
+                    }
+                    Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                    self.retained.lock().ok().and_then(|mut guard| guard.take())
+                }
+            }
+
+            let checked = sample_spec("cli-unconfirmed", &[], "").map(|spec| {
+                let state = Arc::new(AtomicU8::new(0));
+                let runner = UnconfirmedRunner {
+                    state: Arc::clone(&state),
+                    retained: Arc::new(Mutex::new(None)),
+                };
+                let mut spawner = ThreadedProcessSpawner::new(runner);
+                let handle = spawner.spawn(&spec);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let err = loop {
+                        match h.try_wait() {
+                            Ok(None) => {
+                                assert!(Instant::now() < deadline);
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            other => break other,
+                        }
+                    };
+                    assert!(matches!(err, Err(ProcessError::UnconfirmedTermination(_))));
+                    // Subsequent try_wait still reports UnconfirmedTermination, not completed.
+                    assert!(matches!(h.try_wait(), Err(ProcessError::UnconfirmedTermination(_))));
+                    assert!(h.kill().is_err());
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::StillRunning);
+                    state.store(1, Ordering::Release);
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::Inconclusive);
+                    state.store(2, Ordering::Release);
+                    assert_eq!(
+                        h.poll_stop_status(),
+                        super::super::ProcessStopStatus::ConfirmedStopped
+                    );
+                    assert_eq!(h.kill(), Ok(()));
                 }
             });
             assert_eq!(checked, Some(()));
