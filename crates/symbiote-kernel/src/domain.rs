@@ -1619,6 +1619,69 @@ mod tests {
             assert_eq!(cur.increment(), None);
         }
     }
+
+    mod splice_rejection_reason {
+        use symbiote_petri::{PlaceId, SpliceError, TransitionId};
+
+        use super::super::SpliceRejectionReason;
+
+        mod from_splice_error {
+            use super::*;
+
+            #[test]
+            fn classifies_every_splice_error_variant_into_its_rejection_reason() {
+                let t1 = TransitionId::const_new::<1>();
+                let p1 = PlaceId::const_new::<1>();
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(SpliceError::UnknownTargetTransition(
+                        t1
+                    )),
+                    SpliceRejectionReason::UnknownTargetTransition
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(SpliceError::PlaceLimitExceeded {
+                        total: 257,
+                        max: 256,
+                    }),
+                    SpliceRejectionReason::PlaceLimitExceeded
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(
+                        SpliceError::TransitionLimitExceeded { total: 257, max: 256 }
+                    ),
+                    SpliceRejectionReason::TransitionLimitExceeded
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(
+                        SpliceError::OutputPortLimitExceeded { transition: t1, count: 65, max: 64 }
+                    ),
+                    SpliceRejectionReason::OutputPortLimitExceeded
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(
+                        SpliceError::TerminalInDegreeExceeded { place: p1, in_degree: 2 }
+                    ),
+                    SpliceRejectionReason::TerminalInDegreeExceeded
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(SpliceError::EmptyTargetOutputs),
+                    SpliceRejectionReason::InvalidTargetOutputs
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(
+                        SpliceError::UnknownTargetOutputPlace(p1)
+                    ),
+                    SpliceRejectionReason::InvalidTargetOutputs
+                );
+                assert_eq!(
+                    SpliceRejectionReason::from_splice_error(
+                        SpliceError::TargetOutputTargetsEntry(p1)
+                    ),
+                    SpliceRejectionReason::InvalidTargetOutputs
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1903,6 +1966,73 @@ mod proptests {
                     if let Some(json) = encoded {
                         let decoded: Result<EpochMillis, _> = serde_json::from_str(&json);
                         prop_assert_eq!(decoded.ok(), Some(ts));
+                    }
+                }
+            }
+        }
+    }
+
+    mod splice_rejection_reason {
+        use proptest::prelude::*;
+        use symbiote_petri::{PlaceId, SpliceError, TransitionId};
+
+        use super::super::SpliceRejectionReason;
+
+        mod from_splice_error {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn classifies_every_splice_error_variant_deterministically(
+                    variant in 0u8..=7u8,
+                    id_raw in 1u16..=4096u16,
+                    count in 2usize..=512usize,
+                ) {
+                    let place = PlaceId::try_new(id_raw);
+                    let tr = TransitionId::try_new(id_raw);
+                    prop_assert!(place.is_ok());
+                    prop_assert!(tr.is_ok());
+                    if let (Ok(place), Ok(tr)) = (place, tr) {
+                        let (err, expected) = match variant {
+                            0 => (
+                                SpliceError::UnknownTargetTransition(tr),
+                                SpliceRejectionReason::UnknownTargetTransition,
+                            ),
+                            1 => (
+                                SpliceError::PlaceLimitExceeded { total: count, max: 256 },
+                                SpliceRejectionReason::PlaceLimitExceeded,
+                            ),
+                            2 => (
+                                SpliceError::TransitionLimitExceeded { total: count, max: 256 },
+                                SpliceRejectionReason::TransitionLimitExceeded,
+                            ),
+                            3 => (
+                                SpliceError::OutputPortLimitExceeded {
+                                    transition: tr,
+                                    count,
+                                    max: 64,
+                                },
+                                SpliceRejectionReason::OutputPortLimitExceeded,
+                            ),
+                            4 => (
+                                SpliceError::TerminalInDegreeExceeded { place, in_degree: count },
+                                SpliceRejectionReason::TerminalInDegreeExceeded,
+                            ),
+                            5 => (
+                                SpliceError::EmptyTargetOutputs,
+                                SpliceRejectionReason::InvalidTargetOutputs,
+                            ),
+                            6 => (
+                                SpliceError::UnknownTargetOutputPlace(place),
+                                SpliceRejectionReason::InvalidTargetOutputs,
+                            ),
+                            _ => (
+                                SpliceError::TargetOutputTargetsEntry(place),
+                                SpliceRejectionReason::InvalidTargetOutputs,
+                            ),
+                        };
+                        prop_assert_eq!(SpliceRejectionReason::from_splice_error(err), expected);
+                        prop_assert_eq!(SpliceRejectionReason::from(err), expected);
                     }
                 }
             }
