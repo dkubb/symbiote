@@ -686,7 +686,7 @@ pub trait HttpTransport {
     /// [`TransportError::UnconfirmedTermination`] failure so callers can keep
     /// polling [`SpawnedHttpRequest::poll_stop_status`] without abandoning it.
     #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
         None
     }
 }
@@ -739,17 +739,36 @@ pub trait SpawnedHttpRequest: Send {
     }
 }
 
-impl SpawnedHttpRequest for Box<dyn SpawnedHttpRequest> {
+/// Owned dynamic [`SpawnedHttpRequest`] wrapper with a concrete nominal type for
+/// RTI source indexing and heterogeneous unconfirmed-stop retention.
+pub struct BoxedSpawnedHttpRequest(Box<dyn SpawnedHttpRequest>);
+
+impl BoxedSpawnedHttpRequest {
+    /// Wrap a boxed [`SpawnedHttpRequest`] trait object in a concrete handle type.
+    #[inline]
+    #[must_use]
+    pub fn new(inner: Box<dyn SpawnedHttpRequest>) -> Self {
+        Self(inner)
+    }
+}
+
+impl fmt::Debug for BoxedSpawnedHttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoxedSpawnedHttpRequest").finish_non_exhaustive()
+    }
+}
+
+impl SpawnedHttpRequest for BoxedSpawnedHttpRequest {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-        (**self).try_poll()
+        self.0.try_poll()
     }
 
     fn cancel(&mut self) -> Result<(), TransportError> {
-        (**self).cancel()
+        self.0.cancel()
     }
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
-        (**self).poll_stop_status()
+        self.0.poll_stop_status()
     }
 }
 
@@ -792,7 +811,7 @@ pub trait HttpTransportSpawner {
     /// Take ownership of any still-live exchange handle retained after a spawn
     /// initialization failure returned [`TransportError::UnconfirmedTermination`].
     #[must_use]
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
         None
     }
 }
@@ -944,7 +963,7 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         guard.post_json_cancellable_with_budget(request, remaining_ms, cancelled)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
         self.lock().ok().and_then(|mut guard| guard.take_unconfirmed_stop())
     }
 }
@@ -1186,10 +1205,10 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         interpret_curl_output(&output).map(Some)
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
         self.runner
             .take_unconfirmed_stop()
-            .map(|handle| Box::new(CurlSpawnedRequest { handle }) as Box<dyn SpawnedHttpRequest>)
+            .map(|handle| BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })))
     }
 }
 
@@ -1258,16 +1277,16 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         Ok(CurlSpawnedRequest { handle })
     }
 
-    fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+    fn take_unconfirmed_stop(&mut self) -> Option<BoxedSpawnedHttpRequest> {
         self.runner
             .take_unconfirmed_stop()
-            .map(|handle| Box::new(CurlSpawnedRequest { handle }) as Box<dyn SpawnedHttpRequest>)
+            .map(|handle| BoxedSpawnedHttpRequest::new(Box::new(CurlSpawnedRequest { handle })))
     }
 }
 
 struct ThreadedHttpOutcome {
     result: Result<HttpResponse, TransportError>,
-    unconfirmed_stop: Option<Box<dyn SpawnedHttpRequest>>,
+    unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
 }
 
 fn reap_joined_http_worker(
@@ -1291,7 +1310,7 @@ fn reap_joined_http_worker(
 /// (`HttpTransportSpawner`) when real OS process termination is required.
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<ThreadedHttpOutcome>>,
-    unconfirmed_stop: Option<Box<dyn SpawnedHttpRequest>>,
+    unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
     exited_rx: Option<mpsc::Receiver<()>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
@@ -3573,6 +3592,93 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod boxed_spawned_http_request {
+        use super::super::{BoxedSpawnedHttpRequest, HttpStopStatus};
+        use super::*;
+
+        struct StubHttpHandle {
+            poll_result: Result<Option<HttpResponse>, TransportError>,
+            cancel_result: Result<(), TransportError>,
+            stop_status: HttpStopStatus,
+        }
+
+        impl SpawnedHttpRequest for StubHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                self.poll_result.clone()
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                self.cancel_result.clone()
+            }
+
+            fn poll_stop_status(&mut self) -> HttpStopStatus {
+                self.stop_status.clone()
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            #[test]
+            fn wraps_dynamic_http_handle_and_formats_debug() {
+                let boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
+                    poll_result: Ok(None),
+                    cancel_result: Ok(()),
+                    stop_status: HttpStopStatus::StillRunning,
+                }));
+                assert!(format!("{boxed:?}").contains("BoxedSpawnedHttpRequest"));
+            }
+        }
+
+        mod spawned_http_request {
+            use super::*;
+
+            mod try_poll {
+                use super::*;
+
+                #[test]
+                fn delegates_try_poll_to_inner_handle() {
+                    let expected =
+                        HttpResponse { status_code: HttpStatusCode::OK, body: "ok".to_owned() };
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
+                        poll_result: Ok(Some(expected.clone())),
+                        cancel_result: Ok(()),
+                        stop_status: HttpStopStatus::ConfirmedStopped,
+                    }));
+                    assert_eq!(boxed.try_poll(), Ok(Some(expected)));
+                }
+            }
+
+            mod cancel {
+                use super::*;
+
+                #[test]
+                fn delegates_cancel_to_inner_handle() {
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
+                        poll_result: Ok(None),
+                        cancel_result: Err(TransportError::IoFailed("eperm".to_owned())),
+                        stop_status: HttpStopStatus::Inconclusive,
+                    }));
+                    assert_eq!(boxed.cancel(), Err(TransportError::IoFailed("eperm".to_owned())));
+                }
+            }
+
+            mod poll_stop_status {
+                use super::*;
+
+                #[test]
+                fn delegates_poll_stop_status_to_inner_handle() {
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
+                        poll_result: Ok(None),
+                        cancel_result: Ok(()),
+                        stop_status: HttpStopStatus::Inconclusive,
+                    }));
+                    assert_eq!(boxed.poll_stop_status(), HttpStopStatus::Inconclusive);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3695,6 +3801,117 @@ mod proptests {
                     let spec = &transport.runner().recorded()[0];
                     prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
                     prop_assert!(spec.stdin.contains(&secret));
+                }
+            }
+        }
+    }
+
+    mod boxed_spawned_http_request {
+        use super::super::{BoxedSpawnedHttpRequest, HttpStopStatus, SpawnedHttpRequest};
+        use super::*;
+
+        struct PropHttpHandle {
+            body: String,
+            cancel_ok: bool,
+            status_idx: u8,
+        }
+
+        impl SpawnedHttpRequest for PropHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() }))
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                if self.cancel_ok {
+                    Ok(())
+                } else {
+                    Err(TransportError::IoFailed("blocked".to_owned()))
+                }
+            }
+
+            fn poll_stop_status(&mut self) -> HttpStopStatus {
+                match self.status_idx % 3 {
+                    0 => HttpStopStatus::StillRunning,
+                    1 => HttpStopStatus::Inconclusive,
+                    _ => HttpStopStatus::ConfirmedStopped,
+                }
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn wraps_any_handle_and_formats_debug(body in "[a-z0-9]{0,16}") {
+                    let boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                        body,
+                        cancel_ok: true,
+                        status_idx: 0,
+                    }));
+                    let debug_text = format!("{boxed:?}");
+                    prop_assert!(debug_text.contains("BoxedSpawnedHttpRequest"));
+                }
+            }
+        }
+
+        mod spawned_http_request {
+            use super::*;
+
+            mod try_poll {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_try_poll_response(body in "[a-z0-9]{0,16}") {
+                        let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                            body: body.clone(),
+                            cancel_ok: true,
+                            status_idx: 0,
+                        }));
+                        let polled = boxed.try_poll();
+                        prop_assert_eq!(
+                            polled.as_ref().ok().and_then(|r| r.as_ref()).map(|r| r.body.as_str()),
+                            Some(body.as_str())
+                        );
+                    }
+                }
+            }
+
+            mod cancel {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_cancel_outcome(cancel_ok in any::<bool>()) {
+                        let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                            body: String::new(),
+                            cancel_ok,
+                            status_idx: 0,
+                        }));
+                        prop_assert_eq!(boxed.cancel().is_ok(), cancel_ok);
+                    }
+                }
+            }
+
+            mod poll_stop_status {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_stop_status(status_idx in 0u8..9) {
+                        let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                            body: String::new(),
+                            cancel_ok: true,
+                            status_idx,
+                        }));
+                        let expected_status = match status_idx % 3 {
+                            0 => HttpStopStatus::StillRunning,
+                            1 => HttpStopStatus::Inconclusive,
+                            _ => HttpStopStatus::ConfirmedStopped,
+                        };
+                        prop_assert_eq!(boxed.poll_stop_status(), expected_status);
+                    }
                 }
             }
         }

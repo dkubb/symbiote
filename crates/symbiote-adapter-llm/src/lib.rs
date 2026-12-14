@@ -22,10 +22,10 @@ pub use crate::gateway::{
     build_responses_request, extract_output_text,
 };
 pub use crate::transport::{
-    CurlHttpTransport, CurlSpawnedRequest, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
-    HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue, HttpHeaderValueError, HttpHeaders,
-    HttpHeadersError, HttpRequest, HttpResponse, HttpStatusCode, HttpStopStatus, HttpTransport,
-    HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest, ThreadedHttpHandle,
-    ThreadedHttpTransportSpawner, TransportError,
+    BoxedSpawnedHttpRequest, CurlHttpTransport, CurlSpawnedRequest, FakeHttpTransport, HttpBody,
+    HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue,
+    HttpHeaderValueError, HttpHeaders, HttpHeadersError, HttpRequest, HttpResponse, HttpStatusCode,
+    HttpStopStatus, HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest,
+    ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportError,
 };
 pub use crate::worker::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};

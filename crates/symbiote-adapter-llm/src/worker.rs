@@ -18,8 +18,9 @@ use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
 use crate::transport::{
-    HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus, HttpTransport,
-    HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
+    BoxedSpawnedHttpRequest, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus,
+    HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner,
+    TransportError,
 };
 
 fn build_open_responses_http_request(
@@ -116,7 +117,7 @@ fn http_timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: TimeoutSecs) -
     TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
 }
 
-struct UnconfirmedHttpSlot(Option<Box<dyn SpawnedHttpRequest>>);
+struct UnconfirmedHttpSlot(Option<BoxedSpawnedHttpRequest>);
 
 impl core::fmt::Debug for UnconfirmedHttpSlot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3205,7 +3206,7 @@ mod tests {
                 clock: Arc<ManualClock>,
                 advance_ms: u64,
                 state: Arc<AtomicU8>,
-                retained: Option<Box<dyn SpawnedHttpRequest>>,
+                retained: Option<crate::transport::BoxedSpawnedHttpRequest>,
             }
 
             impl HttpTransport for UnconfirmedSyncTransport {
@@ -3216,12 +3217,15 @@ mod tests {
                     if self.advance_ms > 0 {
                         let _ = self.clock.advance_millis(self.advance_ms);
                     }
-                    self.retained =
-                        Some(Box::new(GatedUnconfirmedHttpHandle(Arc::clone(&self.state))));
+                    self.retained = Some(crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                    )));
                     Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+                fn take_unconfirmed_stop(
+                    &mut self,
+                ) -> Option<crate::transport::BoxedSpawnedHttpRequest> {
                     self.retained.take()
                 }
             }
@@ -3308,7 +3312,7 @@ mod tests {
 
             struct InitFailHttpSpawner {
                 state: Arc<AtomicU8>,
-                retained: Option<Box<dyn SpawnedHttpRequest>>,
+                retained: Option<crate::transport::BoxedSpawnedHttpRequest>,
             }
 
             impl HttpTransportSpawner for InitFailHttpSpawner {
@@ -3318,12 +3322,15 @@ mod tests {
                     &mut self,
                     _req: &HttpRequest,
                 ) -> Result<Self::Handle, TransportError> {
-                    self.retained =
-                        Some(Box::new(GatedUnconfirmedHttpHandle(Arc::clone(&self.state))));
+                    self.retained = Some(crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                    )));
                     Err(TransportError::UnconfirmedTermination("init EPERM".to_owned()))
                 }
 
-                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedHttpRequest>> {
+                fn take_unconfirmed_stop(
+                    &mut self,
+                ) -> Option<crate::transport::BoxedSpawnedHttpRequest> {
                     self.retained.take()
                 }
             }
