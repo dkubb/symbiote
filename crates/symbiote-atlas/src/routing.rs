@@ -1844,11 +1844,11 @@ mod tests {
                         );
 
                         let non_string_key =
-                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                            ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
                                 core::iter::once((1u32, 2u32)),
                             );
                         let non_str_err =
-                            <ActionExecutionPlan as serde::Deserialize>::deserialize(non_string_key)
+                            <ActionExecutionPlan as ::serde::Deserialize>::deserialize(non_string_key)
                                 .err()
                                 .map(|err| err.to_string());
                         assert!(
@@ -1891,13 +1891,11 @@ mod tests {
         }
 
         #[cfg(feature = "serde")]
-        mod serialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <ActionExecutionPlan as Serialize>::serialize as serialize::serialize"
-            )]
+        mod serde {
+            use super::*;
+
             mod serialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{BinToken, encode_tokens};
 
                 #[test]
@@ -1955,16 +1953,8 @@ mod tests {
                     assert_eq!(checked, Some(()));
                 }
             }
-        }
-
-        #[cfg(feature = "serde")]
-        mod deserialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <ActionExecutionPlan as Deserialize>::deserialize as deserialize::deserialize"
-            )]
             mod deserialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
                 };
@@ -2135,12 +2125,14 @@ mod tests {
                                 .is_some_and(|m| m.contains("<oversized>"))
                         );
                         let non_string_key =
-                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                            ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
                                 core::iter::once((1u32, 2u32)),
                             );
                         assert!(
-                            <ActionExecutionPlan as serde::Deserialize>::deserialize(non_string_key)
-                                .is_err()
+                            <ActionExecutionPlan as ::serde::Deserialize>::deserialize(
+                                non_string_key
+                            )
+                            .is_err()
                         );
                     });
                     assert_eq!(checked, Some(()));
@@ -2149,39 +2141,53 @@ mod tests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use proptest::prelude::Arbitrary;
-                use proptest::strategy::{Strategy, ValueTree};
-                use proptest::test_runner::TestRunner;
+        mod proptest {
+            use super::*;
 
-                use super::super::*;
+            mod arbitrary {
+                use super::*;
 
-                #[test]
-                fn generates_both_native_and_llm_plans_deterministically() {
-                    let strategy = <ActionExecutionPlan as Arbitrary>::arbitrary_with(());
-                    let mut runner = TestRunner::deterministic();
-                    let mut saw_native = false;
-                    let mut saw_llm = false;
-                    for _ in 0..32 {
-                        let generated = strategy.new_tree(&mut runner).map(|tree| {
-                            let plan = tree.current();
-                            match plan {
-                                ActionExecutionPlan::Native { .. } => {
-                                    assert_eq!(plan.token_cost_bound(), 0);
-                                    saw_native = true;
-                                }
-                                ActionExecutionPlan::Llm { .. } => {
-                                    assert!(plan.token_cost_bound() >= 1);
-                                    assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
-                                    saw_llm = true;
-                                }
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use ::proptest::prelude::Arbitrary;
+                        use ::proptest::strategy::{Strategy, ValueTree};
+                        use ::proptest::test_runner::TestRunner;
+
+                        use super::*;
+
+                        #[test]
+                        fn generates_both_native_and_llm_plans_deterministically() {
+                            let strategy = <ActionExecutionPlan as Arbitrary>::arbitrary_with(());
+                            let mut runner = TestRunner::deterministic();
+                            let mut saw_native = false;
+                            let mut saw_llm = false;
+                            for _ in 0..32 {
+                                let generated = strategy.new_tree(&mut runner).map(|tree| {
+                                    let plan = tree.current();
+                                    match plan {
+                                        ActionExecutionPlan::Native { .. } => {
+                                            assert_eq!(plan.token_cost_bound(), 0);
+                                            saw_native = true;
+                                        }
+                                        ActionExecutionPlan::Llm { .. } => {
+                                            assert!(plan.token_cost_bound() >= 1);
+                                            assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                                            saw_llm = true;
+                                        }
+                                    }
+                                });
+                                assert_eq!(generated, Ok(()));
                             }
-                        });
-                        assert_eq!(generated, Ok(()));
+                            assert!(saw_native);
+                            assert!(saw_llm);
+                        }
                     }
-                    assert!(saw_native);
-                    assert!(saw_llm);
                 }
             }
         }
@@ -2821,37 +2827,56 @@ mod tests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use proptest::prelude::Arbitrary;
-                use proptest::strategy::{Strategy, ValueTree};
-                use proptest::test_runner::TestRunner;
+        mod proptest {
+            use super::*;
 
-                use super::super::*;
+            mod arbitrary {
+                use super::*;
 
-                #[test]
-                fn generates_zero_llm_and_positive_llm_summaries_deterministically() {
-                    let strategy = <WorkflowCostSummary as Arbitrary>::arbitrary_with(());
-                    let mut runner = TestRunner::deterministic();
-                    let mut saw_zero_llm = false;
-                    let mut saw_positive_llm = false;
-                    for _ in 0..32 {
-                        let generated = strategy.new_tree(&mut runner).map(|tree| {
-                            let (native, llm, total, budget) = tree.current().into_parts();
-                            assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
-                            if llm == 0 {
-                                assert_eq!(budget, 0);
-                                saw_zero_llm = true;
-                            } else {
-                                assert!(budget >= u64::from(llm));
-                                assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
-                                saw_positive_llm = true;
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use ::proptest::prelude::Arbitrary;
+                        use ::proptest::strategy::{Strategy, ValueTree};
+                        use ::proptest::test_runner::TestRunner;
+
+                        use super::*;
+
+                        #[test]
+                        fn generates_zero_llm_and_positive_llm_summaries_deterministically() {
+                            let strategy = <WorkflowCostSummary as Arbitrary>::arbitrary_with(());
+                            let mut runner = TestRunner::deterministic();
+                            let mut saw_zero_llm = false;
+                            let mut saw_positive_llm = false;
+                            for _ in 0..32 {
+                                let generated = strategy.new_tree(&mut runner).map(|tree| {
+                                    let (native, llm, total, budget) = tree.current().into_parts();
+                                    assert_eq!(
+                                        u32::from(native) + u32::from(llm),
+                                        u32::from(total)
+                                    );
+                                    if llm == 0 {
+                                        assert_eq!(budget, 0);
+                                        saw_zero_llm = true;
+                                    } else {
+                                        assert!(budget >= u64::from(llm));
+                                        assert!(
+                                            budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET)
+                                        );
+                                        saw_positive_llm = true;
+                                    }
+                                });
+                                assert_eq!(generated, Ok(()));
                             }
-                        });
-                        assert_eq!(generated, Ok(()));
+                            assert!(saw_zero_llm);
+                            assert!(saw_positive_llm);
+                        }
                     }
-                    assert!(saw_zero_llm);
-                    assert!(saw_positive_llm);
                 }
             }
         }
@@ -3350,13 +3375,11 @@ mod proptests {
         }
 
         #[cfg(feature = "serde")]
-        mod serialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <ActionExecutionPlan as Serialize>::serialize as serialize::serialize"
-            )]
+        mod serde {
+            use super::*;
+
             mod serialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{BinToken, encode_tokens};
 
                 proptest! {
@@ -3415,16 +3438,8 @@ mod proptests {
                     }
                 }
             }
-        }
-
-        #[cfg(feature = "serde")]
-        mod deserialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <ActionExecutionPlan as Deserialize>::deserialize as deserialize::deserialize"
-            )]
             mod deserialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
                 };
@@ -3540,27 +3555,41 @@ mod proptests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use super::super::*;
+        mod proptest {
+            use super::*;
 
-                proptest! {
-                    #![proptest_config(ProptestConfig {
-                        max_local_rejects: 0,
-                        ..ProptestConfig::default()
-                    })]
+            mod arbitrary {
+                use super::*;
 
-                    #[test]
-                    fn generates_valid_native_and_llm_plans_without_rejections(
-                        plan in <ActionExecutionPlan as Arbitrary>::arbitrary_with(()),
-                    ) {
-                        match plan {
-                            ActionExecutionPlan::Native { .. } => {
-                                prop_assert_eq!(plan.token_cost_bound(), 0);
-                            }
-                            ActionExecutionPlan::Llm { .. } => {
-                                prop_assert!(plan.token_cost_bound() >= 1);
-                                prop_assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use super::*;
+
+                        proptest! {
+                            #![proptest_config(ProptestConfig {
+                                max_local_rejects: 0,
+                                ..ProptestConfig::default()
+                            })]
+
+                            #[test]
+                            fn generates_valid_native_and_llm_plans_without_rejections(
+                                plan in <ActionExecutionPlan as Arbitrary>::arbitrary_with(()),
+                            ) {
+                                match plan {
+                                    ActionExecutionPlan::Native { .. } => {
+                                        prop_assert_eq!(plan.token_cost_bound(), 0);
+                                    }
+                                    ActionExecutionPlan::Llm { .. } => {
+                                        prop_assert!(plan.token_cost_bound() >= 1);
+                                        prop_assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3620,28 +3649,42 @@ mod proptests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use super::super::*;
+        mod proptest {
+            use super::*;
 
-                proptest! {
-                    #![proptest_config(ProptestConfig {
-                        cases: 512,
-                        max_local_rejects: 0,
-                        ..ProptestConfig::default()
-                    })]
+            mod arbitrary {
+                use super::*;
 
-                    #[test]
-                    fn generates_valid_summaries_with_zero_local_rejects(
-                        summary in <WorkflowCostSummary as Arbitrary>::arbitrary_with(()),
-                    ) {
-                        let (native, llm, total, budget) = summary.into_parts();
-                        prop_assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
-                        if llm == 0 {
-                            prop_assert_eq!(budget, 0);
-                        } else {
-                            prop_assert!(budget >= u64::from(llm));
-                            prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use super::*;
+
+                        proptest! {
+                            #![proptest_config(ProptestConfig {
+                                cases: 512,
+                                max_local_rejects: 0,
+                                ..ProptestConfig::default()
+                            })]
+
+                            #[test]
+                            fn generates_valid_summaries_with_zero_local_rejects(
+                                summary in <WorkflowCostSummary as Arbitrary>::arbitrary_with(()),
+                            ) {
+                                let (native, llm, total, budget) = summary.into_parts();
+                                prop_assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
+                                if llm == 0 {
+                                    prop_assert_eq!(budget, 0);
+                                } else {
+                                    prop_assert!(budget >= u64::from(llm));
+                                    prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                                }
+                            }
                         }
                     }
                 }
