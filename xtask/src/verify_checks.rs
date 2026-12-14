@@ -4840,6 +4840,7 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
     check_manifest_no_legacy_verin_paths(&root_path, &root_raw)?;
     let root_table: toml::Table = toml::from_str(&root_raw)
         .map_err(|err| format!("failed to parse `{}`: {err}", root_path.display()))?;
+    check_no_verin_source_overrides(&root_table, &root_path)?;
     let root_rev = extract_root_verin_pin(&root_table, &root_path)?;
 
     let xtask_path = repo_root.join("xtask/Cargo.toml");
@@ -4848,6 +4849,7 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
     check_manifest_no_legacy_verin_paths(&xtask_path, &xtask_raw)?;
     let xtask_table: toml::Table = toml::from_str(&xtask_raw)
         .map_err(|err| format!("failed to parse `{}`: {err}", xtask_path.display()))?;
+    check_no_verin_source_overrides(&xtask_table, &xtask_path)?;
     check_xtask_verin_pin(&xtask_table, &xtask_path, &root_rev)?;
 
     let member_manifests = discover_workspace_member_manifests(repo_root, &root_table)?;
@@ -4858,6 +4860,7 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
         check_manifest_no_legacy_verin_paths(&manifest_path, &raw)?;
         let table: toml::Table = toml::from_str(&raw)
             .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        check_no_verin_source_overrides(&table, &manifest_path)?;
         check_member_verin_inheritance(&table, &manifest_path)?;
     }
 
@@ -4881,6 +4884,47 @@ fn check_manifest_no_legacy_verin_paths(manifest_path: &Path, raw: &str) -> Resu
                 "manifest `{}` references forbidden legacy path marker `{marker}`",
                 manifest_path.display(),
             ));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_verin_source_overrides(table: &toml::Table, path: &Path) -> Result<(), String> {
+    if let Some(patch_root) = table.get("patch").and_then(toml::Value::as_table) {
+        for (source_key, patch_val) in patch_root {
+            if is_verin_git_url(source_key) {
+                return Err(format!(
+                    "`{}` forbids `[patch.\"{source_key}\"]` override targeting `verin`",
+                    path.display(),
+                ));
+            }
+            if let Some(patch_entries) = patch_val.as_table() {
+                for (dep_key, dep_val) in patch_entries {
+                    if is_verin_dependency(dep_key, dep_val) {
+                        return Err(format!(
+                            "`{}` forbids `[patch.\"{source_key}\"].{dep_key}` override targeting `verin`",
+                            path.display(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(replace_tbl) = table.get("replace").and_then(toml::Value::as_table) {
+        for (spec_key, dep_val) in replace_tbl {
+            let targets_verin = if let Some((url, pkg_ver)) = spec_key.split_once('#') {
+                let pkg = pkg_ver.split(':').next().unwrap_or(pkg_ver);
+                is_verin_git_url(url) || is_verin_package_name(pkg)
+            } else {
+                let pkg = spec_key.split(':').next().unwrap_or(spec_key);
+                is_verin_package_name(pkg)
+            };
+            if targets_verin || is_verin_dependency(spec_key, dep_val) {
+                return Err(format!(
+                    "`{}` forbids `[replace]` override `{spec_key}` targeting `verin`",
+                    path.display(),
+                ));
+            }
         }
     }
     Ok(())
@@ -7537,6 +7581,93 @@ runs:
             "expected 40-char SHA validation error, got: {short_err}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn verin_pin_parity_rejects_cargo_patch_and_replace_overrides() -> Result<(), String> {
+        const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
+        let root_ok = format!(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"xtask\"]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+        let xtask_ok = format!(
+            "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+
+        let dir = TempDir::new("verin-pin-patch-overrides")?;
+        dir.write("Cargo.toml", &root_ok)?;
+        dir.write("xtask/Cargo.toml", &xtask_ok)?;
+        dir.write(
+            "crates/symbiote-petri/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\n",
+        )?;
+        dir.write(
+            "docs/verification.md",
+            &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
+        )?;
+        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+
+        // Unrelated `[patch.crates-io]` override must still be allowed.
+        dir.write(
+            "Cargo.toml",
+            &format!("{root_ok}\n[patch.crates-io]\nserde = {{ path = \"../local-serde\" }}\n"),
+        )?;
+        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+
+        for (label, patch_block, expected_err) in [
+            (
+                "root patch on canonical verin git url",
+                "[patch.\"https://github.com/dkubb/verin.git\"]\nverin = { path = \"../vs-next\" }\n",
+                "forbids `[patch.",
+            ),
+            (
+                "root patch on verin git url without .git",
+                "[patch.\"https://github.com/dkubb/verin\"]\nverin-core = { path = \"../vs-next/crates/verin-core\" }\n",
+                "forbids `[patch.",
+            ),
+            (
+                "root patch.crates-io targeting verin-core",
+                "[patch.crates-io]\nverin-core = { path = \"../vs-next/crates/verin-core\" }\n",
+                "forbids `[patch.",
+            ),
+            (
+                "root patch.crates-io renamed verin-macros",
+                "[patch.crates-io]\nvm = { package = \"verin-macros\", path = \"../local\" }\n",
+                "forbids `[patch.",
+            ),
+            (
+                "root patch.crates-io redirecting to dkubb/verin branch",
+                "[patch.crates-io]\nfoo = { git = \"https://github.com/dkubb/verin\", branch = \"main\" }\n",
+                "forbids `[patch.",
+            ),
+            (
+                "root legacy replace targeting verin",
+                "[replace]\n\"verin:0.0.0\" = { path = \"../vs-next\" }\n",
+                "forbids `[replace]`",
+            ),
+        ] {
+            dir.write("Cargo.toml", &format!("{root_ok}\n{patch_block}"))?;
+            let err = super::check_verin_pin_parity(&dir.path)
+                .err()
+                .ok_or_else(|| format!("expected override failure for `{label}`"))?;
+            assert!(
+                err.contains(expected_err),
+                "case `{label}` expected `{expected_err}`, got: {err}"
+            );
+        }
+        dir.write("Cargo.toml", &root_ok)?;
+
+        // xtask `[patch]` targeting Verin must also fail.
+        dir.write(
+            "xtask/Cargo.toml",
+            &format!(
+                "{xtask_ok}\n[patch.\"https://github.com/dkubb/verin.git\"]\nverin = {{ path = \"../vs-next\" }}\n"
+            ),
+        )?;
+        let xtask_err = super::check_verin_pin_parity(&dir.path)
+            .err()
+            .ok_or_else(|| "expected xtask patch override to fail".to_owned())?;
+        assert!(xtask_err.contains("forbids `[patch."), "unexpected error: {xtask_err}");
         Ok(())
     }
 }
