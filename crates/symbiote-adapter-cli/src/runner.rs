@@ -836,9 +836,56 @@ impl ProcessFailure {
     }
 }
 
-fn process_failure_error(failure: ProcessFailure) -> ProcessError {
+const ORPHAN_REAPER_POLL_MS: u64 = 10;
+
+trait OrphanStopHandle: Send {
+    fn try_confirm_stopped(&mut self) -> bool;
+}
+
+impl OrphanStopHandle for BoxedSpawnedProcess {
+    fn try_confirm_stopped(&mut self) -> bool {
+        self.kill().is_ok()
+            || matches!(
+                self.poll_stop_status(),
+                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
+            )
+    }
+}
+
+impl<C: ManagedChild + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
+    fn try_confirm_stopped(&mut self) -> bool {
+        self.kill().is_ok()
+            || matches!(
+                self.poll_stop_status(),
+                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
+            )
+    }
+}
+
+fn drive_orphan_stop_cleanup<H: OrphanStopHandle, Clk: ClockPort>(mut handle: H, clock: &Clk) {
+    while !handle.try_confirm_stopped() {
+        clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
+    }
+}
+
+fn adopt_orphan_stop_handle<H: OrphanStopHandle + 'static>(handle: H) {
+    let clock = SystemClock::new();
+    drop(
+        thread::Builder::new()
+            .name("symbiote-cli-orphan-reaper".to_owned())
+            .spawn(move || drive_orphan_stop_cleanup(handle, &clock)),
+    );
+}
+
+fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
     match failure {
-        ProcessFailure::Terminal(error) | ProcessFailure::Unconfirmed { error, .. } => error,
+        ProcessFailure::Terminal(error) => error,
+        ProcessFailure::Unconfirmed { error, stop_handle } => {
+            if let Some(handle) = stop_handle {
+                adopt_orphan_stop_handle(handle);
+            }
+            error
+        }
     }
 }
 
@@ -2629,7 +2676,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         budget_ms: u64,
     ) -> Result<ProcessOutput, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), None)
-            .map_err(process_failure_error)?
+            .map_err(adopt_failure_stop_handle)?
             .ok_or_else(|| {
                 ProcessError::IoFailed("process completed without captured output".to_owned())
             })
@@ -2661,7 +2708,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
-            .map_err(process_failure_error)
+            .map_err(adopt_failure_stop_handle)
     }
 
     fn run_with_stop_handle(
@@ -2735,11 +2782,31 @@ impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
     }
 }
 
+impl<C: ManagedChild + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
+    fn abort_or_adopt_on_drop(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        if self.kill().is_err() {
+            self.streams.clear();
+            let orphan = ManagedProcess {
+                lifecycle: self.lifecycle.take(),
+                streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                clock: SystemClock::new(),
+                deadline: MonotonicInstant::ZERO,
+                timeout: self.timeout,
+                post_exit_grace_ms: self.post_exit_grace_ms,
+                leader_probe_interval_ms: self.leader_probe_interval_ms,
+                last_leader_probe: None,
+            };
+            adopt_orphan_stop_handle(orphan);
+        }
+    }
+}
+
 impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
     fn drop(&mut self) {
-        if self.inner.is_active() {
-            drop(self.inner.kill());
-        }
+        self.inner.abort_or_adopt_on_drop();
     }
 }
 
@@ -2828,7 +2895,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_with_stop_handle(spec, Some(timeout), None).map_err(process_failure_error)
+        self.spawn_with_stop_handle(spec, Some(timeout), None).map_err(adopt_failure_stop_handle)
     }
 
     fn spawn_with_budget(
@@ -2838,7 +2905,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
         self.spawn_with_stop_handle(spec, Some(timeout), Some(budget_ms))
-            .map_err(process_failure_error)
+            .map_err(adopt_failure_stop_handle)
     }
 
     fn spawn_with_stop_handle(
@@ -3494,7 +3561,8 @@ impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
         spec: &CommandSpec,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        self.run_with_stop_handle(spec, None, None, Some(cancelled)).map_err(process_failure_error)
+        self.run_with_stop_handle(spec, None, None, Some(cancelled))
+            .map_err(adopt_failure_stop_handle)
     }
 
     fn run_cancellable_with_timeout(
@@ -3504,7 +3572,7 @@ impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), None, Some(cancelled))
-            .map_err(process_failure_error)
+            .map_err(adopt_failure_stop_handle)
     }
 
     fn run_cancellable_with_budget(
@@ -3515,7 +3583,7 @@ impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
-            .map_err(process_failure_error)
+            .map_err(adopt_failure_stop_handle)
     }
 
     fn run_with_stop_handle(
@@ -5387,6 +5455,82 @@ mod tests {
                 assert_eq!(poll_eperm_managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
                 assert_eq!(poll_eperm_managed.kill(), Ok(()));
                 assert_eq!(kills_eperm.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn abort_or_adopt_on_drop_retains_ownership_until_child_is_reaped() {
+                use std::io;
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                use std::sync::mpsc;
+
+                use super::super::super::{
+                    ActiveChild, GroupStopState, LeaderPoll, ManagedChild, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                };
+
+                struct SignalingChild {
+                    allow_reap: Arc<AtomicBool>,
+                    kill_calls: Arc<AtomicUsize>,
+                    reaped_tx: Option<mpsc::SyncSender<()>>,
+                }
+
+                impl ManagedChild for SignalingChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
+                        Ok(LeaderPoll::Running)
+                    }
+
+                    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                        if self.allow_reap.load(Ordering::Acquire) {
+                            if let Some(tx) = self.reaped_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(Some(ProcessExit::Signaled))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+
+                    fn send_kill(&mut self) -> io::Result<()> {
+                        let _ = self.kill_calls.fetch_add(1, Ordering::AcqRel);
+                        if self.allow_reap.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))
+                        }
+                    }
+
+                    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
+                        Ok(GroupStopState::NoLiveMembers)
+                    }
+                }
+
+                let allow_reap = Arc::new(AtomicBool::new(false));
+                let kill_calls = Arc::new(AtomicUsize::new(0));
+                let (reaped_tx, reaped_rx) = mpsc::sync_channel::<()>(1);
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(SignalingChild {
+                        allow_reap: Arc::clone(&allow_reap),
+                        kill_calls: Arc::clone(&kill_calls),
+                        reaped_tx: Some(reaped_tx),
+                    })),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+
+                // Initial drop kill fails; orphan reaper takes ownership instead of dropping child.
+                managed.abort_or_adopt_on_drop();
+                assert!(!managed.is_active());
+                assert!(kill_calls.load(Ordering::Acquire) >= 1);
+
+                // Release child later: orphan reaper keeps polling and reaps it cleanly.
+                allow_reap.store(true, Ordering::Release);
+                assert_eq!(reaped_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                assert!(kill_calls.load(Ordering::Acquire) >= 2);
             }
 
             #[test]
@@ -8083,6 +8227,83 @@ mod tests {
                                 .map(|o| o.as_ref().map(|p| p.stdout.as_str())),
                             Ok(Some("cancel-out"))
                         );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn legacy_run_cancellable_adopts_unconfirmed_stop_handle_in_reaper() {
+                    use std::sync::atomic::Ordering;
+                    use std::sync::mpsc;
+
+                    struct OrphanedProcHandle {
+                        allow_stop: Arc<AtomicBool>,
+                        stopped_tx: Option<mpsc::SyncSender<()>>,
+                    }
+
+                    impl SpawnedProcess for OrphanedProcHandle {
+                        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                            Ok(None)
+                        }
+
+                        fn kill(&mut self) -> Result<(), ProcessError> {
+                            if self.allow_stop.load(Ordering::Acquire) {
+                                if let Some(tx) = self.stopped_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                Ok(())
+                            } else {
+                                Err(ProcessError::IoFailed("EPERM".to_owned()))
+                            }
+                        }
+                    }
+
+                    struct UnconfirmedRunner {
+                        allow_stop: Arc<AtomicBool>,
+                        stopped_tx: Option<mpsc::SyncSender<()>>,
+                    }
+
+                    impl ProcessRunner for UnconfirmedRunner {
+                        fn run(
+                            &mut self,
+                            _spec: &CommandSpec,
+                        ) -> Result<ProcessOutput, ProcessError> {
+                            Err(ProcessError::UnconfirmedTermination("stuck".to_owned()))
+                        }
+
+                        fn run_with_stop_handle(
+                            &mut self,
+                            _spec: &CommandSpec,
+                            _timeout: Option<CliTimeoutSecs>,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure>
+                        {
+                            Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                                ProcessError::UnconfirmedTermination("stuck".to_owned()),
+                                crate::runner::BoxedSpawnedProcess::new(Box::new(
+                                    OrphanedProcHandle {
+                                        allow_stop: Arc::clone(&self.allow_stop),
+                                        stopped_tx: self.stopped_tx.take(),
+                                    },
+                                )),
+                            ))
+                        }
+                    }
+
+                    let checked = sample_spec("shared-orphan", &[], "").map(|spec| {
+                        let allow_stop = Arc::new(AtomicBool::new(false));
+                        let (stopped_tx, stopped_rx) = mpsc::sync_channel::<()>(1);
+                        let mut shared = SharedProcessRunner::new(UnconfirmedRunner {
+                            allow_stop: Arc::clone(&allow_stop),
+                            stopped_tx: Some(stopped_tx),
+                        });
+                        assert_eq!(
+                            shared.run_cancellable(&spec, &AtomicBool::new(false)),
+                            Err(ProcessError::UnconfirmedTermination("stuck".to_owned()))
+                        );
+                        allow_stop.store(true, Ordering::Release);
+                        assert_eq!(stopped_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
                     });
                     assert_eq!(checked, Some(()));
                 }
