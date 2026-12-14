@@ -960,76 +960,265 @@ verin::verus! {
         }
     }
 
-    /// Prove that structural `WorkflowNet::splice` preserves exact `Terminal` in-degree `1`
-    /// on every parent `Terminal` place when `target_outputs` is replaced by fresh
-    /// `spliced_entry` and `child.exit()` has exact in-degree `1` whenever `target_outputs`
-    /// writes to `term`.
+    /// Substitute every occurrence of `child_exit` in `child_outputs` with `target_outputs`,
+    /// remapping all non-exit child places through `place_map`.
+    pub open spec fn spec_substitute_child_outputs(
+        child_outputs: Seq<u16>,
+        child_exit: u16,
+        target_outputs: Seq<u16>,
+        place_map: Map<u16, u16>,
+    ) -> Seq<u16>
+        decreases child_outputs.len(),
+    {
+        if child_outputs.len() == 0 {
+            Seq::empty()
+        } else {
+            let prefix = spec_substitute_child_outputs(
+                child_outputs.drop_last(),
+                child_exit,
+                target_outputs,
+                place_map,
+            );
+            if child_outputs.last() == child_exit {
+                prefix + target_outputs
+            } else {
+                prefix.push(place_map[child_outputs.last()])
+            }
+        }
+    }
+
+    /// Prove that substituting `child_exit -> target_outputs` in `child_outputs` yields exact
+    /// multiplicity `spec_count_in_seq(child_outputs, child_exit) * spec_count_in_seq(target_outputs, term)`
+    /// for every parent place `term` disjoint from remapped non-exit child places.
+    pub proof fn lemma_substitute_child_outputs_count(
+        child_outputs: Seq<u16>,
+        child_exit: u16,
+        target_outputs: Seq<u16>,
+        place_map: Map<u16, u16>,
+        term: u16,
+    )
+        requires
+            forall|k: int|
+                0 <= k < child_outputs.len() && (#[trigger] child_outputs[k]) != child_exit
+                ==> (
+                    place_map.dom().contains(child_outputs[k])
+                    && place_map[child_outputs[k]] != term
+                ),
+        ensures
+            spec_count_in_seq(
+                spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map),
+                term,
+            ) == spec_count_in_seq(child_outputs, child_exit)
+                * spec_count_in_seq(target_outputs, term),
+        decreases child_outputs.len(),
+    {
+        if child_outputs.len() == 0 {
+            let sub =
+                spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map);
+            assert(sub.len() == 0);
+            assert(spec_count_in_seq(sub, term) == 0);
+            assert(spec_count_in_seq(child_outputs, child_exit) == 0);
+            let tgt_count = spec_count_in_seq(target_outputs, term);
+            assert(0nat * tgt_count == 0nat) by (nonlinear_arith);
+        } else {
+            let prefix_raw = child_outputs.drop_last();
+            let last_idx = child_outputs.len() - 1;
+            assert(child_outputs[last_idx] == child_outputs.last());
+            assert forall|k: int|
+                0 <= k < prefix_raw.len() && (#[trigger] prefix_raw[k]) != child_exit
+                implies (
+                    place_map.dom().contains(prefix_raw[k])
+                    && place_map[prefix_raw[k]] != term
+                )
+            by {
+                assert(prefix_raw[k] == child_outputs[k]);
+            };
+            lemma_substitute_child_outputs_count(prefix_raw, child_exit, target_outputs, place_map, term);
+            let prefix_sub =
+                spec_substitute_child_outputs(prefix_raw, child_exit, target_outputs, place_map);
+            let prev_exit = spec_count_in_seq(prefix_raw, child_exit);
+            let tgt_count = spec_count_in_seq(target_outputs, term);
+            if child_outputs.last() == child_exit {
+                lemma_count_concat(prefix_sub, target_outputs, term);
+                assert((prev_exit + 1) * tgt_count == prev_exit * tgt_count + tgt_count)
+                    by (nonlinear_arith);
+            } else {
+                let mapped_last = place_map[child_outputs.last()];
+                let pushed = prefix_sub.push(mapped_last);
+                assert(pushed.drop_last() =~= prefix_sub);
+                assert(pushed.last() == mapped_last);
+                assert(mapped_last != term);
+                assert(spec_count_in_seq(pushed, term) == spec_count_in_seq(prefix_sub, term));
+            }
+        }
+    }
+
+    /// Prove that structural `WorkflowNet::splice` with full `child_exit -> target_outputs`
+    /// substitution yields exact `Terminal` in-degree
+    /// `count(other_parent_outputs, term) + count(child_outputs, child_exit) * count(target_outputs, term)`.
+    ///
+    /// Consequently, parent `Terminal` in-degree `1` is preserved if and only if either
+    /// `target_outputs` does not write `term` or `child.exit()` has exact in-degree `1`.
     pub proof fn splice_preserves_terminal_in_degree(
         other_parent_outputs: Seq<u16>,
         target_outputs: Seq<u16>,
-        remapped_child_non_exit_outputs: Seq<u16>,
+        child_outputs: Seq<u16>,
+        child_exit: u16,
+        place_map: Map<u16, u16>,
         spliced_entry: u16,
         term: u16,
     )
         requires
             spec_count_in_seq(other_parent_outputs + target_outputs, term) == 1,
             spliced_entry != term,
-            spec_count_in_seq(remapped_child_non_exit_outputs, term) == 0,
+            forall|k: int|
+                0 <= k < child_outputs.len() && (#[trigger] child_outputs[k]) != child_exit
+                ==> (
+                    place_map.dom().contains(child_outputs[k])
+                    && place_map[child_outputs[k]] != term
+                ),
         ensures
             ({
                 let rewired_parent_outputs = other_parent_outputs + Seq::empty().push(spliced_entry);
-                let spliced_outputs =
-                    rewired_parent_outputs + remapped_child_non_exit_outputs + target_outputs;
-                spec_count_in_seq(spliced_outputs, term) == 1
+                let substituted_child_outputs =
+                    spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map);
+                let spliced_outputs = rewired_parent_outputs + substituted_child_outputs;
+                spec_count_in_seq(spliced_outputs, term)
+                    == spec_count_in_seq(other_parent_outputs, term)
+                        + spec_count_in_seq(child_outputs, child_exit)
+                            * spec_count_in_seq(target_outputs, term)
             }),
-            // Contrast: keeping `target_outputs` on `target` AND adding `target_outputs` from
-            // `child.exit()` doubles the in-degree of any targeted parent `Terminal`.
-            spec_count_in_seq(target_outputs, term) == 1 ==> (
+            ({
+                let rewired_parent_outputs = other_parent_outputs + Seq::empty().push(spliced_entry);
+                let substituted_child_outputs =
+                    spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map);
+                let spliced_outputs = rewired_parent_outputs + substituted_child_outputs;
+                (spec_count_in_seq(spliced_outputs, term) == 1)
+                    <==> (spec_count_in_seq(target_outputs, term) == 0
+                        || spec_count_in_seq(child_outputs, child_exit) == 1)
+            }),
+            // Contrast: keeping `target_outputs` on `target` AND adding substituted child outputs
+            // with `child_exit` in-degree >= 1 violates exact in-degree 1 whenever `target_outputs`
+            // writes to `term`.
+            (spec_count_in_seq(target_outputs, term) == 1
+                && spec_count_in_seq(child_outputs, child_exit) >= 1) ==> (
                 spec_count_in_seq(
                     (other_parent_outputs + target_outputs)
-                        + remapped_child_non_exit_outputs
-                        + target_outputs,
+                        + spec_substitute_child_outputs(
+                            child_outputs,
+                            child_exit,
+                            target_outputs,
+                            place_map,
+                        ),
                     term,
-                ) == 2
+                ) >= 2
             ),
     {
         lemma_count_concat(other_parent_outputs, target_outputs, term);
+        lemma_substitute_child_outputs_count(child_outputs, child_exit, target_outputs, place_map, term);
+
         let entry_seq = Seq::empty().push(spliced_entry);
         assert(entry_seq.len() == 1);
         assert(entry_seq.drop_last().len() == 0);
         assert(entry_seq.last() == spliced_entry);
         assert(spec_count_in_seq(entry_seq.drop_last(), term) == 0);
         assert(spec_count_in_seq(entry_seq, term) == 0);
+
         let rewired_parent = other_parent_outputs + entry_seq;
         lemma_count_concat(other_parent_outputs, entry_seq, term);
-        let prefix = rewired_parent + remapped_child_non_exit_outputs;
-        lemma_count_concat(rewired_parent, remapped_child_non_exit_outputs, term);
-        lemma_count_concat(prefix, target_outputs, term);
 
-        let unrewired = (other_parent_outputs + target_outputs) + remapped_child_non_exit_outputs;
-        lemma_count_concat(other_parent_outputs + target_outputs, remapped_child_non_exit_outputs, term);
-        lemma_count_concat(unrewired, target_outputs, term);
+        let substituted =
+            spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map);
+        lemma_count_concat(rewired_parent, substituted, term);
+        lemma_count_concat(other_parent_outputs + target_outputs, substituted, term);
+
+        let other_c = spec_count_in_seq(other_parent_outputs, term);
+        let tgt_c = spec_count_in_seq(target_outputs, term);
+        let exit_c = spec_count_in_seq(child_outputs, child_exit);
+        assert((other_c + exit_c * tgt_c == 1) <==> (tgt_c == 0 || exit_c == 1))
+            by (nonlinear_arith)
+            requires
+                other_c + tgt_c == 1,
+        ;
+        assert(tgt_c == 1 && exit_c >= 1 ==> 1 + exit_c * tgt_c >= 2)
+            by (nonlinear_arith);
     }
 
-    /// Prove that scope-wide place and transition budgets (`<= 256`) keep reserved IDs plus
-    /// newly allocated continuation IDs strictly within the `1..=4096` domain so fresh ID
-    /// allocation always yields exact cardinality.
+    /// Sum of physical place counts across every active isolated continuation in a scope.
+    pub open spec fn spec_sum_physical_places(cont_places: Seq<Seq<u16>>) -> nat
+        decreases cont_places.len(),
+    {
+        if cont_places.len() == 0 {
+            0
+        } else {
+            spec_sum_physical_places(cont_places.drop_last()) + cont_places.last().len()
+        }
+    }
+
+    /// Sum of logical place counts (`places.len() - 1`, excluding each continuation's exit)
+    /// across every active isolated continuation in a scope.
+    pub open spec fn spec_sum_logical_places(cont_places: Seq<Seq<u16>>) -> nat
+        decreases cont_places.len(),
+    {
+        if cont_places.len() == 0 {
+            0
+        } else {
+            spec_sum_logical_places(cont_places.drop_last()) + (cont_places.last().len() - 1) as nat
+        }
+    }
+
+    /// Prove that when every continuation `WorkflowNet` declares at least 2 places (distinct
+    /// `entry` and `exit`), total physical places equals logical places plus continuation count,
+    /// and the number of continuations is bounded by their total logical places.
+    pub proof fn lemma_continuation_physical_vs_logical_places(cont_places: Seq<Seq<u16>>)
+        requires
+            forall|i: int| 0 <= i < cont_places.len() ==> (#[trigger] cont_places[i]).len() >= 2,
+        ensures
+            spec_sum_physical_places(cont_places)
+                == spec_sum_logical_places(cont_places) + cont_places.len(),
+            cont_places.len() <= spec_sum_logical_places(cont_places),
+        decreases cont_places.len(),
+    {
+        if cont_places.len() > 0 {
+            let prefix = cont_places.drop_last();
+            assert forall|i: int| 0 <= i < prefix.len() implies (#[trigger] prefix[i]).len() >= 2 by {
+                assert(prefix[i] == cont_places[i]);
+            };
+            assert(cont_places[cont_places.len() - 1] == cont_places.last());
+            lemma_continuation_physical_vs_logical_places(prefix);
+        }
+    }
+
+    /// Prove that scope-wide logical place and transition budgets (`<= 256`) bound the actual
+    /// reserved place and transition identifier slices so `allocate_fresh_place_ids` and
+    /// `allocate_fresh_transition_ids` always satisfy their exact-cardinality postconditions.
     pub proof fn isolated_splice_fresh_ids_fit(
-        logical_places: nat,
-        continuation_count: nat,
+        active_places: Seq<u16>,
+        cont_places: Seq<Seq<u16>>,
+        existing_places_raw: Seq<u16>,
         child_places: nat,
-        existing_transitions: nat,
+        existing_transitions_raw: Seq<u16>,
+        active_transitions: nat,
+        cont_transitions: nat,
         child_transitions: nat,
     )
         requires
-            logical_places <= 256,
-            continuation_count <= 256,
+            forall|i: int| 0 <= i < cont_places.len() ==> (#[trigger] cont_places[i]).len() >= 2,
+            active_places.len() + spec_sum_logical_places(cont_places) <= 256,
             child_places <= 256,
-            existing_transitions + child_transitions <= 256,
+            existing_places_raw.len() <= active_places.len() + spec_sum_physical_places(cont_places),
+            existing_transitions_raw.len() <= active_transitions + cont_transitions,
+            active_transitions + cont_transitions + child_transitions <= 256,
         ensures
-            logical_places + continuation_count + child_places <= 4096,
-            existing_transitions + child_transitions <= 4096,
+            cont_places.len() <= 256,
+            existing_places_raw.len() + child_places <= 4096,
+            spec_fresh_count_in_range(existing_places_raw, 1, 4096) >= child_places,
+            existing_transitions_raw.len() + child_transitions <= 4096,
+            spec_fresh_count_in_range(existing_transitions_raw, 1, 4096) >= child_transitions,
     {
+        lemma_continuation_physical_vs_logical_places(cont_places);
+        lemma_fresh_count_lower_bound(existing_places_raw, 1, 4096);
+        lemma_fresh_count_lower_bound(existing_transitions_raw, 1, 4096);
     }
 }
 
