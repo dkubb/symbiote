@@ -759,46 +759,89 @@ mod proptests {
 
                 #[test]
                 fn rejects_intra_batch_duplicates_against_empty_catalog_without_register_calls(
-                    count in 1usize..=6usize,
+                    versions in prop::collection::vec(1u16..=u16::MAX, 1..=6),
                     dup_raw in 0usize..6usize,
                     offset_raw in 0usize..6usize,
+                    alt_step in 1u16..u16::MAX,
                 ) {
+                    let count = versions.len();
                     let dup_idx = dup_raw % count;
                     let insert_pos = (dup_idx + 1) + (offset_raw % (count - dup_idx));
-                    let batch: Option<Vec<Pattern<String>>> = (0..count)
-                        .map(|idx| {
+                    let dup_raw_ver = versions[dup_idx];
+                    let span = u16::MAX - dup_raw_ver;
+                    let alt_raw_ver = if alt_step <= span {
+                        dup_raw_ver + alt_step
+                    } else {
+                        alt_step - span
+                    };
+                    let batch: Option<Vec<Pattern<String>>> = versions
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &raw_ver)| {
                             PatternId::try_new(alloc::format!("core/item-{idx}"))
                                 .ok()
+                                .zip(PatternVersion::try_new(raw_ver).ok())
                                 .zip(sequence(vec![alloc::format!("act-{idx}")]).ok())
-                                .map(|(id, wf)| {
-                                    Pattern::new(id, PatternVersion::const_new::<1>(), wf)
-                                })
+                                .map(|((id, version), wf)| Pattern::new(id, version, wf))
                         })
                         .collect();
+                    let extras = PatternVersion::try_new(alt_raw_ver)
+                        .ok()
+                        .zip(sequence(vec!["act-alt".to_owned()]).ok())
+                        .zip(sequence(vec!["act-dup".to_owned()]).ok());
                     prop_assert!(batch.is_some());
-                    if let Some(mut batch) = batch {
+                    prop_assert!(extras.is_some());
+                    if let (Some(mut batch), Some(((alt_ver, alt_wf), dup_wf))) = (batch, extras) {
                         let duplicated = batch[dup_idx].clone();
-                        let dup_wf = sequence(vec!["act-dup".to_owned()]).ok();
-                        prop_assert!(dup_wf.is_some());
-                        if let Some(dup_wf) = dup_wf {
-                            let repeated = Pattern::new(
-                                duplicated.id().clone(),
-                                duplicated.version(),
-                                dup_wf,
-                            );
-                            batch.insert(insert_pos, repeated);
+                        let sibling = Pattern::new(duplicated.id().clone(), alt_ver, alt_wf);
 
-                            let mut empty_cat = PropDefaultBatchCatalog::new(None);
-                            prop_assert_eq!(
-                                empty_cat.register_batch(batch),
-                                Err(CatalogError::DuplicateVersion {
-                                    id: duplicated.id().clone(),
-                                    version: duplicated.version(),
-                                })
-                            );
-                            prop_assert_eq!(empty_cat.calls, 0);
-                            prop_assert!(empty_cat.inner.is_empty());
-                        }
+                        // Positive control: same PatternId with a different PatternVersion
+                        // succeeds both intra-batch and against a pre-seeded catalog.
+                        let mut distinct_ver_batch = batch.clone();
+                        distinct_ver_batch.insert(insert_pos, sibling.clone());
+                        let mut distinct_cat = PropDefaultBatchCatalog::new(None);
+                        prop_assert_eq!(distinct_cat.register_batch(distinct_ver_batch), Ok(()));
+                        prop_assert_eq!(distinct_cat.calls, count + 1);
+                        prop_assert_eq!(distinct_cat.inner.len(), count + 1);
+                        prop_assert_eq!(
+                            distinct_cat.get(duplicated.id(), duplicated.version()),
+                            Some(&duplicated)
+                        );
+                        prop_assert_eq!(distinct_cat.get(duplicated.id(), alt_ver), Some(&sibling));
+
+                        let mut seeded_other_ver = PropDefaultBatchCatalog::new(None);
+                        prop_assert_eq!(seeded_other_ver.inner.register(sibling.clone()), Ok(()));
+                        prop_assert_eq!(seeded_other_ver.register_batch(batch.clone()), Ok(()));
+                        prop_assert_eq!(seeded_other_ver.calls, count);
+                        prop_assert_eq!(seeded_other_ver.inner.len(), count + 1);
+                        prop_assert_eq!(
+                            seeded_other_ver.get(duplicated.id(), duplicated.version()),
+                            Some(&duplicated)
+                        );
+                        prop_assert_eq!(
+                            seeded_other_ver.get(duplicated.id(), alt_ver),
+                            Some(&sibling)
+                        );
+
+                        // Negative case: same PatternId and same PatternVersion is rejected
+                        // before any register() call.
+                        let repeated = Pattern::new(
+                            duplicated.id().clone(),
+                            duplicated.version(),
+                            dup_wf,
+                        );
+                        batch.insert(insert_pos, repeated);
+
+                        let mut empty_cat = PropDefaultBatchCatalog::new(None);
+                        prop_assert_eq!(
+                            empty_cat.register_batch(batch),
+                            Err(CatalogError::DuplicateVersion {
+                                id: duplicated.id().clone(),
+                                version: duplicated.version(),
+                            })
+                        );
+                        prop_assert_eq!(empty_cat.calls, 0);
+                        prop_assert!(empty_cat.inner.is_empty());
                     }
                 }
             }
