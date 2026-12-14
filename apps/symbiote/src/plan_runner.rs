@@ -2392,14 +2392,16 @@ fn validate_resume_snapshot_and_plan(
     Ok(())
 }
 
-fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
+fn open_fresh_persistent_logs_and_bindings_with_race_hooks<O, G, C>(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
     initial_context: &Context<String>,
+    before_open: O,
     after_guard: G,
     before_commit: C,
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
 where
+    O: FnOnce(),
     G: FnOnce(&Path) -> Result<(), AppError>,
     C: FnOnce(&Path) -> Result<(), AppError>,
 {
@@ -2407,6 +2409,7 @@ where
         .check_byte_limit()
         .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
+    before_open();
     let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
     persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _>(
@@ -2433,6 +2436,27 @@ where
             },
         )
         .map_err(|err| err.0)
+}
+
+fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
+    state_dir: &StateDirPath,
+    encoded_bindings: &SerializedPlanBindings,
+    initial_context: &Context<String>,
+    after_guard: G,
+    before_commit: C,
+) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
+where
+    G: FnOnce(&Path) -> Result<(), AppError>,
+    C: FnOnce(&Path) -> Result<(), AppError>,
+{
+    open_fresh_persistent_logs_and_bindings_with_race_hooks(
+        state_dir,
+        encoded_bindings,
+        initial_context,
+        || {},
+        after_guard,
+        before_commit,
+    )
 }
 
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
@@ -5139,6 +5163,107 @@ tasks:
                 assert!(!bindings_path.exists());
                 assert!(!state_path.join("event_log.jsonl").exists());
                 assert!(!state_path.join("contexts.jsonl").exists());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn full_fresh_startup_invokes_under_lock_guard_after_readonly_preflight() {
+            use symbiote_runtime::EventLogStore as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("full-startup-under-guard").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
+
+                // 1. Full startup path MUST invoke validate_fresh_state_under_guard under the
+                //    session locks when the directory becomes populated after readonly preflight.
+                let raced_dir = tmp.path.join("raced-nonempty");
+                fs::create_dir(&raced_dir).ok()?;
+                let raced_state = tmp.state_dir("raced-nonempty")?;
+                let competing_bindings = raced_dir.join("plan_bindings.json");
+                let mut after_guard_called = false;
+                let mut before_commit_called = false;
+                let raced_res =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_race_hooks(
+                        &raced_state,
+                        &encoded,
+                        &small_ctx,
+                        || {
+                            drop(fs::write(&competing_bindings, b"{\"raced\":true}"));
+                        },
+                        |_| {
+                            after_guard_called = true;
+                            Ok(())
+                        },
+                        |_| {
+                            before_commit_called = true;
+                            Ok(())
+                        },
+                    );
+                assert!(matches!(
+                    raced_res,
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("not empty")
+                ));
+                assert!(!after_guard_called);
+                assert!(!before_commit_called);
+                assert!(!raced_dir.join("event_log.jsonl").exists());
+                assert!(!raced_dir.join("contexts.jsonl").exists());
+                assert_eq!(
+                    fs::read(&competing_bindings).ok().as_deref(),
+                    Some(&b"{\"raced\":true}"[..])
+                );
+
+                // 2. Full startup path rejects a non-empty event log snapshot raced in after
+                //    readonly preflight before materializing contexts or plan bindings.
+                let raced_ev_dir = tmp.path.join("raced-event-log");
+                fs::create_dir(&raced_ev_dir).ok()?;
+                let raced_ev_state = tmp.state_dir("raced-event-log")?;
+                let mut ev_after_guard = false;
+                let raced_ev_res =
+                    super::super::open_fresh_persistent_logs_and_bindings_with_race_hooks(
+                        &raced_ev_state,
+                        &encoded,
+                        &small_ctx,
+                        || {
+                            if let Ok(mut store) =
+                                symbiote_runtime::FileEventLogStore::open(&raced_ev_dir)
+                                && let Ok(id) = symbiote_event_log::EventId::try_new(1, 1)
+                            {
+                                drop(store.persist_rejected(id, "raced"));
+                            }
+                        },
+                        |_| {
+                            ev_after_guard = true;
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    );
+                assert!(matches!(
+                    raced_ev_res,
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("already contains an event log")
+                ));
+                assert!(!ev_after_guard);
+                assert!(!raced_ev_dir.join("contexts.jsonl").exists());
+                assert!(!raced_ev_dir.join("plan_bindings.json").exists());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
