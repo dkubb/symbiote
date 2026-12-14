@@ -845,6 +845,75 @@ verin::verus! {
             &self.inner
         }
     }
+
+    /// Validated POSIX environment variable name nominated for explicit,
+    /// scoped per-provider opt-in secret forwarding.
+    ///
+    /// Carries only the variable name — never its secret value — and remains
+    /// nominally distinct from [`OperationalEnvVarName`] so operational and
+    /// secret passthrough sets cannot be conflated.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SecretEnvVarName {
+        inner: EnvVarName,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for SecretEnvVarName {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.inner@
+        }
+    }
+
+    impl SecretEnvVarName {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_is_valid_posix_env_name(self.inner@)
+        }
+
+        /// Wrap a validated [`EnvVarName`] as an explicit [`SecretEnvVarName`].
+        #[inline]
+        #[must_use]
+        pub fn from_env_var_name(name: EnvVarName) -> (out: Self)
+            ensures
+                out@ == name@,
+                spec_is_valid_posix_env_name(out@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&name);
+            }
+            Self { inner: name }
+        }
+
+        /// Borrow the validated secret environment variable name as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_is_valid_posix_env_name(self@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Borrow the underlying validated [`EnvVarName`].
+        #[inline]
+        #[must_use]
+        pub fn as_env_var_name(&self) -> (out: &EnvVarName)
+            ensures
+                out@ == self@,
+                spec_is_valid_posix_env_name(out@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            &self.inner
+        }
+    }
 }
 
 impl fmt::Display for EnvVarNameError {
@@ -1002,6 +1071,65 @@ impl<'de> serde::Deserialize<'de> for OperationalEnvVarName {
     }
 }
 
+impl Clone for SecretEnvVarName {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl SecretEnvVarName {
+    /// Validate `raw` against POSIX environment variable syntax and construct a
+    /// [`SecretEnvVarName`] for explicit opt-in forwarding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvVarNameError`] if `raw` fails POSIX [`EnvVarName`]
+    /// validation.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, EnvVarNameError> {
+        EnvVarName::try_new(raw).map(Self::from_env_var_name)
+    }
+}
+
+impl fmt::Display for SecretEnvVarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SecretEnvVarName {
+    type Err = EnvVarNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+impl TryFrom<&str> for SecretEnvVarName {
+    type Error = EnvVarNameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::from_str(value)
+    }
+}
+
+impl serde::Serialize for SecretEnvVarName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretEnvVarName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        EnvVarName::deserialize(deserializer).map(Self::from_env_var_name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -1009,8 +1137,134 @@ mod tests {
     use super::{
         BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName,
         EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
-        OperationalEnvVarName, OperationalEnvVarNameError,
+        OperationalEnvVarName, OperationalEnvVarNameError, SecretEnvVarName,
     };
+
+    mod secret_env_var_name {
+        use super::*;
+
+        mod try_new {
+            use super::*;
+
+            #[test]
+            fn accepts_valid_secret_and_general_names_and_rejects_invalid() {
+                let openai = SecretEnvVarName::try_new("OPENAI_API_KEY");
+                assert_eq!(openai.as_ref().map(SecretEnvVarName::as_str), Ok("OPENAI_API_KEY"));
+                assert_eq!(
+                    openai.as_ref().map(|v| v.as_env_var_name().as_str()),
+                    Ok("OPENAI_API_KEY")
+                );
+
+                let gemini = SecretEnvVarName::try_new("GEMINI_API_KEY");
+                assert_eq!(gemini.as_ref().map(SecretEnvVarName::as_str), Ok("GEMINI_API_KEY"));
+
+                assert_eq!(
+                    SecretEnvVarName::try_new(""),
+                    Err(EnvVarNameError::ByteLen { actual: 0 })
+                );
+                assert_eq!(SecretEnvVarName::try_new("9BAD"), Err(EnvVarNameError::LeadingDigit));
+                assert_eq!(SecretEnvVarName::try_new("BAD=VAL"), Err(EnvVarNameError::InvalidChar));
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            #[test]
+            fn clones_preserving_exact_secret_name() {
+                let name = SecretEnvVarName::try_new("OPENAI_API_KEY").ok();
+                assert_eq!(name.clone(), name);
+            }
+        }
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn formats_inner_secret_name() {
+                        let name = SecretEnvVarName::try_new("GEMINI_API_KEY").ok();
+                        assert_eq!(
+                            name.as_ref().map(ToString::to_string).as_deref(),
+                            Some("GEMINI_API_KEY")
+                        );
+                    }
+                }
+            }
+        }
+
+        mod from_str {
+            use super::*;
+
+            #[test]
+            fn parses_valid_and_rejects_invalid_names() {
+                assert_eq!(
+                    SecretEnvVarName::from_str("OPENAI_API_KEY")
+                        .as_ref()
+                        .map(SecretEnvVarName::as_str),
+                    Ok("OPENAI_API_KEY")
+                );
+                assert_eq!(SecretEnvVarName::from_str("1KEY"), Err(EnvVarNameError::LeadingDigit));
+            }
+        }
+
+        mod try_from {
+            use super::*;
+
+            mod str {
+                use super::*;
+
+                #[test]
+                fn converts_str_and_rejects_invalid_names() {
+                    assert_eq!(
+                        SecretEnvVarName::try_from("ANTHROPIC_API_KEY")
+                            .as_ref()
+                            .map(SecretEnvVarName::as_str),
+                        Ok("ANTHROPIC_API_KEY")
+                    );
+                    assert_eq!(
+                        SecretEnvVarName::try_from("BAD=KEY"),
+                        Err(EnvVarNameError::InvalidChar)
+                    );
+                }
+            }
+        }
+
+        mod serde {
+            use super::*;
+
+            mod serialize {
+                use super::*;
+
+                #[test]
+                fn serializes_as_json_string() {
+                    let name = SecretEnvVarName::try_new("OPENAI_API_KEY").ok();
+                    let encoded = name.as_ref().and_then(|v| serde_json::to_string(v).ok());
+                    assert_eq!(encoded.as_deref(), Some("\"OPENAI_API_KEY\""));
+                }
+            }
+
+            mod deserialize {
+                use super::*;
+
+                #[test]
+                fn deserializes_valid_and_rejects_invalid_json() {
+                    let parsed = serde_json::from_str::<SecretEnvVarName>("\"OPENAI_API_KEY\"");
+                    assert_eq!(
+                        parsed.as_ref().map(SecretEnvVarName::as_str).ok(),
+                        Some("OPENAI_API_KEY")
+                    );
+                    assert!(serde_json::from_str::<SecretEnvVarName>("\"1BAD\"").is_err());
+                    assert!(serde_json::from_str::<SecretEnvVarName>("123").is_err());
+                }
+            }
+        }
+    }
 
     mod operational_env_var_name_error {
         use super::*;
@@ -1483,8 +1737,150 @@ mod proptests {
     use super::{
         CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName, EnvVarNameError,
         MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
-        OperationalEnvVarName, OperationalEnvVarNameError,
+        OperationalEnvVarName, OperationalEnvVarNameError, SecretEnvVarName,
     };
+
+    mod secret_env_var_name {
+        use super::*;
+
+        mod try_new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn accepts_valid_posix_names_and_rejects_leading_digits(
+                    valid in valid_posix_env_strategy(),
+                    digit in b'0'..=b'9',
+                ) {
+                    let ok = SecretEnvVarName::try_new(valid.clone());
+                    prop_assert_eq!(ok.as_ref().map(SecretEnvVarName::as_str), Ok(valid.as_str()));
+                    prop_assert_eq!(
+                        ok.as_ref().map(|v| v.as_env_var_name().as_str()),
+                        Ok(valid.as_str())
+                    );
+
+                    let bad = format!("{}KEY", char::from(digit));
+                    prop_assert_eq!(
+                        SecretEnvVarName::try_new(bad),
+                        Err(EnvVarNameError::LeadingDigit)
+                    );
+                }
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn clone_equals_original(valid in valid_posix_env_strategy()) {
+                    if let Ok(secret) = SecretEnvVarName::try_new(valid) {
+                        let cloned = secret.clone();
+                        prop_assert_eq!(cloned.as_str(), secret.as_str());
+                        prop_assert_eq!(cloned, secret);
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn display_matches_as_str(valid in valid_posix_env_strategy()) {
+                            if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
+                                prop_assert_eq!(secret.to_string(), valid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod from_str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_try_new(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                    prop_assert_eq!(SecretEnvVarName::from_str(&valid), SecretEnvVarName::try_new(valid));
+                    let bad = format!("{}X", char::from(digit));
+                    prop_assert_eq!(SecretEnvVarName::from_str(&bad), Err(EnvVarNameError::LeadingDigit));
+                }
+            }
+        }
+
+        mod try_from {
+            use super::*;
+
+            mod str {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn agrees_with_from_str(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                        prop_assert_eq!(
+                            SecretEnvVarName::try_from(valid.as_str()),
+                            SecretEnvVarName::from_str(&valid)
+                        );
+                        let bad = format!("{}Y", char::from(digit));
+                        prop_assert_eq!(
+                            SecretEnvVarName::try_from(bad.as_str()),
+                            Err(EnvVarNameError::LeadingDigit)
+                        );
+                    }
+                }
+            }
+        }
+
+        mod serde {
+            use super::*;
+
+            mod serialize {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn serializes_to_exact_json_string(valid in valid_posix_env_strategy()) {
+                        if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
+                            prop_assert_eq!(
+                                serde_json::to_string(&secret).ok(),
+                                Some(format!("\"{valid}\""))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod deserialize {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn round_trips_valid_and_rejects_invalid(
+                        valid in valid_posix_env_strategy(),
+                        digit in b'0'..=b'9',
+                    ) {
+                        let json = format!("\"{valid}\"");
+                        let decoded = serde_json::from_str::<SecretEnvVarName>(&json).ok();
+                        prop_assert_eq!(
+                            decoded.as_ref().map(SecretEnvVarName::as_str),
+                            Some(valid.as_str())
+                        );
+                        let bad = format!("\"{}Z\"", char::from(digit));
+                        prop_assert!(serde_json::from_str::<SecretEnvVarName>(&bad).is_err());
+                    }
+                }
+            }
+        }
+    }
 
     mod operational_env_var_name_error {
         use super::*;

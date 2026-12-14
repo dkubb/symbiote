@@ -59,3 +59,4 @@ docstrings. Never introduce silent synonyms.
 | `EnvVarName` | Noun | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |
 | `OperationalEnvProfile` | Noun | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |
 | `OperationalEnvVarName` | Noun | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
+| `SecretEnvVarName` | Noun | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
