@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
+use syn::spanned::Spanned as _;
+use syn::visit::{self, Visit};
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
 
@@ -4380,11 +4382,13 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
 }
 
 /// Enforce strict bidirectional `@TAG` parity between `spec/features/*.feature`
-/// and Rust test/source references under `crates/` and `apps/`:
+/// and executable Rust tests (`#[test]` or `proptest!`) under `crates/` and `apps/`:
 ///
 /// - No duplicate `@TAG` declarations across `spec/features/*.feature`.
-/// - Every declared `@TAG` must be referenced in `crates/` or `apps/`.
-/// - Every `@TAG` referenced in `crates/` or `apps/` must exist in
+/// - Every declared `@TAG` must be bound on/above or inside an executable
+///   `#[test]` function or `proptest!` test invocation in `crates/` or `apps/`
+///   (stray file-header comments or non-test helpers do not satisfy binding).
+/// - Every `@TAG` referenced anywhere in `crates/` or `apps/` must exist in
 ///   `spec/features/*.feature`.
 pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), String> {
     let features_dir = repo_root.join("spec/features");
@@ -4414,7 +4418,8 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
         }
     }
 
-    let mut referenced: BTreeMap<String, String> = BTreeMap::new();
+    let mut referenced_anywhere: BTreeMap<String, String> = BTreeMap::new();
+    let mut bound_executable: BTreeMap<String, String> = BTreeMap::new();
     for root in ["crates", "apps"] {
         let mut rs_files = Vec::new();
         collect_files(&repo_root.join(root), &mut rs_files)?;
@@ -4425,16 +4430,31 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            let mut file_tags: Vec<(usize, String)> = Vec::new();
             for (line_idx, line) in content.lines().enumerate() {
                 for tag in extract_scenario_tags(line) {
-                    let loc = format!("{}:{}", file.display(), line_idx + 1);
-                    referenced.entry(tag).or_insert(loc);
+                    let line_no = line_idx + 1;
+                    let loc = format!("{}:{line_no}", file.display());
+                    referenced_anywhere.entry(tag.clone()).or_insert(loc);
+                    file_tags.push((line_no, tag));
+                }
+            }
+            if file_tags.is_empty() {
+                continue;
+            }
+            let exec_ranges = collect_executable_test_line_ranges(&content).map_err(|err| {
+                format!("failed to parse `{}` for executable @TAG bindings: {err}", file.display())
+            })?;
+            for (line_no, tag) in file_tags {
+                if exec_ranges.iter().any(|&(start, end)| line_no >= start && line_no <= end) {
+                    let loc = format!("{}:{line_no}", file.display());
+                    bound_executable.entry(tag).or_insert(loc);
                 }
             }
         }
     }
 
-    for (tag, ref_loc) in &referenced {
+    for (tag, ref_loc) in &referenced_anywhere {
         if !declared.contains_key(tag) {
             return Err(format!(
                 "orphaned Gherkin scenario tag `{tag}` referenced at `{ref_loc}` is not declared in `spec/features/*.feature`"
@@ -4443,14 +4463,178 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
     }
 
     for (tag, decl_loc) in &declared {
-        if !referenced.contains_key(tag) {
+        if !bound_executable.contains_key(tag) {
+            if let Some(non_exec_loc) = referenced_anywhere.get(tag) {
+                return Err(format!(
+                    "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` only appears outside executable `#[test]` / `proptest!` items (e.g. `{non_exec_loc}`)"
+                ));
+            }
             return Err(format!(
-                "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no matching test reference in `crates/` or `apps/`"
+                "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no executable `#[test]` or `proptest!` binding in `crates/` or `apps/`"
             ));
         }
     }
 
     Ok(())
+}
+
+fn is_test_attr_path(path: &syn::Path) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(seg_refs.as_slice(), ["test"] | ["core" | "std", "prelude", _, "test"])
+}
+
+fn meta_contains_test_attr(meta: &syn::Meta) -> bool {
+    if let syn::Meta::Path(path) = meta {
+        return is_test_attr_path(path);
+    }
+    if let syn::Meta::List(list) = meta {
+        let segs: Vec<String> =
+            list.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]) {
+            let mut iter = list.tokens.clone().into_iter();
+            for tt in &mut iter {
+                if matches!(tt, TokenTree::Punct(ref p) if p.as_char() == ',') {
+                    break;
+                }
+            }
+            let rest: TokenStream = iter.collect();
+            let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+            if let Ok(nested) = syn::parse::Parser::parse2(parser, rest) {
+                return nested.iter().any(meta_contains_test_attr);
+            }
+        }
+    }
+    false
+}
+
+fn attrs_contain_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| meta_contains_test_attr(&attr.meta))
+}
+
+fn token_stream_has_proptest_test_fn(stream: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut saw_test_attr = false;
+    let mut saw_fn = false;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
+                    && meta_contains_test_attr(&meta)
+                {
+                    saw_test_attr = true;
+                }
+                idx += 2;
+            }
+            [TokenTree::Ident(ident), ..] if unraw_ident(ident) == "fn" => {
+                saw_fn = true;
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    saw_test_attr && saw_fn
+}
+
+fn is_executable_proptest_macro(mac: &syn::Macro) -> bool {
+    let is_proptest_path =
+        mac.path.segments.last().is_some_and(|seg| unraw_ident(&seg.ident) == "proptest");
+    is_proptest_path && token_stream_has_proptest_test_fn(mac.tokens.clone())
+}
+
+fn extend_upward_preceding_comments(lines: &[&str], first_line: usize) -> usize {
+    let mut cur = first_line;
+    while cur > 1 {
+        let prev = lines[cur - 2].trim();
+        if prev.is_empty() || prev.starts_with("//!") || prev.starts_with("/*!") {
+            break;
+        }
+        if prev.starts_with("//") {
+            cur -= 1;
+            continue;
+        }
+        if prev.ends_with("*/") {
+            let mut probe = cur - 1;
+            let mut found_open = None;
+            while probe >= 1 {
+                let candidate = lines[probe - 1].trim();
+                if candidate.starts_with("/*!") {
+                    return cur;
+                }
+                if candidate.contains("/*") {
+                    found_open = Some(probe);
+                    break;
+                }
+                probe -= 1;
+            }
+            if let Some(open_line) = found_open {
+                cur = open_line;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+struct ExecutableTestSpanCollector<'a> {
+    lines: &'a [&'a str],
+    ranges: Vec<(usize, usize)>,
+}
+
+impl<'ast> Visit<'ast> for ExecutableTestSpanCollector<'_> {
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if attrs_contain_test_attr(&item.attrs) {
+            let mut start = item.sig.fn_token.span().start().line;
+            for attr in &item.attrs {
+                start = start.min(attr.span().start().line);
+            }
+            let start = extend_upward_preceding_comments(self.lines, start);
+            let end = item.block.brace_token.span.close().end().line;
+            self.ranges.push((start, end));
+        }
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if is_executable_proptest_macro(&item.mac) {
+            let mut start = item.mac.path.span().start().line;
+            for attr in &item.attrs {
+                start = start.min(attr.span().start().line);
+            }
+            let start = extend_upward_preceding_comments(self.lines, start);
+            let end = item.span().end().line;
+            self.ranges.push((start, end));
+        }
+        visit::visit_item_macro(self, item);
+    }
+
+    fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
+        if is_executable_proptest_macro(&stmt.mac) {
+            let mut start = stmt.mac.path.span().start().line;
+            for attr in &stmt.attrs {
+                start = start.min(attr.span().start().line);
+            }
+            let start = extend_upward_preceding_comments(self.lines, start);
+            let end = stmt.span().end().line;
+            self.ranges.push((start, end));
+        }
+        visit::visit_stmt_macro(self, stmt);
+    }
+}
+
+fn collect_executable_test_line_ranges(source: &str) -> Result<Vec<(usize, usize)>, String> {
+    let file = syn::parse_file(source).map_err(|err| err.to_string())?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut collector = ExecutableTestSpanCollector { lines: &lines, ranges: Vec::new() };
+    collector.visit_file(&file);
+    Ok(collector.ranges)
 }
 
 /// Extract `@[A-Z]+-[0-9]+` scenario tags from a line, ignoring email-like or
@@ -12180,10 +12364,77 @@ jobs:
         // Duplicate tag declaration across feature files must fail.
         dir.write(
             "crates/symbiote-demo/tests/demo_scenarios.rs",
-            "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n",
+            "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n#[test]\nfn demo() {}\n",
         )?;
         dir.write("spec/features/dup.feature", "Feature: Dup\n  @DEMO-01\n  Scenario: Copy\n")?;
         assert!(check_gherkin_scenario_tag_parity(&dir.path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn gherkin_scenario_tag_parity_requires_executable_test_binding() -> Result<(), String> {
+        let dir = TempDir::new("gherkin-exec-binding")?;
+        dir.write(
+            "spec/features/demo.feature",
+            "Feature: Demo\n  @DEMO-01\n  Scenario: Executable binding required\n",
+        )?;
+
+        // Negative fixtures: comments or non-test helpers must NOT satisfy binding.
+        for (label, source) in [
+            (
+                "file-header inner doc comment right above test",
+                "//! Covers `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
+            ),
+            (
+                "blank-line-separated comment above test",
+                "// Covers `@DEMO-01`.\n\n#[test]\nfn demo_01() {}\n",
+            ),
+            (
+                "doc comment on non-test helper function",
+                "/// Bound to `@DEMO-01`.\nfn helper() {}\n#[test]\nfn demo_01() { helper(); }\n",
+            ),
+            ("empty proptest macro without test fn", "proptest! {\n    // `@DEMO-01`\n}\n"),
+        ] {
+            dir.write("crates/symbiote-demo/tests/demo_scenarios.rs", source)?;
+            let err = check_gherkin_scenario_tag_parity(&dir.path);
+            assert!(
+                err.as_ref().is_err_and(|m| m.contains("outside executable")),
+                "expected non-executable binding rejection for {label}, got: {err:?}"
+            );
+        }
+
+        // Positive fixtures: doc/line comment directly on #[test], inside #[test] body,
+        // and on/inside executable proptest! invocations all satisfy binding.
+        for (label, source) in [
+            (
+                "doc comment directly above #[test]",
+                "/// Bound to `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
+            ),
+            (
+                "line comment directly above #[test]",
+                "// Bound to `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
+            ),
+            (
+                "tag inside #[test] body",
+                "#[test]\nfn demo_01() {\n    // Verifies `@DEMO-01`.\n    assert!(true);\n}\n",
+            ),
+            (
+                "tag above executable proptest! block",
+                "/// Bound to `@DEMO-01`.\nproptest! {\n    #[test]\n    fn prop_demo_01(x in 0u8..10) { assert!(x < 10); }\n}\n",
+            ),
+            (
+                "tag inside executable proptest! block",
+                "proptest! {\n    /// Bound to `@DEMO-01`.\n    #[test]\n    fn prop_demo_01(x in 0u8..10) { assert!(x < 10); }\n}\n",
+            ),
+        ] {
+            dir.write("crates/symbiote-demo/tests/demo_scenarios.rs", source)?;
+            assert_eq!(
+                check_gherkin_scenario_tag_parity(&dir.path),
+                Ok(()),
+                "expected executable binding to pass for {label}"
+            );
+        }
 
         Ok(())
     }
