@@ -59,7 +59,7 @@ pub struct RoutingPolicy {
 /// - `native_transitions + llm_transitions == total_transitions`
 /// - `max_llm_token_budget == 0` if and only if `llm_transitions == 0`
 /// - `llm_transitions <= max_llm_token_budget <= llm_transitions * MAX_TOKEN_BUDGET`
-#[verin::model]
+#[verin::model(no_proptest)]
 #[verin::check(
     TransitionCountMismatch,
     "native_transitions plus llm_transitions must equal total_transitions",
@@ -1003,6 +1003,38 @@ impl<'de> serde::Deserialize<'de> for ActionExecutionPlan {
 }
 
 #[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for WorkflowCostSummary {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+
+        (0u16..=u16::MAX)
+            .prop_flat_map(|total| {
+                let llm_strategy = prop_oneof![Just(0u16), 0u16..=total];
+                (Just(total), llm_strategy)
+            })
+            .prop_flat_map(|(total, llm)| {
+                let native = total - llm;
+                let budget_strategy = if llm == 0 {
+                    Just(0u64).boxed()
+                } else {
+                    let min_budget = u64::from(llm);
+                    let max_budget = u64::from(llm) * u64::from(MAX_TOKEN_BUDGET);
+                    (min_budget..=max_budget).boxed()
+                };
+                (Just(native), Just(llm), Just(total), budget_strategy)
+            })
+            .prop_filter_map(
+                "constructive WorkflowCostSummary parameters satisfy invariants",
+                |(native, llm, total, budget)| Self::try_new(native, llm, total, budget).ok(),
+            )
+            .boxed()
+    }
+}
+
+#[cfg(feature = "proptest")]
 impl proptest::arbitrary::Arbitrary for ActionExecutionPlan {
     type Parameters = ();
     type Strategy = proptest::strategy::BoxedStrategy<Self>;
@@ -1781,6 +1813,28 @@ mod proptests {
                     WorkflowCostSummary::try_new(native, llm, total, budget).is_ok(),
                     count_ok && budget_ok
                 );
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            #[test]
+            fn arbitrary_generates_valid_summaries_without_rejections(
+                summary in any::<WorkflowCostSummary>(),
+            ) {
+                let native = *summary.native_transitions();
+                let llm = *summary.llm_transitions();
+                let total = *summary.total_transitions();
+                let budget = *summary.max_llm_token_budget();
+                prop_assert_eq!(u32::from(native) + u32::from(llm), u32::from(total));
+                if llm == 0 {
+                    prop_assert_eq!(budget, 0);
+                } else {
+                    prop_assert!(budget >= u64::from(llm));
+                    prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                }
             }
         }
     }
