@@ -65,3 +65,4 @@ docstrings. Never introduce silent synonyms.
 | `ConfirmedTermination` | Noun | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |
 | `ProcessControlPort` | Noun | An injectable seam under `StdProcessRunner` abstracting child spawning, stream setup, signaling, and process-group inspection. | `os_proc_hook`, `raw_child_ops` |
 | `ManagedChildPort` | Noun | An injectable handle to one spawned child process exposing leader polling, reaping, group signaling, and process-group probes. | `child_mock`, `proc_handle_raw` |
+| `ContainmentTier` | Noun | A closed classification (`FullContainment` or `ProcessGroupOnly`) stating whether child termination guarantees full process-tree containment across `setsid()` or only POSIX process-group isolation. | `containment_mode`, `sandbox_tier` |

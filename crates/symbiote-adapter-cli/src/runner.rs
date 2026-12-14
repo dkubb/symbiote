@@ -859,6 +859,34 @@ impl Default for StdinDeliveryState {
     }
 }
 
+/// Closed classification stating the OS process-tree containment tier enforced
+/// for a spawned child process.
+///
+/// Distinguishes unbreakable full-tree containment (such as Linux delegated
+/// cgroup v2 `cgroup.kill` + `cgroup.procs` confirmation, which terminates
+/// descendants even after `setsid()`) from POSIX process-group isolation
+/// (`setpgid` / `kill(-pgid, SIGKILL)`), which cannot reach descendants that
+/// invoke `setsid()`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContainmentTier {
+    /// OS-level full process-tree containment guarantees termination of every
+    /// descendant, including processes that invoke `setsid()`.
+    #[verin(wire = "full_containment")]
+    FullContainment,
+    /// POSIX process-group isolation only; terminates same-group descendants
+    /// but cannot prevent or reach descendants that escape via `setsid()`.
+    #[verin(wire = "process_group_only")]
+    ProcessGroupOnly,
+}
+
+impl Default for ContainmentTier {
+    #[inline]
+    fn default() -> Self {
+        Self::ProcessGroupOnly
+    }
+}
+
 /// Closed classification of the mechanical proof basis that confirmed a child
 /// process and its managed process group are no longer running.
 #[verin::closed_set]
@@ -938,6 +966,52 @@ verin::verus! {
         ensures
             state.spec_is_complete() != state.spec_was_interrupted_by_early_exit(),
             state.spec_was_interrupted_by_early_exit() ==> state.spec_had_payload(),
+    {
+    }
+
+    impl ContainmentTier {
+        /// Spec predicate for [`Self::guarantees_full_tree_containment`].
+        pub open spec fn spec_guarantees_full_tree_containment(self) -> bool {
+            self == ContainmentTier::FullContainment
+        }
+
+        /// Spec predicate for [`Self::is_process_group_only`].
+        pub open spec fn spec_is_process_group_only(self) -> bool {
+            self == ContainmentTier::ProcessGroupOnly
+        }
+
+        /// Return `true` if and only if OS-level full process-tree containment
+        /// guarantees termination of descendants even after `setsid()`.
+        #[inline]
+        #[must_use]
+        pub const fn guarantees_full_tree_containment(self) -> (out: bool)
+            ensures
+                out == self.spec_guarantees_full_tree_containment(),
+        {
+            matches!(self, Self::FullContainment)
+        }
+
+        /// Return `true` if and only if containment is limited to POSIX
+        /// process-group isolation and cannot guarantee `setsid()` containment.
+        #[inline]
+        #[must_use]
+        pub const fn is_process_group_only(self) -> (out: bool)
+            ensures
+                out == self.spec_is_process_group_only(),
+        {
+            matches!(self, Self::ProcessGroupOnly)
+        }
+    }
+
+    /// Formal proof that [`ContainmentTier::FullContainment`] and
+    /// [`ContainmentTier::ProcessGroupOnly`] cleanly partition all containment
+    /// tiers and that [`ContainmentTier::ProcessGroupOnly`] never claims
+    /// guaranteed full-tree containment.
+    pub proof fn lemma_containment_tier_partition(tier: ContainmentTier)
+        ensures
+            tier.spec_guarantees_full_tree_containment() != tier.spec_is_process_group_only(),
+            ContainmentTier::FullContainment.spec_guarantees_full_tree_containment(),
+            !ContainmentTier::ProcessGroupOnly.spec_guarantees_full_tree_containment(),
     {
     }
 
@@ -4818,8 +4892,8 @@ mod tests {
 
     use super::{
         ChildOutputStream, ChildStdinStream, CliTimeoutSecs, CommandArgs, CommandSpec,
-        CommandStdin, ConfirmedTermination, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
-        FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
+        CommandStdin, ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, ExitCode,
+        FailedProcessExit, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
         MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
         ManagedChildPort, NonZeroExitCode, OsProcessControl, ProcessControlPort, ProcessError,
         ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
@@ -5101,6 +5175,51 @@ mod tests {
                 );
             }
             assert!(schemars::schema_for!(StdinDeliveryState).as_object().is_some());
+        }
+    }
+
+    mod containment_tier {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        mod guarantees_full_tree_containment {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_full_containment_and_round_trips_wire_values() {
+                assert_eq!(ContainmentTier::COUNT, 2);
+                assert_eq!(
+                    ContainmentTier::members(),
+                    &[ContainmentTier::FullContainment, ContainmentTier::ProcessGroupOnly]
+                );
+                assert_eq!(ContainmentTier::default(), ContainmentTier::ProcessGroupOnly);
+                assert!(ContainmentTier::FullContainment.guarantees_full_tree_containment());
+                assert!(!ContainmentTier::ProcessGroupOnly.guarantees_full_tree_containment());
+
+                for (idx, &tier) in ContainmentTier::members().iter().enumerate() {
+                    assert_eq!(tier.index(), idx);
+                    assert_eq!(ContainmentTier::parse(tier.as_str()), Ok(tier));
+                    let encoded = serde_json::to_string(&tier).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<ContainmentTier>(s).ok()),
+                        Some(tier)
+                    );
+                }
+                assert!(schemars::schema_for!(ContainmentTier).as_object().is_some());
+            }
+        }
+
+        mod is_process_group_only {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_process_group_only() {
+                assert!(!ContainmentTier::FullContainment.is_process_group_only());
+                assert!(ContainmentTier::ProcessGroupOnly.is_process_group_only());
+            }
         }
     }
 
@@ -10779,9 +10898,10 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination, ExitCode,
-        FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput,
-        ProcessRunner, ProcessStopStatus, ProgramName, StdinDeliveryState, TerminationProofBasis,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination,
+        ContainmentTier, ExitCode, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, ProcessError,
+        ProcessExit, ProcessOutput, ProcessRunner, ProcessStopStatus, ProgramName,
+        StdinDeliveryState, TerminationProofBasis,
     };
 
     mod command_stdin {
@@ -10882,6 +11002,45 @@ mod proptests {
                     prop_assert!(state.had_payload());
                 }
                 prop_assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
+            }
+        }
+    }
+
+    mod containment_tier {
+        use super::*;
+
+        mod guarantees_full_tree_containment {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_full_containment_variant_for_every_member(idx in 0usize..2) {
+                    let tier = ContainmentTier::members()[idx];
+                    prop_assert_eq!(
+                        tier.guarantees_full_tree_containment(),
+                        tier == ContainmentTier::FullContainment
+                    );
+                    prop_assert_eq!(ContainmentTier::parse(tier.as_str()), Ok(tier));
+                }
+            }
+        }
+
+        mod is_process_group_only {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn partitions_guarantees_full_tree_containment_for_every_member(idx in 0usize..2) {
+                    let tier = ContainmentTier::members()[idx];
+                    prop_assert_ne!(
+                        tier.is_process_group_only(),
+                        tier.guarantees_full_tree_containment()
+                    );
+                    prop_assert_eq!(
+                        tier.is_process_group_only(),
+                        tier == ContainmentTier::ProcessGroupOnly
+                    );
+                }
             }
         }
     }
