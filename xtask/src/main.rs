@@ -504,7 +504,121 @@ fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, CovCounts)> {
     per_crate.into_iter().collect()
 }
 
-fn plan_dst_coverage_run_args(extra_args: &[String]) -> Vec<String> {
+fn is_nextest_value_long_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--archive-format"
+            | "--build-jobs"
+            | "--cargo-profile"
+            | "--color"
+            | "--config"
+            | "--config-file"
+            | "--debugger"
+            | "--extract-to"
+            | "--fail-uncovered-functions"
+            | "--fail-uncovered-lines"
+            | "--fail-uncovered-regions"
+            | "--fail-under-file-lines"
+            | "--fail-under-functions"
+            | "--fail-under-lines"
+            | "--fail-under-regions"
+            | "--failure-mode"
+            | "--failure-output"
+            | "--features"
+            | "--filter-expr"
+            | "--filterset"
+            | "--final-status-level"
+            | "--ignore-filename-regex"
+            | "--jobs"
+            | "--max-fail"
+            | "--max-progress-running"
+            | "--message-format"
+            | "--message-format-version"
+            | "--no-tests"
+            | "--output-dir"
+            | "--output-path"
+            | "--partition"
+            | "--platform-filter"
+            | "--profile"
+            | "--retries"
+            | "--run-ignored"
+            | "--show-progress"
+            | "--status-level"
+            | "--stress-count"
+            | "--stress-duration"
+            | "--success-output"
+            | "--target"
+            | "--target-dir"
+            | "--target-dir-remap"
+            | "--test-threads"
+            | "--tool-config-file"
+            | "--tracer"
+            | "--workspace-remap"
+    )
+}
+
+fn short_option_takes_next_value(arg: &str) -> bool {
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return false;
+    }
+    let mut chars = cluster.chars();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, 'E' | 'F' | 'P' | 'Z' | 'j') {
+            return chars.as_str().is_empty();
+        }
+    }
+    false
+}
+
+fn parse_emulated_libtest_arg(
+    arg: &str,
+    rest: &mut std::slice::Iter<'_, String>,
+    out: &mut Vec<String>,
+) -> Result<bool, String> {
+    if let Some(pattern) = arg.strip_prefix("--skip=") {
+        if pattern.is_empty() || pattern.starts_with('-') {
+            return Err(format!(
+                "`--skip=` requires a non-empty test filter pattern, got `{pattern}`"
+            ));
+        }
+        out.push("--skip".to_owned());
+        out.push(pattern.to_owned());
+        return Ok(true);
+    }
+
+    match arg {
+        "--ignored" | "--include-ignored" | "--exact" => {
+            out.push(arg.to_owned());
+            Ok(true)
+        }
+        "--skip" => {
+            let Some(pattern) = rest.next() else {
+                return Err("`--skip` requires a test filter pattern".to_owned());
+            };
+            if pattern.is_empty() || pattern.starts_with('-') {
+                return Err(format!(
+                    "`--skip` requires a non-empty test filter pattern, got `{pattern}`"
+                ));
+            }
+            out.push("--skip".to_owned());
+            out.push(pattern.clone());
+            Ok(true)
+        }
+        _ => {
+            if let Some((flag, _)) = arg.split_once('=')
+                && matches!(flag, "--ignored" | "--include-ignored" | "--exact")
+            {
+                return Err(format!("`{flag}` does not accept a value"));
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, String> {
     let mut run_args = vec![
         "llvm-cov".to_owned(),
         "nextest".to_owned(),
@@ -514,24 +628,78 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Vec<String> {
         "--test".to_owned(),
         "sim_scenarios".to_owned(),
     ];
-    if !extra_args.is_empty() {
-        let has_separator = extra_args.iter().any(|arg| arg == "--");
-        let has_emulated_libtest_flag = extra_args.iter().any(|arg| {
-            matches!(arg.as_str(), "--ignored" | "--include-ignored" | "--skip" | "--exact")
-        });
-        if !has_separator && has_emulated_libtest_flag {
+    if extra_args.is_empty() {
+        return Ok(run_args);
+    }
+
+    let (pre_sep, post_sep) = match extra_args.iter().position(|arg| arg == "--") {
+        Some(idx) => (&extra_args[..idx], Some(&extra_args[idx + 1..])),
+        None => (extra_args, None),
+    };
+
+    let mut native_args = Vec::new();
+    let mut deferred = Vec::new();
+    let mut has_emulated_libtest_flag = false;
+
+    let mut pre_iter = pre_sep.iter();
+    while let Some(arg) = pre_iter.next() {
+        if parse_emulated_libtest_arg(arg, &mut pre_iter, &mut deferred)? {
+            has_emulated_libtest_flag = true;
+            continue;
+        }
+
+        if arg.starts_with('-') {
+            native_args.push(arg.clone());
+            let takes_value = if arg.starts_with("--") {
+                !arg.contains('=') && is_nextest_value_long_option(arg)
+            } else {
+                short_option_takes_next_value(arg)
+            };
+            if takes_value {
+                let Some(value) = pre_iter.next() else {
+                    return Err(format!("option `{arg}` requires a value"));
+                };
+                if value.starts_with('-') {
+                    return Err(format!("option `{arg}` requires a value, got `{value}`"));
+                }
+                native_args.push(value.clone());
+            }
+        } else {
+            deferred.push(arg.clone());
+        }
+    }
+
+    run_args.extend(native_args);
+
+    if let Some(post_args) = post_sep {
+        if has_emulated_libtest_flag {
+            run_args.push("--".to_owned());
+            run_args.extend(deferred);
+        } else {
+            run_args.extend(deferred);
             run_args.push("--".to_owned());
         }
-        run_args.extend(extra_args.iter().cloned());
+        let mut post_iter = post_args.iter();
+        while let Some(arg) = post_iter.next() {
+            if !parse_emulated_libtest_arg(arg, &mut post_iter, &mut run_args)? {
+                run_args.push(arg.clone());
+            }
+        }
+    } else {
+        if has_emulated_libtest_flag {
+            run_args.push("--".to_owned());
+        }
+        run_args.extend(deferred);
     }
-    run_args
+
+    Ok(run_args)
 }
 
 fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let target_dir = repo_root.join("target").join("dst-cov");
     let target_env = target_dir.to_string_lossy().into_owned();
 
-    let run_args = plan_dst_coverage_run_args(extra_args);
+    let run_args = plan_dst_coverage_run_args(extra_args)?;
     let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
     run_status(repo_root, "cargo", &run_arg_refs, &[("CARGO_TARGET_DIR", target_env.clone())])?;
 
@@ -2579,75 +2747,187 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(CovCounts::format_pct(0, 0), "100.00%");
     }
 
+    fn dst_cov_base(tail: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "llvm-cov".to_owned(),
+            "nextest".to_owned(),
+            "--no-report".to_owned(),
+            "-p".to_owned(),
+            "symbiote-sim".to_owned(),
+            "--test".to_owned(),
+            "sim_scenarios".to_owned(),
+        ];
+        args.extend(tail.iter().map(|arg| (*arg).to_owned()));
+        args
+    }
+
+    fn owned_args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
     #[test]
     fn plans_dst_coverage_nextest_run_args_and_passthrough_flags() {
+        assert_eq!(plan_dst_coverage_run_args(&[]), Ok(dst_cov_base(&[])));
         assert_eq!(
-            plan_dst_coverage_run_args(&[]),
-            vec![
-                "llvm-cov",
-                "nextest",
-                "--no-report",
-                "-p",
-                "symbiote-sim",
-                "--test",
-                "sim_scenarios"
-            ]
+            plan_dst_coverage_run_args(&owned_args(&["sim_01"])),
+            Ok(dst_cov_base(&["sim_01"]))
         );
         assert_eq!(
-            plan_dst_coverage_run_args(&["sim_01".to_owned()]),
-            vec![
-                "llvm-cov",
-                "nextest",
-                "--no-report",
-                "-p",
-                "symbiote-sim",
-                "--test",
-                "sim_scenarios",
-                "sim_01",
-            ]
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads=1", "sim_01"])),
+            Ok(dst_cov_base(&["--test-threads=1", "sim_01"]))
         );
         assert_eq!(
-            plan_dst_coverage_run_args(&["--run-ignored".to_owned(), "all".to_owned()]),
-            vec![
-                "llvm-cov",
-                "nextest",
-                "--no-report",
-                "-p",
-                "symbiote-sim",
-                "--test",
-                "sim_scenarios",
-                "--run-ignored",
+            plan_dst_coverage_run_args(&owned_args(&["--run-ignored", "all"])),
+            Ok(dst_cov_base(&["--run-ignored", "all"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--ignored"])),
+            Ok(dst_cov_base(&["--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "--ignored"])),
+            Ok(dst_cov_base(&["--", "--ignored"]))
+        );
+        assert_eq!(plan_dst_coverage_run_args(&owned_args(&["--"])), Ok(dst_cov_base(&["--"])));
+    }
+
+    #[test]
+    fn partitions_mixed_nextest_and_emulated_libtest_arguments() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads=1", "--ignored"])),
+            Ok(dst_cov_base(&["--test-threads=1", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-ignored", "all", "--skip", "sim_01"])),
+            Ok(dst_cov_base(&["--run-ignored", "all", "--", "--skip", "sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--skip=sim_01"])),
+            Ok(dst_cov_base(&["--", "--skip", "sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads", "1", "sim_01", "--exact"])),
+            Ok(dst_cov_base(&["--test-threads", "1", "--", "sim_01", "--exact"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--filter-expr",
+                "test(sim_01)",
+                "--ignored",
+            ])),
+            Ok(dst_cov_base(&["--filter-expr", "test(sim_01)", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-E",
+                "test(sim_01)",
+                "--status-level",
+                "pass",
+                "--final-status-level",
                 "all",
-            ]
+                "--failure-output",
+                "immediate",
+                "--success-output",
+                "never",
+                "--retries",
+                "0",
+                "--no-fail-fast",
+                "--fail-fast",
+                "--profile",
+                "default",
+                "--nocapture",
+                "--no-capture",
+                "--include-ignored",
+            ])),
+            Ok(dst_cov_base(&[
+                "-E",
+                "test(sim_01)",
+                "--status-level",
+                "pass",
+                "--final-status-level",
+                "all",
+                "--failure-output",
+                "immediate",
+                "--success-output",
+                "never",
+                "--retries",
+                "0",
+                "--no-fail-fast",
+                "--fail-fast",
+                "--profile",
+                "default",
+                "--nocapture",
+                "--no-capture",
+                "--",
+                "--include-ignored",
+            ]))
         );
         assert_eq!(
-            plan_dst_coverage_run_args(&["--ignored".to_owned()]),
-            vec![
-                "llvm-cov",
-                "nextest",
-                "--no-report",
-                "-p",
-                "symbiote-sim",
-                "--test",
-                "sim_scenarios",
+            plan_dst_coverage_run_args(&owned_args(&["-j1", "-P", "default", "--skip=sim_02"])),
+            Ok(dst_cov_base(&["-j1", "-P", "default", "--", "--skip", "sim_02"]))
+        );
+    }
+
+    #[test]
+    fn preserves_explicit_separator_and_normalizes_trailing_skip() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--test-threads=1",
+                "sim_01",
                 "--",
+                "--skip=sim_02",
                 "--ignored",
-            ]
+            ])),
+            Ok(dst_cov_base(&[
+                "--test-threads=1",
+                "sim_01",
+                "--",
+                "--skip",
+                "sim_02",
+                "--ignored",
+            ]))
         );
         assert_eq!(
-            plan_dst_coverage_run_args(&["--".to_owned(), "--ignored".to_owned()]),
-            vec![
-                "llvm-cov",
-                "nextest",
-                "--no-report",
-                "-p",
-                "symbiote-sim",
-                "--test",
-                "sim_scenarios",
-                "--",
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--test-threads=1",
                 "--ignored",
-            ]
+                "--",
+                "sim_01",
+            ])),
+            Ok(dst_cov_base(&["--test-threads=1", "--", "--ignored", "sim_01"]))
         );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["sim_01", "--exact", "--", "--ignored"])),
+            Ok(dst_cov_base(&["--", "sim_01", "--exact", "--ignored"]))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_dst_coverage_option_values() {
+        for invalid in [
+            &["--test-threads"][..],
+            &["--test-threads", "--ignored"][..],
+            &["--run-ignored"][..],
+            &["--filter-expr"][..],
+            &["-E"][..],
+            &["-vj"][..],
+            &["--test-threads", "--", "--ignored"][..],
+            &["--skip"][..],
+            &["--skip="][..],
+            &["--skip", "--ignored"][..],
+            &["--skip=--ignored"][..],
+            &["--", "--skip"][..],
+            &["--", "--skip="][..],
+            &["--ignored=true"][..],
+            &["--include-ignored=true"][..],
+            &["--exact=true"][..],
+            &["--", "--exact=true"][..],
+        ] {
+            assert!(
+                plan_dst_coverage_run_args(&owned_args(invalid)).is_err(),
+                "expected error for invalid args: {invalid:?}"
+            );
+        }
     }
 
     #[test]
