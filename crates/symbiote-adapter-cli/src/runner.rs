@@ -3022,6 +3022,26 @@ fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
     budget_ms.saturating_sub(elapsed_ms)
 }
 
+fn shortest_cli_limit(
+    timeout: Option<CliTimeoutSecs>,
+    ceiling: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> Option<(CliTimeoutSecs, u64)> {
+    let effective_timeout = match (timeout, ceiling) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let effective_budget_ms = match (effective_timeout.map(CliTimeoutSecs::as_millis), budget_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    effective_budget_ms.map(|ms| (effective_timeout.unwrap_or(CliTimeoutSecs::DEFAULT), ms))
+}
+
 impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
     fn spawn_inner(
         &mut self,
@@ -3029,6 +3049,11 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         timeout: Option<(CliTimeoutSecs, Option<u64>)>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
         let started_at = std::time::Instant::now();
+        let effective_limit = shortest_cli_limit(
+            timeout.map(|(limit, _)| limit),
+            self.runner.max_timeout(),
+            timeout.and_then(|(_, budget_ms)| budget_ms),
+        );
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -3051,9 +3076,9 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                let call_result = match timeout {
-                    Some((limit, Some(budget_ms))) => {
-                        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
+                let call_result = match effective_limit {
+                    Some((limit, limit_ms)) => {
+                        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
                         if remaining_ms == 0 {
                             Err(ProcessFailure::from_error(ProcessError::TimedOut {
                                 timeout: limit,
@@ -3067,12 +3092,6 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                             )
                         }
                     }
-                    Some((limit, None)) => runner.run_with_stop_handle(
-                        &owned_spec,
-                        Some(limit),
-                        None,
-                        Some(&cancelled_worker),
-                    ),
                     None => runner.run_with_stop_handle(
                         &owned_spec,
                         None,
@@ -3290,12 +3309,31 @@ impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
     }
 }
 
+fn run_locked_output<R: ProcessRunner>(
+    mutex: &Mutex<R>,
+    spec: &CommandSpec,
+    timeout: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> Result<ProcessOutput, ProcessError> {
+    let started_at = std::time::Instant::now();
+    let mut guard = mutex
+        .lock()
+        .map_err(|_| ProcessError::IoFailed("shared process runner lock poisoned".to_owned()))?;
+    match shortest_cli_limit(timeout, guard.max_timeout(), budget_ms) {
+        Some((limit, limit_ms)) => {
+            let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+            if remaining_ms == 0 {
+                return Err(ProcessError::TimedOut { timeout: limit });
+            }
+            guard.run_with_budget(spec, limit, remaining_ms)
+        }
+        None => guard.run(spec),
+    }
+}
+
 impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        guard.run(spec)
+        run_locked_output(self, spec, None, None)
     }
 
     fn run_with_timeout(
@@ -3303,10 +3341,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<ProcessOutput, ProcessError> {
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        guard.run_with_timeout(spec, timeout)
+        run_locked_output(self, spec, Some(timeout), None)
     }
 
     fn run_with_budget(
@@ -3315,15 +3350,7 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<ProcessOutput, ProcessError> {
-        let started_at = std::time::Instant::now();
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
-        if remaining_ms == 0 {
-            return Err(ProcessError::TimedOut { timeout });
-        }
-        guard.run_with_budget(spec, timeout, remaining_ms)
+        run_locked_output(self, spec, Some(timeout), Some(budget_ms))
     }
 
     fn run_cancellable(
@@ -3331,16 +3358,8 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         spec: &CommandSpec,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        guard.run_cancellable(spec, cancelled)
+        self.run_with_stop_handle(spec, None, None, Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
     fn run_cancellable_with_timeout(
@@ -3349,16 +3368,8 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         timeout: CliTimeoutSecs,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        guard.run_cancellable_with_timeout(spec, timeout, cancelled)
+        self.run_with_stop_handle(spec, Some(timeout), None, Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
     fn run_cancellable_with_budget(
@@ -3368,21 +3379,8 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         budget_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let started_at = std::time::Instant::now();
-        let mut guard = self.lock().map_err(|_| {
-            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
-        })?;
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
-        if remaining_ms == 0 {
-            return Err(ProcessError::TimedOut { timeout });
-        }
-        guard.run_cancellable_with_budget(spec, timeout, remaining_ms, cancelled)
+        self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
     fn run_with_stop_handle(
@@ -3404,19 +3402,18 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        let adjusted_budget = if let Some(ms) = budget_ms {
-            let remaining_ms = remaining_budget_ms(started_at, ms);
-            if remaining_ms == 0 {
-                let effective = timeout.unwrap_or(CliTimeoutSecs::DEFAULT);
-                return Err(ProcessFailure::from_error(ProcessError::TimedOut {
-                    timeout: effective,
-                }));
+        match shortest_cli_limit(timeout, guard.max_timeout(), budget_ms) {
+            Some((limit, limit_ms)) => {
+                let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+                if remaining_ms == 0 {
+                    return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                        timeout: limit,
+                    }));
+                }
+                guard.run_with_stop_handle(spec, Some(limit), Some(remaining_ms), cancelled)
             }
-            Some(remaining_ms)
-        } else {
-            None
-        };
-        guard.run_with_stop_handle(spec, timeout, adjusted_budget, cancelled)
+            None => guard.run_with_stop_handle(spec, None, None, cancelled),
+        }
     }
 }
 
@@ -6806,6 +6803,173 @@ mod tests {
                 // Uncontended call succeeds with remaining budget.
                 assert!(waiter.run_with_budget(&spec, limit, 200).is_ok());
                 assert!(waiter.run_cancellable_with_budget(&spec, limit, 200, &cancel).is_ok());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Clone)]
+        struct CeilingBudgetSpyRunner {
+            ceiling: Option<CliTimeoutSecs>,
+            observed_budget_ms: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl ProcessRunner for CeilingBudgetSpyRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::NoScriptedResponse)
+            }
+
+            fn run_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<ProcessOutput, ProcessError> {
+                self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_cancellable_with_budget(
+                &mut self,
+                spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+                _cancelled: &std::sync::atomic::AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.run_with_budget(spec, timeout, budget_ms).map(Some)
+            }
+        }
+
+        #[test]
+        fn shortest_cli_limit_and_timeout_only_threaded_spawn_deduct_setup() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let t1 = CliTimeoutSecs::const_new::<1>();
+            let t2 = CliTimeoutSecs::const_new::<2>();
+            let t5 = CliTimeoutSecs::const_new::<5>();
+            assert_eq!(super::super::shortest_cli_limit(None, None, None), None);
+            assert_eq!(super::super::shortest_cli_limit(Some(t5), None, None), Some((t5, 5_000)));
+            assert_eq!(super::super::shortest_cli_limit(None, Some(t2), None), Some((t2, 2_000)));
+            assert_eq!(
+                super::super::shortest_cli_limit(Some(t5), Some(t2), None),
+                Some((t2, 2_000))
+            );
+            assert_eq!(
+                super::super::shortest_cli_limit(Some(t2), Some(t5), None),
+                Some((t2, 2_000))
+            );
+            assert_eq!(
+                super::super::shortest_cli_limit(Some(t2), None, Some(10_000)),
+                Some((t2, 2_000))
+            );
+            assert_eq!(
+                super::super::shortest_cli_limit(Some(t2), None, Some(500)),
+                Some((t2, 500))
+            );
+            assert_eq!(
+                super::super::shortest_cli_limit(None, None, Some(250)),
+                Some((CliTimeoutSecs::DEFAULT, 250))
+            );
+
+            let checked = sample_spec("cli-timeout-anchor", &[], "").map(|spec| {
+                let seen_timeout_only = Arc::new(AtomicU64::new(u64::MAX));
+                let mut spawner = ThreadedProcessSpawner::new(BudgetSpyRunner {
+                    prepare_delay_ms: 40,
+                    observed_budget_ms: Arc::clone(&seen_timeout_only),
+                });
+                let h1 = spawner.spawn_with_timeout(&spec, t1);
+                assert!(h1.is_ok());
+                if let Ok(mut h) = h1 {
+                    assert!(poll_until_done(&mut h, Duration::from_secs(5)).is_ok());
+                }
+                let got1 = seen_timeout_only.load(Ordering::Acquire);
+                assert!(
+                    got1 > 0 && got1 <= 975,
+                    "expected deducted timeout-only budget, got {got1}"
+                );
+
+                let seen_clamped = Arc::new(AtomicU64::new(u64::MAX));
+                let mut spawner2 = ThreadedProcessSpawner::new(BudgetSpyRunner {
+                    prepare_delay_ms: 40,
+                    observed_budget_ms: Arc::clone(&seen_clamped),
+                });
+                let h2 = spawner2.spawn_with_budget(&spec, t1, 10_000);
+                assert!(h2.is_ok());
+                if let Ok(mut h) = h2 {
+                    assert!(poll_until_done(&mut h, Duration::from_secs(5)).is_ok());
+                }
+                let got2 = seen_clamped.load(Ordering::Acquire);
+                assert!(got2 > 0 && got2 <= 975, "expected clamped budget, got {got2}");
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn timeout_only_mutex_wait_deducts_and_expires_budget() {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+            let t1 = CliTimeoutSecs::const_new::<1>();
+            let t2 = CliTimeoutSecs::const_new::<2>();
+            let checked = sample_spec("cli-mutex-timeout-anchor", &[], "").map(|spec| {
+                let seen_mutex = Arc::new(AtomicU64::new(u64::MAX));
+                let mut shared = super::super::SharedProcessRunner::new(CeilingBudgetSpyRunner {
+                    ceiling: Some(t1),
+                    observed_budget_ms: Arc::clone(&seen_mutex),
+                });
+                let hold_for =
+                    |runner: super::super::SharedProcessRunner<CeilingBudgetSpyRunner>,
+                     hold_ms: u64| {
+                        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        let handle = thread::spawn(move || {
+                            let guard = runner.lock();
+                            let _ = locked_tx.send(());
+                            let _ = start_rx.recv();
+                            thread::sleep(Duration::from_millis(hold_ms));
+                            drop(guard);
+                        });
+                        assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        (start_tx, handle)
+                    };
+
+                let (start_tx, holder) = hold_for(shared.clone(), 45);
+                let _ = start_tx.send(());
+                assert!(shared.run(&spec).is_ok());
+                drop(holder.join());
+                let got_ceiling = seen_mutex.load(Ordering::Acquire);
+                assert!(
+                    got_ceiling > 0 && got_ceiling <= 970,
+                    "expected deducted ceiling budget, got {got_ceiling}"
+                );
+
+                seen_mutex.store(u64::MAX, Ordering::Release);
+                let (start_tx2, holder2) = hold_for(shared.clone(), 45);
+                let cancel = AtomicBool::new(false);
+                let _ = start_tx2.send(());
+                assert!(shared.run_cancellable_with_timeout(&spec, t2, &cancel).is_ok());
+                drop(holder2.join());
+                let got_cancel = seen_mutex.load(Ordering::Acquire);
+                assert!(
+                    got_cancel > 0 && got_cancel <= 970,
+                    "expected deducted cancellable timeout budget, got {got_cancel}"
+                );
+
+                seen_mutex.store(u64::MAX, Ordering::Release);
+                let (start_tx3, holder3) = hold_for(shared.clone(), 1_040);
+                let _ = start_tx3.send(());
+                assert_eq!(
+                    shared.run_with_timeout(&spec, t1),
+                    Err(ProcessError::TimedOut { timeout: t1 })
+                );
+                drop(holder3.join());
+                assert_eq!(seen_mutex.load(Ordering::Acquire), u64::MAX);
             });
             assert_eq!(checked, Some(()));
         }
