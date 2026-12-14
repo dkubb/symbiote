@@ -5376,6 +5376,22 @@ mod tests {
 
         #[test]
         fn spawns_child_and_takes_pipes_idempotently() {
+            struct DefaultTraitChild;
+            impl ManagedChildPort for DefaultTraitChild {
+                fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                    Ok(LeaderPollStatus::Running)
+                }
+                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                    Ok(None)
+                }
+                fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                    Ok(GroupKillOutcome::Signaled)
+                }
+                fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
             let mut control = OsProcessControl::new();
             assert_eq!(control, OsProcessControl);
 
@@ -5391,9 +5407,19 @@ mod tests {
                 assert!(control.start_stderr(&mut child)?.is_none());
                 let clock = ManualClock::new();
                 super::super::kill_and_reap(&mut child, &clock);
+                assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
                 Ok::<(), std::io::Error>(())
             });
             assert!(matches!(checked, Some(Ok(()))));
+
+            let mut default_child = DefaultTraitChild;
+            assert_eq!(default_child.probe_group_has_only_zombies().ok(), Some(false));
+            assert_eq!(
+                default_child.probe_group_stopped().ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            assert_eq!(default_child.probe_reaped_group_absent().ok(), Some(true));
+            assert!(default_child.adopt_orphan_on_drop());
         }
     }
 

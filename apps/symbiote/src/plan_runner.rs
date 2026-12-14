@@ -5709,6 +5709,24 @@ tasks:
                 ));
                 assert_eq!(pinned.inner.last_budget_ms, Some(265));
 
+                // Unbounded spawner (max_timeout() == None) forwards None budgets cleanly.
+                let mut unbounded = super::super::PinnedWorktreeSpawner::new(
+                    ForwardingPinnedSpySpawner::default(),
+                    Arc::clone(&clock),
+                );
+                assert!(
+                    unbounded
+                        .spawn_with_env_policy(
+                            &valid_spec,
+                            &symbiote_adapter_cli::ChildEnvPolicy::minimal(),
+                            None,
+                            None,
+                        )
+                        .is_ok()
+                );
+                assert!(unbounded.spawn_with_stop_handle(&valid_spec, None, None).is_ok());
+                assert!(unbounded.spawn(&valid_spec).is_ok());
+
                 // Missing directory fails before reaching inner spawner for both budget & stop paths.
                 let missing = tmp.path.join("gone");
                 fs::create_dir(&missing).ok()?;
