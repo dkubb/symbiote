@@ -987,42 +987,146 @@ fn shortest_http_budget_ms(
     budget_ms.map_or(timeout_ms, |ms| timeout_ms.min(ms))
 }
 
+enum SharedHttpBudgetAnchor {
+    Instant(std::time::Instant),
+    #[cfg(test)]
+    Manual {
+        clock: Arc<symbiote_runtime::ManualClock>,
+        started_at: symbiote_runtime::MonotonicInstant,
+    },
+}
+
+impl SharedHttpBudgetAnchor {
+    fn remaining_ms(&self, budget_ms: u64) -> u64 {
+        let elapsed_ms = match self {
+            Self::Instant(started_at) => {
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }
+            #[cfg(test)]
+            Self::Manual { clock, started_at } => symbiote_runtime::ClockPort::now(clock.as_ref())
+                .saturating_duration_since(*started_at),
+        };
+        budget_ms.saturating_sub(elapsed_ms)
+    }
+}
+
 /// Cloneable, mutex-serialized [`HttpTransport`] wrapper that stores the
-/// configured timeout ceiling outside the execution mutex so deadline queries
-/// remain lock-free and identical under contention.
+/// configured timeout ceiling outside the execution mutex as an immutable
+/// invariant so deadline queries remain lock-free and cannot drift under
+/// contention.
 #[derive(Debug)]
 pub struct SharedHttpTransport<T> {
     inner: Arc<Mutex<T>>,
     max_timeout_secs: Option<TimeoutSecs>,
+    #[cfg(test)]
+    test_clock: Option<Arc<symbiote_runtime::ManualClock>>,
+    #[cfg(test)]
+    after_pre_lock_tx: Arc<Mutex<Option<mpsc::SyncSender<()>>>>,
 }
 
 impl<T: HttpTransport> SharedHttpTransport<T> {
-    /// Wrap `transport` in shared mutex ownership while storing its configured
-    /// timeout ceiling outside the execution mutex.
+    /// Wrap `transport` in shared mutex ownership while recording its
+    /// configured timeout ceiling immutably outside the execution mutex.
     #[must_use]
     pub fn new(transport: T) -> Self {
         let max_timeout_secs = transport.max_timeout_secs();
-        Self { inner: Arc::new(Mutex::new(transport)), max_timeout_secs }
+        Self {
+            inner: Arc::new(Mutex::new(transport)),
+            max_timeout_secs,
+            #[cfg(test)]
+            test_clock: None,
+            #[cfg(test)]
+            after_pre_lock_tx: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
 impl<T> SharedHttpTransport<T> {
-    /// Acquire the inner execution mutex.
+    /// Inspect the inner transport under its execution mutex without exposing
+    /// mutable access that could alter the wrapper's immutable timeout ceiling.
     ///
     /// # Errors
     ///
-    /// Returns [`std::sync::PoisonError`] if a previous lock holder panicked.
-    pub fn lock(
+    /// Returns [`TransportError::IoFailed`] if a previous lock holder panicked.
+    pub fn inspect<Out>(&self, f: impl FnOnce(&T) -> Out) -> Result<Out, TransportError> {
+        let guard = self.inner.lock().map_err(|_| {
+            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
+        })?;
+        Ok(f(&guard))
+    }
+
+    #[cfg(test)]
+    fn start_anchor(&self) -> SharedHttpBudgetAnchor {
+        if let Some(clock) = self.test_clock.as_ref() {
+            return SharedHttpBudgetAnchor::Manual {
+                clock: Arc::clone(clock),
+                started_at: symbiote_runtime::ClockPort::now(clock.as_ref()),
+            };
+        }
+        SharedHttpBudgetAnchor::Instant(std::time::Instant::now())
+    }
+
+    #[cfg(not(test))]
+    fn start_anchor(&self) -> SharedHttpBudgetAnchor {
+        let _ = &self.inner;
+        SharedHttpBudgetAnchor::Instant(std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    fn with_test_clock(mut self, clock: Arc<symbiote_runtime::ManualClock>) -> Self {
+        self.test_clock = Some(clock);
+        self
+    }
+
+    #[cfg(test)]
+    fn set_after_pre_lock_signal(&self, tx: mpsc::SyncSender<()>) {
+        if let Ok(mut slot) = self.after_pre_lock_tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    #[cfg(test)]
+    fn notify_after_pre_lock(&self) {
+        if let Ok(mut slot) = self.after_pre_lock_tx.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl<T: HttpTransport> SharedHttpTransport<T> {
+    fn post_locked_response(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, T>, std::sync::PoisonError<std::sync::MutexGuard<'_, T>>>
-    {
-        self.inner.lock()
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+    ) -> Result<HttpResponse, TransportError> {
+        let anchor = self.start_anchor();
+        #[cfg(test)]
+        self.notify_after_pre_lock();
+        let mut guard = self.inner.lock().map_err(|_| {
+            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
+        })?;
+        let limit_ms =
+            shortest_http_budget_ms(request.timeout_secs, self.max_timeout_secs, budget_ms);
+        let remaining_ms = anchor.remaining_ms(limit_ms);
+        if remaining_ms == 0 {
+            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
+        }
+        guard.post_json_with_budget(request, remaining_ms)
     }
 }
 
 impl<T> Clone for SharedHttpTransport<T> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner), max_timeout_secs: self.max_timeout_secs }
+        Self {
+            inner: Arc::clone(&self.inner),
+            max_timeout_secs: self.max_timeout_secs,
+            #[cfg(test)]
+            test_clock: self.test_clock.as_ref().map(Arc::clone),
+            #[cfg(test)]
+            after_pre_lock_tx: Arc::clone(&self.after_pre_lock_tx),
+        }
     }
 }
 
@@ -1032,7 +1136,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
     }
 
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.inner.post_json(request)
+        self.post_locked_response(request, None)
     }
 
     fn post_json_with_budget(
@@ -1040,65 +1144,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<HttpResponse, TransportError> {
-        self.inner.post_json_with_budget(request, budget_ms)
-    }
-
-    fn post_json_cancellable(
-        &mut self,
-        request: &HttpRequest,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<HttpResponse>, TransportError> {
-        self.inner.post_json_cancellable(request, cancelled)
-    }
-
-    fn post_json_cancellable_with_budget(
-        &mut self,
-        request: &HttpRequest,
-        budget_ms: u64,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<HttpResponse>, TransportError> {
-        self.inner.post_json_cancellable_with_budget(request, budget_ms, cancelled)
-    }
-
-    fn post_json_with_stop_handle(
-        &mut self,
-        request: &HttpRequest,
-        budget_ms: Option<u64>,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<Option<HttpResponse>, TransportFailure> {
-        self.inner.post_json_with_stop_handle(request, budget_ms, cancelled)
-    }
-}
-
-fn post_locked_response<T: HttpTransport>(
-    mutex: &Mutex<T>,
-    request: &HttpRequest,
-    budget_ms: Option<u64>,
-) -> Result<HttpResponse, TransportError> {
-    let started_at = std::time::Instant::now();
-    let mut guard = mutex
-        .lock()
-        .map_err(|_| TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned()))?;
-    let limit_ms =
-        shortest_http_budget_ms(request.timeout_secs, guard.max_timeout_secs(), budget_ms);
-    let remaining_ms = remaining_budget_ms(started_at, limit_ms);
-    if remaining_ms == 0 {
-        return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-    }
-    guard.post_json_with_budget(request, remaining_ms)
-}
-
-impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
-    fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        post_locked_response(self, request, None)
-    }
-
-    fn post_json_with_budget(
-        &mut self,
-        request: &HttpRequest,
-        budget_ms: u64,
-    ) -> Result<HttpResponse, TransportError> {
-        post_locked_response(self, request, Some(budget_ms))
+        self.post_locked_response(request, Some(budget_ms))
     }
 
     fn post_json_cancellable(
@@ -1129,8 +1175,10 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        let started_at = std::time::Instant::now();
-        let mut guard = self.lock().map_err(|_| {
+        let anchor = self.start_anchor();
+        #[cfg(test)]
+        self.notify_after_pre_lock();
+        let mut guard = self.inner.lock().map_err(|_| {
             TransportFailure::from_error(TransportError::IoFailed(
                 "shared HTTP transport lock poisoned".to_owned(),
             ))
@@ -1139,8 +1187,8 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
             return Ok(None);
         }
         let limit_ms =
-            shortest_http_budget_ms(request.timeout_secs, guard.max_timeout_secs(), budget_ms);
-        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+            shortest_http_budget_ms(request.timeout_secs, self.max_timeout_secs, budget_ms);
+        let remaining_ms = anchor.remaining_ms(limit_ms);
         if remaining_ms == 0 {
             return Err(TransportFailure::from_error(TransportError::TimedOut(
                 "request deadline budget exhausted".to_owned(),
@@ -1545,7 +1593,7 @@ enum ThreadedHttpStopState {
 ///
 /// [`SpawnedHttpRequest::cancel`] marks the handle cancelled so work that has
 /// not yet entered [`HttpTransport::post_json`] (including work waiting on a
-/// shared `Arc<Mutex<_>>` lock) is skipped, and retains its completion signal
+/// shared [`SharedHttpTransport`] lock) is skipped, and retains its completion signal
 /// until the background thread actually exits so callers never release
 /// scheduler capacity while execution remains active. Prefer
 /// [`CurlHttpTransport`] over [`symbiote_adapter_cli::StdProcessRunner`]
@@ -2817,12 +2865,12 @@ mod tests {
         }
 
         #[test]
-        fn shares_scripted_queue_and_recorded_requests_through_arc_mutex() {
+        fn shares_scripted_queue_and_recorded_requests_through_shared_transport() {
             let mut fake = FakeHttpTransport::new();
             fake.push_json_ok(r#"{"id":"first"}"#);
             fake.push_json_ok(r#"{"id":"second"}"#);
-            let shared = Arc::new(Mutex::new(fake));
-            let mut spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
+            let shared = super::super::SharedHttpTransport::new(fake);
+            let mut spawner = ThreadedHttpTransportSpawner::new(shared.clone());
 
             let checked = sample_request(Vec::new(), r#"{"req":1}"#)
                 .zip(sample_request(Vec::new(), r#"{"req":2}"#))
@@ -2846,25 +2894,29 @@ mod tests {
                     }
                 });
             assert_eq!(checked, Some(()));
-            assert_eq!(shared.lock().map(|guard| guard.remaining()).ok(), Some(0));
-            assert_eq!(shared.lock().map(|guard| guard.recorded().len()).ok(), Some(2));
+            assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(0));
+            assert_eq!(shared.inspect(|transport| transport.recorded().len()), Ok(2));
         }
 
         #[test]
         fn returns_io_failed_when_shared_transport_lock_is_poisoned() {
-            let shared = Arc::new(Mutex::new(FakeHttpTransport::new()));
-            let poison_ref = Arc::clone(&shared);
+            let shared = super::super::SharedHttpTransport::new(FakeHttpTransport::new());
+            let poison_ref = shared.clone();
             drop(
                 thread::spawn(move || {
-                    if let Ok(guard) = poison_ref.lock() {
-                        assert_eq!(guard.remaining(), usize::MAX);
-                    }
+                    drop(poison_ref.inspect(|transport| {
+                        assert_eq!(transport.remaining(), usize::MAX);
+                    }));
                 })
                 .join(),
             );
 
             let mut shared_transport = shared;
             let checked = sample_request(Vec::new(), r#"{"poison":true}"#).map(|req| {
+                assert!(matches!(
+                    shared_transport.inspect(FakeHttpTransport::remaining),
+                    Err(TransportError::IoFailed(ref detail)) if detail.contains("poisoned")
+                ));
                 assert!(matches!(
                     shared_transport.post_json(&req),
                     Err(TransportError::IoFailed(ref detail)) if detail.contains("poisoned")
@@ -2893,34 +2945,6 @@ mod tests {
             }
         }
 
-        #[derive(Clone)]
-        struct WaiterEntryProbeTransport {
-            inner: Arc<Mutex<GatedSharedTransport>>,
-            waiter_entered_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
-        }
-
-        impl HttpTransport for WaiterEntryProbeTransport {
-            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-                self.inner.post_json(request)
-            }
-
-            fn post_json_with_stop_handle(
-                &mut self,
-                request: &HttpRequest,
-                budget_ms: Option<u64>,
-                cancelled: Option<&AtomicBool>,
-            ) -> Result<Option<HttpResponse>, super::super::TransportFailure> {
-                if request.body.as_str() == r#"{"req":"cancelled"}"# {
-                    assert!(!cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)));
-                    if let Some(tx) = self.waiter_entered_tx.lock().ok().and_then(|mut s| s.take())
-                    {
-                        let _ = tx.send(());
-                    }
-                }
-                self.inner.post_json_with_stop_handle(request, budget_ms, cancelled)
-            }
-        }
-
         #[test]
         fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
             use std::sync::mpsc;
@@ -2931,15 +2955,12 @@ mod tests {
             fake.push_json_ok(r#"{"id":"second"}"#);
             let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
             let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-            let (waiter_entered_tx, waiter_entered_rx) = mpsc::sync_channel::<()>(1);
-            let shared = Arc::new(Mutex::new(GatedSharedTransport {
+            let (after_pre_lock_tx, after_pre_lock_rx) = mpsc::sync_channel::<()>(1);
+            let shared = super::super::SharedHttpTransport::new(GatedSharedTransport {
                 inner: fake,
                 gate: Some((entered_tx, release_rx)),
-            }));
-            let mut spawner = ThreadedHttpTransportSpawner::new(WaiterEntryProbeTransport {
-                inner: Arc::clone(&shared),
-                waiter_entered_tx: Arc::new(Mutex::new(Some(waiter_entered_tx))),
             });
+            let mut spawner = ThreadedHttpTransportSpawner::new(shared.clone());
 
             let checked = sample_request(Vec::new(), r#"{"req":"blocker"}"#)
                 .zip(sample_request(Vec::new(), r#"{"req":"cancelled"}"#))
@@ -2949,11 +2970,10 @@ mod tests {
                     assert!(blocker_handle.is_ok());
                     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
+                    shared.set_after_pre_lock_signal(after_pre_lock_tx);
                     let cancelled_handle = spawner.spawn_post_json(&cancelled_req);
                     assert!(cancelled_handle.is_ok());
-                    assert_eq!(waiter_entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                    // Wait while cancelled is false so the waiter passes the pre-lock check and blocks on mutex.lock().
-                    thread::sleep(Duration::from_millis(15));
+                    assert_eq!(after_pre_lock_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
                     if let (Ok(mut blocker), Ok(mut cancelled)) = (blocker_handle, cancelled_handle)
                     {
@@ -2963,10 +2983,9 @@ mod tests {
                             blocker.poll_stop_status(),
                             super::super::HttpStopStatus::StillRunning
                         );
-                        // Cancel the waiter while blocked on the mutex and confirm it stays StillRunning until unlock.
+                        // Cancel waiter while blocked on mutex; blocker holds lock so it stays StillRunning.
                         assert!(cancelled.cancel().is_err());
                         assert!(cancelled.is_cancelled());
-                        thread::sleep(Duration::from_millis(15));
                         assert_eq!(
                             cancelled.poll_stop_status(),
                             super::super::HttpStopStatus::StillRunning
@@ -3001,10 +3020,12 @@ mod tests {
                         assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(r#"{"id":"first"}"#));
                     }
 
-                    if let Ok(locked) = shared.lock() {
-                        assert_eq!(locked.inner.recorded(), &[blocker_req, live_req]);
-                        assert_eq!(locked.inner.remaining(), 1);
-                    }
+                    assert_eq!(
+                        shared.inspect(|locked| {
+                            (locked.inner.recorded().to_vec(), locked.inner.remaining())
+                        }),
+                        Ok((vec![blocker_req, live_req], 1))
+                    );
                 });
             assert_eq!(checked, Some(()));
         }
@@ -3293,29 +3314,37 @@ mod tests {
                 let seen = observed_reduced.load(Ordering::Acquire);
                 assert!(seen > 0 && seen <= 475, "expected deducted HTTP budget, got {seen}");
 
-                // Case 3: Mutex wait consumes budget in Arc<Mutex<T>>.
+                // Case 3: Mutex wait consumes budget deterministically via injected ManualClock.
                 let observed_mutex = Arc::new(AtomicU64::new(u64::MAX));
-                let shared = Arc::new(Mutex::new(HttpBudgetSpyTransport {
+                let clock = Arc::new(symbiote_runtime::ManualClock::new());
+                let shared = super::super::SharedHttpTransport::new(HttpBudgetSpyTransport {
                     prepare_delay_ms: 0,
                     observed_budget_ms: Arc::clone(&observed_mutex),
-                }));
-                let mut waiter = Arc::clone(&shared);
-                let hold_lock = |shared_ref: Arc<Mutex<HttpBudgetSpyTransport>>| {
-                    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                    let handle = thread::spawn(move || {
-                        let guard = shared_ref.lock();
-                        let _ = locked_tx.send(());
-                        let _ = start_rx.recv();
-                        thread::sleep(Duration::from_millis(60));
-                        drop(guard);
-                    });
-                    assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                    (start_tx, handle)
-                };
+                })
+                .with_test_clock(Arc::clone(&clock));
+                let mut waiter = shared.clone();
+                let hold_until_anchored =
+                    |shared_ref: super::super::SharedHttpTransport<HttpBudgetSpyTransport>,
+                     clk: Arc<symbiote_runtime::ManualClock>,
+                     advance_ms: u64| {
+                        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        let (anchored_tx, anchored_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        shared_ref.set_after_pre_lock_signal(anchored_tx);
+                        let handle = thread::spawn(move || {
+                            drop(shared_ref.inspect(|_| {
+                                let _ = locked_tx.send(());
+                                assert_eq!(
+                                    anchored_rx.recv_timeout(Duration::from_secs(5)),
+                                    Ok(())
+                                );
+                                let _ = clk.advance_millis(advance_ms);
+                            }));
+                        });
+                        assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        handle
+                    };
 
-                let (start_tx, holder) = hold_lock(Arc::clone(&shared));
-                let _ = start_tx.send(());
+                let holder = hold_until_anchored(shared.clone(), Arc::clone(&clock), 60);
                 assert!(matches!(
                     waiter.post_json_with_budget(&req, 15),
                     Err(TransportError::TimedOut(_))
@@ -3323,9 +3352,8 @@ mod tests {
                 assert_eq!(observed_mutex.load(Ordering::Acquire), u64::MAX);
                 drop(holder.join());
 
-                let (start_tx2, holder2) = hold_lock(Arc::clone(&shared));
+                let holder2 = hold_until_anchored(shared.clone(), Arc::clone(&clock), 60);
                 let cancel = AtomicBool::new(false);
-                let _ = start_tx2.send(());
                 assert!(matches!(
                     waiter.post_json_cancellable_with_budget(&req, 15, &cancel),
                     Err(TransportError::TimedOut(_))
@@ -3334,7 +3362,9 @@ mod tests {
                 drop(holder2.join());
 
                 assert!(waiter.post_json_with_budget(&req, 200).is_ok());
+                assert_eq!(observed_mutex.load(Ordering::Acquire), 200);
                 assert!(waiter.post_json_cancellable_with_budget(&req, 200, &cancel).is_ok());
+                assert_eq!(observed_mutex.load(Ordering::Acquire), 200);
             });
             assert_eq!(checked, Some(()));
         }
@@ -3437,53 +3467,50 @@ mod tests {
                 sample_request(Vec::new(), r#"{"req":"mutex-timeout-anchor"}"#).map(|mut req| {
                     req.timeout_secs = t2;
                     let seen_mutex = Arc::new(AtomicU64::new(u64::MAX));
+                    let clock = Arc::new(symbiote_runtime::ManualClock::new());
                     let mut shared =
                         super::super::SharedHttpTransport::new(CeilingHttpBudgetSpyTransport {
                             ceiling: Some(t1),
                             observed_budget_ms: Arc::clone(&seen_mutex),
-                        });
-                    let hold_for = |transport: super::super::SharedHttpTransport<
-                        CeilingHttpBudgetSpyTransport,
-                    >,
-                                    hold_ms: u64| {
-                        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                        let handle = thread::spawn(move || {
-                            let guard = transport.lock();
-                            let _ = locked_tx.send(());
-                            let _ = start_rx.recv();
-                            thread::sleep(Duration::from_millis(hold_ms));
-                            drop(guard);
-                        });
-                        assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                        (start_tx, handle)
-                    };
+                        })
+                        .with_test_clock(Arc::clone(&clock));
+                    let hold_and_advance =
+                        |transport: super::super::SharedHttpTransport<
+                            CeilingHttpBudgetSpyTransport,
+                        >,
+                         clk: Arc<symbiote_runtime::ManualClock>,
+                         advance_ms: u64| {
+                            let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                            let (anchored_tx, anchored_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                            transport.set_after_pre_lock_signal(anchored_tx);
+                            let handle = thread::spawn(move || {
+                                drop(transport.inspect(|_| {
+                                    let _ = locked_tx.send(());
+                                    assert_eq!(
+                                        anchored_rx.recv_timeout(Duration::from_secs(5)),
+                                        Ok(())
+                                    );
+                                    let _ = clk.advance_millis(advance_ms);
+                                }));
+                            });
+                            assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                            handle
+                        };
 
-                    let (start_tx, holder) = hold_for(shared.clone(), 45);
-                    let _ = start_tx.send(());
+                    let holder = hold_and_advance(shared.clone(), Arc::clone(&clock), 45);
                     assert!(shared.post_json(&req).is_ok());
                     drop(holder.join());
-                    let got_ceiling = seen_mutex.load(Ordering::Acquire);
-                    assert!(
-                        got_ceiling > 0 && got_ceiling <= 970,
-                        "expected deducted HTTP ceiling budget, got {got_ceiling}"
-                    );
+                    assert_eq!(seen_mutex.load(Ordering::Acquire), 955);
 
                     seen_mutex.store(u64::MAX, Ordering::Release);
-                    let (start_tx2, holder2) = hold_for(shared.clone(), 45);
+                    let holder2 = hold_and_advance(shared.clone(), Arc::clone(&clock), 45);
                     let cancel = AtomicBool::new(false);
-                    let _ = start_tx2.send(());
                     assert!(shared.post_json_cancellable(&req, &cancel).is_ok());
                     drop(holder2.join());
-                    let got_cancel = seen_mutex.load(Ordering::Acquire);
-                    assert!(
-                        got_cancel > 0 && got_cancel <= 970,
-                        "expected deducted HTTP cancellable budget, got {got_cancel}"
-                    );
+                    assert_eq!(seen_mutex.load(Ordering::Acquire), 955);
 
                     seen_mutex.store(u64::MAX, Ordering::Release);
-                    let (start_tx3, holder3) = hold_for(shared.clone(), 1_040);
-                    let _ = start_tx3.send(());
+                    let holder3 = hold_and_advance(shared.clone(), Arc::clone(&clock), 1_000);
                     assert!(matches!(shared.post_json(&req), Err(TransportError::TimedOut(_))));
                     drop(holder3.join());
                     assert_eq!(seen_mutex.load(Ordering::Acquire), u64::MAX);
@@ -3920,14 +3947,14 @@ mod tests {
                     let cancels_b = Arc::new(AtomicU8::new(0));
                     let (a_done_tx, a_done_rx) = mpsc::sync_channel::<()>(1);
                     let (b_done_tx, b_done_rx) = mpsc::sync_channel::<()>(1);
-                    let shared = Arc::new(Mutex::new(PairUnconfirmedTransport {
+                    let shared = super::super::SharedHttpTransport::new(PairUnconfirmedTransport {
                         stopped_a: Arc::clone(&stopped_a),
                         stopped_b: Arc::clone(&stopped_b),
                         cancels_a: Arc::clone(&cancels_a),
                         cancels_b: Arc::clone(&cancels_b),
                         a_done_tx: Some(a_done_tx),
                         b_done_tx: Some(b_done_tx),
-                    }));
+                    });
                     let mut spawner = ThreadedHttpTransportSpawner::new(shared);
                     let handle_a = spawner.spawn_post_json(&req_a);
                     assert!(handle_a.is_ok());
@@ -4052,10 +4079,11 @@ mod tests {
                     // Case 2: Cancel arrives before outcome delivery; error is NOT suppressed.
                     let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
                     let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-                    let shared = Arc::new(Mutex::new(GatedNoHandleHttpUnconfirmed {
-                        entered_tx: Some(entered_tx),
-                        release_rx: Some(release_rx),
-                    }));
+                    let shared =
+                        super::super::SharedHttpTransport::new(GatedNoHandleHttpUnconfirmed {
+                            entered_tx: Some(entered_tx),
+                            release_rx: Some(release_rx),
+                        });
                     let mut cancel_spawner = ThreadedHttpTransportSpawner::new(shared);
                     let handle2 = cancel_spawner.spawn_post_json(&req);
                     assert!(handle2.is_ok());
@@ -4091,40 +4119,41 @@ mod tests {
                 assert_eq!(plain.recorded(), &[]);
                 assert_eq!(plain.remaining(), 1);
 
-                let shared = Arc::new(Mutex::new(plain));
+                let shared = super::super::SharedHttpTransport::new(plain);
                 {
-                    let _held = shared.lock();
-                    let mut same_thread_clone = Arc::clone(&shared);
+                    let mut same_thread_clone = shared.clone();
                     assert_eq!(
-                        same_thread_clone.post_json_cancellable(&req, &already_cancelled),
-                        Ok(None)
+                        shared.inspect(|_| {
+                            same_thread_clone.post_json_cancellable(&req, &already_cancelled)
+                        }),
+                        Ok(Ok(None))
                     );
                 }
 
-                // Deterministically hit post-lock cancellation on Arc<Mutex<FakeHttpTransport>>.
+                // Deterministically hit post-lock cancellation on SharedHttpTransport.
                 let cancelled = Arc::new(AtomicBool::new(false));
-                let barrier = Arc::new(Barrier::new(2));
-                let mut worker_transport = Arc::clone(&shared);
+                let (after_pre_lock_tx, after_pre_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                shared.set_after_pre_lock_signal(after_pre_lock_tx);
+                let mut worker_transport = shared.clone();
                 let worker_cancelled = Arc::clone(&cancelled);
-                let worker_barrier = Arc::clone(&barrier);
                 let worker_req = req.clone();
 
-                let guard = shared.lock();
-                assert!(guard.is_ok());
-                let join = thread::spawn(move || {
-                    let _ = worker_barrier.wait();
-                    worker_transport.post_json_cancellable(&worker_req, &worker_cancelled)
+                let join_res = shared.inspect(|_| {
+                    let join = thread::spawn(move || {
+                        worker_transport.post_json_cancellable(&worker_req, &worker_cancelled)
+                    });
+                    assert_eq!(after_pre_lock_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    cancelled.store(true, AtomicOrdering::Release);
+                    join
                 });
-                let _ = barrier.wait();
-                thread::sleep(Duration::from_millis(20));
-                cancelled.store(true, AtomicOrdering::Release);
-                drop(guard);
-
-                assert_eq!(join.join().ok(), Some(Ok(None)));
-                if let Ok(locked) = shared.lock() {
-                    assert_eq!(locked.recorded(), &[]);
-                    assert_eq!(locked.remaining(), 1);
+                assert!(join_res.is_ok());
+                if let Ok(join) = join_res {
+                    assert_eq!(join.join().ok(), Some(Ok(None)));
                 }
+                assert_eq!(
+                    shared.inspect(|locked| (locked.recorded().len(), locked.remaining())),
+                    Ok((0, 1))
+                );
 
                 // CurlHttpTransport forwards cancellation through its inner ProcessRunner.
                 let mut fake_runner = FakeProcessRunner::new();
@@ -4594,49 +4623,205 @@ mod tests {
             use super::*;
 
             #[test]
-            fn preserves_ceiling_lock_free_while_mutex_is_held() {
+            fn captures_immutable_ceiling_lock_free_while_mutex_is_held() {
                 let ceiling = TimeoutSecs::const_new::<2>();
                 let shared = SharedHttpTransport::new(CappedFakeTransport {
                     ceiling: Some(ceiling),
                     inner: FakeHttpTransport::new(),
                 });
                 let clone = shared.clone();
-                let guard = shared.lock();
-                assert!(guard.is_ok());
+                assert_eq!(shared.inspect(|_| clone.max_timeout_secs()), Ok(Some(ceiling)));
                 assert_eq!(clone.max_timeout_secs(), Some(ceiling));
-                drop(guard);
-                assert_eq!(clone.max_timeout_secs(), Some(ceiling));
+            }
+        }
+
+        mod inspect {
+            use super::*;
+
+            #[test]
+            fn reads_inner_state_without_exposing_mutable_access() {
+                let mut fake = FakeHttpTransport::new();
+                fake.push_json_ok(r#"{"ok":true}"#);
+                let shared = SharedHttpTransport::new(fake);
+                assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(1));
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors trait and method path Clone::clone"
+            )]
+            mod clone {
+                use super::*;
+
+                #[test]
+                fn clones_share_inner_state_and_immutable_ceiling() {
+                    let ceiling = TimeoutSecs::const_new::<3>();
+                    let mut fake = FakeHttpTransport::new();
+                    fake.push_json_ok(r#"{"shared":true}"#);
+                    let shared = SharedHttpTransport::new(CappedFakeTransport {
+                        ceiling: Some(ceiling),
+                        inner: fake,
+                    });
+                    let mut cloned = shared.clone();
+                    assert_eq!(cloned.max_timeout_secs(), Some(ceiling));
+                    let checked = sample_request(Vec::new(), r#"{"clone":true}"#).map(|req| {
+                        assert!(cloned.post_json(&req).is_ok());
+                    });
+                    assert_eq!(checked, Some(()));
+                    assert_eq!(shared.inspect(|t| t.inner.recorded().len()), Ok(1));
+                }
             }
         }
 
         mod http_transport {
             use super::*;
 
-            #[test]
-            fn delegates_all_post_methods_through_shared_mutex() {
-                let checked = sample_request(Vec::new(), r#"{"shared":true}"#).map(|req| {
-                    let mut fake = FakeHttpTransport::new();
-                    for idx in 0..5 {
-                        fake.push_json_ok(format!(r#"{{"idx":{idx}}}"#));
-                    }
-                    let mut shared = SharedHttpTransport::new(CappedFakeTransport {
-                        ceiling: Some(TimeoutSecs::const_new::<4>()),
-                        inner: fake,
+            mod max_timeout_secs {
+                use super::*;
+
+                #[test]
+                fn returns_immutable_ceiling_captured_at_construction() {
+                    let ceiling = TimeoutSecs::const_new::<4>();
+                    let shared = SharedHttpTransport::new(CappedFakeTransport {
+                        ceiling: Some(ceiling),
+                        inner: FakeHttpTransport::new(),
                     });
-                    let flag = AtomicBool::new(false);
-                    assert_eq!(shared.max_timeout_secs(), Some(TimeoutSecs::const_new::<4>()));
-                    assert!(shared.post_json(&req).is_ok());
-                    assert!(shared.post_json_with_budget(&req, 500).is_ok());
-                    assert!(shared.post_json_cancellable(&req, &flag).is_ok());
-                    assert!(shared.post_json_cancellable_with_budget(&req, 500, &flag).is_ok());
-                    assert!(
-                        shared.post_json_with_stop_handle(&req, Some(500), Some(&flag)).is_ok()
-                    );
-                    if let Ok(guard) = shared.lock() {
-                        assert_eq!(guard.inner.recorded().len(), 5);
-                    }
-                });
-                assert_eq!(checked, Some(()));
+                    assert_eq!(shared.max_timeout_secs(), Some(ceiling));
+                    let unbounded = SharedHttpTransport::new(FakeHttpTransport::new());
+                    assert_eq!(unbounded.max_timeout_secs(), None);
+                }
+            }
+
+            mod post_json {
+                use super::*;
+
+                #[test]
+                fn delegates_post_json_through_shared_mutex() {
+                    let checked = sample_request(Vec::new(), r#"{"post":1}"#).map(|req| {
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(r#"{"res":1}"#);
+                        let mut shared = SharedHttpTransport::new(fake);
+                        assert_eq!(
+                            shared.post_json(&req).as_ref().map(|r| r.body.as_str()),
+                            Ok(r#"{"res":1}"#)
+                        );
+                        assert_eq!(shared.inspect(|t| t.recorded().len()), Ok(1));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod post_json_with_budget {
+                use super::*;
+
+                #[test]
+                fn delegates_post_json_with_budget_and_rejects_zero_budget() {
+                    let checked = sample_request(Vec::new(), r#"{"budget":1}"#).map(|req| {
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(r#"{"res":2}"#);
+                        let mut shared = SharedHttpTransport::new(fake);
+                        assert!(matches!(
+                            shared.post_json_with_budget(&req, 0),
+                            Err(TransportError::TimedOut(_))
+                        ));
+                        assert_eq!(
+                            shared
+                                .post_json_with_budget(&req, 500)
+                                .as_ref()
+                                .map(|r| r.body.as_str()),
+                            Ok(r#"{"res":2}"#)
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod post_json_cancellable {
+                use super::*;
+
+                #[test]
+                fn delegates_post_json_cancellable_and_honors_cancelled_flag() {
+                    let checked = sample_request(Vec::new(), r#"{"cancel":1}"#).map(|req| {
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(r#"{"res":3}"#);
+                        let mut shared = SharedHttpTransport::new(fake);
+                        assert_eq!(
+                            shared.post_json_cancellable(&req, &AtomicBool::new(true)),
+                            Ok(None)
+                        );
+                        assert_eq!(
+                            shared
+                                .post_json_cancellable(&req, &AtomicBool::new(false))
+                                .as_ref()
+                                .map(|r| r.as_ref().map(|resp| resp.body.as_str())),
+                            Ok(Some(r#"{"res":3}"#))
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod post_json_cancellable_with_budget {
+                use super::*;
+
+                #[test]
+                fn delegates_post_json_cancellable_with_budget_through_shared_mutex() {
+                    let checked = sample_request(Vec::new(), r#"{"cb":1}"#).map(|req| {
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(r#"{"res":4}"#);
+                        let mut shared = SharedHttpTransport::new(fake);
+                        assert!(matches!(
+                            shared.post_json_cancellable_with_budget(
+                                &req,
+                                0,
+                                &AtomicBool::new(false),
+                            ),
+                            Err(TransportError::TimedOut(_))
+                        ));
+                        assert_eq!(
+                            shared
+                                .post_json_cancellable_with_budget(
+                                    &req,
+                                    500,
+                                    &AtomicBool::new(false),
+                                )
+                                .as_ref()
+                                .map(|r| r.as_ref().map(|resp| resp.body.as_str())),
+                            Ok(Some(r#"{"res":4}"#))
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod post_json_with_stop_handle {
+                use super::*;
+
+                #[test]
+                fn delegates_post_json_with_stop_handle_and_enforces_zero_budget() {
+                    let checked = sample_request(Vec::new(), r#"{"stop":1}"#).map(|req| {
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(r#"{"res":5}"#);
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let flag = AtomicBool::new(false);
+                        assert!(matches!(
+                            shared.post_json_with_stop_handle(&req, Some(0), Some(&flag)),
+                            Err(crate::transport::TransportFailure::Terminal(
+                                TransportError::TimedOut(_)
+                            ))
+                        ));
+                        let ok = shared.post_json_with_stop_handle(&req, Some(500), Some(&flag));
+                        assert_eq!(
+                            ok.as_ref().ok().and_then(|o| o.as_ref()).map(|r| r.body.as_str()),
+                            Some(r#"{"res":5}"#)
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
             }
         }
     }
@@ -4955,22 +5140,35 @@ mod proptests {
     }
 
     mod shared_http_transport {
+        use std::sync::atomic::AtomicBool;
+
         use super::super::SharedHttpTransport;
         use super::*;
 
-        struct PropCappedTransport(Option<TimeoutSecs>);
+        struct PropCappedTransport {
+            ceiling: Option<TimeoutSecs>,
+            inner: FakeHttpTransport,
+        }
 
         impl HttpTransport for PropCappedTransport {
             fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-                self.0
+                self.ceiling
             }
 
-            fn post_json(
-                &mut self,
-                _request: &HttpRequest,
-            ) -> Result<HttpResponse, TransportError> {
-                Err(TransportError::NoScriptedResponse)
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.inner.post_json(request)
             }
+        }
+
+        fn prop_http_request() -> Option<HttpRequest> {
+            let url = EndpointUrl::from_str("https://api.example.com/v1/responses").ok()?;
+            let body = HttpBody::from_str("{}").ok()?;
+            Some(HttpRequest {
+                url,
+                headers: HttpHeaders::empty(),
+                body,
+                timeout_secs: TimeoutSecs::const_new::<10>(),
+            })
         }
 
         mod new {
@@ -4980,13 +5178,225 @@ mod proptests {
                 #[test]
                 fn ceiling_matches_while_mutex_held_or_released(raw in prop::option::of(1u16..=600)) {
                     let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
-                    let shared = SharedHttpTransport::new(PropCappedTransport(ceiling));
+                    let shared = SharedHttpTransport::new(PropCappedTransport {
+                        ceiling,
+                        inner: FakeHttpTransport::new(),
+                    });
                     let clone = shared.clone();
-                    let guard = shared.lock();
-                    prop_assert!(guard.is_ok());
+                    prop_assert_eq!(shared.inspect(|_| clone.max_timeout_secs()), Ok(ceiling));
                     prop_assert_eq!(clone.max_timeout_secs(), ceiling);
-                    drop(guard);
-                    prop_assert_eq!(clone.max_timeout_secs(), ceiling);
+                }
+            }
+        }
+
+        mod inspect {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn observes_queued_response_count_read_only(count in 0usize..=8) {
+                    let mut fake = FakeHttpTransport::new();
+                    for idx in 0..count {
+                        fake.push_json_ok(format!(r#"{{"i":{idx}}}"#));
+                    }
+                    let shared = SharedHttpTransport::new(fake);
+                    prop_assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(count));
+                }
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors trait and method path Clone::clone"
+            )]
+            mod clone {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=600)) {
+                        let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                        let shared = SharedHttpTransport::new(PropCappedTransport {
+                            ceiling,
+                            inner: FakeHttpTransport::new(),
+                        });
+                        let cloned = shared.clone();
+                        prop_assert_eq!(cloned.max_timeout_secs(), ceiling);
+                    }
+                }
+            }
+        }
+
+        mod http_transport {
+            use super::*;
+
+            mod max_timeout_secs {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn returns_captured_ceiling_for_any_timeout(raw in prop::option::of(1u16..=600)) {
+                        let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                        let shared = SharedHttpTransport::new(PropCappedTransport {
+                            ceiling,
+                            inner: FakeHttpTransport::new(),
+                        });
+                        prop_assert_eq!(shared.max_timeout_secs(), ceiling);
+                    }
+                }
+            }
+
+            mod post_json {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn delegates_post_json_response(payload in "[a-z0-9]{0,16}") {
+                        if let Some(req) = prop_http_request() {
+                            let body = format!(r#"{{"v":"{payload}"}}"#);
+                            let mut fake = FakeHttpTransport::new();
+                            fake.push_json_ok(body.clone());
+                            let mut shared = SharedHttpTransport::new(fake);
+                            let resp = shared.post_json(&req);
+                            prop_assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(body.as_str()));
+                        }
+                    }
+                }
+            }
+
+            mod post_json_with_budget {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn rejects_zero_budget_and_forwards_positive_budget(
+                        payload in "[a-z0-9]{0,16}",
+                        budget_ms in 0u64..=5_000,
+                    ) {
+                        if let Some(req) = prop_http_request() {
+                            let body = format!(r#"{{"v":"{payload}"}}"#);
+                            let mut fake = FakeHttpTransport::new();
+                            fake.push_json_ok(body.clone());
+                            let mut shared = SharedHttpTransport::new(fake);
+                            let resp = shared.post_json_with_budget(&req, budget_ms);
+                            if budget_ms == 0 {
+                                let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
+                                prop_assert!(is_timeout);
+                            } else {
+                                prop_assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(body.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            mod post_json_cancellable {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn honors_cancellation_flag(
+                        payload in "[a-z0-9]{0,16}",
+                        is_cancelled in any::<bool>(),
+                    ) {
+                        if let Some(req) = prop_http_request() {
+                            let body = format!(r#"{{"v":"{payload}"}}"#);
+                            let mut fake = FakeHttpTransport::new();
+                            fake.push_json_ok(body.clone());
+                            let mut shared = SharedHttpTransport::new(fake);
+                            let resp = shared.post_json_cancellable(&req, &AtomicBool::new(is_cancelled));
+                            if is_cancelled {
+                                prop_assert_eq!(resp, Ok(None));
+                            } else {
+                                prop_assert_eq!(
+                                    resp.as_ref().map(|r| r.as_ref().map(|v| v.body.as_str())),
+                                    Ok(Some(body.as_str()))
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            mod post_json_cancellable_with_budget {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn enforces_zero_budget_and_cancellation(
+                        payload in "[a-z0-9]{0,16}",
+                        budget_ms in 0u64..=5_000,
+                        is_cancelled in any::<bool>(),
+                    ) {
+                        if let Some(req) = prop_http_request() {
+                            let body = format!(r#"{{"v":"{payload}"}}"#);
+                            let mut fake = FakeHttpTransport::new();
+                            fake.push_json_ok(body.clone());
+                            let mut shared = SharedHttpTransport::new(fake);
+                            let resp = shared.post_json_cancellable_with_budget(
+                                &req,
+                                budget_ms,
+                                &AtomicBool::new(is_cancelled),
+                            );
+                            if is_cancelled {
+                                prop_assert_eq!(resp, Ok(None));
+                            } else if budget_ms == 0 {
+                                let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
+                                prop_assert!(is_timeout);
+                            } else {
+                                prop_assert_eq!(
+                                    resp.as_ref().map(|r| r.as_ref().map(|v| v.body.as_str())),
+                                    Ok(Some(body.as_str()))
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            mod post_json_with_stop_handle {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn enforces_zero_budget_and_cancellation(
+                        payload in "[a-z0-9]{0,16}",
+                        budget_ms in prop::option::of(0u64..=5_000),
+                        is_cancelled in any::<bool>(),
+                    ) {
+                        if let Some(req) = prop_http_request() {
+                            let body = format!(r#"{{"v":"{payload}"}}"#);
+                            let mut fake = FakeHttpTransport::new();
+                            fake.push_json_ok(body.clone());
+                            let mut shared = SharedHttpTransport::new(fake);
+                            let flag = AtomicBool::new(is_cancelled);
+                            let resp = shared.post_json_with_stop_handle(
+                                &req,
+                                budget_ms,
+                                Some(&flag),
+                            );
+                            if is_cancelled {
+                                let is_none = matches!(resp, Ok(None));
+                                prop_assert!(is_none);
+                            } else if budget_ms == Some(0) {
+                                let is_timeout = matches!(
+                                    resp,
+                                    Err(crate::transport::TransportFailure::Terminal(
+                                        TransportError::TimedOut(_)
+                                    ))
+                                );
+                                prop_assert!(is_timeout);
+                            } else {
+                                prop_assert_eq!(
+                                    resp.as_ref().ok().and_then(|o| o.as_ref()).map(|v| v.body.as_str()),
+                                    Some(body.as_str())
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
