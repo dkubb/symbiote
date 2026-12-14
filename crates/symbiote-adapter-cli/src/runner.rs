@@ -4322,10 +4322,94 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            enum PidProbeOutcome {
+                Alive,
+                ConfirmedAbsent,
+                Inconclusive,
+            }
+
+            fn classify_kill_zero_probe(success: bool, stderr: &str) -> PidProbeOutcome {
+                if success {
+                    PidProbeOutcome::Alive
+                } else if stderr.contains("No such process") {
+                    PidProbeOutcome::ConfirmedAbsent
+                } else {
+                    PidProbeOutcome::Inconclusive
+                }
+            }
+
+            fn parse_descendant_marker_pid(pid_text: &str) -> Option<u32> {
+                pid_text.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+            }
+
+            fn assert_descendant_marker_dead(marker: &std::path::Path, context: &str) {
+                use std::fs;
+                use std::process::{Command, Stdio};
+
+                let pid_text = fs::read_to_string(marker);
+                assert!(
+                    pid_text.is_ok(),
+                    "missing descendant PID marker {} ({context}): {pid_text:?}",
+                    marker.display()
+                );
+                let parsed = pid_text.ok().and_then(|raw| parse_descendant_marker_pid(&raw));
+                assert!(
+                    parsed.is_some(),
+                    "malformed descendant PID marker {} ({context})",
+                    marker.display()
+                );
+                if let Some(descendant_pid) = parsed {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut last_outcome = PidProbeOutcome::Alive;
+                    while Instant::now() < deadline {
+                        let output = Command::new("/bin/kill")
+                            .env_clear()
+                            .args(["-0", &descendant_pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::piped())
+                            .output();
+                        last_outcome = match output {
+                            Ok(out) => {
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                classify_kill_zero_probe(out.status.success(), &stderr)
+                            }
+                            Err(_) => PidProbeOutcome::Inconclusive,
+                        };
+                        if last_outcome == PidProbeOutcome::ConfirmedAbsent {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    assert_eq!(
+                        last_outcome,
+                        PidProbeOutcome::ConfirmedAbsent,
+                        "descendant PID {descendant_pid} was not confirmed absent ({context})"
+                    );
+                }
+            }
+
             #[test]
             fn kills_hung_child_and_descendant_group_when_wall_clock_timeout_expires() {
                 use std::fs;
-                use std::process::Command;
+
+                // Validate strict probe classification: EPERM and empty stderr are inconclusive,
+                // never mistaken for confirmed absence.
+                assert_eq!(classify_kill_zero_probe(true, ""), PidProbeOutcome::Alive);
+                assert_eq!(
+                    classify_kill_zero_probe(false, "kill: 123: No such process\n"),
+                    PidProbeOutcome::ConfirmedAbsent
+                );
+                assert_eq!(
+                    classify_kill_zero_probe(false, "kill: 123: Operation not permitted\n"),
+                    PidProbeOutcome::Inconclusive
+                );
+                assert_eq!(classify_kill_zero_probe(false, ""), PidProbeOutcome::Inconclusive);
+                assert_eq!(parse_descendant_marker_pid("42\n"), Some(42));
+                assert_eq!(parse_descendant_marker_pid("0\n"), None);
+                assert_eq!(parse_descendant_marker_pid(""), None);
+                assert_eq!(parse_descendant_marker_pid("not-a-pid"), None);
 
                 let timeout = CliTimeoutSecs::const_new::<1>();
                 let mut runner = StdProcessRunner::new().with_timeout(timeout);
@@ -4342,31 +4426,10 @@ mod tests {
                         "StdProcessRunner::run hung past wall-clock timeout"
                     );
                     assert_eq!(run_out, Err(ProcessError::TimedOut { timeout }));
-
-                    if let Ok(pid_text) = fs::read_to_string(&marker_file)
-                        && let Ok(descendant_pid) = pid_text.trim().parse::<u32>()
-                    {
-                        // Give the kernel a brief window to reap the killed descendant.
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let mut alive = true;
-                        while Instant::now() < deadline {
-                            let status = Command::new("/bin/kill")
-                                .env_clear()
-                                .args(["-0", &descendant_pid.to_string()])
-                                .status();
-                            if status.is_ok_and(|s| !s.success()) {
-                                alive = false;
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        assert!(
-                            !alive,
-                            "descendant PID {descendant_pid} survived wall-clock timeout group kill"
-                        );
-                    }
+                    assert_descendant_marker_dead(&marker_file, "wall-clock timeout run");
 
                     // Also verify spawn_with_timeout enforces the tighter per-call timeout.
+                    drop(fs::remove_file(&marker_file));
                     let mut long_runner = StdProcessRunner::new();
                     let spawned = long_runner.spawn_with_timeout(&spec, timeout);
                     assert!(spawned.is_ok());
@@ -4375,6 +4438,10 @@ mod tests {
                         let wait_out = poll_until_done(&mut handle, Duration::from_secs(6));
                         assert!(poll_started.elapsed() < Duration::from_secs(6));
                         assert_eq!(wait_out, Err(ProcessError::TimedOut { timeout }));
+                        assert_descendant_marker_dead(
+                            &marker_file,
+                            "wall-clock timeout spawn_with_timeout",
+                        );
                     }
                 });
                 drop(fs::remove_file(&marker_file));
@@ -4384,31 +4451,6 @@ mod tests {
             #[test]
             fn does_not_hang_when_background_descendant_holds_stdout_and_stderr_open() {
                 use std::fs;
-                use std::process::Command;
-
-                let assert_pid_dead = |marker: &std::path::Path| {
-                    if let Ok(pid_text) = fs::read_to_string(marker)
-                        && let Ok(descendant_pid) = pid_text.trim().parse::<u32>()
-                    {
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let mut alive = true;
-                        while Instant::now() < deadline {
-                            let status = Command::new("/bin/kill")
-                                .env_clear()
-                                .args(["-0", &descendant_pid.to_string()])
-                                .status();
-                            if status.is_ok_and(|s| !s.success()) {
-                                alive = false;
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        assert!(
-                            !alive,
-                            "descendant PID {descendant_pid} survived completion group cleanup"
-                        );
-                    }
-                };
 
                 let mut runner = StdProcessRunner::new();
                 let marker_file = std::env::temp_dir()
@@ -4430,7 +4472,7 @@ mod tests {
                             stderr: String::new(),
                         })
                     );
-                    assert_pid_dead(&marker_file);
+                    assert_descendant_marker_dead(&marker_file, "completion drain run");
 
                     drop(fs::remove_file(&marker_file));
                     let spawn_started = Instant::now();
@@ -4450,7 +4492,7 @@ mod tests {
                                 stderr: String::new(),
                             })
                         );
-                        assert_pid_dead(&marker_file);
+                        assert_descendant_marker_dead(&marker_file, "completion drain spawn");
                     }
                 });
                 drop(fs::remove_file(&marker_file));
