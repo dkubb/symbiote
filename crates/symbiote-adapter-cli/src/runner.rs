@@ -887,6 +887,38 @@ impl Default for ContainmentTier {
     }
 }
 
+/// Closed observation recording whether descendants that invoke `setsid()` were
+/// contained, remained unverified under process-group-only isolation, or were
+/// observed escaping.
+///
+/// [`ContainmentTier::ProcessGroupOnly`] can never legally pair with
+/// [`Self::Contained`]; callers must fail closed to
+/// [`Self::UnverifiedProcessGroupOnly`] or [`Self::EscapeDetected`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionEscapeStatus {
+    /// Full-tree containment confirmed zero surviving descendants, including
+    /// any process that called `setsid()`.
+    #[verin(wire = "contained")]
+    Contained,
+    /// Termination ran under [`ContainmentTier::ProcessGroupOnly`], where
+    /// `setsid()` descendants cannot be reliably observed or terminated without
+    /// racy PID-walking heuristics.
+    #[verin(wire = "unverified_process_group_only")]
+    UnverifiedProcessGroupOnly,
+    /// A `setsid()`-escaping descendant was explicitly observed surviving
+    /// process-group-only termination.
+    #[verin(wire = "escape_detected")]
+    EscapeDetected,
+}
+
+impl Default for SessionEscapeStatus {
+    #[inline]
+    fn default() -> Self {
+        Self::UnverifiedProcessGroupOnly
+    }
+}
+
 /// Closed classification of the mechanical proof basis that confirmed a child
 /// process and its managed process group are no longer running.
 #[verin::closed_set]
@@ -1001,6 +1033,127 @@ verin::verus! {
         {
             matches!(self, Self::ProcessGroupOnly)
         }
+
+        /// Spec predicate stating whether `self` legally permits `status`.
+        ///
+        /// [`Self::FullContainment`] requires [`SessionEscapeStatus::Contained`],
+        /// while [`Self::ProcessGroupOnly`] forbids [`SessionEscapeStatus::Contained`]
+        /// and permits only [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] or
+        /// [`SessionEscapeStatus::EscapeDetected`].
+        pub open spec fn spec_permits_escape_status(self, status: SessionEscapeStatus) -> bool {
+            match self {
+                ContainmentTier::FullContainment => status == SessionEscapeStatus::Contained,
+                ContainmentTier::ProcessGroupOnly => status != SessionEscapeStatus::Contained,
+            }
+        }
+
+        /// Return `true` if and only if `self` legally permits `status`.
+        #[inline]
+        #[must_use]
+        pub const fn permits_escape_status(self, status: SessionEscapeStatus) -> (out: bool)
+            ensures
+                out == self.spec_permits_escape_status(status),
+        {
+            match self {
+                Self::FullContainment => matches!(status, SessionEscapeStatus::Contained),
+                Self::ProcessGroupOnly => !matches!(status, SessionEscapeStatus::Contained),
+            }
+        }
+
+        /// Fail-closed normalization pairing a declared [`ContainmentTier`]
+        /// with an observed [`SessionEscapeStatus`].
+        ///
+        /// Guarantees that [`Self::ProcessGroupOnly`] never claims
+        /// [`SessionEscapeStatus::Contained`] and that any observed
+        /// [`SessionEscapeStatus::EscapeDetected`] downgrades the effective
+        /// containment tier to [`Self::ProcessGroupOnly`].
+        #[inline]
+        #[must_use]
+        pub const fn resolve_escape_status(
+            self,
+            observed: SessionEscapeStatus,
+        ) -> (out: (ContainmentTier, SessionEscapeStatus))
+            ensures
+                out.0.spec_permits_escape_status(out.1),
+                self == ContainmentTier::ProcessGroupOnly ==> (
+                    out.0 == ContainmentTier::ProcessGroupOnly
+                        && out.1 != SessionEscapeStatus::Contained
+                ),
+                observed == SessionEscapeStatus::EscapeDetected ==> (
+                    out.0 == ContainmentTier::ProcessGroupOnly
+                        && out.1 == SessionEscapeStatus::EscapeDetected
+                ),
+                (self == ContainmentTier::FullContainment
+                    && observed == SessionEscapeStatus::Contained) ==> (
+                    out.0 == ContainmentTier::FullContainment
+                        && out.1 == SessionEscapeStatus::Contained
+                ),
+        {
+            match (self, observed) {
+                (Self::FullContainment, SessionEscapeStatus::Contained) => {
+                    (Self::FullContainment, SessionEscapeStatus::Contained)
+                }
+                (Self::FullContainment, SessionEscapeStatus::UnverifiedProcessGroupOnly)
+                | (
+                    Self::ProcessGroupOnly,
+                    SessionEscapeStatus::Contained
+                    | SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                ) => (Self::ProcessGroupOnly, SessionEscapeStatus::UnverifiedProcessGroupOnly),
+                (Self::FullContainment | Self::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected) => {
+                    (Self::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected)
+                }
+            }
+        }
+    }
+
+    impl SessionEscapeStatus {
+        /// Spec predicate for [`Self::is_contained`].
+        pub open spec fn spec_is_contained(self) -> bool {
+            self == SessionEscapeStatus::Contained
+        }
+
+        /// Spec predicate for [`Self::is_unverified`].
+        pub open spec fn spec_is_unverified(self) -> bool {
+            self == SessionEscapeStatus::UnverifiedProcessGroupOnly
+        }
+
+        /// Spec predicate for [`Self::is_escape_detected`].
+        pub open spec fn spec_is_escape_detected(self) -> bool {
+            self == SessionEscapeStatus::EscapeDetected
+        }
+
+        /// Return `true` if and only if full-tree containment proved zero
+        /// surviving descendants, including `setsid()` children.
+        #[inline]
+        #[must_use]
+        pub const fn is_contained(self) -> (out: bool)
+            ensures
+                out == self.spec_is_contained(),
+        {
+            matches!(self, Self::Contained)
+        }
+
+        /// Return `true` if and only if termination ran under process-group-only
+        /// isolation where `setsid()` descendants cannot be reliably verified.
+        #[inline]
+        #[must_use]
+        pub const fn is_unverified(self) -> (out: bool)
+            ensures
+                out == self.spec_is_unverified(),
+        {
+            matches!(self, Self::UnverifiedProcessGroupOnly)
+        }
+
+        /// Return `true` if and only if a `setsid()`-escaping descendant was
+        /// explicitly observed surviving process-group termination.
+        #[inline]
+        #[must_use]
+        pub const fn is_escape_detected(self) -> (out: bool)
+            ensures
+                out == self.spec_is_escape_detected(),
+        {
+            matches!(self, Self::EscapeDetected)
+        }
     }
 
     /// Formal proof that [`ContainmentTier::FullContainment`] and
@@ -1012,6 +1165,36 @@ verin::verus! {
             tier.spec_guarantees_full_tree_containment() != tier.spec_is_process_group_only(),
             ContainmentTier::FullContainment.spec_guarantees_full_tree_containment(),
             !ContainmentTier::ProcessGroupOnly.spec_guarantees_full_tree_containment(),
+    {
+    }
+
+    /// Formal proof that [`SessionEscapeStatus`] predicates partition all three
+    /// variants into mutually exclusive, exhaustive states.
+    pub proof fn lemma_session_escape_status_partition(status: SessionEscapeStatus)
+        ensures
+            status.spec_is_contained() || status.spec_is_unverified() || status.spec_is_escape_detected(),
+            !(status.spec_is_contained() && status.spec_is_unverified()),
+            !(status.spec_is_contained() && status.spec_is_escape_detected()),
+            !(status.spec_is_unverified() && status.spec_is_escape_detected()),
+    {
+    }
+
+    /// Formal proof that [`ContainmentTier::ProcessGroupOnly`] never permits
+    /// [`SessionEscapeStatus::Contained`] and must fail closed as
+    /// [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] or
+    /// [`SessionEscapeStatus::EscapeDetected`].
+    pub proof fn lemma_process_group_only_never_contained(status: SessionEscapeStatus)
+        ensures
+            ContainmentTier::ProcessGroupOnly.spec_permits_escape_status(status)
+                ==> !status.spec_is_contained(),
+            !ContainmentTier::ProcessGroupOnly
+                .spec_permits_escape_status(SessionEscapeStatus::Contained),
+            ContainmentTier::ProcessGroupOnly
+                .spec_permits_escape_status(SessionEscapeStatus::UnverifiedProcessGroupOnly),
+            ContainmentTier::ProcessGroupOnly
+                .spec_permits_escape_status(SessionEscapeStatus::EscapeDetected),
+            ContainmentTier::FullContainment
+                .spec_permits_escape_status(SessionEscapeStatus::Contained),
     {
     }
 
@@ -4897,8 +5080,8 @@ mod tests {
         MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
         ManagedChildPort, NonZeroExitCode, OsProcessControl, ProcessControlPort, ProcessError,
         ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
-        SpawnedProcess, StdProcessRunner, StdinDeliveryState, TerminationProofBasis,
-        ThreadedProcessSpawner, WorkingDir,
+        SessionEscapeStatus, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
+        TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -5219,6 +5402,151 @@ mod tests {
             fn returns_true_only_for_process_group_only() {
                 assert!(!ContainmentTier::FullContainment.is_process_group_only());
                 assert!(ContainmentTier::ProcessGroupOnly.is_process_group_only());
+            }
+        }
+
+        mod permits_escape_status {
+            use super::*;
+
+            #[test]
+            fn forbids_contained_under_process_group_only_and_requires_it_for_full() {
+                assert!(
+                    ContainmentTier::FullContainment
+                        .permits_escape_status(SessionEscapeStatus::Contained)
+                );
+                assert!(
+                    !ContainmentTier::FullContainment
+                        .permits_escape_status(SessionEscapeStatus::UnverifiedProcessGroupOnly)
+                );
+                assert!(
+                    !ContainmentTier::FullContainment
+                        .permits_escape_status(SessionEscapeStatus::EscapeDetected)
+                );
+
+                assert!(
+                    !ContainmentTier::ProcessGroupOnly
+                        .permits_escape_status(SessionEscapeStatus::Contained)
+                );
+                assert!(
+                    ContainmentTier::ProcessGroupOnly
+                        .permits_escape_status(SessionEscapeStatus::UnverifiedProcessGroupOnly)
+                );
+                assert!(
+                    ContainmentTier::ProcessGroupOnly
+                        .permits_escape_status(SessionEscapeStatus::EscapeDetected)
+                );
+            }
+        }
+
+        mod resolve_escape_status {
+            use super::*;
+
+            #[test]
+            fn fails_closed_across_every_tier_and_escape_combination() {
+                assert_eq!(
+                    ContainmentTier::FullContainment
+                        .resolve_escape_status(SessionEscapeStatus::Contained),
+                    (ContainmentTier::FullContainment, SessionEscapeStatus::Contained)
+                );
+                assert_eq!(
+                    ContainmentTier::FullContainment
+                        .resolve_escape_status(SessionEscapeStatus::UnverifiedProcessGroupOnly),
+                    (
+                        ContainmentTier::ProcessGroupOnly,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    )
+                );
+                assert_eq!(
+                    ContainmentTier::FullContainment
+                        .resolve_escape_status(SessionEscapeStatus::EscapeDetected),
+                    (ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected)
+                );
+                assert_eq!(
+                    ContainmentTier::ProcessGroupOnly
+                        .resolve_escape_status(SessionEscapeStatus::Contained),
+                    (
+                        ContainmentTier::ProcessGroupOnly,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    )
+                );
+                assert_eq!(
+                    ContainmentTier::ProcessGroupOnly
+                        .resolve_escape_status(SessionEscapeStatus::UnverifiedProcessGroupOnly),
+                    (
+                        ContainmentTier::ProcessGroupOnly,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    )
+                );
+                assert_eq!(
+                    ContainmentTier::ProcessGroupOnly
+                        .resolve_escape_status(SessionEscapeStatus::EscapeDetected),
+                    (ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected)
+                );
+            }
+        }
+    }
+
+    mod session_escape_status {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        mod is_contained {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_contained_and_round_trips_wire_values() {
+                assert_eq!(SessionEscapeStatus::COUNT, 3);
+                assert_eq!(
+                    SessionEscapeStatus::members(),
+                    &[
+                        SessionEscapeStatus::Contained,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        SessionEscapeStatus::EscapeDetected,
+                    ]
+                );
+                assert_eq!(
+                    SessionEscapeStatus::default(),
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly
+                );
+                assert!(SessionEscapeStatus::Contained.is_contained());
+                assert!(!SessionEscapeStatus::UnverifiedProcessGroupOnly.is_contained());
+                assert!(!SessionEscapeStatus::EscapeDetected.is_contained());
+
+                for (idx, &status) in SessionEscapeStatus::members().iter().enumerate() {
+                    assert_eq!(status.index(), idx);
+                    assert_eq!(SessionEscapeStatus::parse(status.as_str()), Ok(status));
+                    let encoded = serde_json::to_string(&status).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<SessionEscapeStatus>(s).ok()),
+                        Some(status)
+                    );
+                }
+                assert!(schemars::schema_for!(SessionEscapeStatus).as_object().is_some());
+            }
+        }
+
+        mod is_unverified {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_unverified_process_group_only() {
+                assert!(!SessionEscapeStatus::Contained.is_unverified());
+                assert!(SessionEscapeStatus::UnverifiedProcessGroupOnly.is_unverified());
+                assert!(!SessionEscapeStatus::EscapeDetected.is_unverified());
+            }
+        }
+
+        mod is_escape_detected {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_escape_detected() {
+                assert!(!SessionEscapeStatus::Contained.is_escape_detected());
+                assert!(!SessionEscapeStatus::UnverifiedProcessGroupOnly.is_escape_detected());
+                assert!(SessionEscapeStatus::EscapeDetected.is_escape_detected());
             }
         }
     }
@@ -10901,7 +11229,7 @@ mod proptests {
         CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination,
         ContainmentTier, ExitCode, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, ProcessError,
         ProcessExit, ProcessOutput, ProcessRunner, ProcessStopStatus, ProgramName,
-        StdinDeliveryState, TerminationProofBasis,
+        SessionEscapeStatus, StdinDeliveryState, TerminationProofBasis,
     };
 
     mod command_stdin {
@@ -11039,6 +11367,99 @@ mod proptests {
                     prop_assert_eq!(
                         tier.is_process_group_only(),
                         tier == ContainmentTier::ProcessGroupOnly
+                    );
+                }
+            }
+        }
+
+        mod permits_escape_status {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn process_group_only_never_permits_contained(tier_idx in 0usize..2, esc_idx in 0usize..3) {
+                    let tier = ContainmentTier::members()[tier_idx];
+                    let status = SessionEscapeStatus::members()[esc_idx];
+                    let expected = match tier {
+                        ContainmentTier::FullContainment => status.is_contained(),
+                        ContainmentTier::ProcessGroupOnly => !status.is_contained(),
+                    };
+                    prop_assert_eq!(tier.permits_escape_status(status), expected);
+                }
+            }
+        }
+
+        mod resolve_escape_status {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_yields_permitted_pair_and_never_upgrades_process_group_only(
+                    tier_idx in 0usize..2,
+                    esc_idx in 0usize..3,
+                ) {
+                    let tier = ContainmentTier::members()[tier_idx];
+                    let observed = SessionEscapeStatus::members()[esc_idx];
+                    let (resolved_tier, resolved_status) = tier.resolve_escape_status(observed);
+                    prop_assert!(resolved_tier.permits_escape_status(resolved_status));
+                    if tier.is_process_group_only() {
+                        prop_assert!(resolved_tier.is_process_group_only());
+                        prop_assert!(!resolved_status.is_contained());
+                    }
+                    if observed.is_escape_detected() {
+                        prop_assert_eq!(resolved_tier, ContainmentTier::ProcessGroupOnly);
+                        prop_assert_eq!(resolved_status, SessionEscapeStatus::EscapeDetected);
+                    }
+                }
+            }
+        }
+    }
+
+    mod session_escape_status {
+        use super::*;
+
+        mod is_contained {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_contained_variant_for_every_member(idx in 0usize..3) {
+                    let status = SessionEscapeStatus::members()[idx];
+                    prop_assert_eq!(status.is_contained(), status == SessionEscapeStatus::Contained);
+                    prop_assert_eq!(SessionEscapeStatus::parse(status.as_str()), Ok(status));
+                }
+            }
+        }
+
+        mod is_unverified {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_unverified_variant_for_every_member(idx in 0usize..3) {
+                    let status = SessionEscapeStatus::members()[idx];
+                    prop_assert_eq!(
+                        status.is_unverified(),
+                        status == SessionEscapeStatus::UnverifiedProcessGroupOnly
+                    );
+                }
+            }
+        }
+
+        mod is_escape_detected {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn partitions_all_three_escape_states(idx in 0usize..3) {
+                    let status = SessionEscapeStatus::members()[idx];
+                    let count = usize::from(status.is_contained())
+                        + usize::from(status.is_unverified())
+                        + usize::from(status.is_escape_detected());
+                    prop_assert_eq!(count, 1);
+                    prop_assert_eq!(
+                        status.is_escape_detected(),
+                        status == SessionEscapeStatus::EscapeDetected
                     );
                 }
             }
