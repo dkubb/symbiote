@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use symbiote_atlas::InMemoryPatternCatalog;
-use symbiote_event_log::{Accepted, EventId};
+use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
 use symbiote_kernel::{
     ExecutionState, ExecutionView, Fact, JobId, JobPhase, KernelError, MAX_RETRY_EVIDENCE_PER_JOB,
     RetrySafetyEvidence, RetryWitnessId, SessionId,
@@ -296,7 +296,55 @@ fn validate_retry_evidence_headroom(
     Ok(())
 }
 
-fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppError> {
+fn required_reconcile_events(
+    view: ExecutionView<'_>,
+    session_id: SessionId,
+    targets: &[JobId],
+    evidence: &ReconcileEvidence,
+) -> usize {
+    let mut needed = 0usize;
+    for &job_id in targets {
+        let Some(record) = view.job(job_id) else {
+            continue;
+        };
+        if matches!(record.phase, JobPhase::Submitted | JobPhase::Running) {
+            needed = needed.saturating_add(1);
+        }
+        if record.cancel_requested {
+            needed = needed.saturating_add(1);
+        } else {
+            let witness = derive_retry_witness_id(session_id, job_id, evidence);
+            let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
+            if find_matching_evidence_for_current_in_doubt(view, job_id, expected_safety).is_none()
+            {
+                needed = needed.saturating_add(1);
+            }
+            needed = needed.saturating_add(1);
+        }
+    }
+    needed
+}
+
+fn validate_reconcile_capacity(
+    view: ExecutionView<'_>,
+    session_id: SessionId,
+    targets: &[JobId],
+    evidence: &ReconcileEvidence,
+    max_events: usize,
+) -> Result<(), AppError> {
+    let effective_max = max_events.min(view.event_log().max_events());
+    let current = view.event_log().len();
+    let needed = required_reconcile_events(view, session_id, targets, evidence);
+    if current.saturating_add(needed) > effective_max {
+        return Err(AppError::Runtime(RuntimeError::EventLogCapacityExceeded));
+    }
+    Ok(())
+}
+
+fn validate_reconcile_readonly(
+    options: &ReconcileOptions,
+    max_events: usize,
+) -> Result<(), AppError> {
     let dir = Path::new(options.state_dir.as_str());
     if !dir.is_dir() {
         return Err(AppError::InvalidConfig {
@@ -346,6 +394,7 @@ fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppErro
     );
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
     Ok(())
 }
 
@@ -361,7 +410,14 @@ fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppErro
 /// Returns [`AppError`] if `state_dir` is missing, empty, unstarted, corrupt,
 /// locked by an active writer, or has no matching reconcilable `Job`s.
 pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSummary, AppError> {
-    validate_reconcile_readonly(options)?;
+    reconcile_session_jobs_with_max_events(options, DEFAULT_MAX_EVENTS)
+}
+
+fn reconcile_session_jobs_with_max_events(
+    options: &ReconcileOptions,
+    max_events: usize,
+) -> Result<ReconcileSummary, AppError> {
+    validate_reconcile_readonly(options, max_events)?;
 
     let persistence =
         SessionPersistence::open(options.state_dir.as_str()).map_err(RuntimeError::Store)?;
@@ -386,6 +442,7 @@ pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSum
     };
     let targets = select_target_jobs(coord.view(), options.target)?;
     validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(coord.view(), session_id, &targets, &options.evidence, max_events)?;
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
@@ -856,6 +913,67 @@ mod tests {
                 ))) if job == j2
             ));
             assert_eq!(snapshot_dir(&tmp.path)?, before);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_prechecks_event_log_capacity_before_mutating_state_dir() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("capacity-precheck").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+            let before = snapshot_dir(&tmp.path)?;
+
+            // 1. Single InDoubt job requires 2 events (evidence + retry): 1 remaining slot must fail unchanged.
+            let single_res = super::reconcile_session_jobs_with_max_events(
+                &ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::Job(j2),
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                },
+                current_len + 1,
+            );
+            assert!(matches!(
+                single_res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+            // 2. `--all` over 2 InDoubt jobs requires 4 events: 3 remaining slots must fail unchanged.
+            let all_res = super::reconcile_session_jobs_with_max_events(
+                &ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                },
+                current_len + 3,
+            );
+            assert!(matches!(
+                all_res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+            // 3. Exact required headroom (4 remaining slots) succeeds cleanly.
+            let exact = super::reconcile_session_jobs_with_max_events(
+                &ReconcileOptions {
+                    state_dir,
+                    target: ReconcileTarget::All,
+                    evidence: ev,
+                    format: OutputFormat::Json,
+                },
+                current_len + 4,
+            )
+            .ok()?;
+            assert_eq!(exact.reconciled_jobs.len(), 2);
+            assert_eq!(exact.remaining_in_doubt.into_inner(), 0);
             Some(())
         })();
         assert_eq!(checked, Some(()));
