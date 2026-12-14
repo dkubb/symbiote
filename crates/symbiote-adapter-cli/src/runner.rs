@@ -1270,6 +1270,49 @@ fn parse_proc_stat_pgid(stat: &[u8]) -> Option<u32> {
     fields.next()?.parse::<u32>().ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> bool {
+    let mut proc_unrestricted: Option<bool> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let _mount_id = left_fields.next();
+        let _parent_id = left_fields.next();
+        let _major_minor = left_fields.next();
+        let _root = left_fields.next();
+        let Some(mount_point) = left_fields.next() else {
+            continue;
+        };
+        let Some(mount_opts) = left_fields.next() else {
+            continue;
+        };
+        if mount_point != "/proc" {
+            continue;
+        }
+        let mut right_fields = right.split_whitespace();
+        let Some(fstype) = right_fields.next() else {
+            continue;
+        };
+        if fstype != "proc" {
+            continue;
+        }
+        let _source = right_fields.next();
+        let Some(super_opts) = right_fields.next() else {
+            proc_unrestricted = Some(false);
+            continue;
+        };
+        let unrestricted = mount_opts
+            .split(',')
+            .chain(super_opts.split(','))
+            .filter_map(|opt| opt.strip_prefix("hidepid="))
+            .all(|value| matches!(value, "0" | "off"));
+        proc_unrestricted = Some(unrestricted);
+    }
+    proc_unrestricted.unwrap_or(false)
+}
+
 #[cfg(unix)]
 fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
     #[cfg(target_os = "macos")]
@@ -1294,6 +1337,15 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
     }
     #[cfg(target_os = "linux")]
     {
+        if process_group_is_absent_via_kill_zero(pgid)? {
+            return Ok(GroupStopState::NoLiveMembers);
+        }
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        if !proc_mountinfo_has_unrestricted_visibility(&mountinfo) {
+            return Err(io::Error::other(
+                "restricted /proc visibility prevents process group confirmation",
+            ));
+        }
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let name = entry.file_name();
@@ -4151,6 +4203,64 @@ mod tests {
             }
 
             #[test]
+            fn proc_mountinfo_parser_rejects_restricted_hidepid_mounts() {
+                use super::super::super::proc_mountinfo_has_unrestricted_visibility;
+
+                assert!(proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
+                ));
+                assert!(proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw,relatime - proc proc rw,hidepid=0\n"
+                ));
+                assert!(proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw,hidepid=off - proc proc rw\n"
+                ));
+                for restricted in [
+                    "hidepid=1",
+                    "hidepid=2",
+                    "hidepid=4",
+                    "hidepid=noaccess",
+                    "hidepid=invisible",
+                    "hidepid=ptraceable",
+                    "hidepid=",
+                ] {
+                    let super_line =
+                        format!("24 22 0:21 / /proc rw,relatime - proc proc rw,{restricted}\n");
+                    assert!(!proc_mountinfo_has_unrestricted_visibility(&super_line));
+                    let mount_line = format!("24 22 0:21 / /proc rw,{restricted} - proc proc rw\n");
+                    assert!(!proc_mountinfo_has_unrestricted_visibility(&mount_line));
+                }
+                // Stacked overmount takes precedence.
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - proc proc rw\n\
+                     25 24 0:22 / /proc rw - proc proc rw,hidepid=2\n"
+                ));
+                assert!(proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - proc proc rw,hidepid=2\n\
+                     25 24 0:22 / /proc rw - proc proc rw,hidepid=0\n"
+                ));
+                // Missing, malformed, or non-proc mounts fail closed.
+                assert!(!proc_mountinfo_has_unrestricted_visibility(""));
+                assert!(!proc_mountinfo_has_unrestricted_visibility("no-separator\n"));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc - proc proc rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /sys rw - sysfs sysfs rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility("24 22 0:21 / /proc rw - \n"));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - tmpfs tmpfs rw\n"
+                ));
+                assert!(!proc_mountinfo_has_unrestricted_visibility(
+                    "24 22 0:21 / /proc rw - proc proc\n"
+                ));
+            }
+
+            #[test]
             fn reap_after_group_kill_refuses_to_reap_while_live_group_members_or_inconclusive_probe_remain()
              {
                 use std::io;
@@ -5728,7 +5838,7 @@ mod proptests {
     }
 
     mod std_process_runner {
-        use super::super::parse_proc_stat_pgid;
+        use super::super::{parse_proc_stat_pgid, proc_mountinfo_has_unrestricted_visibility};
         use super::*;
 
         proptest! {
@@ -5744,6 +5854,32 @@ mod proptests {
                 record.extend_from_slice(&comm);
                 record.extend_from_slice(format!(") S {ppid} {pgid} {sid}\n").as_bytes());
                 prop_assert_eq!(parse_proc_stat_pgid(&record), Some(pgid));
+            }
+
+            #[test]
+            fn proc_mountinfo_accepts_only_unrestricted_hidepid_modes(
+                mode_idx in 0usize..8,
+                in_mount_opts in any::<bool>(),
+            ) {
+                const MODES: [(&str, bool); 8] = [
+                    ("", true),
+                    ("hidepid=0", true),
+                    ("hidepid=off", true),
+                    ("hidepid=1", false),
+                    ("hidepid=2", false),
+                    ("hidepid=noaccess", false),
+                    ("hidepid=invisible", false),
+                    ("hidepid=ptraceable", false),
+                ];
+                let (opt, expected) = MODES[mode_idx];
+                let line = if opt.is_empty() {
+                    "24 22 0:21 / /proc rw,relatime - proc proc rw\n".to_owned()
+                } else if in_mount_opts {
+                    format!("24 22 0:21 / /proc rw,{opt} - proc proc rw\n")
+                } else {
+                    format!("24 22 0:21 / /proc rw,relatime - proc proc rw,{opt}\n")
+                };
+                prop_assert_eq!(proc_mountinfo_has_unrestricted_visibility(&line), expected);
             }
         }
     }
