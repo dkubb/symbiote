@@ -5622,78 +5622,109 @@ mod proptests {
                     torn_context in any::<bool>(),
                     lock_context in any::<bool>(),
                 ) {
-                    let dir = PropTempDir::new();
-                    prop_assert!(dir.is_ok());
-                    if let Ok(dir) = dir
-                        && let Ok(bundle) = SessionPersistence::open(dir.path())
-                        && let Ok((mut ev_store, mut ctx_log, mut ctxs)) =
-                            bundle.open_session_logs::<String>()
-                    {
-                        let mut expected_rejected = Vec::new();
-                        for seq in seqs {
-                            if let Ok(id) = EventId::try_new(2, seq) {
-                                prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
-                                if !expected_rejected.contains(&id) {
-                                    expected_rejected.push(id);
-                                }
-                            }
-                        }
-                        if let Ok(ctx) = Context::try_new(ctx_items) {
-                            let interned =
-                                ctxs.intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
-                            prop_assert!(interned.is_ok());
-                        }
-                        let expected_ctx_len = ctxs.len();
-                        drop((ev_store, ctx_log));
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                        return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                    };
+                    let Ok((mut ev_store, mut ctx_log, mut ctxs)) =
+                        bundle.open_session_logs::<String>()
+                    else {
+                        return Err(TestCaseError::fail("initial open_session_logs failed"));
+                    };
 
-                        if torn_event
-                            && let Ok(mut f) =
-                                fs::OpenOptions::new().append(true).open(bundle.event_log_path())
-                        {
-                            let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
-                            prop_assert!(wrote);
-                        }
-                        if torn_context
-                            && let Ok(mut f) =
-                                fs::OpenOptions::new().append(true).open(bundle.context_log_path())
-                        {
-                            let wrote = f.write_all(b"{\"kind\":\"entry\",\"torn").is_ok();
-                            prop_assert!(wrote);
-                        }
-                        let ev_before = fs::read(bundle.event_log_path()).ok();
-                        let ctx_before = fs::read(bundle.context_log_path()).ok();
-
-                        let lock_path = if lock_context {
-                            bundle.context_log_path()
-                        } else {
-                            bundle.event_log_path()
+                    let mut expected_rejected = Vec::new();
+                    for seq in seqs {
+                        let Ok(id) = EventId::try_new(2, seq) else {
+                            return Err(TestCaseError::fail("invalid EventId"));
                         };
-                        if let Ok(holder) =
-                            fs::OpenOptions::new().read(true).append(true).open(&lock_path)
-                            && holder.try_lock().is_ok()
-                        {
-                            prop_assert!(matches!(
-                                bundle.open_session_logs::<String>(),
-                                Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                            ));
-                            prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), ev_before.clone());
-                            prop_assert_eq!(
-                                fs::read(bundle.context_log_path()).ok(),
-                                ctx_before.clone()
-                            );
-                            drop(holder.unlock());
-                        }
-
-                        let reopened = bundle.open_session_logs::<String>();
-                        prop_assert!(reopened.is_ok());
-                        if let Ok((ev_after, _ctx_log_after, ctx_after)) = reopened {
-                            prop_assert_eq!(
-                                ev_after.load_snapshot().map(|s| s.rejected),
-                                Ok(expected_rejected)
-                            );
-                            prop_assert_eq!(ctx_after.len(), expected_ctx_len);
+                        prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
+                        if !expected_rejected.contains(&id) {
+                            expected_rejected.push(id);
                         }
                     }
+                    let Ok(ctx) = Context::try_new(ctx_items) else {
+                        return Err(TestCaseError::fail("invalid Context"));
+                    };
+                    let interned =
+                        ctxs.intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
+                    prop_assert!(interned.is_ok());
+                    let expected_ctx_len = ctxs.len();
+                    drop((ev_store, ctx_log));
+
+                    let Ok(ev_clean_bytes) = fs::read(bundle.event_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read clean event log"));
+                    };
+                    let Ok(ctx_clean_bytes) = fs::read(bundle.context_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read clean context log"));
+                    };
+
+                    if torn_event {
+                        let Ok(mut f) =
+                            fs::OpenOptions::new().append(true).open(bundle.event_log_path())
+                        else {
+                            return Err(TestCaseError::fail("failed to append torn event tail"));
+                        };
+                        let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
+                        prop_assert!(wrote);
+                    }
+                    if torn_context {
+                        let Ok(mut f) =
+                            fs::OpenOptions::new().append(true).open(bundle.context_log_path())
+                        else {
+                            return Err(TestCaseError::fail("failed to append torn context tail"));
+                        };
+                        let wrote = f.write_all(b"{\"kind\":\"entry\",\"torn").is_ok();
+                        prop_assert!(wrote);
+                    }
+                    let Ok(ev_before) = fs::read(bundle.event_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read pre-lock event log"));
+                    };
+                    let Ok(ctx_before) = fs::read(bundle.context_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read pre-lock context log"));
+                    };
+
+                    let lock_path = if lock_context {
+                        bundle.context_log_path()
+                    } else {
+                        bundle.event_log_path()
+                    };
+                    let Ok(holder) =
+                        fs::OpenOptions::new().read(true).append(true).open(&lock_path)
+                    else {
+                        return Err(TestCaseError::fail("failed to open lock holder"));
+                    };
+                    prop_assert!(holder.try_lock().is_ok());
+                    prop_assert!(matches!(
+                        bundle.open_session_logs::<String>(),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                    ));
+                    drop(holder.unlock());
+                    drop(holder);
+                    prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), Some(ev_before));
+                    prop_assert_eq!(fs::read(bundle.context_log_path()).ok(), Some(ctx_before));
+
+                    let Ok((ev_after, ctx_log_after, ctx_after)) =
+                        bundle.open_session_logs::<String>()
+                    else {
+                        return Err(TestCaseError::fail("reopen open_session_logs failed"));
+                    };
+                    prop_assert_eq!(
+                        ev_after.load_snapshot().map(|s| s.rejected),
+                        Ok(expected_rejected)
+                    );
+                    prop_assert_eq!(ctx_after.len(), expected_ctx_len);
+                    drop((ev_after, ctx_log_after));
+
+                    let Ok(ev_after_bytes) = fs::read(bundle.event_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read truncated event log"));
+                    };
+                    let Ok(ctx_after_bytes) = fs::read(bundle.context_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read truncated context log"));
+                    };
+                    prop_assert_eq!(ev_after_bytes, ev_clean_bytes);
+                    prop_assert_eq!(ctx_after_bytes, ctx_clean_bytes);
                 }
             }
         }
@@ -5713,82 +5744,98 @@ mod proptests {
                     accept_guard in any::<bool>(),
                     torn_tail in any::<bool>(),
                 ) {
-                    let dir = PropTempDir::new();
-                    prop_assert!(dir.is_ok());
-                    if let Ok(dir) = dir
-                        && let Ok(bundle) = SessionPersistence::open(dir.path())
-                    {
-                        // Refusing guard on fresh dir creates zero log files.
-                        let fresh_refused = bundle
-                            .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
-                                if snap.is_empty() && ctx.is_empty() {
-                                    Err(StoreError::Backend("refuse fresh".to_owned()))
-                                } else {
-                                    Ok(())
-                                }
-                            });
-                        prop_assert!(fresh_refused.is_err());
-                        prop_assert!(!bundle.event_log_path().exists());
-                        prop_assert!(!bundle.context_log_path().exists());
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                        return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                    };
 
-                        let mut expected_rejected = Vec::new();
-                        let mut expected_ctx_len = 0usize;
-                        if let Ok((mut ev_store, mut ctx_log, mut ctxs)) = bundle
-                            .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
-                        {
-                            for seq in seqs {
-                                if let Ok(id) = EventId::try_new(2, seq) {
-                                    prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
-                                    if !expected_rejected.contains(&id) {
-                                        expected_rejected.push(id);
-                                    }
-                                }
+                    // Refusing guard on fresh dir creates zero log files.
+                    let fresh_refused = bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
+                            if snap.is_empty() && ctx.is_empty() {
+                                Err(StoreError::Backend("refuse fresh".to_owned()))
+                            } else {
+                                Ok(())
                             }
-                            if let Ok(ctx) = Context::try_new(ctx_items) {
-                                let interned = ctxs
-                                    .intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
-                                prop_assert!(interned.is_ok());
-                            }
-                            expected_ctx_len = ctxs.len();
-                        }
+                        });
+                    prop_assert!(fresh_refused.is_err());
+                    prop_assert!(!bundle.event_log_path().exists());
+                    prop_assert!(!bundle.context_log_path().exists());
 
-                        if torn_tail
-                            && let Ok(mut f) =
-                                fs::OpenOptions::new().append(true).open(bundle.event_log_path())
-                        {
-                            let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
-                            prop_assert!(wrote);
+                    let mut expected_rejected = Vec::new();
+                    let Ok((mut ev_store, mut ctx_log, mut ctxs)) = bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
+                    else {
+                        return Err(TestCaseError::fail("initial guarded open failed"));
+                    };
+                    for seq in seqs {
+                        let Ok(id) = EventId::try_new(2, seq) else {
+                            return Err(TestCaseError::fail("invalid EventId"));
+                        };
+                        prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
+                        if !expected_rejected.contains(&id) {
+                            expected_rejected.push(id);
                         }
-                        let ev_before = fs::read(bundle.event_log_path()).ok();
+                    }
+                    let Ok(ctx) = Context::try_new(ctx_items) else {
+                        return Err(TestCaseError::fail("invalid Context"));
+                    };
+                    let interned = ctxs
+                        .intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
+                    prop_assert!(interned.is_ok());
+                    let expected_ctx_len = ctxs.len();
+                    drop((ev_store, ctx_log));
 
-                        let mut observed_rejected = None;
-                        let mut observed_ctx_len = None;
-                        let res = bundle.open_session_logs_with_guard::<String, StoreError, _>(
-                            |snap, ctx| {
-                                observed_rejected = Some(snap.rejected.clone());
-                                observed_ctx_len = Some(ctx.len());
-                                if accept_guard {
-                                    Ok(())
-                                } else {
-                                    Err(StoreError::Backend("guard denied".to_owned()))
-                                }
-                            },
-                        );
-                        prop_assert_eq!(observed_rejected, Some(expected_rejected));
-                        prop_assert_eq!(observed_ctx_len, Some(expected_ctx_len));
-                        if accept_guard {
-                            prop_assert!(res.is_ok());
-                            drop(res);
-                            if torn_tail {
-                                let ev_after = fs::read(bundle.event_log_path()).ok();
-                                prop_assert!(
-                                    ev_after.map(|b| b.len()) < ev_before.map(|b| b.len())
-                                );
+                    let Ok(ev_clean_bytes) = fs::read(bundle.event_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read clean event log"));
+                    };
+
+                    if torn_tail {
+                        let Ok(mut f) =
+                            fs::OpenOptions::new().append(true).open(bundle.event_log_path())
+                        else {
+                            return Err(TestCaseError::fail("failed to append torn tail"));
+                        };
+                        let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
+                        prop_assert!(wrote);
+                    }
+                    let Ok(ev_before) = fs::read(bundle.event_log_path()) else {
+                        return Err(TestCaseError::fail("failed to read pre-guard event log"));
+                    };
+
+                    let mut observed_rejected = None;
+                    let mut observed_ctx_len = None;
+                    let res = bundle.open_session_logs_with_guard::<String, StoreError, _>(
+                        |snap, ctx| {
+                            observed_rejected = Some(snap.rejected.clone());
+                            observed_ctx_len = Some(ctx.len());
+                            if accept_guard {
+                                Ok(())
+                            } else {
+                                Err(StoreError::Backend("guard denied".to_owned()))
                             }
-                        } else {
-                            prop_assert!(res.is_err());
-                            prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), ev_before);
+                        },
+                    );
+                    prop_assert_eq!(observed_rejected, Some(expected_rejected));
+                    prop_assert_eq!(observed_ctx_len, Some(expected_ctx_len));
+                    if accept_guard {
+                        prop_assert!(res.is_ok());
+                        drop(res);
+                        let Ok(ev_after) = fs::read(bundle.event_log_path()) else {
+                            return Err(TestCaseError::fail("failed to read post-guard event log"));
+                        };
+                        prop_assert_eq!(ev_after.as_slice(), ev_clean_bytes.as_slice());
+                        if torn_tail {
+                            prop_assert!(ev_after.len() < ev_before.len());
                         }
+                    } else {
+                        prop_assert!(res.is_err());
+                        let Ok(ev_after) = fs::read(bundle.event_log_path()) else {
+                            return Err(TestCaseError::fail("failed to read refused event log"));
+                        };
+                        prop_assert_eq!(ev_after, ev_before);
                     }
                 }
             }
