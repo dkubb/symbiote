@@ -856,7 +856,7 @@ mod tests {
                     context_status: ContextRecoveryStatus::Verified,
                     context_warning: None,
                     event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
-                    context_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                    context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
                     accepted_events: EventCount::const_new::<5>(),
                     rejected_events: EventCount::const_new::<0>(),
                     admission_count: EventCount::const_new::<0>(),
@@ -888,7 +888,7 @@ mod tests {
                     context_status: ContextRecoveryStatus::Unavailable,
                     context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
                     event_log_tail_health: symbiote_runtime::LogTailHealth::TornTrailingLine,
-                    context_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                    context_log_tail_health: crate::status::ContextLogTailHealth::Unknown,
                     accepted_events: EventCount::const_new::<0>(),
                     rejected_events: EventCount::const_new::<0>(),
                     admission_count: EventCount::const_new::<0>(),
@@ -900,6 +900,7 @@ mod tests {
                 assert!(deg_text.contains("session_id: none"));
                 assert!(deg_text.contains("disposition: in_doubt"));
                 assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
+                assert!(deg_text.contains("context_log_tail_health: unknown"));
                 assert!(deg_text.contains("context_warning: missing context 1"));
                 assert!(deg_text.contains("final_context: <unavailable>"));
                 Some(())

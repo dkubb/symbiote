@@ -87,6 +87,31 @@ pub enum ContextRecoveryStatus {
     Unavailable,
 }
 
+/// Closed three-state tail-health classification for `contexts.jsonl` in `sym status`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContextLogTailHealth {
+    /// Every byte in the context log belongs to a complete newline-terminated record.
+    #[verin(wire = "clean")]
+    Clean,
+    /// One incomplete unacknowledged trailing line without `\n` is present at EOF.
+    #[verin(wire = "torn_trailing_line")]
+    TornTrailingLine,
+    /// Context log could not be read or parsed, so tail health is unknown.
+    #[verin(wire = "unknown")]
+    Unknown,
+}
+
+impl From<LogTailHealth> for ContextLogTailHealth {
+    #[inline]
+    fn from(health: LogTailHealth) -> Self {
+        match health {
+            LogTailHealth::Clean => Self::Clean,
+            LogTailHealth::TornTrailingLine => Self::TornTrailingLine,
+        }
+    }
+}
+
 /// Bounded diagnostic text describing a non-fatal read-only context mismatch (`1..=1024` bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,8 +185,8 @@ pub struct SessionStatusSummary {
     pub context_warning: Option<StatusDiagnostic>,
     /// Tail health of `event_log.jsonl` (`Clean` or `TornTrailingLine`).
     pub event_log_tail_health: LogTailHealth,
-    /// Tail health of `contexts.jsonl` (`Clean` or `TornTrailingLine`).
-    pub context_log_tail_health: LogTailHealth,
+    /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, or `Unknown`).
+    pub context_log_tail_health: ContextLogTailHealth,
     /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
     pub accepted_events: EventCount,
     /// Total permanently consumed rejected `EventId`s persisted in `event_log.jsonl`.
@@ -308,6 +333,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let (mut state, contexts, context_status, context_warning, context_log_tail_health) =
         match persistence.load_readonly_contexts_with_health::<String>() {
             Ok((loaded_contexts, ctx_tail_health)) => {
+                let ctx_tail_health = ContextLogTailHealth::from(ctx_tail_health);
                 match ExecutionState::replay_with_contexts(&snapshot.accepted, &loaded_contexts) {
                     Ok(replayed) => (
                         replayed,
@@ -341,7 +367,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
                     ContextStore::new(),
                     ContextRecoveryStatus::Unavailable,
                     bound_diagnostic(&format!("failed to load contexts: {store_err}")),
-                    LogTailHealth::Clean,
+                    ContextLogTailHealth::Unknown,
                 )
             }
         };
@@ -403,8 +429,8 @@ mod tests {
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::{
-        CancelRequestState, ContextRecoveryStatus, JobStatusList, MAX_STATUS_JOBS,
-        StatusDisposition, bound_diagnostic, inspect_session_status,
+        CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobStatusList,
+        MAX_STATUS_JOBS, StatusDisposition, bound_diagnostic, inspect_session_status,
     };
     use crate::cli::StateDirPath;
     use crate::session::AppError;
@@ -674,10 +700,12 @@ mod tests {
                 assert_eq!(missing_ctx.context_status, ContextRecoveryStatus::Unavailable);
                 assert!(missing_ctx.context_warning.is_some());
 
-                // Corrupt contexts.jsonl to verify store error fallback path too.
-                fs::write(p_stuck.context_log_path(), b"not-json\n").ok()?;
+                // Corrupt contexts.jsonl followed by a torn trailing line must report Unknown tail health, not Clean.
+                fs::write(p_stuck.context_log_path(), b"not-json\n{\"kind\":\"entry\",\"torn")
+                    .ok()?;
                 let corrupt_ctx = inspect_session_status(&stuck_dir).ok()?;
                 assert_eq!(corrupt_ctx.context_status, ContextRecoveryStatus::Unavailable);
+                assert_eq!(corrupt_ctx.context_log_tail_health, ContextLogTailHealth::Unknown);
                 assert!(corrupt_ctx.context_warning.is_some());
 
                 // 2. Idle (failed job, zero open jobs, no exit token)
@@ -870,7 +898,7 @@ mod tests {
                 let in_doubt = inspect_session_status(&state_dir).ok()?;
                 assert_eq!(in_doubt.disposition, StatusDisposition::InDoubt);
                 assert_eq!(in_doubt.event_log_tail_health, super::super::LogTailHealth::Clean);
-                assert_eq!(in_doubt.context_log_tail_health, super::super::LogTailHealth::Clean);
+                assert_eq!(in_doubt.context_log_tail_health, ContextLogTailHealth::Clean);
 
                 // Appending an incomplete trailing line to event_log.jsonl and contexts.jsonl surfaces TornTrailingLine.
                 let mut ev_file = fs::OpenOptions::new()
@@ -891,10 +919,7 @@ mod tests {
                     torn.event_log_tail_health,
                     super::super::LogTailHealth::TornTrailingLine
                 );
-                assert_eq!(
-                    torn.context_log_tail_health,
-                    super::super::LogTailHealth::TornTrailingLine
-                );
+                assert_eq!(torn.context_log_tail_health, ContextLogTailHealth::TornTrailingLine);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -948,7 +973,9 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{CancelRequestState, ContextRecoveryStatus, StatusDisposition};
+    use super::{
+        CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, StatusDisposition,
+    };
 
     mod status_closed_sets {
         use super::*;
@@ -959,6 +986,7 @@ mod proptests {
                 disp_idx in 0usize..6,
                 cancel_idx in 0usize..2,
                 ctx_idx in 0usize..2,
+                tail_idx in 0usize..3,
             ) {
                 let disp = StatusDisposition::members()[disp_idx];
                 prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
@@ -966,6 +994,8 @@ mod proptests {
                 prop_assert_eq!(CancelRequestState::parse(cancel.as_str()), Ok(cancel));
                 let ctx = ContextRecoveryStatus::members()[ctx_idx];
                 prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
+                let tail = ContextLogTailHealth::members()[tail_idx];
+                prop_assert_eq!(ContextLogTailHealth::parse(tail.as_str()), Ok(tail));
             }
         }
     }

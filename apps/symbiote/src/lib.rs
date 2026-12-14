@@ -226,8 +226,9 @@ pub use crate::session::{
 pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{
-    CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary, MAX_STATUS_JOBS,
-    SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobStatusList,
+    JobStatusSummary, MAX_STATUS_JOBS, SessionStatusSummary, StatusDiagnostic, StatusDisposition,
+    inspect_session_status,
 };
 
 /// Execute a parsed [`CliCommand`] using an injectable [`ProcessRunner`] and
