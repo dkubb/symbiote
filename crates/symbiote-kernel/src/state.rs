@@ -3070,6 +3070,11 @@ impl ExecutionState {
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
                 .filter(|contribs| contribs.is_valid_for(store))
                 .cloned();
+            if contribs.is_none()
+                && let Some(nodes) = collect_indexed_lineage(&dep_origins, &self.token_lineage)
+            {
+                drop(collect_lineage_contexts(&nodes, store)?);
+            }
             return Ok((vec![dep_contexts[0].items()], dep_contexts[0].len(), contribs));
         }
         if let Some((slices, total_len, contribs)) =
@@ -3211,6 +3216,20 @@ fn collect_indexed_lineage(
     Some(nodes)
 }
 
+fn collect_lineage_contexts<'a, Item>(
+    nodes: &[IndexedLineageNode],
+    store: &'a ContextStore<Item>,
+) -> Result<Vec<&'a Context<Item>>, KernelError> {
+    let mut contexts = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(ctx) = store.get(node.context_id) else {
+            return Err(KernelError::MissingContext(node.context_id));
+        };
+        contexts.push(ctx);
+    }
+    Ok(contexts)
+}
+
 fn try_provenance_join_slices<'a, Item: Eq + ContextItemBytes>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
@@ -3219,15 +3238,13 @@ fn try_provenance_join_slices<'a, Item: Eq + ContextItemBytes>(
     let Some(nodes) = collect_indexed_lineage(roots, lineage) else {
         return Ok(None);
     };
+    let node_contexts = collect_lineage_contexts(&nodes, store)?;
     let mut deltas: Vec<&'a [Item]> = Vec::with_capacity(nodes.len());
     let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut node_contribs: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
     let mut seen_stamp: Vec<usize> = vec![0; nodes.len()];
 
-    for (idx, node) in nodes.iter().enumerate() {
-        let Some(ctx) = store.get(node.context_id) else {
-            return Err(KernelError::MissingContext(node.context_id));
-        };
+    for (idx, (node, ctx)) in nodes.iter().zip(node_contexts.iter()).enumerate() {
         let items = ctx.items();
         let stamp = idx + 1;
         let mut my_contribs = Vec::new();

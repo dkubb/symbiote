@@ -4270,6 +4270,49 @@ fn assert_overlapping_diamond_dedup() -> TestResult {
     let replayed = ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
     assert_eq!(replayed, state);
     assert_eq!(replayed.derive_effective_input(job_f, &store)?, eff_f);
+
+    // Prefix mismatch on branch B (ContextId 3) must NOT conceal missing ancestor C (ContextId 4)
+    // by falling back to common-prefix LCP.
+    let ctx_b = ContextId::const_new::<3>();
+    let ctx_c = ContextId::const_new::<4>();
+    let mut tampered_entries: Vec<(ContextId, Context<&'static str>)> = Vec::new();
+    for (id, ctx) in store.entries() {
+        if id == ctx_c {
+            continue;
+        }
+        if id == ctx_b {
+            tampered_entries.push((id, Context::try_new(vec!["bad", "a", "b"])?));
+        } else {
+            tampered_entries.push((id, ctx));
+        }
+    }
+    let tampered_store = ContextStore::from_entries(tampered_entries)?;
+    assert_eq!(
+        state.derive_effective_input(job_f, &tampered_store),
+        Err(KernelError::MissingContext(ctx_c))
+    );
+    let unchecked = ExecutionState::replay(state.event_log().accepted())?;
+    assert_eq!(
+        unchecked.derive_effective_input(job_f, &tampered_store),
+        Err(KernelError::MissingContext(ctx_c))
+    );
+
+    // Single-input derivation against a partial store containing only the immediate input
+    // (ContextId 4 for job 5) must still reject missing ancestor ContextId 1 consistently with
+    // checked replay.
+    let job_e = JobId::const_new::<5>();
+    let only_immediate = ContextStore::from_entries([(
+        ctx_c,
+        store.get(ctx_c).cloned().ok_or("missing ctx_c in baseline store")?,
+    )])?;
+    assert_eq!(
+        state.derive_effective_input(job_e, &only_immediate),
+        Err(KernelError::MissingContext(root_ctx))
+    );
+    assert_eq!(
+        ExecutionState::replay_with_contexts(state.event_log().accepted(), &only_immediate),
+        Err(KernelError::MissingContext(root_ctx))
+    );
     Ok(())
 }
 
