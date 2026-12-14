@@ -6213,6 +6213,35 @@ mod tests {
             use super::*;
 
             #[test]
+            fn rejects_dirty_unbound_ordered_worker_before_persisting_session_started() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+                    let mut worker = crate::OrderedWorkerPort::new(DurableMockWorker::default());
+                    worker.restore_job_seq(JobId::const_new::<1>(), crate::JobReportSeq::INITIAL);
+
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    assert_eq!(
+                        coord.start_session(SessionId::const_new::<77>(), wf, seed, tag),
+                        Err(RuntimeError::DirtyUnboundWorker { expected: None })
+                    );
+                    assert!(coord.store().is_empty());
+                    assert_eq!(coord.contexts().len(), 0);
+                    assert_eq!(coord.session_binding(), None);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn blocks_start_session_while_pre_start_report_refusal_awaits_flush() {
                 let checked = (|| -> Option<()> {
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
@@ -11888,6 +11917,46 @@ mod proptests {
                         fresh.start_session(session_id, wf, Context::empty(), tag),
                         Err(RuntimeError::StoreNotEmpty)
                     );
+                }
+
+                #[test]
+                fn dirty_unbound_ordered_worker_fails_preflight_without_persisting_history(
+                    raw_sid in 1u64..=1_000,
+                    raw_job in 1u64..=1_000,
+                    raw_seq in 1u64..=16,
+                ) {
+                    let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                        return Err(TestCaseError::fail("invalid SessionId"));
+                    };
+                    let Ok(job) = JobId::try_new(raw_job) else {
+                        return Err(TestCaseError::fail("invalid JobId"));
+                    };
+                    let Ok(seq) = crate::JobReportSeq::try_new(raw_seq) else {
+                        return Err(TestCaseError::fail("invalid JobReportSeq"));
+                    };
+                    let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) else {
+                        return Err(TestCaseError::fail("invalid workflow"));
+                    };
+                    let Ok(seed) = Context::try_new(vec![1u16]) else {
+                        return Err(TestCaseError::fail("invalid context"));
+                    };
+                    let tag = GuardTag::const_new::<1>();
+                    let mut worker = crate::OrderedWorkerPort::new(PropDurableWorker::default());
+                    worker.restore_job_seq(job, seq);
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert_eq!(
+                        coord.start_session(session_id, wf, seed, tag),
+                        Err(RuntimeError::DirtyUnboundWorker { expected: None })
+                    );
+                    prop_assert!(coord.store().is_empty());
+                    prop_assert_eq!(coord.contexts().len(), 0);
                 }
             }
         }

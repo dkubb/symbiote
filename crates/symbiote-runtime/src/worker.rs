@@ -730,6 +730,10 @@ impl<W, Item> OrderedWorkerPort<W, Item> {
     pub fn restore_job_seq(&mut self, job: JobId, next_expected: JobReportSeq) {
         self.orderer.restore_job(job, next_expected);
     }
+
+    fn is_orderer_dirty(&self) -> bool {
+        self.orderer.has_any_pending() || self.orderer.has_tracked_jobs()
+    }
 }
 
 impl<W, Item> WorkerPort<Item> for OrderedWorkerPort<W, Item>
@@ -795,7 +799,7 @@ where
         if let Some(binding) = self.session.binding() {
             return Some(binding);
         }
-        if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
+        if self.is_orderer_dirty() {
             return None;
         }
         self.inner.session_binding()
@@ -806,14 +810,14 @@ where
             if own != expected {
                 return Err(WorkerSessionError::AlreadyBound(own));
             }
-        } else if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
+        } else if self.is_orderer_dirty() {
             return Err(WorkerSessionError::DirtyUnbound);
         }
         self.inner.verify_session_binding(expected)
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.orderer.has_any_pending() {
+        if self.is_orderer_dirty() {
             WorkerRetentionState::RetainingWork
         } else {
             self.inner.retention_state()
@@ -825,7 +829,7 @@ where
             if own != binding {
                 return Err(WorkerSessionError::AlreadyBound(own));
             }
-        } else if self.orderer.has_any_pending() || self.orderer.has_tracked_jobs() {
+        } else if self.is_orderer_dirty() {
             return Err(WorkerSessionError::DirtyUnbound);
         }
         self.inner.bind_session(binding)?;
@@ -1638,7 +1642,176 @@ mod tests {
         }
 
         mod worker_port {
+            use symbiote_kernel::SessionId;
+
             use super::*;
+            use crate::domain::{SessionOriginDigest, WorkerSessionError, WorkerSessionSlot};
+
+            #[derive(Default, Clone)]
+            struct BindableWorker {
+                session: WorkerSessionSlot,
+                retaining: bool,
+            }
+
+            impl WorkerPort<u8> for BindableWorker {
+                fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                    None
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.session.binding()
+                }
+
+                fn retention_state(&self) -> WorkerRetentionState {
+                    if self.retaining {
+                        WorkerRetentionState::RetainingWork
+                    } else {
+                        WorkerRetentionState::Clean
+                    }
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    let retention = self.retention_state();
+                    self.session.bind_or_verify_with_state(binding, retention)
+                }
+            }
+
+            mod session_binding {
+                use super::*;
+
+                #[test]
+                fn returns_own_binding_hides_inner_when_dirty_and_delegates_when_clean() {
+                    let b_a = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"a"),
+                    );
+                    let mut inner = BindableWorker::default();
+                    assert_eq!(inner.bind_session(b_a), Ok(()));
+                    let mut port = OrderedWorkerPort::new(inner);
+                    assert_eq!(port.session_binding(), Some(b_a));
+
+                    // Tracked job on unbound wrapper reports None so preflight treats it as dirty unbound.
+                    port.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                    assert_eq!(port.session_binding(), None);
+
+                    // Clean bound wrapper returns its own binding directly.
+                    let mut clean = OrderedWorkerPort::new(BindableWorker::default());
+                    assert_eq!(clean.session_binding(), None);
+                    assert_eq!(clean.bind_session(b_a), Ok(()));
+                    assert_eq!(clean.session_binding(), Some(b_a));
+                }
+            }
+
+            mod retention_state {
+                use super::*;
+
+                #[test]
+                fn aligns_with_bind_session_on_tracked_jobs_and_delegates_when_clean() {
+                    let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                    assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                    port.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                    assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+
+                    let dirty_inner = OrderedWorkerPort::new(BindableWorker {
+                        retaining: true,
+                        ..Default::default()
+                    });
+                    assert_eq!(dirty_inner.retention_state(), WorkerRetentionState::RetainingWork);
+                }
+            }
+
+            mod verify_session_binding {
+                use super::*;
+
+                #[test]
+                fn rejects_dirty_unbound_foreign_own_binding_and_foreign_inner_swap() {
+                    let b_a = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"a"),
+                    );
+                    let b_b = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"b"),
+                    );
+
+                    let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                    dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                    assert_eq!(
+                        dirty.verify_session_binding(b_a),
+                        Err(WorkerSessionError::DirtyUnbound)
+                    );
+
+                    let mut bound = OrderedWorkerPort::new(BindableWorker::default());
+                    assert_eq!(bound.bind_session(b_a), Ok(()));
+                    assert_eq!(bound.verify_session_binding(b_a), Ok(()));
+                    assert_eq!(
+                        bound.verify_session_binding(b_b),
+                        Err(WorkerSessionError::AlreadyBound(b_a))
+                    );
+
+                    let mut foreign_inner = BindableWorker::default();
+                    assert_eq!(foreign_inner.bind_session(b_b), Ok(()));
+                    *bound.inner_mut() = foreign_inner;
+                    assert_eq!(
+                        bound.verify_session_binding(b_a),
+                        Err(WorkerSessionError::AlreadyBound(b_b))
+                    );
+                }
+            }
+
+            mod bind_session {
+                use super::*;
+
+                #[test]
+                fn binds_clean_wrapper_idempotently_and_rejects_dirty_or_foreign() {
+                    let b_a = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"a"),
+                    );
+                    let b_b = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"b"),
+                    );
+
+                    let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                    dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                    assert_eq!(dirty.bind_session(b_a), Err(WorkerSessionError::DirtyUnbound));
+
+                    let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                    assert_eq!(port.bind_session(b_a), Ok(()));
+                    assert_eq!(port.bind_session(b_a), Ok(()));
+                    assert_eq!(port.bind_session(b_b), Err(WorkerSessionError::AlreadyBound(b_a)));
+
+                    let mut foreign_inner = BindableWorker::default();
+                    assert_eq!(foreign_inner.bind_session(b_b), Ok(()));
+                    *port.inner_mut() = foreign_inner;
+                    assert_eq!(port.bind_session(b_a), Err(WorkerSessionError::AlreadyBound(b_b)));
+                }
+            }
+
+            mod restore_job_report_cursor {
+                use super::*;
+
+                #[test]
+                fn delegates_to_orderer_restore_job() {
+                    let job = JobId::const_new::<5>();
+                    let mut port = OrderedWorkerPort::new(StubWorker::default());
+                    port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                    assert_eq!(
+                        port.orderer().next_expected_seq(job),
+                        Some(JobReportSeq::const_new::<3>())
+                    );
+                }
+            }
 
             mod item {
                 use super::*;
@@ -1734,7 +1907,16 @@ mod tests {
                 port.acknowledge_report(job);
                 assert_eq!(port.poll_durable_report(), None);
                 assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                // Unbound orderer still retains tracked job cursors and refuses fresh binding.
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                let fresh_binding = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    crate::domain::SessionOriginDigest::from_bytes(b"fresh-after-unbound-dispatch"),
+                );
+                assert_eq!(
+                    port.bind_session(fresh_binding),
+                    Err(crate::domain::WorkerSessionError::DirtyUnbound)
+                );
                 assert_eq!(port.inner().cancels.len(), 0);
                 assert_eq!(port.into_inner().reports.len(), 0);
             }
@@ -2342,10 +2524,8 @@ mod proptests {
     }
 
     mod ordered_worker_port {
-        use std::collections::BTreeMap;
-
         use symbiote_context::{Context, EffectiveInput};
-        use symbiote_kernel::{EpochMillis, ROOT_SCOPE_ID, SessionId};
+        use symbiote_kernel::{ROOT_SCOPE_ID, SessionId};
         use symbiote_petri::TransitionId;
 
         use super::super::{
@@ -2359,8 +2539,7 @@ mod proptests {
         #[derive(Default)]
         struct PropInnerWorker {
             session: WorkerSessionSlot,
-            deadlines: BTreeMap<CapabilityId, EpochMillis>,
-            now_ms: Option<EpochMillis>,
+            retaining: bool,
         }
 
         impl WorkerPort<u8> for PropInnerWorker {
@@ -2378,16 +2557,17 @@ mod proptests {
                 self.session.binding()
             }
 
+            fn retention_state(&self) -> WorkerRetentionState {
+                if self.retaining {
+                    WorkerRetentionState::RetainingWork
+                } else {
+                    WorkerRetentionState::Clean
+                }
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-                self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
-            }
-
-            fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
-                self.deadlines.get(&target.capability).copied()
-            }
-
-            fn current_epoch_millis(&self) -> Option<EpochMillis> {
-                self.now_ms
+                let retention = self.retention_state();
+                self.session.bind_or_verify_with_state(binding, retention)
             }
         }
 
@@ -2526,53 +2706,6 @@ mod proptests {
             }
         }
 
-        mod verify_session_binding {
-            use super::*;
-
-            proptest! {
-                #![proptest_config(ProptestConfig::with_cases(32))]
-
-                #[test]
-                fn rejects_cross_session_inner_swaps_and_forwards_deadlines(
-                    raw_cap in 1u16..=1_000,
-                    deadline_raw in 1u64..=1_000_000,
-                    now_raw in 1u64..=1_000_000,
-                    salt_a in 1u8..=120,
-                    salt_b in 121u8..=250,
-                ) {
-                    if let Ok(cap) = CapabilityId::try_new(raw_cap) {
-                        let deadline = EpochMillis::from_millis(deadline_raw);
-                        let now = EpochMillis::from_millis(now_raw);
-                        let sid = SessionId::const_new::<1>();
-                        let binding_a =
-                            SessionBinding::new(sid, SessionOriginDigest::from_bytes(&[salt_a]));
-                        let binding_b =
-                            SessionBinding::new(sid, SessionOriginDigest::from_bytes(&[salt_b]));
-                        let mut inner_a = PropInnerWorker { now_ms: Some(now), ..Default::default() };
-                        let _ = inner_a.deadlines.insert(cap, deadline);
-                        let mut port = OrderedWorkerPort::new(inner_a);
-                        let target = JobDeadlineTarget {
-                            scope: ROOT_SCOPE_ID,
-                            transition: TransitionId::const_new::<1>(),
-                            capability: cap,
-                        };
-                        prop_assert_eq!(port.bind_session(binding_a), Ok(()));
-                        prop_assert_eq!(port.verify_session_binding(binding_a), Ok(()));
-                        prop_assert_eq!(port.next_job_deadline(target), Some(deadline));
-                        prop_assert_eq!(port.current_epoch_millis(), Some(now));
-
-                        let mut foreign = PropInnerWorker::default();
-                        prop_assert_eq!(foreign.bind_session(binding_b), Ok(()));
-                        *port.inner_mut() = foreign;
-                        prop_assert_eq!(
-                            port.verify_session_binding(binding_a),
-                            Err(WorkerSessionError::AlreadyBound(binding_b))
-                        );
-                    }
-                }
-            }
-        }
-
         struct PropDeadlineWorker {
             deadline: Option<symbiote_kernel::EpochMillis>,
             now_epoch: Option<symbiote_kernel::EpochMillis>,
@@ -2603,6 +2736,197 @@ mod proptests {
 
         mod worker_port {
             use super::*;
+
+            mod session_binding {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn reflects_own_binding_or_clean_inner_and_hides_inner_when_dirty(
+                        salt in 1u8..=250,
+                        raw_job in 1u64..=1_000,
+                    ) {
+                        if let Ok(job) = JobId::try_new(raw_job) {
+                            let binding = SessionBinding::new(
+                                SessionId::const_new::<1>(),
+                                SessionOriginDigest::from_bytes(&[salt]),
+                            );
+                            let mut inner = PropInnerWorker::default();
+                            prop_assert_eq!(inner.bind_session(binding), Ok(()));
+                            let mut port = OrderedWorkerPort::new(inner);
+                            prop_assert_eq!(port.session_binding(), Some(binding));
+                            port.restore_job_seq(job, JobReportSeq::INITIAL);
+                            prop_assert_eq!(port.session_binding(), None);
+
+                            let mut clean = OrderedWorkerPort::new(PropInnerWorker::default());
+                            prop_assert_eq!(clean.session_binding(), None);
+                            prop_assert_eq!(clean.bind_session(binding), Ok(()));
+                            prop_assert_eq!(clean.session_binding(), Some(binding));
+                        }
+                    }
+                }
+            }
+
+            mod retention_state {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn reports_retaining_work_whenever_orderer_or_inner_is_dirty(
+                        raw_job in 1u64..=1_000,
+                        seq_raw in 1u64..=8,
+                        inner_dirty in any::<bool>(),
+                    ) {
+                        if let (Ok(job), Ok(seq)) =
+                            (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
+                        {
+                            let mut port = OrderedWorkerPort::new(PropInnerWorker {
+                                retaining: inner_dirty,
+                                ..Default::default()
+                            });
+                            let expected_before = if inner_dirty {
+                                WorkerRetentionState::RetainingWork
+                            } else {
+                                WorkerRetentionState::Clean
+                            };
+                            prop_assert_eq!(port.retention_state(), expected_before);
+                            port.restore_job_seq(job, seq);
+                            prop_assert_eq!(
+                                port.retention_state(),
+                                WorkerRetentionState::RetainingWork
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod verify_session_binding {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn rejects_dirty_unbound_foreign_own_binding_and_foreign_inner_swaps(
+                        raw_job in 1u64..=1_000,
+                        salt_a in 1u8..=120,
+                        salt_b in 121u8..=250,
+                    ) {
+                        if let Ok(job) = JobId::try_new(raw_job) {
+                            let sid = SessionId::const_new::<1>();
+                            let binding_a = SessionBinding::new(
+                                sid,
+                                SessionOriginDigest::from_bytes(&[salt_a]),
+                            );
+                            let binding_b = SessionBinding::new(
+                                sid,
+                                SessionOriginDigest::from_bytes(&[salt_b]),
+                            );
+                            let mut dirty = OrderedWorkerPort::new(PropInnerWorker::default());
+                            dirty.restore_job_seq(job, JobReportSeq::INITIAL);
+                            prop_assert_eq!(
+                                dirty.verify_session_binding(binding_a),
+                                Err(WorkerSessionError::DirtyUnbound)
+                            );
+
+                            let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                            prop_assert_eq!(port.bind_session(binding_a), Ok(()));
+                            prop_assert_eq!(port.verify_session_binding(binding_a), Ok(()));
+                            prop_assert_eq!(
+                                port.verify_session_binding(binding_b),
+                                Err(WorkerSessionError::AlreadyBound(binding_a))
+                            );
+
+                            let mut foreign = PropInnerWorker::default();
+                            prop_assert_eq!(foreign.bind_session(binding_b), Ok(()));
+                            *port.inner_mut() = foreign;
+                            prop_assert_eq!(
+                                port.verify_session_binding(binding_a),
+                                Err(WorkerSessionError::AlreadyBound(binding_b))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod bind_session {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn agrees_with_retention_state_preflight_on_dirty_and_foreign_workers(
+                        raw_job in 1u64..=1_000,
+                        salt_a in 1u8..=120,
+                        salt_b in 121u8..=250,
+                    ) {
+                        if let Ok(job) = JobId::try_new(raw_job) {
+                            let sid = SessionId::const_new::<1>();
+                            let binding_a = SessionBinding::new(
+                                sid,
+                                SessionOriginDigest::from_bytes(&[salt_a]),
+                            );
+                            let binding_b = SessionBinding::new(
+                                sid,
+                                SessionOriginDigest::from_bytes(&[salt_b]),
+                            );
+                            let mut dirty = OrderedWorkerPort::new(PropInnerWorker::default());
+                            dirty.restore_job_seq(job, JobReportSeq::INITIAL);
+                            prop_assert_eq!(
+                                dirty.retention_state(),
+                                WorkerRetentionState::RetainingWork
+                            );
+                            prop_assert_eq!(
+                                dirty.bind_session(binding_a),
+                                Err(WorkerSessionError::DirtyUnbound)
+                            );
+
+                            let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                            prop_assert_eq!(port.bind_session(binding_a), Ok(()));
+                            prop_assert_eq!(port.bind_session(binding_a), Ok(()));
+                            prop_assert_eq!(
+                                port.bind_session(binding_b),
+                                Err(WorkerSessionError::AlreadyBound(binding_a))
+                            );
+
+                            let mut foreign = PropInnerWorker::default();
+                            prop_assert_eq!(foreign.bind_session(binding_b), Ok(()));
+                            *port.inner_mut() = foreign;
+                            prop_assert_eq!(
+                                port.bind_session(binding_a),
+                                Err(WorkerSessionError::AlreadyBound(binding_b))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod restore_job_report_cursor {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn advances_orderer_cursor_via_trait_method(
+                        raw_job in 1u64..=1_000,
+                        seq_raw in 1u64..=32,
+                    ) {
+                        if let (Ok(job), Ok(seq)) =
+                            (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
+                        {
+                            let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                            port.restore_job_report_cursor(job, seq);
+                            prop_assert_eq!(port.orderer().next_expected_seq(job), Some(seq));
+                        }
+                    }
+                }
+            }
 
             mod item {
                 use super::*;
