@@ -1617,6 +1617,29 @@ mod tests {
             let schema = schemars::schema_for!(ActionExecutionPlan);
             assert!(schema.as_object().is_some());
         }
+
+        mod token_cost_bound {
+            use super::*;
+
+            #[test]
+            fn returns_zero_for_native_and_route_budget_for_llm() {
+                let checked =
+                    route(ProviderFamily::OpenAi, "gpt-5.4", TokenBudget::const_new::<42_000>())
+                        .map(|r| {
+                            let native = ActionExecutionPlan::Native {
+                                operation: NativeOperation::FormatCheck,
+                            };
+                            assert_eq!(native.token_cost_bound(), 0);
+
+                            let llm = ActionExecutionPlan::Llm {
+                                capability: CapabilityClass::Plan,
+                                route: r,
+                            };
+                            assert_eq!(llm.token_cost_bound(), 42_000);
+                        });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 
     mod routing_policy {
@@ -1678,6 +1701,51 @@ mod tests {
         fn exports_json_schema() {
             let schema = schemars::schema_for!(RoutingPolicy);
             assert!(schema.as_object().is_some());
+        }
+
+        mod route_for {
+            use super::*;
+
+            #[test]
+            fn returns_exact_route_for_each_capability_class() {
+                let checked = sample_policy().map(|policy| {
+                    assert_eq!(policy.route_for(CapabilityClass::Plan), policy.plan());
+                    assert_eq!(policy.route_for(CapabilityClass::Implement), policy.implement());
+                    assert_eq!(policy.route_for(CapabilityClass::Review), policy.review());
+                    assert_eq!(policy.route_for(CapabilityClass::Fixup), policy.fixup());
+                    assert_eq!(policy.route_for(CapabilityClass::Summarize), policy.summarize());
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod resolve_action {
+            use super::*;
+
+            #[test]
+            fn resolves_native_to_zero_token_plan_and_llm_to_routed_plan() {
+                let checked = sample_policy().map(|policy| {
+                    for &op in NativeOperation::members() {
+                        let action = native_action("native-step", op);
+                        assert_eq!(
+                            action.as_ref().map(|a| policy.resolve_action(a)),
+                            Some(ActionExecutionPlan::Native { operation: op })
+                        );
+                    }
+                    for &cap in CapabilityClass::members() {
+                        let action = llm_action("llm-step", cap);
+                        let expected = ActionExecutionPlan::Llm {
+                            capability: cap,
+                            route: policy.route_for(cap).clone(),
+                        };
+                        assert_eq!(
+                            action.as_ref().map(|a| policy.resolve_action(a)),
+                            Some(expected)
+                        );
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
         }
 
         mod summarize_workflow {
@@ -1967,21 +2035,116 @@ mod tests {
                 Some(2)
             );
         }
+
+        mod zero {
+            use super::*;
+
+            #[test]
+            fn constructs_all_zero_summary() {
+                assert_eq!(WorkflowCostSummary::zero().into_parts(), (0, 0, 0, 0));
+            }
+        }
+
+        mod record_action {
+            use super::*;
+
+            #[test]
+            fn records_native_llm_and_overflow_bounds() {
+                let checked = sample_policy()
+                    .zip(native_action("fmt", NativeOperation::FormatCheck))
+                    .zip(llm_action("plan", CapabilityClass::Plan))
+                    .map(|((policy, native), llm)| {
+                        let s0 = WorkflowCostSummary::zero();
+                        let s1 = s0.record_action(&policy, &native);
+                        assert_eq!(s1.map(WorkflowCostSummary::into_parts), Some((1, 0, 1, 0)));
+
+                        let s2 = s1.and_then(|s| s.record_action(&policy, &llm));
+                        assert_eq!(
+                            s2.map(WorkflowCostSummary::into_parts),
+                            Some((1, 1, 2, 64_000))
+                        );
+
+                        let max_native =
+                            WorkflowCostSummary::try_new(u16::MAX, 0, u16::MAX, 0).ok();
+                        assert_eq!(
+                            max_native.and_then(|s| s.record_action(&policy, &native)),
+                            None
+                        );
+                        assert_eq!(max_native.and_then(|s| s.record_action(&policy, &llm)), None);
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod merge {
+            use super::*;
+
+            #[test]
+            fn sums_valid_summaries_and_rejects_u16_overflow() {
+                let checked = WorkflowCostSummary::try_new(2, 1, 3, 64_000)
+                    .ok()
+                    .zip(WorkflowCostSummary::try_new(1, 2, 3, 96_000).ok())
+                    .zip(WorkflowCostSummary::try_new(u16::MAX, 0, u16::MAX, 0).ok())
+                    .map(|((a, b), max_native)| {
+                        assert_eq!(
+                            a.merge(b).map(WorkflowCostSummary::into_parts),
+                            Some((3, 3, 6, 160_000))
+                        );
+                        assert_eq!(max_native.merge(a), None);
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod summarize_actions {
+            use super::*;
+
+            #[test]
+            fn summarizes_empty_mixed_and_rejects_oversized_slices() {
+                let checked = sample_policy()
+                    .zip(native_action("fmt", NativeOperation::FormatCheck))
+                    .zip(llm_action("plan", CapabilityClass::Plan))
+                    .map(|((policy, native), llm)| {
+                        assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &[])
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((0, 0, 0, 0))
+                        );
+                        let slice = vec![native.clone(), llm, native.clone()];
+                        assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &slice)
+                                .map(WorkflowCostSummary::into_parts),
+                            Some((2, 1, 3, 64_000))
+                        );
+                        let oversized = vec![native; usize::from(u16::MAX) + 1];
+                        assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &oversized),
+                            None
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use alloc::borrow::ToOwned;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use proptest::prelude::*;
+    use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
-    use super::{ModelRoute, RoutingPolicy, WorkflowCostSummary};
+    use super::{
+        ActionExecutionPlan, CostSummaryError, ModelRoute, RoutingPolicy, WorkflowCostSummary,
+    };
     use crate::action::{
         CapabilityClass, MAX_TOKEN_BUDGET, ModelName, NativeOperation, ProviderFamily, StepLabel,
         TokenBudget, WorkflowAction,
     };
+    use crate::combinators::{composite_step, sequence};
 
     fn test_policy(budgets: [u32; 5]) -> Option<RoutingPolicy> {
         let make = |provider: ProviderFamily, name: &str, raw_budget: u32| -> Option<ModelRoute> {
@@ -1998,6 +2161,51 @@ mod proptests {
             .map(|((((plan, implement), review), fixup), summarize)| {
                 RoutingPolicy::new(plan, implement, review, fixup, summarize)
             })
+    }
+
+    fn repeat_composite_prop(
+        child: &WorkflowNet<WorkflowAction>,
+        count: u16,
+    ) -> Option<WorkflowNet<WorkflowAction>> {
+        let places: Option<Vec<PlaceId>> =
+            (1..=count + 1).map(|i| PlaceId::try_new(i).ok()).collect();
+        places.and_then(|places| {
+            let transitions: Option<Vec<Transition<WorkflowAction>>> = (1..=count)
+                .map(|i| {
+                    TransitionId::try_new(i).ok().and_then(|tid| {
+                        let input = InputPort::dependency(places[usize::from(i - 1)], None);
+                        let output = places[usize::from(i)];
+                        Transition::try_composite(tid, vec![input], vec![output], child.clone())
+                            .ok()
+                    })
+                })
+                .collect();
+            let entry = places[0];
+            let exit = places[usize::from(count)];
+            transitions
+                .and_then(|trs| PetriNet::try_new(places, trs).ok())
+                .and_then(|net| WorkflowNet::try_new(net, entry, exit, Vec::new()).ok())
+        })
+    }
+
+    fn build_action_vec(kinds: Vec<(bool, usize, usize)>) -> Option<Vec<WorkflowAction>> {
+        kinds
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (is_native, op_idx, cap_idx))| {
+                StepLabel::try_new(alloc::format!("step-{idx}")).ok().map(|lbl| {
+                    if is_native {
+                        let op =
+                            NativeOperation::members()[op_idx % NativeOperation::members().len()];
+                        WorkflowAction::native(lbl, op)
+                    } else {
+                        let cap =
+                            CapabilityClass::members()[cap_idx % CapabilityClass::members().len()];
+                        WorkflowAction::llm(lbl, cap)
+                    }
+                })
+            })
+            .collect()
     }
 
     mod routing_policy {
@@ -2075,12 +2283,209 @@ mod proptests {
                 }
             }
         }
+
+        mod route_for {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_matching_configured_route_for_every_capability(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let policy = test_policy(budgets);
+                    prop_assert!(policy.is_some());
+                    if let Some(policy) = policy {
+                        let cap = CapabilityClass::members()[cap_idx];
+                        let route = policy.route_for(cap);
+                        let expected = match cap {
+                            CapabilityClass::Plan => policy.plan(),
+                            CapabilityClass::Implement => policy.implement(),
+                            CapabilityClass::Review => policy.review(),
+                            CapabilityClass::Fixup => policy.fixup(),
+                            CapabilityClass::Summarize => policy.summarize(),
+                        };
+                        prop_assert_eq!(route, expected);
+                    }
+                }
+            }
+        }
+
+        mod resolve_action {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn resolves_native_and_llm_actions_deterministically(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
+                    prop_assert!(built.is_some());
+                    if let Some((policy, label)) = built {
+                        if is_native {
+                            let op = NativeOperation::members()[op_idx];
+                            let action = WorkflowAction::native(label, op);
+                            prop_assert_eq!(
+                                policy.resolve_action(&action),
+                                ActionExecutionPlan::Native { operation: op }
+                            );
+                        } else {
+                            let cap = CapabilityClass::members()[cap_idx];
+                            let action = WorkflowAction::llm(label, cap);
+                            prop_assert_eq!(
+                                policy.resolve_action(&action),
+                                ActionExecutionPlan::Llm {
+                                    capability: cap,
+                                    route: policy.route_for(cap).clone(),
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod summarize_workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_flattened_summarize_actions_across_nested_composites(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    prefix_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
+                    child_kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 1..=6),
+                ) {
+                    let built = test_policy(budgets)
+                        .zip(build_action_vec(prefix_kinds))
+                        .zip(build_action_vec(child_kinds));
+                    prop_assert!(built.is_some());
+                    if let Some(((policy, prefix), child_actions)) = built {
+                        let child_wf = sequence(child_actions.clone()).ok();
+                        let p1 = PlaceId::const_new::<1>();
+                        let p2 = PlaceId::const_new::<2>();
+                        let p3 = PlaceId::const_new::<3>();
+                        let combined = child_wf.and_then(|cwf| {
+                            let t1 = Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                prefix[0].clone(),
+                            )
+                            .ok();
+                            let t2 = Transition::try_composite(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                cwf,
+                            )
+                            .ok();
+                            t1.zip(t2)
+                                .and_then(|(a, b)| {
+                                    PetriNet::try_new(vec![p1, p2, p3], vec![a, b]).ok()
+                                })
+                                .and_then(|net| WorkflowNet::try_new(net, p1, p3, Vec::new()).ok())
+                        });
+                        prop_assert!(combined.is_some());
+                        if let Some(wf) = combined {
+                            let mut flattened = vec![prefix[0].clone()];
+                            flattened.extend(child_actions);
+                            let expected = WorkflowCostSummary::summarize_actions(&policy, &flattened);
+                            prop_assert_eq!(policy.summarize_workflow(&wf).ok(), expected);
+                        }
+                    }
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn rejects_merge_nested_and_atomic_overflow_above_u16_max(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                ) {
+                    let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
+                    prop_assert!(built.is_some());
+                    if let Some((policy, label)) = built {
+                        let step = WorkflowAction::native(label, NativeOperation::members()[op_idx]);
+                        let leaf_255 = sequence(vec![step.clone(); 255]).ok();
+                        let mid_255 = leaf_255.as_ref().and_then(|wf| repeat_composite_prop(wf, 255));
+                        let merge_overflow =
+                            mid_255.as_ref().and_then(|wf| repeat_composite_prop(wf, 2));
+                        prop_assert_eq!(
+                            merge_overflow.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                            Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+
+                        let nested_err = merge_overflow.and_then(|wf| composite_step(wf).ok());
+                        prop_assert_eq!(
+                            nested_err.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                            Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+
+                        let atomic_overflow =
+                            mid_255.zip(leaf_255).and_then(|(block_65025, block_255)| {
+                                let p1 = PlaceId::const_new::<1>();
+                                let p2 = PlaceId::const_new::<2>();
+                                let p3 = PlaceId::const_new::<3>();
+                                let p4 = PlaceId::const_new::<4>();
+                                let p5 = PlaceId::const_new::<5>();
+                                let t1 = Transition::try_composite(
+                                    TransitionId::const_new::<1>(),
+                                    vec![InputPort::dependency(p1, None)],
+                                    vec![p2],
+                                    block_65025,
+                                )
+                                .ok();
+                                let t2 = Transition::try_composite(
+                                    TransitionId::const_new::<2>(),
+                                    vec![InputPort::dependency(p2, None)],
+                                    vec![p3],
+                                    block_255.clone(),
+                                )
+                                .ok();
+                                let t3 = Transition::try_composite(
+                                    TransitionId::const_new::<3>(),
+                                    vec![InputPort::dependency(p3, None)],
+                                    vec![p4],
+                                    block_255,
+                                )
+                                .ok();
+                                let t4 = Transition::try_atomic(
+                                    TransitionId::const_new::<4>(),
+                                    vec![InputPort::dependency(p4, None)],
+                                    vec![p5],
+                                    step,
+                                )
+                                .ok();
+                                t1.zip(t2)
+                                    .zip(t3)
+                                    .zip(t4)
+                                    .and_then(|(((tr1, tr2), tr3), tr4)| {
+                                        PetriNet::try_new(
+                                            vec![p1, p2, p3, p4, p5],
+                                            vec![tr1, tr2, tr3, tr4],
+                                        )
+                                        .ok()
+                                    })
+                                    .and_then(|net| {
+                                        WorkflowNet::try_new(net, p1, p5, Vec::new()).ok()
+                                    })
+                            });
+                        prop_assert_eq!(
+                            atomic_overflow.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                            Some(Err(CostSummaryError::TransitionCountOverflow))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     mod action_execution_plan {
-        #[cfg(feature = "proptest")]
-        use super::super::ActionExecutionPlan;
-        #[cfg(feature = "proptest")]
         use super::*;
 
         #[cfg(feature = "proptest")]
@@ -2092,6 +2497,43 @@ mod proptests {
                     ActionExecutionPlan::Llm { .. } => {
                         prop_assert!(plan.token_cost_bound() >= 1);
                         prop_assert!(plan.token_cost_bound() <= MAX_TOKEN_BUDGET);
+                    }
+                }
+            }
+        }
+
+        mod token_cost_bound {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_zero_for_native_and_exact_budget_for_llm(
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                    raw_budget in 1u32..=MAX_TOKEN_BUDGET,
+                ) {
+                    if is_native {
+                        let plan = ActionExecutionPlan::Native {
+                            operation: NativeOperation::members()[op_idx],
+                        };
+                        prop_assert_eq!(plan.token_cost_bound(), 0);
+                    } else {
+                        let route = ModelName::try_new("gpt-5.4".to_owned())
+                            .ok()
+                            .zip(
+                                core::num::NonZeroU32::new(raw_budget)
+                                    .and_then(|nz| TokenBudget::try_new(nz).ok()),
+                            )
+                            .map(|(m, b)| ModelRoute::new(ProviderFamily::OpenAi, m, b));
+                        prop_assert!(route.is_some());
+                        if let Some(route) = route {
+                            let plan = ActionExecutionPlan::Llm {
+                                capability: CapabilityClass::members()[cap_idx],
+                                route,
+                            };
+                            prop_assert_eq!(plan.token_cost_bound(), raw_budget);
+                        }
                     }
                 }
             }
@@ -2140,6 +2582,161 @@ mod proptests {
                 } else {
                     prop_assert!(budget >= u64::from(llm));
                     prop_assert!(budget <= u64::from(llm) * u64::from(MAX_TOKEN_BUDGET));
+                }
+            }
+        }
+
+        mod zero {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn acts_as_merge_identity_with_all_zero_fields(
+                    native in 0u16..=1_000u16,
+                    llm in 0u16..=1_000u16,
+                    per_llm in 1u32..=MAX_TOKEN_BUDGET,
+                ) {
+                    let z = WorkflowCostSummary::zero();
+                    prop_assert_eq!(z.into_parts(), (0, 0, 0, 0));
+                    let total = native + llm;
+                    let budget = u64::from(llm) * u64::from(per_llm);
+                    let summary = WorkflowCostSummary::try_new(native, llm, total, budget).ok();
+                    prop_assert!(summary.is_some());
+                    if let Some(summary) = summary {
+                        prop_assert_eq!(z.merge(summary), Some(summary));
+                        prop_assert_eq!(summary.merge(z), Some(summary));
+                    }
+                }
+            }
+        }
+
+        mod record_action {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn updates_counts_and_budget_or_returns_none_at_u16_max(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    native in 0u16..=1_000u16,
+                    llm in 0u16..=1_000u16,
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
+                    prop_assert!(built.is_some());
+                    if let Some((policy, label)) = built {
+                        let base_budget = u64::from(llm) * u64::from(budgets[0]);
+                        let base = WorkflowCostSummary::try_new(native, llm, native + llm, base_budget).ok();
+                        let max_summary = WorkflowCostSummary::try_new(u16::MAX, 0, u16::MAX, 0).ok();
+                        prop_assert!(base.is_some());
+                        prop_assert!(max_summary.is_some());
+                        if let (Some(base), Some(max_summary)) = (base, max_summary) {
+                            if is_native {
+                                let action =
+                                    WorkflowAction::native(label, NativeOperation::members()[op_idx]);
+                                prop_assert_eq!(
+                                    base.record_action(&policy, &action)
+                                        .map(WorkflowCostSummary::into_parts),
+                                    Some((native + 1, llm, native + llm + 1, base_budget))
+                                );
+                                prop_assert_eq!(max_summary.record_action(&policy, &action), None);
+                            } else {
+                                let cap = CapabilityClass::members()[cap_idx];
+                                let action = WorkflowAction::llm(label, cap);
+                                let step_budget = u64::from(policy.route_for(cap).token_budget().as_u32());
+                                prop_assert_eq!(
+                                    base.record_action(&policy, &action)
+                                        .map(WorkflowCostSummary::into_parts),
+                                    Some((native, llm + 1, native + llm + 1, base_budget + step_budget))
+                                );
+                                prop_assert_eq!(max_summary.record_action(&policy, &action), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod merge {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn adds_fields_within_u16_max_and_rejects_overflow(
+                    t1 in 0u16..=u16::MAX,
+                    t2 in 0u16..=u16::MAX,
+                    llm1_raw in 0u16..=u16::MAX,
+                    llm2_raw in 0u16..=u16::MAX,
+                ) {
+                    let l1 = llm1_raw.min(t1);
+                    let l2 = llm2_raw.min(t2);
+                    let n1 = t1 - l1;
+                    let n2 = t2 - l2;
+                    let b1 = u64::from(l1) * 100;
+                    let b2 = u64::from(l2) * 200;
+                    let pair = WorkflowCostSummary::try_new(n1, l1, t1, b1)
+                        .ok()
+                        .zip(WorkflowCostSummary::try_new(n2, l2, t2, b2).ok());
+                    prop_assert!(pair.is_some());
+                    if let Some((a, b)) = pair {
+                        let sum = a.merge(b);
+                        if u32::from(t1) + u32::from(t2) > u32::from(u16::MAX) {
+                            prop_assert_eq!(sum, None);
+                        } else {
+                            prop_assert_eq!(
+                                sum.map(WorkflowCostSummary::into_parts),
+                                Some((n1 + n2, l1 + l2, t1 + t2, b1 + b2))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod summarize_actions {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_sequential_record_action_folding(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    kinds in prop::collection::vec((any::<bool>(), 0usize..8usize, 0usize..5usize), 0..=24),
+                ) {
+                    let built = test_policy(budgets).zip(build_action_vec(kinds));
+                    prop_assert!(built.is_some());
+                    if let Some((policy, actions)) = built {
+                        let folded = actions.iter().try_fold(
+                            WorkflowCostSummary::zero(),
+                            |acc, action| acc.record_action(&policy, action),
+                        );
+                        prop_assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &actions),
+                            folded
+                        );
+                    }
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_none_when_slice_exceeds_u16_max(
+                    budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                ) {
+                    let built = test_policy(budgets).zip(StepLabel::try_new("step".to_owned()).ok());
+                    prop_assert!(built.is_some());
+                    if let Some((policy, label)) = built {
+                        let action =
+                            WorkflowAction::native(label, NativeOperation::members()[op_idx]);
+                        let oversized = vec![action; usize::from(u16::MAX) + 1];
+                        prop_assert_eq!(
+                            WorkflowCostSummary::summarize_actions(&policy, &oversized),
+                            None
+                        );
+                    }
                 }
             }
         }
