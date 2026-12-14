@@ -1738,12 +1738,25 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, E
     pending_cancels
 }
 
+fn collect_superseded_retried_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
+    let mut retried = BTreeSet::new();
+    for accepted in view.event_log().accepted() {
+        if let Fact::JobRetried { superseded, .. } = accepted.payload() {
+            let _ = retried.insert(*superseded);
+        }
+    }
+    retried
+}
+
 fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     view: ExecutionView<'_>,
     worker: &mut W,
 ) {
     for (job, cancel_event) in collect_outstanding_cancel_jobs(view) {
         worker.send_cancel_with_token(job, cancel_event);
+    }
+    for job in collect_superseded_retried_jobs(view) {
+        worker.send_cancel(job);
     }
 }
 
@@ -3085,7 +3098,8 @@ mod tests {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert!(coord.request_cancel(j2).is_ok());
-                assert_eq!(coord.worker().cancelled, vec![j2]);
+                // Prior worker_mut() syncs fenced superseded retried j1 before j2 cancellation.
+                assert_eq!(coord.worker().cancelled, vec![j1, j1, j2]);
                 coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j2 });
                 coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                     job: j2,
@@ -7887,6 +7901,45 @@ mod tests {
             use super::*;
 
             #[test]
+            fn fences_superseded_retried_job_on_recovery() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<55>());
+                    let mut coord = make_coordinator(1);
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<144>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(coord.mark_in_doubt(j1).ok()?);
+                    let ev = coord.record_retry_evidence(j1, evidence).ok()?;
+                    drop(coord.retry_job(j1, ev.id()).ok()?);
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Retried));
+
+                    let recovered = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert_eq!(recovered.worker().cancelled, vec![j1]);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn fences_failed_after_cancel_observed_on_recovery_and_worker_swap() {
                 let checked = (|| -> Option<()> {
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
@@ -12066,6 +12119,75 @@ mod proptests {
                         };
                         prop_assert_eq!(recovered.worker().tokens.as_slice(), &[(j1, cancel_acc.id())]);
                         prop_assert!(recovered.worker().bare_cancels.is_empty());
+                    }
+                }
+
+                #[test]
+                fn fences_superseded_retried_job_via_send_cancel_on_recovery(
+                    raw_sid in 1u64..=1_000,
+                    cap_raw in 1u16..=64,
+                ) {
+                    if let (Ok(sid), Ok(cap)) =
+                        (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let evidence =
+                            RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<77>());
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(sid, wf, Context::empty(), tag).is_ok());
+                        for _ in 0..3 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        // Recover with an empty worker, mark InDoubt, authorize retry, and supersede j1.
+                        let Ok(mut empty_rec) = Coordinator::try_recover_with_context_sink(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            PropTokenCancelSpy::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "empty recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert!(empty_rec.mark_in_doubt(j1).is_ok());
+                        let Ok(ev) = empty_rec.record_retry_evidence(j1, evidence) else {
+                            prop_assert!(false, "record_retry_evidence must succeed");
+                            return Ok(());
+                        };
+                        prop_assert!(empty_rec.retry_job(j1, ev.id()).is_ok());
+                        prop_assert_eq!(
+                            empty_rec.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Retried)
+                        );
+
+                        let Ok(reattached) = Coordinator::try_recover_with_context_sink(
+                            empty_rec.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropTokenCancelSpy::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            empty_rec.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "reattach recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(reattached.worker().bare_cancels.as_slice(), &[j1]);
+                        prop_assert!(reattached.worker().tokens.is_empty());
                     }
                 }
             }

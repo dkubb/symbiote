@@ -2768,6 +2768,54 @@ fn resolve_in_doubt_cancelled_fences_pre_cancel_worker_and_fresh_session_cancel_
 }
 
 #[test]
+fn superseded_retried_job_fences_reattached_queued_worker() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<88>());
+
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        before.start_session(SessionId::const_new::<42>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let original_queued_worker = before.worker().clone();
+
+        // Recover with an empty worker, mark j1 InDoubt, authorize retry, and create replacement.
+        let mut recovered = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+        let ev = recovered.record_retry_evidence(j1, evidence).ok()?;
+        recovered.retry_job(j1, ev.id()).ok()?;
+        assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Retried));
+
+        // Reattaching the original queued worker MUST fence superseded j1 before polling!
+        *recovered.worker_mut() = original_queued_worker;
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(recovered.worker().executed, Vec::new());
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
 fn failed_after_cancel_observed_fences_reattached_queued_worker() {
     let checked = (|| -> Option<()> {
         let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
