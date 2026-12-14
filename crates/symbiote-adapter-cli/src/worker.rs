@@ -2313,28 +2313,129 @@ mod tests {
     mod cli_failure_summary {
         use super::*;
 
-        #[test]
-        fn preserves_from_str_try_from_as_inner_and_into_inner_surface() {
-            let parsed = "  ok summary  ".parse::<CliFailureSummary>();
-            assert!(parsed.is_ok());
-            if let Ok(summary) = parsed {
-                assert_eq!(summary.as_str(), "ok summary");
-                assert_eq!(summary.as_ref(), "ok summary");
-                assert_eq!(summary.as_inner().as_str(), "ok summary");
-                assert_eq!(summary.to_string(), "ok summary");
-                assert_eq!(summary.into_inner(), "ok summary");
+        mod try_new {
+            use super::*;
+
+            #[test]
+            fn trims_ascii_whitespace_and_rejects_empty_or_multiline_inputs() {
+                let parsed = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                assert_eq!(parsed.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+                assert!(CliFailureSummary::try_new(String::new()).is_err());
+                assert!(CliFailureSummary::try_new("bad\nline".to_owned()).is_err());
+                assert!(CliFailureSummary::try_new("bad\rline".to_owned()).is_err());
             }
+        }
 
-            let from_ref = CliFailureSummary::try_from("  from str  ");
-            assert_eq!(from_ref.as_ref().map(CliFailureSummary::as_str), Ok("from str"));
+        mod as_str {
+            use super::*;
 
-            let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
-            assert_eq!(from_owned.as_ref().map(CliFailureSummary::as_str), Ok("from string"));
+            #[test]
+            fn returns_validated_summary_slice() {
+                let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                assert_eq!(summary.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+            }
+        }
 
-            assert!(CliFailureSummary::from_str("").is_err());
-            assert!(CliFailureSummary::from_str("bad\nline").is_err());
-            assert!(CliFailureSummary::try_from("").is_err());
-            assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
+        mod as_inner {
+            use super::*;
+
+            #[test]
+            fn borrows_underlying_validated_string() {
+                let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                assert_eq!(summary.as_ref().map(|item| item.as_inner().as_str()), Ok("ok summary"));
+            }
+        }
+
+        mod into_inner {
+            use super::*;
+
+            #[test]
+            fn returns_owned_validated_string() {
+                let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                assert_eq!(summary.map(CliFailureSummary::into_inner), Ok("ok summary".to_owned()));
+            }
+        }
+
+        mod as_ref {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
+            )]
+            mod as_ref {
+                use super::*;
+
+                #[test]
+                fn returns_validated_str_reference() {
+                    let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                    assert_eq!(summary.as_ref().map(AsRef::as_ref), Ok("ok summary"));
+                }
+            }
+        }
+
+        mod from_str {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
+            )]
+            mod from_str {
+                use super::*;
+
+                #[test]
+                fn parses_trimmed_single_line_and_rejects_invalid_strings() {
+                    let parsed = "  ok summary  ".parse::<CliFailureSummary>();
+                    assert_eq!(parsed.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+                    assert!(CliFailureSummary::from_str("").is_err());
+                    assert!(CliFailureSummary::from_str("bad\nline").is_err());
+                }
+            }
+        }
+
+        mod try_from {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
+            )]
+            mod try_from {
+                use super::*;
+
+                #[test]
+                fn converts_str_and_string_inputs_with_validation() {
+                    let from_ref = CliFailureSummary::try_from("  from str  ");
+                    assert_eq!(from_ref.as_ref().map(CliFailureSummary::as_str), Ok("from str"));
+
+                    let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
+                    assert_eq!(
+                        from_owned.as_ref().map(CliFailureSummary::as_str),
+                        Ok("from string")
+                    );
+
+                    assert!(CliFailureSummary::try_from("").is_err());
+                    assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
+                }
+            }
+        }
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                #[test]
+                fn formats_validated_summary_text() {
+                    let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                    assert_eq!(
+                        summary.as_ref().map(ToString::to_string),
+                        Ok("ok summary".to_owned())
+                    );
+                }
+            }
         }
     }
 
