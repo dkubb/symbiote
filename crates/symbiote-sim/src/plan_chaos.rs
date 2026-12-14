@@ -1615,8 +1615,13 @@ mod tests {
                     assert!(graph.is_ok(), "failed to parse live plan.yaml: {graph:?}");
                     if let Ok(dag) = graph {
                         assert!(dag.len() >= 40);
+                        let within_budget = dag.compiled_budget().is_some();
                         match dag.compile(PlanFilter::All) {
                             Ok(compiled) => {
+                                assert!(
+                                    within_budget,
+                                    "compile succeeded when compiled_budget() returned None"
+                                );
                                 let synth = compiled.bindings().len() - compiled.task_order().len();
                                 if 1 + dag.len() + synth <= symbiote_context::MAX_CONTEXT_ITEMS {
                                     let transitive_w1 =
@@ -1625,11 +1630,22 @@ mod tests {
                                 }
                             }
                             Err(
-                                symbiote_plan::CompileError::PlaceLimitExceeded { .. }
-                                | symbiote_plan::CompileError::TransitionLimitExceeded { .. }
-                                | symbiote_plan::CompileError::InputPortLimitExceeded { .. }
-                                | symbiote_plan::CompileError::OutputPortLimitExceeded { .. },
-                            ) => {}
+                                err @ (symbiote_plan::CompileError::PlaceLimitExceeded { .. }
+                                | symbiote_plan::CompileError::TransitionLimitExceeded {
+                                    ..
+                                }
+                                | symbiote_plan::CompileError::InputPortLimitExceeded {
+                                    ..
+                                }
+                                | symbiote_plan::CompileError::OutputPortLimitExceeded {
+                                    ..
+                                }),
+                            ) => {
+                                assert!(
+                                    !within_budget,
+                                    "unexpected capacity failure when compiled_budget() succeeded: {err:?}"
+                                );
+                            }
                             Err(
                                 err @ (symbiote_plan::CompileError::EmptySubgraph { .. }
                                 | symbiote_plan::CompileError::Transition(_)
