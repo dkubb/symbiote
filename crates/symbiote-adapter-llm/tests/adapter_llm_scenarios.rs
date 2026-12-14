@@ -1255,3 +1255,93 @@ fn crash_recovery_records_llm_deadline_and_times_out_unowned_expired_job() {
         });
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-11`).
+#[test]
+fn allm_11_workers_embed_openai_strict_schema_matching_text_format() {
+    use symbiote_context::EffectiveInput;
+    use symbiote_kernel::ROOT_SCOPE_ID;
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{DispatchedJob, WorkerPort, WorkerReport};
+
+    let expected = symbiote_adapter_cli::provider_response_openai_strict_schema();
+    let marker = "Return only one JSON object matching this schema:\n";
+    let ok_body =
+        completed_response_json(r#"{"outcome":1,"context_delta":["llm-ok"],"expansion":null}"#);
+
+    let checked = default_config().map(|cfg| {
+        let mut sync_transport = FakeHttpTransport::new();
+        sync_transport.push_json_ok(ok_body.clone());
+        let mut sync_port = OpenResponsesWorkerPort::new(cfg.clone(), sync_transport, Vec::new());
+        let job_1 = DispatchedJob {
+            job_id: JobId::const_new::<1>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        };
+        assert_eq!(sync_port.dispatch(job_1.clone()), Ok(()));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+        let mut conc_transport = FakeHttpTransport::new();
+        conc_transport.push_json_ok(ok_body);
+        let mut conc_port =
+            ConcurrentOpenResponsesWorkerPort::from_transport(cfg, conc_transport, Vec::new());
+        let job_2 = DispatchedJob { job_id: JobId::const_new::<2>(), ..job_1 };
+        assert_eq!(conc_port.dispatch(job_2), Ok(()));
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        let conc_terminal = loop {
+            if let Some(report) = conc_port.poll_report() {
+                break report;
+            }
+            thread::yield_now();
+        };
+        assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+        for recorded in
+            [sync_port.transport().recorded(), conc_port.spawner().transport().recorded()]
+        {
+            assert_eq!(recorded.len(), 1);
+            let body: Option<serde_json::Value> =
+                serde_json::from_str(recorded[0].body.as_str()).ok();
+            let text_format_strict = body
+                .as_ref()
+                .and_then(|v| v.pointer("/text/format/strict"))
+                .and_then(serde_json::Value::as_bool);
+            assert_eq!(text_format_strict, Some(true));
+
+            let format_schema =
+                body.as_ref().and_then(|v| v.pointer("/text/format/schema")).cloned();
+            let embedded_schema = body
+                .as_ref()
+                .and_then(|v| v.get("input"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|input| input.split_once(marker))
+                .and_then(|(_, schema_text)| {
+                    serde_json::from_str::<serde_json::Value>(schema_text).ok()
+                });
+
+            assert_eq!(format_schema.as_ref(), Some(&expected));
+            assert_eq!(embedded_schema, format_schema);
+
+            let input_port = embedded_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+            assert_eq!(
+                input_port.and_then(|d| d.get("required")).and_then(serde_json::Value::as_array),
+                Some(&vec![json!("guard"), json!("kind"), json!("place")])
+            );
+            assert!(
+                input_port
+                    .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arms| arms.contains(&json!({"type": "null"})))
+            );
+        }
+    });
+    assert_eq!(checked, Some(()));
+}

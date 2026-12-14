@@ -98,3 +98,13 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
       When Coordinator calls request_cancel on the held Job while both Jobs are Running
       Then ConcurrentOpenResponsesWorkerPort cancels the held handle and emits CancelAcknowledged and Failed with FailureKind::Cancelled
       And Coordinator transitions the cancelled Job to JobPhase::Cancelled while the concurrent sibling Job finishes as Succeeded
+
+  Rule: OpenResponses workers embed the OpenAiStrict JSON Schema in input
+
+    @ALLM-11
+    Scenario: OpenResponses workers align embedded schema with text.format
+      Given OpenResponsesWorkerPort and ConcurrentOpenResponsesWorkerPort
+      When each worker dispatches a Job to FakeHttpTransport
+      Then the schema embedded in request input equals text.format.schema
+      And both schemas equal provider_response_openai_strict_schema
+      And InputPort requires guard with a nullable anyOf schema
