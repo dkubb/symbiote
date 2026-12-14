@@ -955,6 +955,13 @@ tasks:
   git_branch: dkubb/fix/adapter-pass41
   git_base_revision: 8adb108c972c8b4867c07f69bc1d494c017bfd4f
   git_head_revision: 4b98983b7fd166230afd37cba404d927634a8434
+- id: T-BUG-ADAPTER-PASS48
+  title: Fix adapter atomic unconfirmed-stop return, hidepid reaping, nonblocking join, and wrapper forwarding
+  description: 'Follow-up from Codex Pass 48 on T-BUG-ADAPTER-PASS41 (5 P1, 7 P2): (1) P1: return unconfirmed stop handle atomically inside the execution error (or dedicated result tuple) across the mutex boundary instead of separate take_unconfirmed_stop() FIFO queues so concurrent jobs on shared runners/transports can never swap stop handles; (2) P1: keep threaded CLI and HTTP handles in unconfirmed-stop state (never marking completed=true or reporting ConfirmedStopped) when an explicit UnconfirmedTermination arrives without a retained stop handle, and preserve unconfirmed errors across pre-delivery cancellation; (3) P1: handle Linux hidepid=2 restricted /proc cleanly without permanently blocking reaping of a descendant-free exited child (or fail closed at startup/verify with safe strategy); (4) P1: avoid blocking the coordinator thread inside JoinHandle::join on thread-local destructors (observe true join completion asynchronously via a lightweight reaper or nonblocking completion handoff); (5) P1: replace impl SpawnedProcess for Box<dyn SpawnedProcess> and impl SpawnedHttpRequest for Box<dyn SpawnedHttpRequest> with concrete newtype wrappers so RTI selector indexing succeeds; (6) P2: forward cleanup ownership, lock-free timeout ceilings (stored outside execution mutex rather than try_lock), and exact millisecond budgets through DynProcessRunner and PinnedWorktreeSpawner, anchor one absolute deadline on timeout-only paths before setup/mutex wait, resolve mountinfo parent-ID hierarchy for stacked /proc mounts, tighten RTI paths and test assertions (ordered clock transcript, waiter barrier, Ok-required determinism checks in adapter_chaos/concurrent_adapter_chaos).'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-ADAPTER-PASS41
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
