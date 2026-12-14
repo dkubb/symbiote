@@ -542,7 +542,7 @@ fn forbidden_dst_coverage_target_selector(arg: &str) -> Option<&'static str> {
             if ch == 'p' {
                 return Some("-p");
             }
-            if matches!(ch, 'E' | 'F' | 'P' | 'Z' | 'j') {
+            if is_nextest_value_short_option(ch) {
                 break;
             }
         }
@@ -565,6 +565,7 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
         flag,
         "--archive-format"
             | "--build-jobs"
+            | "--cargo-message-format"
             | "--cargo-profile"
             | "--color"
             | "--config"
@@ -584,6 +585,7 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
             | "--filter-expr"
             | "--filterset"
             | "--final-status-level"
+            | "--flaky-result"
             | "--ignore-filename-regex"
             | "--jobs"
             | "--max-fail"
@@ -596,6 +598,7 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
             | "--partition"
             | "--platform-filter"
             | "--profile"
+            | "--rerun"
             | "--retries"
             | "--run-ignored"
             | "--show-progress"
@@ -609,8 +612,13 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
             | "--test-threads"
             | "--tool-config-file"
             | "--tracer"
+            | "--user-config-file"
             | "--workspace-remap"
     )
+}
+
+fn is_nextest_value_short_option(ch: char) -> bool {
+    matches!(ch, 'E' | 'F' | 'P' | 'R' | 'Z' | 'j')
 }
 
 fn short_option_takes_next_value(arg: &str) -> bool {
@@ -622,7 +630,7 @@ fn short_option_takes_next_value(arg: &str) -> bool {
     }
     let mut chars = cluster.chars();
     while let Some(ch) = chars.next() {
-        if matches!(ch, 'E' | 'F' | 'P' | 'Z' | 'j') {
+        if is_nextest_value_short_option(ch) {
             return chars.as_str().is_empty();
         }
     }
@@ -2924,6 +2932,66 @@ TOTAL                                         600                70    88.33%   
             plan_dst_coverage_run_args(&owned_args(&["-j1", "-P", "default", "--skip=sim_02"])),
             Ok(dst_cov_base(&["-j1", "-P", "default", "--", "--skip", "sim_02"]))
         );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-F",
+                "adapters",
+                "-Z",
+                "panic-abort-tests",
+                "--ignored",
+            ])),
+            Ok(dst_cov_base(&["-F", "adapters", "-Z", "panic-abort-tests", "--", "--ignored"]))
+        );
+    }
+
+    #[test]
+    fn preserves_nextest_0_9_152_value_options_in_dst_coverage() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--flaky-result",
+                "fail",
+                "--test-threads",
+                "1",
+            ])),
+            Ok(dst_cov_base(&["--flaky-result", "fail", "--test-threads", "1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--flaky-result", "fail", "--ignored"])),
+            Ok(dst_cov_base(&["--flaky-result", "fail", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--cargo-message-format",
+                "json",
+                "--user-config-file",
+                "user.toml",
+                "--rerun",
+                "latest",
+                "--ignored",
+            ])),
+            Ok(dst_cov_base(&[
+                "--cargo-message-format",
+                "json",
+                "--user-config-file",
+                "user.toml",
+                "--rerun",
+                "latest",
+                "--",
+                "--ignored",
+            ]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-R", "latest", "--ignored"])),
+            Ok(dst_cov_base(&["-R", "latest", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-vR", "latest.zip", "--ignored"])),
+            Ok(dst_cov_base(&["-vR", "latest.zip", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-Rlatest.zip", "--ignored"])),
+            Ok(dst_cov_base(&["-Rlatest.zip", "--", "--ignored"]))
+        );
     }
 
     #[test]
@@ -2970,6 +3038,12 @@ TOTAL                                         600                70    88.33%   
             &["-E"][..],
             &["-vj"][..],
             &["--test-threads", "--", "--ignored"][..],
+            &["fail", "--flaky-result"][..],
+            &["--cargo-message-format"][..],
+            &["--user-config-file"][..],
+            &["--rerun"][..],
+            &["-R"][..],
+            &["-vR"][..],
             &["--skip"][..],
             &["--skip="][..],
             &["--skip", "--ignored"][..],
@@ -3034,6 +3108,10 @@ TOTAL                                         600                70    88.33%   
             (&["--test-threads", "-psymbiote-kernel", "1"], "-p"),
             (&["-E", "--workspace", "test(sim_01)"], "--workspace"),
             (&["-P", "--manifest-path=xtask/Cargo.toml", "default"], "--manifest-path"),
+            (&["--flaky-result", "--lib", "fail"], "--lib"),
+            (&["-R", "-p", "symbiote-kernel"], "-p"),
+            (&["-F", "--lib"], "--lib"),
+            (&["-Z", "-p", "symbiote-kernel"], "-p"),
         ];
 
         for (args, expected_selector) in forbidden_cases {
@@ -3049,8 +3127,22 @@ TOTAL                                         600                70    88.33%   
 
         // Attached short values containing `p` must not be confused with `-p`.
         assert_eq!(
-            plan_dst_coverage_run_args(&owned_args(&["-Epackage(symbiote-sim)", "-Pspecial"])),
-            Ok(dst_cov_base(&["-Epackage(symbiote-sim)", "-Pspecial"]))
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-Epackage(symbiote-sim)",
+                "-Fproptest",
+                "-Pspecial",
+                "-Rlatest.zip",
+                "-vRlatest.zip",
+                "-Zpanic-abort-tests",
+            ])),
+            Ok(dst_cov_base(&[
+                "-Epackage(symbiote-sim)",
+                "-Fproptest",
+                "-Pspecial",
+                "-Rlatest.zip",
+                "-vRlatest.zip",
+                "-Zpanic-abort-tests",
+            ]))
         );
     }
 
