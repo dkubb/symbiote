@@ -252,6 +252,17 @@ pub trait WorkerPort<Item> {
         None
     }
 
+    /// Return the [`JobReportSeq`] of the currently unacknowledged report when
+    /// this worker tracks monotonic per-job report sequences.
+    ///
+    /// Defaults to `None` for unsequenced workers; [`OrderedWorkerPort`] overrides
+    /// this so `Coordinator` persists the exact consumed sequence cursor atomically
+    /// across accepted facts, permanent refusals, and dropped capped reports.
+    #[must_use]
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
+    }
+
     /// Report whether this worker currently holds in-flight execution state or an
     /// unacknowledged report for `job`.
     ///
@@ -639,6 +650,12 @@ impl<Item> PerJobReportOrderer<Item> {
         self.unacknowledged.as_ref().map(|entry| entry.report.clone())
     }
 
+    /// Return the [`JobReportSeq`] of the currently unacknowledged report, if any.
+    #[must_use]
+    pub fn unacknowledged_seq(&self) -> Option<JobReportSeq> {
+        self.unacknowledged.as_ref().map(|entry| entry.seq)
+    }
+
     /// Return the next expected [`JobReportSeq`] for `job`, or `None` if `job` is
     /// untracked or its sequence space is exhausted.
     #[must_use]
@@ -777,6 +794,10 @@ where
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
         self.orderer.unacknowledged_report()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        self.orderer.unacknowledged_seq()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -1531,6 +1552,30 @@ mod tests {
             }
         }
 
+        mod unacknowledged_seq {
+            use super::*;
+
+            #[test]
+            fn exposes_polled_report_sequence_until_acknowledged() {
+                let job = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job);
+                assert_eq!(orderer.unacknowledged_seq(), None);
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.unacknowledged_seq(), None);
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+                assert_eq!(orderer.unacknowledged_seq(), Some(JobReportSeq::INITIAL));
+                orderer.acknowledge(job);
+                assert_eq!(orderer.unacknowledged_seq(), None);
+            }
+        }
+
         mod has_pending_for_job {
             use super::*;
 
@@ -1810,6 +1855,35 @@ mod tests {
                         port.orderer().next_expected_seq(job),
                         Some(JobReportSeq::const_new::<3>())
                     );
+                }
+            }
+
+            mod unacknowledged_report_seq {
+                use super::*;
+
+                #[test]
+                fn returns_none_for_unsequenced_and_exact_seq_for_ordered_port() {
+                    let stub = StubWorker::default();
+                    assert_eq!(stub.unacknowledged_report_seq(), None);
+
+                    let job = JobId::const_new::<5>();
+                    let mut port = OrderedWorkerPort::new(stub);
+                    port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                    assert_eq!(port.unacknowledged_report_seq(), None);
+                    assert_eq!(
+                        port.enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: JobReportSeq::const_new::<3>(),
+                            report: WorkerReport::Started { job },
+                        }),
+                        Ok(())
+                    );
+                    assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+                    assert_eq!(
+                        port.unacknowledged_report_seq(),
+                        Some(JobReportSeq::const_new::<3>())
+                    );
+                    port.acknowledge_report(job);
+                    assert_eq!(port.unacknowledged_report_seq(), None);
                 }
             }
 
@@ -2452,6 +2526,37 @@ mod proptests {
             }
         }
 
+        mod unacknowledged_seq {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_polled_report_seq_until_acknowledge(
+                    raw_job in 1u64..=10_000,
+                    seq_raw in 1u64..=64,
+                ) {
+                    if let (Ok(job), Ok(seq)) =
+                        (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
+                    {
+                        let mut orderer = PerJobReportOrderer::<u8>::new();
+                        orderer.restore_job(job, seq);
+                        prop_assert_eq!(orderer.unacknowledged_seq(), None);
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq,
+                                report: WorkerReport::Started { job },
+                            }),
+                            Ok(())
+                        );
+                        drop(orderer.poll_durable());
+                        prop_assert_eq!(orderer.unacknowledged_seq(), Some(seq));
+                        orderer.acknowledge(job);
+                        prop_assert_eq!(orderer.unacknowledged_seq(), None);
+                    }
+                }
+            }
+        }
+
         mod has_pending_for_job {
             use super::*;
 
@@ -2923,6 +3028,39 @@ mod proptests {
                             let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
                             port.restore_job_report_cursor(job, seq);
                             prop_assert_eq!(port.orderer().next_expected_seq(job), Some(seq));
+                        }
+                    }
+                }
+            }
+
+            mod unacknowledged_report_seq {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn exposes_polled_sequence_until_acknowledge(
+                        raw_job in 1u64..=1_000,
+                        seq_raw in 1u64..=32,
+                    ) {
+                        if let (Ok(job), Ok(seq)) =
+                            (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
+                        {
+                            let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                            port.restore_job_report_cursor(job, seq);
+                            prop_assert_eq!(port.unacknowledged_report_seq(), None);
+                            prop_assert_eq!(
+                                port.enqueue_sequenced_report(SequencedWorkerReport {
+                                    seq,
+                                    report: WorkerReport::Started { job },
+                                }),
+                                Ok(())
+                            );
+                            drop(port.poll_durable_report());
+                            prop_assert_eq!(port.unacknowledged_report_seq(), Some(seq));
+                            port.acknowledge_report(job);
+                            prop_assert_eq!(port.unacknowledged_report_seq(), None);
                         }
                     }
                 }

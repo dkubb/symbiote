@@ -41,6 +41,7 @@ mod persisted {
     };
 
     use crate::coordinator::RuntimeError;
+    use crate::domain::JobReportSeq;
     use crate::event_store::{AcceptedReportMetadata, EventLogStore};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +239,10 @@ mod persisted {
                     Err((rejected_id, refusal)) => {
                         origin = PersistErrorOrigin::Other;
                         let reason = refusal.to_string();
-                        store.persist_rejected(rejected_id, &reason).map_err(RuntimeError::Store)
+                        let cursor = metadata.and_then(|meta| meta.job_report_cursor);
+                        store
+                            .persist_rejected_with_cursor(rejected_id, &reason, cursor)
+                            .map_err(RuntimeError::Store)
                     }
                 })
                 .map_err(|err| (err, origin))
@@ -246,6 +250,14 @@ mod persisted {
                     Ok(accepted) => PersistedOutcome::Accepted(accepted),
                     Err(refusal) => PersistedOutcome::Refused { id: event_id, refusal },
                 })
+        }
+
+        pub(super) fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            next_expected: JobReportSeq,
+        ) -> Result<(), RuntimeError> {
+            self.store.persist_job_report_cursor(job, next_expected).map_err(RuntimeError::Store)
         }
     }
 }
@@ -411,13 +423,14 @@ impl TickOutcome {
 #[derive(Debug)]
 struct PendingWorkerReport<Item> {
     report: WorkerReport<Item>,
+    seq: Option<JobReportSeq>,
     event_id: Option<EventId>,
     worker_mutated: bool,
 }
 
 impl<Item> PendingWorkerReport<Item> {
-    const fn new(report: WorkerReport<Item>) -> Self {
-        Self { report, event_id: None, worker_mutated: false }
+    const fn new(report: WorkerReport<Item>, seq: Option<JobReportSeq>) -> Self {
+        Self { report, seq, event_id: None, worker_mutated: false }
     }
 
     fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
@@ -845,7 +858,7 @@ where
         W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
-        let persisted = match PersistedState::recover(store, &contexts) {
+        let mut persisted = match PersistedState::recover(store, &contexts) {
             Ok(persisted) => persisted,
             Err(err) => return Err((worker, err)),
         };
@@ -862,21 +875,24 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
-        restore_worker_report_cursors(persisted.view(), &mut worker);
+        restore_worker_report_cursors(&persisted, &mut worker);
         let empty_metadata = BTreeMap::new();
         let pending_report = match reconcile_persisted_unacknowledged_report(
-            &persisted,
+            &mut persisted,
             &catalog,
             &contexts,
             &empty_metadata,
             &mut worker,
         ) {
-            UnackedReconcileOutcome::RetainedUnresolved(report) => {
-                Some(PendingWorkerReport::new(report))
+            Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
+                Some(PendingWorkerReport::new(report, seq))
             }
-            UnackedReconcileOutcome::None
-            | UnackedReconcileOutcome::AcknowledgedPersisted
-            | UnackedReconcileOutcome::DroppedCapped => None,
+            Ok(
+                UnackedReconcileOutcome::None
+                | UnackedReconcileOutcome::AcknowledgedPersisted
+                | UnackedReconcileOutcome::DroppedCapped,
+            ) => None,
+            Err(err) => return Err((worker, err)),
         };
         Ok(Self {
             persisted,
@@ -1251,7 +1267,7 @@ where
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
-        let mut dropped_capped = self.sync_worker_after_mut();
+        let mut dropped_capped = self.sync_worker_after_mut()?;
 
         if let Some(job) = self.pending_dispatch_failure {
             let accepted = self.apply_coordinator_command(Command::ReportFailure {
@@ -1267,14 +1283,16 @@ where
             if self.pending_report.is_none()
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
-                self.pending_report = Some(PendingWorkerReport::new(polled));
+                let seq = self.worker.unacknowledged_report_seq();
+                self.pending_report = Some(PendingWorkerReport::new(polled, seq));
             }
             let Some(pending) = self.pending_report.as_mut() else {
                 break;
             };
             if is_capped_droppable_report(self.persisted.view(), &pending.report) {
+                persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)?;
                 if let Some(completed) = self.pending_report.take() {
-                    self.acknowledge_pending_report(&completed.report);
+                    self.acknowledge_pending_report(&completed);
                 }
                 dropped_capped += 1;
                 if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
@@ -1345,41 +1363,48 @@ where
         }
 
         if let Some(ready) = self.persisted.view().ready_atomic_transitions().into_iter().next() {
-            self.ensure_event_log_capacity()?;
-            return self.env.next_job_id().map_err(RuntimeError::Env).and_then(|job| {
-                self.apply_coordinator_command(Command::CreateJob {
-                    scope: ready.scope,
-                    job,
-                    transition: ready.transition,
-                    selected_indices: ready.selected_indices,
-                })
-                .map(TickOutcome::Progressed)
-            });
+            return self.materialize_ready_atomic(ready);
         }
 
         self.schedule_or_diagnose()
     }
 
-    fn sync_worker_after_mut(&mut self) -> usize {
+    fn materialize_ready_atomic(
+        &mut self,
+        ready: ReadyTransition,
+    ) -> Result<TickOutcome, RuntimeError> {
+        self.ensure_event_log_capacity()?;
+        self.env.next_job_id().map_err(RuntimeError::Env).and_then(|job| {
+            self.apply_coordinator_command(Command::CreateJob {
+                scope: ready.scope,
+                job,
+                transition: ready.transition,
+                selected_indices: ready.selected_indices,
+            })
+            .map(TickOutcome::Progressed)
+        })
+    }
+
+    fn sync_worker_after_mut(&mut self) -> Result<usize, RuntimeError> {
         if !self.needs_cancel_redelivery {
-            return 0;
+            return Ok(0);
         }
         if let Some(pending) = self.pending_report.as_mut() {
             pending.worker_mutated = true;
         }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
-        restore_worker_report_cursors(self.persisted.view(), &mut self.worker);
+        restore_worker_report_cursors(&self.persisted, &mut self.worker);
         let dropped = match reconcile_persisted_unacknowledged_report(
-            &self.persisted,
+            &mut self.persisted,
             &self.catalog,
             &self.contexts,
             &self.persisted_report_metadata,
             &mut self.worker,
-        ) {
+        )? {
             UnackedReconcileOutcome::DroppedCapped => 1,
-            UnackedReconcileOutcome::RetainedUnresolved(report) => {
+            UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
                 if self.pending_report.is_none() {
-                    self.pending_report = Some(PendingWorkerReport::new(report));
+                    self.pending_report = Some(PendingWorkerReport::new(report, seq));
                 }
                 0
             }
@@ -1389,7 +1414,7 @@ where
             let _ = self.recovered_jobs.insert(job);
         }
         self.needs_cancel_redelivery = false;
-        dropped
+        Ok(dropped)
     }
 
     fn next_unowned_recovered_job(&mut self) -> Option<(JobId, Command)> {
@@ -1435,13 +1460,16 @@ where
         result
     }
 
-    fn acknowledge_pending_report(&mut self, report: &WorkerReport<Item>) {
+    fn acknowledge_pending_report(&mut self, completed: &PendingWorkerReport<Item>) {
         match self.worker.unacknowledged_report().map(normalize_worker_report) {
-            None => self.worker.acknowledge_report(report.job_id()),
-            Some(ref unacked) if unacked == report => {
-                self.worker.acknowledge_report(report.job_id());
+            None => self.worker.acknowledge_report(completed.report.job_id()),
+            Some(ref unacked) if unacked == &completed.report => {
+                self.worker.acknowledge_report(completed.report.job_id());
             }
             Some(_) => {}
+        }
+        if let Some((job, next_expected)) = next_cursor_for(&completed.report, completed.seq) {
+            self.worker.restore_job_report_cursor(job, next_expected);
         }
     }
 
@@ -1452,7 +1480,7 @@ where
         command: Command,
     ) -> Result<TickOutcome, (RuntimeError, PersistErrorOrigin)> {
         let metadata =
-            self.pending_report.as_ref().map(|p| build_accepted_report_metadata(&p.report));
+            self.pending_report.as_ref().map(|p| build_accepted_report_metadata(&p.report, p.seq));
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
         self.persisted
@@ -1469,7 +1497,7 @@ where
                         if let Some(meta) = metadata {
                             drop(self.persisted_report_metadata.insert(accepted.id(), meta));
                         }
-                        self.acknowledge_pending_report(&completed.report);
+                        self.acknowledge_pending_report(&completed);
                     }
                     Ok(TickOutcome::Progressed(accepted))
                 }
@@ -1478,7 +1506,7 @@ where
                 }
                 PersistedOutcome::Refused { id, refusal } => {
                     if let Some(completed) = self.pending_report.take() {
-                        self.acknowledge_pending_report(&completed.report);
+                        self.acknowledge_pending_report(&completed);
                     }
                     Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
                 }
@@ -1786,10 +1814,11 @@ const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
     }
 }
 
-fn restore_worker_report_cursors<Item, W: WorkerPort<Item>>(
-    view: ExecutionView<'_>,
+fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
+    persisted: &PersistedState<S>,
     worker: &mut W,
 ) {
+    let view = persisted.view();
     let mut counts: BTreeMap<JobId, u64> = BTreeMap::new();
     for accepted in view.event_log().accepted() {
         if let Fact::JobSubmitted { job, .. } = accepted.payload() {
@@ -1802,9 +1831,21 @@ fn restore_worker_report_cursors<Item, W: WorkerPort<Item>>(
             *count = count.saturating_add(1);
         }
     }
-    for (job, persisted_reports) in counts {
-        let next_expected =
-            JobReportSeq::try_new(persisted_reports.saturating_add(1)).unwrap_or(JobReportSeq::MAX);
+    let mut cursors: BTreeMap<JobId, JobReportSeq> = counts
+        .into_iter()
+        .map(|(job, persisted_reports)| {
+            let next_expected = JobReportSeq::try_new(persisted_reports.saturating_add(1))
+                .unwrap_or(JobReportSeq::MAX);
+            (job, next_expected)
+        })
+        .collect();
+    for (job, next_expected) in persisted.store().job_report_cursors() {
+        let _ = cursors
+            .entry(job)
+            .and_modify(|cur| *cur = (*cur).max(next_expected))
+            .or_insert(next_expected);
+    }
+    for (job, next_expected) in cursors {
         worker.restore_job_report_cursor(job, next_expected);
     }
 }
@@ -1880,8 +1921,27 @@ fn has_retry_evidence_in_current_in_doubt(
     })
 }
 
+fn next_cursor_for<Item>(
+    report: &WorkerReport<Item>,
+    seq: Option<JobReportSeq>,
+) -> Option<(JobId, JobReportSeq)> {
+    seq.map(|s| (report.job_id(), s.next().unwrap_or(JobReportSeq::MAX)))
+}
+
+fn persist_consumed_cursor<Item, S: EventLogStore>(
+    persisted: &mut PersistedState<S>,
+    report: &WorkerReport<Item>,
+    seq: Option<JobReportSeq>,
+) -> Result<(), RuntimeError> {
+    if let Some((job, next_expected)) = next_cursor_for(report, seq) {
+        persisted.persist_job_report_cursor(job, next_expected)?;
+    }
+    Ok(())
+}
+
 fn build_accepted_report_metadata<Item: Hash>(
     report: &WorkerReport<Item>,
+    seq: Option<JobReportSeq>,
 ) -> AcceptedReportMetadata {
     let report_digest = Some(compute_worker_report_digest(report));
     let (expansion_identity, succeeded_outcome) = match report {
@@ -1890,7 +1950,12 @@ fn build_accepted_report_metadata<Item: Hash>(
         }
         _ => (None, None),
     };
-    AcceptedReportMetadata { report_digest, expansion_identity, succeeded_outcome }
+    AcceptedReportMetadata {
+        report_digest,
+        expansion_identity,
+        succeeded_outcome,
+        job_report_cursor: next_cursor_for(report, seq),
+    }
 }
 
 #[expect(
@@ -2092,7 +2157,7 @@ enum UnackedReconcileOutcome<Item> {
     None,
     AcknowledgedPersisted,
     DroppedCapped,
-    RetainedUnresolved(WorkerReport<Item>),
+    RetainedUnresolved { report: WorkerReport<Item>, seq: Option<JobReportSeq> },
 }
 
 fn reconcile_persisted_unacknowledged_report<
@@ -2101,16 +2166,17 @@ fn reconcile_persisted_unacknowledged_report<
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,
 >(
-    persisted: &PersistedState<S>,
+    persisted: &mut PersistedState<S>,
     catalog: &P,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     worker: &mut W,
-) -> UnackedReconcileOutcome<Item> {
+) -> Result<UnackedReconcileOutcome<Item>, RuntimeError> {
     let Some(report) = worker.unacknowledged_report() else {
-        return UnackedReconcileOutcome::None;
+        return Ok(UnackedReconcileOutcome::None);
     };
-    if is_unacknowledged_report_already_persisted(
+    let seq = worker.unacknowledged_report_seq();
+    let outcome = if is_unacknowledged_report_already_persisted(
         persisted,
         catalog,
         contexts,
@@ -2118,14 +2184,18 @@ fn reconcile_persisted_unacknowledged_report<
         worker.requires_cancel_token(),
         &report,
     ) {
-        worker.acknowledge_report(report.job_id());
-        return UnackedReconcileOutcome::AcknowledgedPersisted;
-    }
-    if is_capped_droppable_report(persisted.view(), &report) {
-        worker.acknowledge_report(report.job_id());
-        return UnackedReconcileOutcome::DroppedCapped;
-    }
-    UnackedReconcileOutcome::RetainedUnresolved(normalize_worker_report(report))
+        UnackedReconcileOutcome::AcknowledgedPersisted
+    } else if is_capped_droppable_report(persisted.view(), &report) {
+        UnackedReconcileOutcome::DroppedCapped
+    } else {
+        return Ok(UnackedReconcileOutcome::RetainedUnresolved {
+            report: normalize_worker_report(report),
+            seq,
+        });
+    };
+    persist_consumed_cursor(persisted, &report, seq)?;
+    worker.acknowledge_report(report.job_id());
+    Ok(outcome)
 }
 
 fn compute_worker_report_digest<Item: Hash>(report: &WorkerReport<Item>) -> WorkerReportDigest {
@@ -8438,6 +8508,418 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn restores_persisted_cursor_past_refused_reports_for_fresh_ordered_worker() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+
+                    // Permanently refused Started(seq=2) advances durable cursor to 3.
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(MockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    assert!(
+                        coord
+                            .start_session(SessionId::const_new::<84>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                            seq: crate::JobReportSeq::const_new::<1>(),
+                            report: WorkerReport::Started { job: j1 },
+                        }),
+                        Ok(())
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                            seq: crate::JobReportSeq::const_new::<2>(),
+                            report: WorkerReport::Started { job: j1 },
+                        }),
+                        Ok(())
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                    let mut rec = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(MockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert_eq!(
+                        rec.worker().orderer().next_expected_seq(j1),
+                        Some(crate::JobReportSeq::const_new::<3>())
+                    );
+                    assert_eq!(
+                        rec.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                            seq: crate::JobReportSeq::const_new::<3>(),
+                            report: WorkerReport::Succeeded {
+                                job: j1,
+                                outcome: tag,
+                                context_delta: vec!["ok".to_owned()],
+                                expansion: None,
+                            },
+                        }),
+                        Ok(())
+                    );
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn restores_persisted_cursor_past_capped_dropped_reports_for_fresh_ordered_worker() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord2 = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(MockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    assert!(
+                        coord2
+                            .start_session(SessionId::const_new::<85>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+                    assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord2.worker_mut().enqueue_sequenced_report(
+                            crate::SequencedWorkerReport {
+                                seq: crate::JobReportSeq::const_new::<1>(),
+                                report: WorkerReport::Failed {
+                                    job: j1,
+                                    reason: FailureKind::TimedOut,
+                                },
+                            }
+                        ),
+                        Ok(())
+                    );
+                    assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let cap = symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB as u64;
+                    for s in 2u64..=(cap + 1) {
+                        assert_eq!(
+                            coord2.worker_mut().enqueue_sequenced_report(
+                                crate::SequencedWorkerReport {
+                                    seq: crate::JobReportSeq::try_new(s).ok()?,
+                                    report: WorkerReport::LateNotification {
+                                        job: j1,
+                                        detail: format!("late-{s}"),
+                                    },
+                                }
+                            ),
+                            Ok(())
+                        );
+                        assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    // Next LateNotification exceeds MAX_LATE_NOTIFICATIONS_PER_JOB and is dropped.
+                    assert_eq!(
+                        coord2.worker_mut().enqueue_sequenced_report(
+                            crate::SequencedWorkerReport {
+                                seq: crate::JobReportSeq::try_new(cap + 2).ok()?,
+                                report: WorkerReport::LateNotification {
+                                    job: j1,
+                                    detail: "capped-drop".to_owned(),
+                                },
+                            }
+                        ),
+                        Ok(())
+                    );
+                    assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                    let rec2 = Coordinator::try_recover_with_context_sink(
+                        coord2.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(MockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord2.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert_eq!(
+                        rec2.worker().orderer().next_expected_seq(j1),
+                        crate::JobReportSeq::try_new(cap + 3).ok()
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[derive(Clone)]
+            struct FailCursorStore {
+                inner: InMemoryEventLogStore,
+                fail_cursor: bool,
+            }
+
+            impl EventLogStore for FailCursorStore {
+                fn load_snapshot(&self) -> Result<crate::EventLogSnapshot, StoreError> {
+                    self.inner.load_snapshot()
+                }
+                fn persist_accepted(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_accepted(event)
+                }
+                fn persist_accepted_with_metadata(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                    metadata: &crate::AcceptedReportMetadata,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_accepted_with_metadata(event, metadata)
+                }
+                fn accepted_report_metadata(
+                    &self,
+                    event_id: EventId,
+                ) -> Option<crate::AcceptedReportMetadata> {
+                    self.inner.accepted_report_metadata(event_id)
+                }
+                fn persist_rejected(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected(id, reason)
+                }
+                fn persist_rejected_with_cursor(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                    cursor: Option<(JobId, crate::JobReportSeq)>,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected_with_cursor(id, reason, cursor)
+                }
+                fn persist_job_report_cursor(
+                    &mut self,
+                    job: JobId,
+                    next_expected: crate::JobReportSeq,
+                ) -> Result<(), StoreError> {
+                    if self.fail_cursor {
+                        return Err(StoreError::Backend("cursor io".to_owned()));
+                    }
+                    self.inner.persist_job_report_cursor(job, next_expected)
+                }
+                fn job_report_cursors(
+                    &self,
+                ) -> std::collections::BTreeMap<JobId, crate::JobReportSeq> {
+                    self.inner.job_report_cursors()
+                }
+            }
+
+            type FailCursorCoord = Coordinator<
+                String,
+                FailCursorStore,
+                InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                crate::OrderedWorkerPort<DurableMockWorker, String>,
+                DeterministicEnv,
+            >;
+
+            fn setup_capped_late_notification_session() -> Option<FailCursorCoord> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    FailCursorStore { inner: InMemoryEventLogStore::new(), fail_cursor: false },
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                coord
+                    .start_session(SessionId::const_new::<86>(), wf, Context::empty(), tag)
+                    .ok()?;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord
+                    .worker_mut()
+                    .enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut },
+                    })
+                    .ok()?;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let cap = symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB as u64;
+                for s in 2u64..=(cap + 1) {
+                    coord
+                        .worker_mut()
+                        .enqueue_sequenced_report(crate::SequencedWorkerReport {
+                            seq: crate::JobReportSeq::try_new(s).ok()?,
+                            report: WorkerReport::LateNotification {
+                                job: j1,
+                                detail: format!("late-{s}"),
+                            },
+                        })
+                        .ok()?;
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                coord
+                    .worker_mut()
+                    .enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::try_new(cap + 2).ok()?,
+                        report: WorkerReport::LateNotification {
+                            job: j1,
+                            detail: "capped-drop".to_owned(),
+                        },
+                    })
+                    .ok()?;
+                Some(coord)
+            }
+
+            #[test]
+            fn propagates_cursor_persistence_errors_on_capped_drop_during_tick_recovery_and_sync() {
+                let checked = (|| -> Option<()> {
+                    let capped_seq = crate::JobReportSeq::try_new(
+                        symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB as u64 + 2,
+                    )
+                    .ok()?;
+                    let coord = setup_capped_late_notification_session()?;
+                    let mut unacked_worker = coord.worker().clone();
+                    assert!(unacked_worker.poll_durable_report().is_some());
+
+                    // 1. Recovery path propagates cursor persistence error and keeps report unacknowledged.
+                    let mut failing_store = coord.store().clone();
+                    failing_store.fail_cursor = true;
+                    let Err((returned_w, rec_err)) = Coordinator::try_recover_with_context_sink(
+                        failing_store.clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        unacked_worker.clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    ) else {
+                        return None;
+                    };
+                    assert!(matches!(rec_err, RuntimeError::Store(StoreError::Backend(_))));
+                    assert_eq!(returned_w.unacknowledged_report_seq(), Some(capped_seq));
+
+                    // 2. tick() capped-drop path propagates cursor persistence error without acknowledging.
+                    let mut tick_coord = Coordinator::try_recover_with_context_sink(
+                        failing_store.clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        coord.worker().clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert!(matches!(
+                        tick_coord.tick(),
+                        Err(RuntimeError::Store(StoreError::Backend(_)))
+                    ));
+                    assert_eq!(tick_coord.worker().unacknowledged_report_seq(), Some(capped_seq));
+
+                    // 3. sync_worker_after_mut path (via worker_mut() + tick()) propagates cursor error.
+                    let mut sync_coord = Coordinator::try_recover_with_context_sink(
+                        failing_store,
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    *sync_coord.worker_mut() = unacked_worker;
+                    assert!(matches!(
+                        sync_coord.tick(),
+                        Err(RuntimeError::Store(StoreError::Backend(_)))
+                    ));
+                    assert_eq!(sync_coord.worker().unacknowledged_report_seq(), Some(capped_seq));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn swapped_ordered_worker_advances_cursor_when_buffered_report_commits() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<89>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // W1 holds unacknowledged Started(seq=1).
+                    let mut w1 = coord.worker().clone();
+                    w1.enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job: j1 },
+                    })
+                    .ok()?;
+                    assert!(w1.poll_durable_report().is_some());
+
+                    // W2 is a replacement ordered wrapper with Succeeded(seq=2) buffered ahead.
+                    let mut w2 = coord.worker().clone();
+                    w2.enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::const_new::<2>(),
+                        report: WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["ok".to_owned()],
+                            expansion: None,
+                        },
+                    })
+                    .ok()?;
+
+                    let mut rec = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        w1,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    *rec.worker_mut() = w2;
+
+                    // Tick 1 commits W1's Started(1) and advances W2's cursor to 2, releasing seq=2.
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    // Tick 2 commits W2's released Succeeded(2); Tick 3 completes.
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
 
         mod try_with_run_salt {
@@ -10495,6 +10977,7 @@ mod tests {
                     recovered2.pending_report =
                         Some(super::super::super::PendingWorkerReport::new(
                             WorkerReport::Started { job: j1 },
+                            None,
                         ));
 
                     assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
@@ -12626,6 +13109,97 @@ mod proptests {
                             return Ok(());
                         };
                         prop_assert_eq!(rec_same.worker().unacknowledged_report(), None);
+                    }
+                }
+
+                #[test]
+                fn persisted_cursor_advances_past_arbitrary_refused_ordered_reports(
+                    extra_refusals in 1usize..=5,
+                ) {
+                    if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                        let j1 = JobId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            crate::OrderedWorkerPort::new(PropDurableWorker::default()),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(
+                                    SessionId::const_new::<87>(),
+                                    wf,
+                                    Context::empty(),
+                                    tag
+                                )
+                                .is_ok()
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(
+                            coord.worker_mut().enqueue_sequenced_report(
+                                crate::SequencedWorkerReport {
+                                    seq: crate::JobReportSeq::INITIAL,
+                                    report: WorkerReport::Started { job: j1 },
+                                }
+                            ),
+                            Ok(())
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        for i in 0..extra_refusals {
+                            if let Ok(seq) = crate::JobReportSeq::try_new(i as u64 + 2) {
+                                prop_assert_eq!(
+                                    coord.worker_mut().enqueue_sequenced_report(
+                                        crate::SequencedWorkerReport {
+                                            seq,
+                                            report: WorkerReport::Started { job: j1 },
+                                        }
+                                    ),
+                                    Ok(())
+                                );
+                                prop_assert_eq!(
+                                    coord.tick().map(|o| o.kind()),
+                                    Ok(TickKind::ReportRefused)
+                                );
+                            }
+                        }
+
+                        let Ok(mut rec) = Coordinator::try_recover_with_context_sink(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            crate::OrderedWorkerPort::new(PropDurableWorker::default()),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+                        let expected_next =
+                            crate::JobReportSeq::try_new(extra_refusals as u64 + 2).ok();
+                        prop_assert_eq!(rec.worker().orderer().next_expected_seq(j1), expected_next);
+                        if let Some(next_seq) = expected_next {
+                            prop_assert_eq!(
+                                rec.worker_mut().enqueue_sequenced_report(
+                                    crate::SequencedWorkerReport {
+                                        seq: next_seq,
+                                        report: WorkerReport::Succeeded {
+                                            job: j1,
+                                            outcome: tag,
+                                            context_delta: vec![1u16],
+                                            expansion: None,
+                                        },
+                                    }
+                                ),
+                                Ok(())
+                            );
+                            prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                        }
                     }
                 }
             }

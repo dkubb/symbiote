@@ -252,13 +252,43 @@ impl EventLogStore for FaultyEventLogStore {
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.persist_rejected_with_cursor(id, reason, None)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(symbiote_kernel::JobId, symbiote_runtime::JobReportSeq)>,
+    ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_rejected_faults += 1;
             return Err(StoreError::Backend(format!(
                 "simulated transient store I/O failure persisting rejected event {id}"
             )));
         }
-        self.inner.persist_rejected(id, reason)
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: symbiote_kernel::JobId,
+        next_expected: symbiote_runtime::JobReportSeq,
+    ) -> Result<(), StoreError> {
+        if self.should_inject_fault() {
+            self.injected_rejected_faults += 1;
+            return Err(StoreError::Backend(format!(
+                "simulated transient store I/O failure persisting report cursor for job {}",
+                job.as_u64()
+            )));
+        }
+        self.inner.persist_job_report_cursor(job, next_expected)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<symbiote_kernel::JobId, symbiote_runtime::JobReportSeq> {
+        self.inner.job_report_cursors()
     }
 }
 
@@ -311,10 +341,13 @@ mod tests {
         #[test]
         fn persist_accepted_with_metadata_only_records_metadata_after_fault_clears() {
             let checked = sample_accepted(1).map(|ev| {
+                let j1 = JobId::const_new::<1>();
+                let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
                 let meta = symbiote_runtime::AcceptedReportMetadata {
                     report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(12345)),
                     expansion_identity: Some(symbiote_runtime::ExpansionProposalIdentity::Inline),
                     succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                    job_report_cursor: Some((j1, s2)),
                 };
                 let mut flaky = FaultyEventLogStore::new(SimSeed(11), Percent::HUNDRED)
                     .with_max_consecutive_faults(1);
@@ -323,10 +356,74 @@ mod tests {
                     Err(StoreError::Backend(_))
                 ));
                 assert_eq!(flaky.accepted_report_metadata(ev.id()), None);
+                assert!(flaky.job_report_cursors().is_empty());
                 assert_eq!(flaky.persist_accepted_with_metadata(&ev, &meta), Ok(()));
                 assert_eq!(flaky.accepted_report_metadata(ev.id()), Some(meta));
+                assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s2));
             });
             assert_eq!(checked, Some(()));
+        }
+
+        mod event_log_store {
+            use super::*;
+
+            mod persist_rejected_with_cursor {
+                use super::*;
+
+                #[test]
+                fn injects_fault_without_advancing_cursor_then_persists_on_retry() {
+                    let checked = EventId::try_new(2, 1).ok().map(|rej_id| {
+                        let j1 = JobId::const_new::<1>();
+                        let s3 = symbiote_runtime::JobReportSeq::const_new::<3>();
+                        let mut flaky = FaultyEventLogStore::new(SimSeed(13), Percent::HUNDRED)
+                            .with_max_consecutive_faults(1);
+                        assert!(matches!(
+                            flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, s3))),
+                            Err(StoreError::Backend(_))
+                        ));
+                        assert!(flaky.job_report_cursors().is_empty());
+                        assert_eq!(
+                            flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, s3))),
+                            Ok(())
+                        );
+                        assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s3));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod persist_job_report_cursor {
+                use super::*;
+
+                #[test]
+                fn injects_fault_without_mutating_inner_then_persists_on_retry() {
+                    let j1 = JobId::const_new::<1>();
+                    let s4 = symbiote_runtime::JobReportSeq::const_new::<4>();
+                    let mut flaky = FaultyEventLogStore::new(SimSeed(17), Percent::HUNDRED)
+                        .with_max_consecutive_faults(1);
+                    assert!(matches!(
+                        flaky.persist_job_report_cursor(j1, s4),
+                        Err(StoreError::Backend(_))
+                    ));
+                    assert!(flaky.job_report_cursors().is_empty());
+                    assert_eq!(flaky.persist_job_report_cursor(j1, s4), Ok(()));
+                    assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s4));
+                }
+            }
+
+            mod job_report_cursors {
+                use super::*;
+
+                #[test]
+                fn reflects_only_successfully_persisted_cursors() {
+                    let j1 = JobId::const_new::<1>();
+                    let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
+                    let mut clean = FaultyEventLogStore::new(SimSeed(19), Percent::ZERO);
+                    assert!(clean.job_report_cursors().is_empty());
+                    assert_eq!(clean.persist_job_report_cursor(j1, s2), Ok(()));
+                    assert_eq!(clean.job_report_cursors().get(&j1), Some(&s2));
+                }
+            }
         }
 
         #[test]
@@ -751,6 +848,8 @@ mod proptests {
                             run_salt: None,
                         },
                     )) {
+                        let j1 = symbiote_kernel::JobId::const_new::<1>();
+                        let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
                         let meta = symbiote_runtime::AcceptedReportMetadata {
                             report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(
                                 raw_digest,
@@ -759,16 +858,123 @@ mod proptests {
                                 symbiote_runtime::ExpansionProposalIdentity::Inline,
                             ),
                             succeeded_outcome: Some(symbiote_petri::GuardTag::const_new::<1>()),
+                            job_report_cursor: Some((j1, s2)),
                         };
                         let mut store = FaultyEventLogStore::new(SimSeed(seed), pct)
                             .with_max_consecutive_faults(cap);
                         let mut attempts = 0usize;
                         while store.persist_accepted_with_metadata(&ev, &meta).is_err() {
                             prop_assert_eq!(store.accepted_report_metadata(ev.id()), None);
+                            prop_assert!(store.job_report_cursors().is_empty());
                             attempts += 1;
                             prop_assert!(attempts <= cap);
                         }
                         prop_assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta));
+                        prop_assert_eq!(store.job_report_cursors().get(&j1).copied(), Some(s2));
+                    }
+                }
+            }
+        }
+
+        mod event_log_store {
+            use super::*;
+
+            mod persist_rejected_with_cursor {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn converges_and_advances_cursor_after_faults_clear(
+                        seed in any::<u64>(),
+                        raw_pct in 0u8..=100,
+                        cap in 0usize..=4,
+                        seq_raw in 1u64..=32,
+                    ) {
+                        if let (Ok(pct), Ok(id), Ok(seq)) = (
+                            Percent::try_new(raw_pct),
+                            EventId::try_new(2, 1),
+                            symbiote_runtime::JobReportSeq::try_new(seq_raw),
+                        ) {
+                            let j1 = symbiote_kernel::JobId::const_new::<1>();
+                            let mut store = FaultyEventLogStore::new(SimSeed(seed), pct)
+                                .with_max_consecutive_faults(cap);
+                            let mut attempts = 0usize;
+                            while store
+                                .persist_rejected_with_cursor(id, "refused", Some((j1, seq)))
+                                .is_err()
+                            {
+                                prop_assert!(store.job_report_cursors().is_empty());
+                                attempts += 1;
+                                prop_assert!(attempts <= cap);
+                            }
+                            prop_assert_eq!(store.job_report_cursors().get(&j1).copied(), Some(seq));
+                        }
+                    }
+                }
+            }
+
+            mod persist_job_report_cursor {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn converges_and_persists_cursor_after_faults_clear(
+                        seed in any::<u64>(),
+                        raw_pct in 0u8..=100,
+                        cap in 0usize..=4,
+                        seq_raw in 1u64..=32,
+                    ) {
+                        if let (Ok(pct), Ok(seq)) = (
+                            Percent::try_new(raw_pct),
+                            symbiote_runtime::JobReportSeq::try_new(seq_raw),
+                        ) {
+                            let j1 = symbiote_kernel::JobId::const_new::<1>();
+                            let mut store = FaultyEventLogStore::new(SimSeed(seed), pct)
+                                .with_max_consecutive_faults(cap);
+                            let mut attempts = 0usize;
+                            while store.persist_job_report_cursor(j1, seq).is_err() {
+                                prop_assert!(store.job_report_cursors().is_empty());
+                                attempts += 1;
+                                prop_assert!(attempts <= cap);
+                            }
+                            prop_assert_eq!(store.job_report_cursors().get(&j1).copied(), Some(seq));
+                        }
+                    }
+                }
+            }
+
+            mod job_report_cursors {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn returns_maximum_cursor_persisted_across_faulty_retries(
+                        seed in any::<u64>(),
+                        raw_pct in 0u8..=100,
+                        cap in 0usize..=3,
+                        seqs in prop::collection::vec(1u64..=32, 1..=6),
+                    ) {
+                        if let Ok(pct) = Percent::try_new(raw_pct) {
+                            let j1 = symbiote_kernel::JobId::const_new::<1>();
+                            let mut store = FaultyEventLogStore::new(SimSeed(seed), pct)
+                                .with_max_consecutive_faults(cap);
+                            let mut max_seq = None::<symbiote_runtime::JobReportSeq>;
+                            for seq_raw in seqs {
+                                if let Ok(seq) = symbiote_runtime::JobReportSeq::try_new(seq_raw) {
+                                    while store.persist_job_report_cursor(j1, seq).is_err() {}
+                                    max_seq = Some(match max_seq {
+                                        Some(prev) => prev.max(seq),
+                                        None => seq,
+                                    });
+                                }
+                            }
+                            if let Some(expected) = max_seq {
+                                prop_assert_eq!(
+                                    store.job_report_cursors().get(&j1).copied(),
+                                    Some(expected)
+                                );
+                            }
+                        }
                     }
                 }
             }
