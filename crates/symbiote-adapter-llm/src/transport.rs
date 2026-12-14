@@ -1016,15 +1016,17 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 ///
 /// [`SpawnedHttpRequest::cancel`] marks the handle cancelled so work that has
 /// not yet entered [`HttpTransport::post_json`] (including work waiting on a
-/// shared `Arc<Mutex<_>>` lock) is skipped, and drops the result receiver so
-/// any eventual response is discarded, though it cannot forcibly interrupt an
-/// active blocking [`HttpTransport::post_json`] call. Prefer
+/// shared `Arc<Mutex<_>>` lock) is skipped, and retains its completion signal
+/// until the background thread actually exits so callers never release
+/// scheduler capacity while execution remains active. Prefer
 /// [`CurlHttpTransport`] over [`symbiote_adapter_cli::StdProcessRunner`]
 /// (`HttpTransportSpawner`) when real OS process termination is required.
 #[derive(Debug)]
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<Result<HttpResponse, TransportError>>>,
+    done_rx: Option<mpsc::Receiver<()>>,
     cancelled: Arc<AtomicBool>,
+    completed: bool,
 }
 
 impl ThreadedHttpHandle {
@@ -1034,21 +1036,46 @@ impl ThreadedHttpHandle {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(AtomicOrdering::Acquire)
     }
+
+    fn check_thread_exited(&mut self) -> bool {
+        if self.completed {
+            return true;
+        }
+        let exited = match self.done_rx.as_ref() {
+            None => true,
+            Some(rx) => match rx.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => true,
+                Err(TryRecvError::Empty) => false,
+            },
+        };
+        if exited {
+            self.completed = true;
+            self.done_rx = None;
+        }
+        exited
+    }
 }
 
 impl SpawnedHttpRequest for ThreadedHttpHandle {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        if self.completed {
+            return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
+        }
         let Some(receiver) = self.receiver.as_ref() else {
             return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
         };
         match receiver.try_recv() {
             Ok(result) => {
+                self.completed = true;
                 self.receiver = None;
+                self.done_rx = None;
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
+                self.completed = true;
                 self.receiver = None;
+                self.done_rx = None;
                 Err(TransportError::IoFailed(
                     "HTTP worker thread exited without response".to_owned(),
                 ))
@@ -1058,8 +1085,23 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
 
     fn cancel(&mut self) -> Result<(), TransportError> {
         self.cancelled.store(true, AtomicOrdering::Release);
-        self.receiver = None;
-        Ok(())
+        if self.check_thread_exited() {
+            self.receiver = None;
+            return Ok(());
+        }
+        Err(TransportError::IoFailed(
+            "cooperative cancellation requested while HTTP worker thread is still executing"
+                .to_owned(),
+        ))
+    }
+
+    fn poll_stop_status(&mut self) -> HttpStopStatus {
+        if self.check_thread_exited() {
+            self.receiver = None;
+            HttpStopStatus::ConfirmedStopped
+        } else {
+            HttpStopStatus::StillRunning
+        }
     }
 }
 
@@ -1119,25 +1161,38 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, TransportError>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
         let _handle = thread::Builder::new()
             .spawn(move || {
-                if cancelled_worker.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                let outcome =
-                    match transport.post_json_cancellable(&owned_request, &cancelled_worker) {
-                        Ok(Some(response)) => Ok(response),
-                        Ok(None) => return,
-                        Err(err) => Err(err),
-                    };
+                // `_done_tx` is declared first so it drops last — strictly after `transport`
+                // finishes dropping (even on early return or panic).
+                let _done_tx = done_tx;
+                let outcome = {
+                    if cancelled_worker.load(AtomicOrdering::Acquire) {
+                        return;
+                    }
+                    let result =
+                        match transport.post_json_cancellable(&owned_request, &cancelled_worker) {
+                            Ok(Some(response)) => Ok(response),
+                            Ok(None) => return,
+                            Err(err) => Err(err),
+                        };
+                    drop(transport);
+                    result
+                };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(outcome));
                 }
             })
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;
 
-        Ok(ThreadedHttpHandle { receiver: Some(rx), cancelled })
+        Ok(ThreadedHttpHandle {
+            receiver: Some(rx),
+            done_rx: Some(done_rx),
+            cancelled,
+            completed: false,
+        })
     }
 }
 
@@ -2064,8 +2119,19 @@ mod tests {
                     let mut single_spawner =
                         ThreadedHttpTransportSpawner::new(FakeHttpTransport::new());
                     if let Ok(mut handle) = single_spawner.spawn_post_json(&req_a) {
-                        assert_eq!(handle.cancel(), Ok(()));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.cancel().is_err() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for cancelled HTTP worker thread to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
                         assert!(handle.is_cancelled());
+                        assert_eq!(
+                            handle.poll_stop_status(),
+                            super::super::HttpStopStatus::ConfirmedStopped
+                        );
                         assert!(handle.try_poll().is_err());
                     }
                 });
@@ -2198,12 +2264,28 @@ mod tests {
                     thread::sleep(Duration::from_millis(20));
 
                     if let Ok(mut handle) = cancelled_handle {
-                        assert_eq!(handle.cancel(), Ok(()));
+                        assert!(handle.cancel().is_err());
                         assert!(handle.is_cancelled());
-                    }
-                    drop(guard);
+                        assert_eq!(
+                            handle.poll_stop_status(),
+                            super::super::HttpStopStatus::StillRunning
+                        );
+                        drop(guard);
 
-                    thread::sleep(Duration::from_millis(20));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status()
+                            != super::super::HttpStopStatus::ConfirmedStopped
+                        {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for cancelled mutex HTTP worker to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(handle.cancel(), Ok(()));
+                    } else {
+                        drop(guard);
+                    }
 
                     let live_handle = spawner.spawn_post_json(&live_req);
                     assert!(live_handle.is_ok());

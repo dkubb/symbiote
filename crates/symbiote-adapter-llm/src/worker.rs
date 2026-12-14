@@ -2242,6 +2242,73 @@ mod tests {
         }
 
         #[test]
+        fn threaded_http_cancel_retains_capacity_until_worker_thread_exits() {
+            use crate::transport::{HttpStatusCode, HttpTransport};
+
+            #[derive(Clone)]
+            struct GatedHttpTransport {
+                entered: Arc<Barrier>,
+                release: Arc<Barrier>,
+            }
+            impl HttpTransport for GatedHttpTransport {
+                fn post_json(&mut self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                    let _ = self.entered.wait();
+                    let _ = self.release.wait();
+                    Ok(HttpResponse { status_code: HttpStatusCode::OK, body: "{}".to_owned() })
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let entered = Arc::new(Barrier::new(2));
+                let release = Arc::new(Barrier::new(2));
+                let mut port = ConcurrentOpenResponsesWorkerPort::from_transport(
+                    cfg,
+                    GatedHttpTransport {
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                    },
+                    Vec::new(),
+                );
+                let job = JobId::const_new::<193>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                let _ = entered.wait();
+
+                // Cancel while the worker thread is still blocked on the barrier:
+                // capacity and ownership MUST remain occupied until the thread exits.
+                port.send_cancel(job);
+                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 4 {
+                    assert_eq!(port.poll_report(), None);
+                    assert_eq!(port.in_flight_count(), 1);
+                    assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                    assert_eq!(
+                        port.retention_state(),
+                        symbiote_runtime::WorkerRetentionState::RetainingWork
+                    );
+                }
+
+                // Release the worker thread; once it exits, cancellation completes.
+                let _ = release.wait();
+                assert_eq!(
+                    poll_next_report(&mut port, Duration::from_secs(5)),
+                    Some(WorkerReport::CancelAcknowledged { job })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn open_responses_workers_embed_strict_schema_matching_text_format() {
             let checked = sample_config(false).map(|cfg| {
                 let expected = symbiote_adapter_cli::provider_response_openai_strict_schema();
