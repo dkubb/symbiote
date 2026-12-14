@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use symbiote_petri::{
     ColoredToken, FireError, GuardTag, InputPort, MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS,
     MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId,
-    PortKind, SpliceError, Transition, TransitionBody, TransitionError, TransitionId, WorkflowNet,
-    WorkflowNetError,
+    PortKind, SpliceError, SpliceReservation, Transition, TransitionBody, TransitionError,
+    TransitionId, WorkflowNet, WorkflowNetError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1371,4 +1371,139 @@ fn petri_serde_decoders_reject_positional_arrays_duplicates_and_unknown_fields()
     // Valid object wire form round-trips cleanly.
     let valid_wf = r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"a"}}]},"entry":1,"exit":2,"terminals":[]}"#;
     assert!(serde_json::from_str::<WorkflowNet<String, GuardTag>>(valid_wf).is_ok());
+}
+
+fn assert_workflow_valid_and_terminal_in_degree_one<A: Clone + Eq + core::fmt::Debug>(
+    wf: &WorkflowNet<A, GuardTag>,
+) -> TestResult {
+    let re_net = PetriNet::try_new(wf.net().places().to_vec(), wf.net().transitions().to_vec())?;
+    let re_wf = WorkflowNet::try_new(re_net, wf.entry(), wf.exit(), wf.terminals().to_vec())?;
+    assert_eq!(re_wf, *wf);
+    for &term in wf.terminals() {
+        let in_degree = wf
+            .net()
+            .transitions()
+            .iter()
+            .flat_map(|tr| tr.outputs().iter())
+            .filter(|&&out| out == term)
+            .count();
+        assert_eq!(in_degree, 1, "terminal {} must have exact in-degree 1", term.as_inner());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+fn assert_workflow_serde_roundtrip(wf: &WorkflowNet<String, GuardTag>) -> TestResult {
+    let json = serde_json::to_string(wf)?;
+    let decoded: WorkflowNet<String, GuardTag> = serde_json::from_str(&json)?;
+    assert_eq!(decoded, *wf);
+    Ok(())
+}
+
+#[test]
+fn petri_splice_with_reservation_respects_reserved_ids_budgets_and_ancestor_terminals() -> TestResult
+{
+    let parent = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "p".to_owned())?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c".to_owned())?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+
+    let reserved_places = [p(3), p(4)];
+    let reserved_transitions = [t(2), t(3)];
+    let reservation = SpliceReservation::empty()
+        .with_reserved_places(&reserved_places)
+        .with_reserved_transitions(&reserved_transitions)
+        .with_extra_logical_places(10)
+        .with_extra_transitions(10);
+    assert_eq!(reservation.reserved_places(), &reserved_places);
+    assert_eq!(reservation.reserved_transitions(), &reserved_transitions);
+    assert_eq!(reservation.extra_logical_places(), 10);
+    assert_eq!(reservation.extra_transitions(), 10);
+    assert_eq!(reservation.extra_terminal_targets(), &[]);
+
+    let spliced = parent.splice_with_reservation(t(1), &child, &reservation)?;
+    assert!(!reserved_places.contains(&spliced.spliced_entry()));
+    assert!(!reserved_transitions.contains(&spliced.transition_map()[&t(1)]));
+    assert_workflow_valid_and_terminal_in_degree_one(spliced.workflow())?;
+    #[cfg(feature = "serde")]
+    assert_workflow_serde_roundtrip(spliced.workflow())?;
+
+    // Extra logical place and transition budgets enforce MAX_PLACES and MAX_TRANSITIONS.
+    let place_full = SpliceReservation::empty().with_extra_logical_places(MAX_PLACES - 2);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &child, &place_full),
+        Err(SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES })
+    );
+    let trans_full = SpliceReservation::empty().with_extra_transitions(MAX_TRANSITIONS - 1);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &child, &trans_full),
+        Err(SpliceError::TransitionLimitExceeded {
+            total: MAX_TRANSITIONS + 1,
+            max: MAX_TRANSITIONS,
+        })
+    );
+
+    // Exhausted fresh ID domain fails closed without panicking.
+    let all_places: Vec<PlaceId> = (1u16..=4096).map(p).collect();
+    let place_id_exhausted = SpliceReservation::empty().with_reserved_places(&all_places);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &child, &place_id_exhausted),
+        Err(SpliceError::PlaceLimitExceeded { total: 4097, max: MAX_PLACES })
+    );
+    let all_transitions: Vec<TransitionId> = (1u16..=4096).map(t).collect();
+    let trans_id_exhausted = SpliceReservation::empty().with_reserved_transitions(&all_transitions);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &child, &trans_id_exhausted),
+        Err(SpliceError::TransitionLimitExceeded { total: 4097, max: MAX_TRANSITIONS })
+    );
+
+    // Ancestor terminal target rejects child with exit in-degree != 1 when target writes parent.exit().
+    let two_writer_child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![
+                Transition::try_atomic(
+                    t(1),
+                    vec![InputPort::dependency(p(1), Some(g(1)))],
+                    vec![p(2)],
+                    "c1".to_owned(),
+                )?,
+                Transition::try_atomic(
+                    t(2),
+                    vec![InputPort::dependency(p(1), Some(g(2)))],
+                    vec![p(2)],
+                    "c2".to_owned(),
+                )?,
+            ],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let ancestor_term = [p(99)];
+    let with_ancestor_term = SpliceReservation::empty().with_extra_terminal_targets(&ancestor_term);
+    assert_eq!(with_ancestor_term.extra_terminal_targets(), &ancestor_term);
+    assert_eq!(
+        parent.splice_with_reservation(t(1), &two_writer_child, &with_ancestor_term),
+        Err(SpliceError::TerminalInDegreeExceeded { place: p(99), in_degree: 2 })
+    );
+    let ok_ancestor = parent.splice_with_reservation(t(1), &child, &with_ancestor_term)?;
+    assert_workflow_valid_and_terminal_in_degree_one(ok_ancestor.workflow())?;
+    #[cfg(feature = "serde")]
+    assert_workflow_serde_roundtrip(ok_ancestor.workflow())?;
+    Ok(())
 }

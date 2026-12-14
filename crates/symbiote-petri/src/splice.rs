@@ -1,6 +1,6 @@
 //! Safe immutable `Splice` rewriting a target `Transition`'s outgoing continuation.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -84,6 +84,107 @@ pub type PlaceMap = BTreeMap<PlaceId, PlaceId>;
 /// Mapping from original child `TransitionId` values to fresh spliced `TransitionId` values.
 pub type TransitionMap = BTreeMap<TransitionId, TransitionId>;
 
+/// Scope-wide identifier reservations and logical capacity usage supplied when
+/// splicing a `WorkflowNet` alongside existing isolated continuations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpliceReservation<'a> {
+    reserved_places: &'a [PlaceId],
+    reserved_transitions: &'a [TransitionId],
+    extra_logical_places: usize,
+    extra_transitions: usize,
+    extra_terminal_targets: &'a [PlaceId],
+}
+
+impl<'a> SpliceReservation<'a> {
+    /// Construct an empty reservation with zero reserved IDs or extra capacity usage.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            reserved_places: &[],
+            reserved_transitions: &[],
+            extra_logical_places: 0,
+            extra_transitions: 0,
+            extra_terminal_targets: &[],
+        }
+    }
+
+    /// Reserve additional `PlaceId`s that fresh allocation must avoid.
+    #[inline]
+    #[must_use]
+    pub const fn with_reserved_places(mut self, places: &'a [PlaceId]) -> Self {
+        self.reserved_places = places;
+        self
+    }
+
+    /// Reserve additional `TransitionId`s that fresh allocation must avoid.
+    #[inline]
+    #[must_use]
+    pub const fn with_reserved_transitions(mut self, transitions: &'a [TransitionId]) -> Self {
+        self.reserved_transitions = transitions;
+        self
+    }
+
+    /// Account for additional logical places toward `MAX_PLACES`.
+    #[inline]
+    #[must_use]
+    pub const fn with_extra_logical_places(mut self, count: usize) -> Self {
+        self.extra_logical_places = count;
+        self
+    }
+
+    /// Account for additional transitions toward `MAX_TRANSITIONS`.
+    #[inline]
+    #[must_use]
+    pub const fn with_extra_transitions(mut self, count: usize) -> Self {
+        self.extra_transitions = count;
+        self
+    }
+
+    /// Supply ancestor `Terminal` targets reached through the workflow `exit`.
+    #[inline]
+    #[must_use]
+    pub const fn with_extra_terminal_targets(mut self, targets: &'a [PlaceId]) -> Self {
+        self.extra_terminal_targets = targets;
+        self
+    }
+
+    /// Return reserved `PlaceId`s excluded from fresh allocation.
+    #[inline]
+    #[must_use]
+    pub const fn reserved_places(&self) -> &'a [PlaceId] {
+        self.reserved_places
+    }
+
+    /// Return reserved `TransitionId`s excluded from fresh allocation.
+    #[inline]
+    #[must_use]
+    pub const fn reserved_transitions(&self) -> &'a [TransitionId] {
+        self.reserved_transitions
+    }
+
+    /// Return additional logical places counted toward `MAX_PLACES`.
+    #[inline]
+    #[must_use]
+    pub const fn extra_logical_places(&self) -> usize {
+        self.extra_logical_places
+    }
+
+    /// Return additional transitions counted toward `MAX_TRANSITIONS`.
+    #[inline]
+    #[must_use]
+    pub const fn extra_transitions(&self) -> usize {
+        self.extra_transitions
+    }
+
+    /// Return ancestor `Terminal` targets reached through the workflow `exit`.
+    #[inline]
+    #[must_use]
+    pub const fn extra_terminal_targets(&self) -> &'a [PlaceId] {
+        self.extra_terminal_targets
+    }
+}
+
 /// Output of `WorkflowNet::splice` containing the new `WorkflowNet` and fresh identifier maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplicedWorkflowNet<A, G = GuardTag> {
@@ -131,10 +232,39 @@ impl<A, G> SplicedWorkflowNet<A, G> {
     }
 }
 
+fn collect_existing_place_raws<A, G>(
+    parent: &WorkflowNet<A, G>,
+    reservation: &SpliceReservation<'_>,
+) -> Vec<u16> {
+    let mut set = BTreeSet::new();
+    for place in parent.net().places() {
+        let _ = set.insert(*place.as_inner());
+    }
+    for place in reservation.reserved_places() {
+        let _ = set.insert(*place.as_inner());
+    }
+    set.into_iter().collect()
+}
+
+fn collect_existing_transition_raws<A, G>(
+    parent: &WorkflowNet<A, G>,
+    reservation: &SpliceReservation<'_>,
+) -> Vec<u16> {
+    let mut set = BTreeSet::new();
+    for tr in parent.net().transitions() {
+        let _ = set.insert(*tr.id().as_inner());
+    }
+    for tr_id in reservation.reserved_transitions() {
+        let _ = set.insert(*tr_id.as_inner());
+    }
+    set.into_iter().collect()
+}
+
 fn validate_splice_preconditions<'a, A, G>(
     parent: &'a WorkflowNet<A, G>,
     target: TransitionId,
     child: &WorkflowNet<A, G>,
+    reservation: &SpliceReservation<'_>,
 ) -> Result<(&'a [PlaceId], Vec<PlaceId>), SpliceError> {
     let Some(target_tr) = parent.net().transition(target) else {
         return Err(SpliceError::UnknownTargetTransition(target));
@@ -142,12 +272,22 @@ fn validate_splice_preconditions<'a, A, G>(
 
     let child_non_exit_places: Vec<PlaceId> =
         child.net().places().iter().copied().filter(|&p| p != child.exit()).collect();
-    let total_places = parent.net().places().len() + child_non_exit_places.len();
+    let total_places = parent
+        .net()
+        .places()
+        .len()
+        .saturating_add(reservation.extra_logical_places())
+        .saturating_add(child_non_exit_places.len());
     if total_places > MAX_PLACES {
         return Err(SpliceError::PlaceLimitExceeded { total: total_places, max: MAX_PLACES });
     }
 
-    let total_transitions = parent.net().transitions().len() + child.net().transitions().len();
+    let total_transitions = parent
+        .net()
+        .transitions()
+        .len()
+        .saturating_add(reservation.extra_transitions())
+        .saturating_add(child.net().transitions().len());
     if total_transitions > MAX_TRANSITIONS {
         return Err(SpliceError::TransitionLimitExceeded {
             total: total_transitions,
@@ -172,6 +312,15 @@ fn validate_splice_preconditions<'a, A, G>(
                 in_degree: child_exit_in_degree,
             });
         }
+    }
+    if target_outputs.contains(&parent.exit())
+        && child_exit_in_degree != 1
+        && let Some(&ancestor_term) = reservation.extra_terminal_targets().first()
+    {
+        return Err(SpliceError::TerminalInDegreeExceeded {
+            place: ancestor_term,
+            in_degree: child_exit_in_degree,
+        });
     }
 
     for child_tr in child.net().transitions() {
@@ -217,7 +366,28 @@ impl<A, G> WorkflowNet<A, G> {
         A: Clone,
         G: Clone,
     {
-        self.splice_impl(target, child, true)
+        self.splice_with_reservation(target, child, &SpliceReservation::empty())
+    }
+
+    /// Immutably splice `child` into `target`'s outgoing continuation while honoring
+    /// scope-wide identifier reservations and logical capacity usage in `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
+    /// or rewritten output counts exceed bounds, fresh identifier space is
+    /// exhausted, or a `Terminal` would receive an in-degree other than 1.
+    pub fn splice_with_reservation(
+        &self,
+        target: TransitionId,
+        child: &Self,
+        reservation: &SpliceReservation<'_>,
+    ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
+    where
+        A: Clone,
+        G: Clone,
+    {
+        self.splice_impl(target, child, true, reservation)
     }
 
     /// Immutably splice `child` as an isolated per-firing continuation for `target`.
@@ -243,7 +413,7 @@ impl<A, G> WorkflowNet<A, G> {
         A: Clone,
         G: Clone,
     {
-        self.splice_impl(target, child, false)
+        self.splice_impl(target, child, false, &SpliceReservation::empty())
     }
 
     fn splice_impl(
@@ -251,24 +421,35 @@ impl<A, G> WorkflowNet<A, G> {
         target: TransitionId,
         child: &Self,
         rewire_target: bool,
+        reservation: &SpliceReservation<'_>,
     ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
     where
         A: Clone,
         G: Clone,
     {
         let (target_outputs, child_non_exit_places) =
-            validate_splice_preconditions(self, target, child)?;
+            validate_splice_preconditions(self, target, child, reservation)?;
         let total_transitions = self.net().transitions().len() + child.net().transitions().len();
 
-        let existing_places_raw: Vec<u16> =
-            self.net().places().iter().map(|p| *p.as_inner()).collect();
+        let existing_places_raw = collect_existing_place_raws(self, reservation);
         let fresh_places =
             allocate_fresh_place_ids(&existing_places_raw, child_non_exit_places.len());
+        if fresh_places.len() != child_non_exit_places.len() {
+            return Err(SpliceError::PlaceLimitExceeded {
+                total: existing_places_raw.len().saturating_add(child_non_exit_places.len()),
+                max: MAX_PLACES,
+            });
+        }
 
-        let existing_trans_raw: Vec<u16> =
-            self.net().transitions().iter().map(|tr| *tr.id().as_inner()).collect();
+        let existing_trans_raw = collect_existing_transition_raws(self, reservation);
         let fresh_trans_ids =
             allocate_fresh_transition_ids(&existing_trans_raw, child.net().transitions().len());
+        if fresh_trans_ids.len() != child.net().transitions().len() {
+            return Err(SpliceError::TransitionLimitExceeded {
+                total: existing_trans_raw.len().saturating_add(child.net().transitions().len()),
+                max: MAX_TRANSITIONS,
+            });
+        }
 
         let mut place_map = PlaceMap::new();
         for (&old_p, &new_p) in child_non_exit_places.iter().zip(fresh_places.iter()) {

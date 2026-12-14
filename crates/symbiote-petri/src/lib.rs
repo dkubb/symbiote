@@ -29,6 +29,8 @@ pub use crate::net::{
     PetriNetError, Transition, TransitionBody, TransitionError,
 };
 pub use crate::port::InputPort;
-pub use crate::splice::{PlaceMap, SpliceError, SplicedWorkflowNet, TransitionMap};
+pub use crate::splice::{
+    PlaceMap, SpliceError, SpliceReservation, SplicedWorkflowNet, TransitionMap,
+};
 pub use crate::token::{ColoredToken, GuardedToken};
 pub use crate::workflow::{WorkflowNet, WorkflowNetError};
