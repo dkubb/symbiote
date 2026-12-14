@@ -2366,11 +2366,7 @@ mod tests {
         mod as_ref {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod as_ref {
+            mod str {
                 use super::*;
 
                 #[test]
@@ -2381,22 +2377,46 @@ mod tests {
             }
         }
 
-        mod from_str {
+        mod core {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod from_str {
+            mod str {
                 use super::*;
 
-                #[test]
-                fn parses_trimmed_single_line_and_rejects_invalid_strings() {
-                    let parsed = "  ok summary  ".parse::<CliFailureSummary>();
-                    assert_eq!(parsed.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
-                    assert!(CliFailureSummary::from_str("").is_err());
-                    assert!(CliFailureSummary::from_str("bad\nline").is_err());
+                mod from_str {
+                    use super::*;
+
+                    #[test]
+                    fn parses_trimmed_single_line_and_rejects_invalid_strings() {
+                        let parsed = "  ok summary  ".parse::<CliFailureSummary>();
+                        assert_eq!(
+                            parsed.as_ref().map(CliFailureSummary::as_str),
+                            Ok("ok summary")
+                        );
+                        assert!(CliFailureSummary::from_str("").is_err());
+                        assert!(CliFailureSummary::from_str("bad\nline").is_err());
+                    }
+                }
+            }
+
+            mod fmt {
+                use super::*;
+
+                mod display {
+                    use super::*;
+
+                    mod fmt {
+                        use super::*;
+
+                        #[test]
+                        fn formats_validated_summary_text() {
+                            let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                            assert_eq!(
+                                summary.as_ref().map(ToString::to_string),
+                                Ok("ok summary".to_owned())
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2404,43 +2424,28 @@ mod tests {
         mod try_from {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod try_from {
+            mod str {
                 use super::*;
 
                 #[test]
-                fn converts_str_and_string_inputs_with_validation() {
+                fn converts_str_inputs_with_validation() {
                     let from_ref = CliFailureSummary::try_from("  from str  ");
                     assert_eq!(from_ref.as_ref().map(CliFailureSummary::as_str), Ok("from str"));
+                    assert!(CliFailureSummary::try_from("").is_err());
+                }
+            }
 
+            mod string {
+                use super::*;
+
+                #[test]
+                fn converts_string_inputs_with_validation() {
                     let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
                     assert_eq!(
                         from_owned.as_ref().map(CliFailureSummary::as_str),
                         Ok("from string")
                     );
-
-                    assert!(CliFailureSummary::try_from("").is_err());
                     assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
-                }
-            }
-        }
-
-        mod display {
-            use super::*;
-
-            mod fmt {
-                use super::*;
-
-                #[test]
-                fn formats_validated_summary_text() {
-                    let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
-                    assert_eq!(
-                        summary.as_ref().map(ToString::to_string),
-                        Ok("ok summary".to_owned())
-                    );
                 }
             }
         }
@@ -6746,11 +6751,7 @@ mod proptests {
         mod as_ref {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod as_ref {
+            mod str {
                 use super::*;
 
                 proptest! {
@@ -6766,25 +6767,53 @@ mod proptests {
             }
         }
 
-        mod from_str {
+        mod core {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod from_str {
+            mod str {
                 use super::*;
 
-                proptest! {
-                    #[test]
-                    fn agrees_with_try_new(
-                        raw in "[a-zA-Z0-9 _.:/\\r\\n-]{0,32}",
-                    ) {
-                        prop_assert_eq!(
-                            CliFailureSummary::from_str(&raw),
-                            CliFailureSummary::try_new(raw.clone())
-                        );
+                mod from_str {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn agrees_with_try_new(
+                            raw in "[a-zA-Z0-9 _.:/\\r\\n-]{0,32}",
+                        ) {
+                            prop_assert_eq!(
+                                CliFailureSummary::from_str(&raw),
+                                CliFailureSummary::try_new(raw.clone())
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod fmt {
+                use super::*;
+
+                mod display {
+                    use super::*;
+
+                    mod fmt {
+                        use super::*;
+
+                        proptest! {
+                            #[test]
+                            fn formats_identically_to_as_str(
+                                core_text in valid_summary_text(),
+                                pad in "[ ]{0,3}",
+                            ) {
+                                let raw = format!("{pad}{core_text}{pad}");
+                                let expected = raw.trim_ascii().to_owned();
+                                let summary = CliFailureSummary::try_new(raw);
+                                prop_assert_eq!(
+                                    summary.as_ref().map(ToString::to_string),
+                                    Ok(expected)
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -6793,42 +6822,30 @@ mod proptests {
         mod try_from {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <Type as Trait>::method as trait_snake::method"
-            )]
-            mod try_from {
+            mod str {
                 use super::*;
 
                 proptest! {
                     #[test]
-                    fn agrees_with_try_new_for_str_and_string(
+                    fn agrees_with_try_new_for_str(
                         raw in "[a-zA-Z0-9 _.:/\\r\\n-]{0,32}",
                     ) {
                         let expected = CliFailureSummary::try_new(raw.clone());
-                        prop_assert_eq!(CliFailureSummary::try_from(raw.as_str()), expected.clone());
-                        prop_assert_eq!(CliFailureSummary::try_from(raw), expected);
+                        prop_assert_eq!(CliFailureSummary::try_from(raw.as_str()), expected);
                     }
                 }
             }
-        }
 
-        mod display {
-            use super::*;
-
-            mod fmt {
+            mod string {
                 use super::*;
 
                 proptest! {
                     #[test]
-                    fn formats_identically_to_as_str(
-                        core_text in valid_summary_text(),
-                        pad in "[ ]{0,3}",
+                    fn agrees_with_try_new_for_string(
+                        raw in "[a-zA-Z0-9 _.:/\\r\\n-]{0,32}",
                     ) {
-                        let raw = format!("{pad}{core_text}{pad}");
-                        let expected = raw.trim_ascii().to_owned();
-                        let summary = CliFailureSummary::try_new(raw);
-                        prop_assert_eq!(summary.as_ref().map(ToString::to_string), Ok(expected));
+                        let expected = CliFailureSummary::try_new(raw.clone());
+                        prop_assert_eq!(CliFailureSummary::try_from(raw), expected);
                     }
                 }
             }
