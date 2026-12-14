@@ -1,8 +1,10 @@
-//! Explicit operator reconciliation for stranded `InDoubt` `Job`s (`sym reconcile`).
+//! Offline operator-attested reconciliation for stranded `InDoubt` `Job`s (`sym reconcile`).
 //!
 //! Pre-validates the durable state directory strictly read-only before opening
-//! writable logs or acquiring exclusive locks, verifies that no live worker
-//! owns the targeted `Job`s, marks orphaned `Submitted`/`Running` `Job`s
+//! writable logs or acquiring exclusive locks, relies on exclusive state-dir
+//! locks (proving no active Symbiote coordinator owns the logs) plus operator
+//! `--evidence` attestation (attesting no orphaned external subprocess still
+//! owns the targeted `Job`s), marks orphaned `Submitted`/`Running` `Job`s
 //! `InDoubt` if needed, records explicit-policy [`RetrySafetyEvidence`], and
 //! issues [`Coordinator::retry_job`] so the `Session` can resume cleanly.
 
@@ -92,6 +94,12 @@ pub struct ReconcileSummary {
     pub disposition: StatusDisposition,
 }
 
+/// Offline non-dispatching worker port used during `sym reconcile`.
+///
+/// Never spawns or adopts live subprocesses, so `job_ownership` honestly reports
+/// [`WorkerJobOwnership::Unknown`]; exclusive state-dir file locks guarantee no
+/// active Symbiote coordinator owns the logs while operator `--evidence` attests
+/// that no orphaned external subprocess still owns the targeted `Job`s.
 #[derive(Default)]
 struct ReconcileWorker {
     binding: Option<SessionBinding>,
@@ -318,9 +326,6 @@ pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSum
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
-        if coord.worker().job_ownership(job_id).is_owned() {
-            return Err(AppError::Runtime(RuntimeError::WorkerStillOwnsJob(job_id)));
-        }
         if coord
             .view()
             .job(job_id)
