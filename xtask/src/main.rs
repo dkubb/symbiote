@@ -741,7 +741,7 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
             continue;
         }
 
-        if arg.starts_with('-') {
+        if arg.starts_with('-') && arg != "-" {
             reject_dst_coverage_target_selector(arg)?;
             if let Some((flag, value)) = arg.split_once('=')
                 && is_nextest_value_long_option(flag)
@@ -3149,6 +3149,14 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["--exact", "sim_01"])),
             Ok(dst_cov_base(&["--", "sim_01", "--exact"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact"])),
+            Ok(dst_cov_base(&["--", "-", "--exact"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--test-threads=1"])),
+            Ok(dst_cov_base(&["--test-threads=1", "-"]))
         );
     }
 
