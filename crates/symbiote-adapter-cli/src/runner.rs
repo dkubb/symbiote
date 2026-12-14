@@ -2957,26 +2957,22 @@ impl Drop for ThreadedProcessHandle {
 /// runners run concurrently without holding a shared lock across blocking I/O,
 /// while [`FakeProcessRunner`] records every dispatch and advances through its
 /// scripted response queue in order. For custom stateful runners that do not
-/// override `prepare_threaded`, wrap them in `Arc<Mutex<R>>` (which implements
-/// [`ProcessRunner`]) or use interior synchronization.
+/// override `prepare_threaded`, wrap them in [`SharedProcessRunner`] (which
+/// stores timeout ceilings lock-free outside the execution mutex) or use
+/// interior synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedProcessSpawner<R> {
     runner: R,
-    cached_max_timeout: Option<CliTimeoutSecs>,
-}
-
-impl<R: ProcessRunner> ThreadedProcessSpawner<R> {
-    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution,
-    /// snapshotting its configured timeout ceiling outside any execution mutex.
-    #[inline]
-    #[must_use]
-    pub fn new(runner: R) -> Self {
-        let cached_max_timeout = runner.max_timeout();
-        Self { runner, cached_max_timeout }
-    }
 }
 
 impl<R> ThreadedProcessSpawner<R> {
+    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution.
+    #[inline]
+    #[must_use]
+    pub const fn new(runner: R) -> Self {
+        Self { runner }
+    }
+
     /// Borrow the underlying [`ProcessRunner`].
     #[inline]
     #[must_use]
@@ -2996,7 +2992,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     type Handle = ThreadedProcessHandle;
 
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
-        self.runner.max_timeout().or(self.cached_max_timeout)
+        self.runner.max_timeout()
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
@@ -3191,11 +3187,110 @@ impl ProcessRunner for FakeProcessRunner {
     }
 }
 
-impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
+/// Cloneable, mutex-serialized [`ProcessRunner`] wrapper that stores the
+/// configured timeout ceiling outside the execution mutex so deadline queries
+/// remain lock-free and identical under contention.
+#[derive(Debug)]
+pub struct SharedProcessRunner<R> {
+    inner: Arc<Mutex<R>>,
+    max_timeout: Option<CliTimeoutSecs>,
+}
+
+impl<R: ProcessRunner> SharedProcessRunner<R> {
+    /// Wrap `runner` in shared mutex ownership while storing its configured
+    /// timeout ceiling outside the execution mutex.
+    #[must_use]
+    pub fn new(runner: R) -> Self {
+        let max_timeout = runner.max_timeout();
+        Self { inner: Arc::new(Mutex::new(runner)), max_timeout }
+    }
+}
+
+impl<R> SharedProcessRunner<R> {
+    /// Acquire the inner execution mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::sync::PoisonError`] if a previous lock holder panicked.
+    pub fn lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, R>, std::sync::PoisonError<std::sync::MutexGuard<'_, R>>>
+    {
+        self.inner.lock()
+    }
+}
+
+impl<R> Clone for SharedProcessRunner<R> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner), max_timeout: self.max_timeout }
+    }
+}
+
+impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
-        self.try_lock().ok().and_then(|guard| guard.max_timeout())
+        self.max_timeout
     }
 
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        self.inner.run(spec)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.inner.run_with_timeout(spec, timeout)
+    }
+
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.inner.run_with_budget(spec, timeout, budget_ms)
+    }
+
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.inner.run_cancellable(spec, cancelled)
+    }
+
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.inner.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
+
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.inner.run_cancellable_with_budget(spec, timeout, budget_ms, cancelled)
+    }
+
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.inner.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+    }
+}
+
+impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         let mut guard = self.lock().map_err(|_| {
             ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
@@ -7341,6 +7436,84 @@ mod tests {
             }
         }
     }
+
+    mod shared_process_runner {
+        use std::sync::atomic::AtomicBool;
+
+        use super::super::SharedProcessRunner;
+        use super::*;
+
+        struct CappedFakeRunner {
+            ceiling: Option<CliTimeoutSecs>,
+            inner: FakeProcessRunner,
+        }
+
+        impl ProcessRunner for CappedFakeRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                self.inner.run(spec)
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            #[test]
+            fn preserves_ceiling_lock_free_while_mutex_is_held() {
+                let ceiling = CliTimeoutSecs::const_new::<2>();
+                let shared = SharedProcessRunner::new(CappedFakeRunner {
+                    ceiling: Some(ceiling),
+                    inner: FakeProcessRunner::new(),
+                });
+                let clone = shared.clone();
+                let guard = shared.lock();
+                assert!(guard.is_ok());
+                // Same-thread query succeeds without touching the held mutex.
+                assert_eq!(clone.max_timeout(), Some(ceiling));
+                drop(guard);
+                assert_eq!(clone.max_timeout(), Some(ceiling));
+            }
+        }
+
+        mod process_runner {
+            use super::*;
+
+            #[test]
+            fn delegates_all_execution_methods_through_shared_mutex() {
+                let checked = sample_spec("shared-cli", &[], "").map(|spec| {
+                    let mut fake = FakeProcessRunner::new();
+                    for idx in 0..7 {
+                        fake.push_stdout(format!("out-{idx}"));
+                    }
+                    let mut shared = SharedProcessRunner::new(CappedFakeRunner {
+                        ceiling: Some(CliTimeoutSecs::const_new::<4>()),
+                        inner: fake,
+                    });
+                    let limit = CliTimeoutSecs::const_new::<5>();
+                    let flag = AtomicBool::new(false);
+                    assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<4>()));
+                    assert!(shared.run(&spec).is_ok());
+                    assert!(shared.run_with_timeout(&spec, limit).is_ok());
+                    assert!(shared.run_with_budget(&spec, limit, 500).is_ok());
+                    assert!(shared.run_cancellable(&spec, &flag).is_ok());
+                    assert!(shared.run_cancellable_with_timeout(&spec, limit, &flag).is_ok());
+                    assert!(shared.run_cancellable_with_budget(&spec, limit, 500, &flag).is_ok());
+                    assert!(
+                        shared
+                            .run_with_stop_handle(&spec, Some(limit), Some(500), Some(&flag))
+                            .is_ok()
+                    );
+                    if let Ok(guard) = shared.lock() {
+                        assert_eq!(guard.inner.recorded().len(), 7);
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7690,6 +7863,43 @@ mod proptests {
                     );
                     prop_assert_eq!(failure.error, err);
                     prop_assert!(failure.unconfirmed_stop.is_some());
+                }
+            }
+        }
+    }
+
+    mod shared_process_runner {
+        use core::num::NonZeroU16;
+
+        use super::super::SharedProcessRunner;
+        use super::*;
+
+        struct PropCappedRunner(Option<CliTimeoutSecs>);
+
+        impl ProcessRunner for PropCappedRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.0
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn ceiling_matches_while_mutex_held_or_released(raw in prop::option::of(1u16..=MAX_CLI_TIMEOUT_SECS)) {
+                    let ceiling = raw.and_then(NonZeroU16::new).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                    let shared = SharedProcessRunner::new(PropCappedRunner(ceiling));
+                    let clone = shared.clone();
+                    let guard = shared.lock();
+                    prop_assert!(guard.is_ok());
+                    prop_assert_eq!(clone.max_timeout(), ceiling);
+                    drop(guard);
+                    prop_assert_eq!(clone.max_timeout(), ceiling);
                 }
             }
         }

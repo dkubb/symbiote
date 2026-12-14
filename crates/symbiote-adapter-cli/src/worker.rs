@@ -5869,7 +5869,7 @@ mod tests {
 
             use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
 
-            use crate::runner::ThreadedProcessSpawner;
+            use crate::runner::{SharedProcessRunner, ThreadedProcessSpawner};
 
             struct CappedBlockingRunner {
                 ceiling: CliTimeoutSecs,
@@ -5903,14 +5903,20 @@ mod tests {
             let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
             let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
             let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-            let shared = Arc::new(Mutex::new(CappedBlockingRunner {
+            let shared = SharedProcessRunner::new(CappedBlockingRunner {
                 ceiling: CliTimeoutSecs::const_new::<3>(),
                 gate: Some((entered_tx, release_rx)),
-            }));
-            let spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
+            });
+            let spawner = ThreadedProcessSpawner::new(shared.clone());
             let mut port = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<30>()),
                 spawner,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let sync_port = CliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<30>()),
+                shared.clone(),
                 Arc::clone(&clock),
                 Vec::new(),
             );
@@ -5924,15 +5930,20 @@ mod tests {
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
             assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
-            // While Job A holds the shared execution mutex, direct try_lock returns None
-            // without blocking, and next_job_deadline preserves the 3s runner ceiling.
-            assert_eq!(shared.max_timeout(), None);
+            // While Job A holds the shared execution mutex, timeout ceiling remains identical
+            // lock-free on the runner, synchronous worker, concurrent worker, and newly
+            // constructed threaded spawners.
             let target_b = JobDeadlineTarget {
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<2>(),
                 capability: CapabilityId::const_new::<2>(),
             };
-            assert_eq!(port.next_job_deadline(target_b), Some(origin.saturating_add_millis(3_000)));
+            let expected_deadline = Some(origin.saturating_add_millis(3_000));
+            assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
+            assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+            assert_eq!(port.next_job_deadline(target_b), expected_deadline);
+            let contended_spawner = ThreadedProcessSpawner::new(shared.clone());
+            assert_eq!(contended_spawner.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
             assert_eq!(
                 port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])),
                 Ok(())
@@ -5950,6 +5961,9 @@ mod tests {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
+            // Ceiling stays identical after releasing the execution mutex too.
+            assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
+            assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
             assert_eq!(port.in_flight_count(), 0);
         }
 
