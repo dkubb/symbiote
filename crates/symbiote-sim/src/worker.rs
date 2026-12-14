@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::{PatternId, sequence};
+use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
 };
@@ -122,6 +123,7 @@ pub struct SimWorker {
     expanded_capabilities: BTreeSet<CapabilityId>,
     expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
     cancel_requested_jobs: BTreeSet<JobId>,
+    cancel_tokens: BTreeMap<JobId, EventId>,
     retry_attempts: BTreeMap<(ScopeInstanceId, TransitionId), usize>,
     dispatched_count: usize,
     reorder_events: usize,
@@ -153,6 +155,7 @@ impl SimWorker {
             expanded_capabilities: BTreeSet::new(),
             expanded_scopes: BTreeSet::new(),
             cancel_requested_jobs: BTreeSet::new(),
+            cancel_tokens: BTreeMap::new(),
             retry_attempts: BTreeMap::new(),
             dispatched_count: 0,
             reorder_events: 0,
@@ -438,7 +441,7 @@ impl SimWorker {
             InFlightPhase::CancelRace { ack_first: false } => {
                 self.success_won_cancel_races += 1;
                 let winning_success = self.build_success_report(&entry.job, false);
-                Some(vec![winning_success, WorkerReport::CancelAcknowledged { job: job_id }])
+                Some(vec![winning_success, self.cancel_ack_report(job_id)])
             }
         }
     }
@@ -472,6 +475,15 @@ impl SimWorker {
         batch
     }
 
+    fn cancel_ack_report(&self, job: JobId) -> WorkerReport<String> {
+        self.cancel_tokens
+            .get(&job)
+            .copied()
+            .map_or(WorkerReport::CancelAcknowledged { job }, |cancel_event| {
+                WorkerReport::CancelAcknowledgedWithToken { job, cancel_event }
+            })
+    }
+
     fn advance_cancel_ack_first(
         &mut self,
         job: &DispatchedJob<String>,
@@ -479,7 +491,7 @@ impl SimWorker {
         let job_id = job.job_id;
         self.observed_cancel_races += 1;
         let stale_success = self.build_success_report(job, false);
-        let mut batch = vec![WorkerReport::CancelAcknowledged { job: job_id }, stale_success];
+        let mut batch = vec![self.cancel_ack_report(job_id), stale_success];
         if self.rng.chance_percent(self.hostile_report_pct.as_u8()) {
             self.hostile_reports_injected += 1;
             let illegal_reason = if self.rng.chance_percent(50) {
@@ -709,6 +721,15 @@ impl WorkerPort<String> for SimWorker {
                 }
             }
         }
+    }
+
+    fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
+        let _ = self.cancel_tokens.insert(job, cancel_event);
+        self.send_cancel(job);
+    }
+
+    fn requires_cancel_token(&self) -> bool {
+        true
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1655,6 +1676,79 @@ mod tests {
                     Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
                 );
                 assert_eq!(dirty.session_binding(), None);
+            }
+
+            #[test]
+            fn rejects_unsolicited_bare_cancel_ack_under_seed_zero_and_completes_genuine_success() {
+                use symbiote_atlas::InMemoryPatternCatalog;
+                use symbiote_kernel::{JobPhase, SessionId};
+                use symbiote_runtime::{
+                    Coordinator, DeterministicEnv, InMemoryEventLogStore, TickKind,
+                };
+                use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+                let checked = (|| -> Option<()> {
+                    let cap = CapabilityId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let wf = sequence(vec![cap]).ok()?;
+                    let worker = SimWorker::new(SimSeed(0), FaultProfile::clean())
+                        .with_hostile_report_pct(Percent::HUNDRED);
+                    assert!(worker.requires_cancel_token());
+
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // First wave: hostile premature probe refused, then Started accepted.
+                    let wave1 = coord.worker_mut().step_delivery();
+                    assert!(wave1 >= 2);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // Second wave queues an unsolicited bare CancelAcknowledged, genuine Succeeded,
+                    // and a stale report; request_cancel BEFORE polling that wave.
+                    let wave2 = coord.worker_mut().step_delivery();
+                    assert!(wave2 >= 2);
+                    drop(coord.request_cancel(j1).ok()?);
+
+                    // Unsolicited bare CancelAcknowledged MUST be refused (never CancelObserved),
+                    // allowing the genuine Succeeded report to win and complete the Session.
+                    let mut saw_refusal = false;
+                    let mut saw_succeeded = false;
+                    for _ in 0..8 {
+                        match coord.tick().ok()?.kind() {
+                            TickKind::ReportRefused => saw_refusal = true,
+                            TickKind::Progressed => {
+                                if coord.view().job(j1).map(|r| r.phase)
+                                    == Some(JobPhase::Succeeded)
+                                {
+                                    saw_succeeded = true;
+                                }
+                            }
+                            TickKind::Completed => break,
+                            _ => return None,
+                        }
+                    }
+                    assert!(saw_refusal);
+                    assert!(saw_succeeded);
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
             }
         }
     }
