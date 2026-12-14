@@ -768,6 +768,11 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
     if let Some(post_args) = post_sep {
         let mut post_iter = post_args.iter();
         while let Some(arg) = post_iter.next() {
+            if arg == "--" {
+                run_args.push(arg.clone());
+                run_args.extend(post_iter.cloned());
+                break;
+            }
             if !parse_emulated_libtest_arg(arg, &mut post_iter, &mut run_args)? {
                 run_args.push(arg.clone());
             }
@@ -3111,6 +3116,46 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["--exact", "sim_01"])),
             Ok(dst_cov_base(&["--", "sim_01", "--exact"]))
+        );
+    }
+
+    #[test]
+    fn preserves_arguments_verbatim_after_second_separator_in_dst_coverage() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "--", "--skip=sim_01"])),
+            Ok(dst_cov_base(&["--", "--", "--skip=sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "--", "--skip"])),
+            Ok(dst_cov_base(&["--", "--", "--skip"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--", "--", "--exact=true"])),
+            Ok(dst_cov_base(&["--", "--", "--exact=true"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--",
+                "--skip=sim_01",
+                "--",
+                "--skip=sim_02",
+                "--skip",
+            ])),
+            Ok(dst_cov_base(&["--", "--skip", "sim_01", "--", "--skip=sim_02", "--skip"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "sim_01",
+                "--include-ignored",
+                "--",
+                "--",
+                "--skip=sim_01",
+            ])),
+            Ok(dst_cov_base(&["sim_01", "--", "--include-ignored", "--", "--skip=sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads", "1", "--", "--"])),
+            Ok(dst_cov_base(&["--test-threads", "1", "--", "--"]))
         );
     }
 
