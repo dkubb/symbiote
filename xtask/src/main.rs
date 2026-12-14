@@ -617,6 +617,10 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
     )
 }
 
+fn is_nextest_optional_attached_value_long_option(flag: &str) -> bool {
+    matches!(flag, "--timings")
+}
+
 fn is_nextest_value_short_option(ch: char) -> bool {
     matches!(ch, 'E' | 'F' | 'P' | 'R' | 'Z' | 'j')
 }
@@ -744,7 +748,8 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
         if arg.starts_with('-') && arg != "-" {
             reject_dst_coverage_target_selector(arg)?;
             if let Some((flag, value)) = arg.split_once('=')
-                && is_nextest_value_long_option(flag)
+                && (is_nextest_value_long_option(flag)
+                    || is_nextest_optional_attached_value_long_option(flag))
                 && value.is_empty()
             {
                 return Err(format!("option `{flag}` requires a non-empty value"));
@@ -3254,6 +3259,62 @@ TOTAL                                         600                70    88.33%   
                 "expected error for invalid args: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn validates_optional_attached_timings_option_in_dst_coverage() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings="])),
+            Err("option `--timings` requires a non-empty value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings=", "sim_01"])),
+            Err("option `--timings` requires a non-empty value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings"])),
+            Ok(dst_cov_base(&["--timings"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings", "sim_01"])),
+            Ok(dst_cov_base(&["--timings", "sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--timings",
+                "sim_01",
+                "--test-threads",
+                "1"
+            ])),
+            Ok(dst_cov_base(&["--timings", "--test-threads", "1", "sim_01"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings", "sim_01", "--exact"])),
+            Ok(dst_cov_base(&["--timings", "--", "sim_01", "--exact"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings", "--ignored"])),
+            Ok(dst_cov_base(&["--timings", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings=html"])),
+            Ok(dst_cov_base(&["--timings=html"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "--timings=html,json",
+                "sim_01",
+                "--ignored"
+            ])),
+            Ok(dst_cov_base(&["--timings=html,json", "sim_01", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--timings", "--lib"])),
+            Err(
+                "`dst-cov` is fixed to `-p symbiote-sim --test sim_scenarios`; target selector `--lib` is not allowed"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]
