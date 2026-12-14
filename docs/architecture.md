@@ -102,13 +102,15 @@ flowchart TB
 
 Tier 0 crates have zero dependencies on one another and zero harness
 vocabulary, enforced mechanically by `cargo xtask verify`. Across all tiers,
-dependencies flow downward (`dep.tier < pkg.tier`), with two explicit
+each workspace package declares `[package.metadata.symbiote] tier = <0..5>` so
+`cargo xtask verify` (`check_crate_tier_dependencies`) enforces strictly
+downward dependency direction (`dep.tier < pkg.tier`), with two explicit
 exceptions:
 
 - **Intentional intra-tier design edge:** `symbiote-scheduler` ->
     `symbiote-kernel` (Tier 1c read-only capacity policy over Tier 1b
     `ExecutionView`).
-- **Tracked lateral debt:** `symbiote-adapter-llm` ->
+- **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
     `symbiote-adapter-cli` (sharing `PromptText`, `ModelName`,
     `ProviderResponseDto` schemas, and `ProcessRunner` until resolved by
     `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`).

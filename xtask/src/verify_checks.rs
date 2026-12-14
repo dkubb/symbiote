@@ -85,6 +85,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_verin_pin_parity(repo_root)?;
     check_port_parity(repo_root)?;
     check_architecture_doc_parity(repo_root)?;
+    check_crate_tier_dependencies(repo_root)?;
     check_composition_root_isolation(repo_root)?;
     check_xtask_command_doc_parity(repo_root)?;
     check_plan_yaml_provenance(repo_root)?;
@@ -11168,6 +11169,192 @@ fn parse_architecture_trait_inventory(
     Ok(entries)
 }
 
+/// Maximum valid architectural tier value declared in `[package.metadata.symbiote] tier`.
+const MAX_SYMBIOTE_CRATE_TIER: u8 = 5;
+
+/// Intentional intra-tier dependency edges that belong to the target architecture.
+const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[(&str, &str)] =
+    &[("symbiote-scheduler", "symbiote-kernel")];
+
+/// Shrinking debt allowlist of lateral same-tier workspace dependencies.
+///
+/// Motivating task: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`.
+/// Revisit when: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE` splits
+/// shared envelope, prompt, and process primitives out of `symbiote-adapter-cli`.
+/// This list is a shrinking ratchet: any new lateral edge fails `cargo xtask verify`,
+/// and any resolved entry fails until pruned here.
+const LATERAL_TIER_DEBT_ALLOWLIST: &[(&str, &str)] =
+    &[("symbiote-adapter-llm", "symbiote-adapter-cli")];
+
+/// Enforce `[package.metadata.symbiote] tier = <0..=5>` across all workspace
+/// members and verify strictly downward dependency direction (`dep.tier < pkg.tier`)
+/// outside explicit intra-tier design edges and the shrinking lateral debt allowlist.
+pub(crate) fn check_crate_tier_dependencies(repo_root: &Path) -> Result<(), String> {
+    check_crate_tier_dependencies_with(
+        repo_root,
+        ALLOWED_INTRA_TIER_DESIGN_EDGES,
+        LATERAL_TIER_DEBT_ALLOWLIST,
+    )
+}
+
+struct CrateTierManifest {
+    package_name: String,
+    tier: u8,
+    deps: Vec<String>,
+}
+
+fn parse_crate_tier_manifest(
+    manifest_path: &Path,
+    workspace_deps: &toml::Table,
+) -> Result<CrateTierManifest, String> {
+    let content = fs::read_to_string(manifest_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+    let parsed: toml::Table = toml::from_str(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+    let package = parsed.get("package").and_then(toml::Value::as_table);
+    let pkg_name = package
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("missing `[package] name` in `{}`", manifest_path.display()))?;
+
+    let tier_val = package
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(toml::Value::as_table)
+        .and_then(|meta| meta.get("symbiote"))
+        .and_then(toml::Value::as_table)
+        .and_then(|sym| sym.get("tier"))
+        .ok_or_else(|| {
+            format!(
+                "package `{pkg_name}` ({}) is missing `[package.metadata.symbiote] tier`",
+                manifest_path.display(),
+            )
+        })?;
+    let tier_i64 = tier_val.as_integer().ok_or_else(|| {
+        format!(
+            "package `{pkg_name}` ({}) `[package.metadata.symbiote] tier` must be an integer in 0..={MAX_SYMBIOTE_CRATE_TIER}",
+            manifest_path.display(),
+        )
+    })?;
+    let tier = u8::try_from(tier_i64)
+        .ok()
+        .filter(|&t| t <= MAX_SYMBIOTE_CRATE_TIER)
+        .ok_or_else(|| {
+            format!(
+                "package `{pkg_name}` ({}) `[package.metadata.symbiote] tier = {tier_i64}` is out of range (expected 0..={MAX_SYMBIOTE_CRATE_TIER})",
+                manifest_path.display(),
+            )
+        })?;
+
+    let mut deps = Vec::new();
+    collect_normal_dep_packages(&parsed, workspace_deps, &mut deps);
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table() {
+                collect_normal_dep_packages(target_tbl, workspace_deps, &mut deps);
+            }
+        }
+    }
+
+    Ok(CrateTierManifest { package_name: pkg_name.to_owned(), tier, deps })
+}
+
+fn check_crate_tier_dependencies_with(
+    repo_root: &Path,
+    design_intra_tier_edges: &[(&str, &str)],
+    debt_allowlist: &[(&str, &str)],
+) -> Result<(), String> {
+    let root_manifest = repo_root.join("Cargo.toml");
+    let root_toml = fs::read_to_string(&root_manifest)
+        .map_err(|err| format!("failed to read `{}`: {err}", root_manifest.display()))?;
+    let root_table: toml::Table = toml::from_str(&root_toml)
+        .map_err(|err| format!("failed to parse `{}`: {err}", root_manifest.display()))?;
+    let workspace_deps = crate::parse_workspace_dependencies(&root_toml)?;
+    let manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
+
+    let mut pkg_tiers: BTreeMap<String, u8> = BTreeMap::new();
+    let mut pkg_deps: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
+
+    for manifest_path in manifest_paths {
+        let info = parse_crate_tier_manifest(&manifest_path, &workspace_deps)?;
+        pkg_tiers.insert(info.package_name.clone(), info.tier);
+        pkg_deps.insert(info.package_name, (manifest_path, info.deps));
+    }
+
+    let design_set: BTreeSet<(&str, &str)> = design_intra_tier_edges.iter().copied().collect();
+    let debt_set: BTreeSet<(&str, &str)> = debt_allowlist.iter().copied().collect();
+    let mut seen_design: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut seen_debt: BTreeSet<(&str, &str)> = BTreeSet::new();
+
+    for (from_pkg, (manifest_path, deps)) in &pkg_deps {
+        let Some(&from_tier) = pkg_tiers.get(from_pkg) else {
+            continue;
+        };
+        for to_pkg in deps {
+            let Some(&to_tier) = pkg_tiers.get(to_pkg) else {
+                continue;
+            };
+            if from_tier == 0 {
+                return Err(format!(
+                    "Tier 0 package `{from_pkg}` ({}) must not depend on workspace package `{to_pkg}` (tier {to_tier})",
+                    manifest_path.display(),
+                ));
+            }
+            if to_tier > from_tier {
+                return Err(format!(
+                    "upward tier dependency violation: `{from_pkg}` (tier {from_tier}, {}) depends on `{to_pkg}` (tier {to_tier})",
+                    manifest_path.display(),
+                ));
+            }
+            if to_tier == from_tier {
+                let edge = (from_pkg.as_str(), to_pkg.as_str());
+                if design_set.contains(&edge) {
+                    seen_design.insert(edge);
+                } else if debt_set.contains(&edge) {
+                    seen_debt.insert(edge);
+                } else {
+                    return Err(format!(
+                        "forbidden lateral tier dependency: `{from_pkg}` (tier {from_tier}, {}) depends on `{to_pkg}` (tier {to_tier})",
+                        manifest_path.display(),
+                    ));
+                }
+            }
+        }
+    }
+
+    for &(from_pkg, to_pkg) in design_intra_tier_edges {
+        if !seen_design.contains(&(from_pkg, to_pkg)) {
+            return Err(format!(
+                "stale `ALLOWED_INTRA_TIER_DESIGN_EDGES` entry `{from_pkg} -> {to_pkg}` no longer exists as a same-tier dependency"
+            ));
+        }
+    }
+
+    for &(from_pkg, to_pkg) in debt_allowlist {
+        if !seen_debt.contains(&(from_pkg, to_pkg)) {
+            return Err(format!(
+                "stale `LATERAL_TIER_DEBT_ALLOWLIST` entry `{from_pkg} -> {to_pkg}` is resolved and must be removed"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_normal_dep_packages(
+    table: &toml::Table,
+    workspace_deps: &toml::Table,
+    out: &mut Vec<String>,
+) {
+    let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (dep_key, dep_val) in deps {
+        let pkg = resolve_dep_package_from_spec(dep_key, dep_val, workspace_deps, true);
+        out.push(pkg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -17121,6 +17308,157 @@ Crates: `symbiote-core`, `symbiote-rt`, `symbiote`.
             "# Architecture\nCrates: `symbiote-core`, `symbiote-rt`, `symbiote`.\n",
         )?;
         assert!(super::check_architecture_doc_parity_with(&dir.path, &manifest).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn crate_tier_dependency_check_enforces_direction_metadata_and_shrinking_allowlist()
+    -> Result<(), String> {
+        let dir = TempDir::new("crate-tier-deps")?;
+        dir.write(
+            "Cargo.toml",
+            "\
+[workspace]
+members = [\"crates/*\", \"apps/*\"]
+
+[workspace.dependencies]
+symbiote-rt = { path = \"crates/symbiote-rt\" }
+",
+        )?;
+        dir.write(
+            "crates/symbiote-t0/Cargo.toml",
+            "[package]\nname = \"symbiote-t0\"\n[package.metadata.symbiote]\ntier = 0\n",
+        )?;
+        dir.write(
+            "crates/symbiote-t1a/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-t1a\"
+[package.metadata.symbiote]
+tier = 1
+[dependencies]
+symbiote-t0 = { path = \"../symbiote-t0\" }
+",
+        )?;
+        dir.write(
+            "crates/symbiote-t1b/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-t1b\"
+[package.metadata.symbiote]
+tier = 1
+[dependencies]
+symbiote-t1a = { path = \"../symbiote-t1a\" }
+",
+        )?;
+        dir.write(
+            "crates/symbiote-rt/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-rt\"
+[package.metadata.symbiote]
+tier = 2
+[dependencies]
+symbiote-t1b = { path = \"../symbiote-t1b\" }
+",
+        )?;
+        dir.write(
+            "crates/symbiote-a1/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-a1\"
+[package.metadata.symbiote]
+tier = 3
+[dependencies]
+symbiote-rt = { workspace = true }
+",
+        )?;
+        dir.write(
+            "crates/symbiote-a2/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-a2\"
+[package.metadata.symbiote]
+tier = 3
+[dependencies]
+symbiote-rt = { workspace = true }
+symbiote-a1 = { path = \"../symbiote-a1\" }
+",
+        )?;
+        dir.write(
+            "apps/symbiote/Cargo.toml",
+            "\
+[package]
+name = \"symbiote\"
+[package.metadata.symbiote]
+tier = 5
+[dependencies]
+symbiote-a2 = { path = \"../../crates/symbiote-a2\" }
+",
+        )?;
+
+        let design = [("symbiote-t1b", "symbiote-t1a")];
+        let debt = [("symbiote-a2", "symbiote-a1")];
+        assert_eq!(super::check_crate_tier_dependencies_with(&dir.path, &design, &debt), Ok(()));
+
+        // Unlisted lateral dependency fails.
+        let lateral_err = super::check_crate_tier_dependencies_with(&dir.path, &design, &[])
+            .err()
+            .ok_or("expected forbidden lateral dependency error")?;
+        assert!(
+            lateral_err.contains("symbiote-a2") && lateral_err.contains("symbiote-a1"),
+            "unexpected error: {lateral_err}"
+        );
+
+        // Stale debt allowlist entry fails once lateral edge is removed.
+        dir.write(
+            "crates/symbiote-a2/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-a2\"
+[package.metadata.symbiote]
+tier = 3
+[dependencies]
+symbiote-rt = { workspace = true }
+",
+        )?;
+        let stale_debt = super::check_crate_tier_dependencies_with(&dir.path, &design, &debt)
+            .err()
+            .ok_or("expected stale debt allowlist error")?;
+        assert!(stale_debt.contains("stale"), "unexpected error: {stale_debt}");
+        assert_eq!(super::check_crate_tier_dependencies_with(&dir.path, &design, &[]), Ok(()));
+
+        // Upward dependency via target-specific workspace-inherited dep fails.
+        dir.write(
+            "crates/symbiote-t1a/Cargo.toml",
+            "\
+[package]
+name = \"symbiote-t1a\"
+[package.metadata.symbiote]
+tier = 1
+[target.'cfg(unix)'.dependencies]
+rt_alias = { package = \"symbiote-rt\", path = \"../symbiote-rt\" }
+",
+        )?;
+        let upward_err = super::check_crate_tier_dependencies_with(&dir.path, &design, &[])
+            .err()
+            .ok_or("expected upward tier dependency error")?;
+        assert!(
+            upward_err.contains("upward") && upward_err.contains("symbiote-rt"),
+            "unexpected error: {upward_err}"
+        );
+
+        // Restore t1a; out-of-range tier fails.
+        dir.write(
+            "crates/symbiote-t1a/Cargo.toml",
+            "[package]\nname = \"symbiote-t1a\"\n[package.metadata.symbiote]\ntier = 9\n",
+        )?;
+        assert!(super::check_crate_tier_dependencies_with(&dir.path, &design, &[]).is_err());
+
+        // Missing tier metadata fails.
+        dir.write("crates/symbiote-t1a/Cargo.toml", "[package]\nname = \"symbiote-t1a\"\n")?;
+        assert!(super::check_crate_tier_dependencies_with(&dir.path, &design, &[]).is_err());
 
         Ok(())
     }

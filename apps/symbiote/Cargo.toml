@@ -9,6 +9,9 @@ authors.workspace      = true
 publish.workspace      = true
 default-run            = "sym"
 
+[package.metadata.symbiote]
+tier = 5
+
 [[bin]]
 name = "sym"
 path = "src/main.rs"
