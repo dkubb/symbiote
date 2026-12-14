@@ -3389,6 +3389,7 @@ mod proptests {
                         op_idx in 0usize..NativeOperation::members().len(),
                         cap_idx in 0usize..CapabilityClass::members().len(),
                         prov_idx in 0usize..ProviderFamily::members().len(),
+                        raw_model in "[a-zA-Z0-9._:/-]{1,32}",
                         raw_budget in 1u32..=MAX_TOKEN_BUDGET,
                     ) {
                         if is_native {
@@ -3405,12 +3406,14 @@ mod proptests {
                                 encode_tokens(&plan, false, None),
                                 Ok(vec![BinToken::U32(0), BinToken::Str(op.as_str().to_owned())])
                             );
-                            prop_assert!(encode_tokens(&plan, true, Some(0)).is_err());
+                            for fail_step in 0..=4 {
+                                prop_assert!(encode_tokens(&plan, true, Some(fail_step)).is_err());
+                            }
                             prop_assert!(encode_tokens(&plan, false, Some(0)).is_err());
                         } else {
                             let cap = CapabilityClass::members()[cap_idx];
                             let prov = ProviderFamily::members()[prov_idx];
-                            let route = ModelName::try_new("gpt-5.4".to_owned())
+                            let route = ModelName::try_new(raw_model)
                                 .ok()
                                 .zip(
                                     core::num::NonZeroU32::new(raw_budget)
@@ -3419,20 +3422,36 @@ mod proptests {
                                 .map(|(m, b)| ModelRoute::new(prov, m, b));
                             prop_assert!(route.is_some());
                             if let Some(route) = route {
+                                let model_str = route.model().as_str().to_owned();
                                 let plan = ActionExecutionPlan::Llm { capability: cap, route };
+                                prop_assert_eq!(
+                                    serde_json::to_string(&plan).ok(),
+                                    Some(alloc::format!(
+                                        r#"{{"kind":"llm","capability":"{}","route":{{"provider":"{}","model":"{model_str}","token_budget":{raw_budget}}}}}"#,
+                                        cap.as_str(),
+                                        prov.as_str(),
+                                    ))
+                                );
                                 prop_assert_eq!(
                                     encode_tokens(&plan, false, None),
                                     Ok(vec![
                                         BinToken::U32(1),
                                         BinToken::Str(cap.as_str().to_owned()),
                                         BinToken::Str(prov.as_str().to_owned()),
-                                        BinToken::Str("gpt-5.4".to_owned()),
+                                        BinToken::Str(model_str),
                                         BinToken::U32(raw_budget),
                                     ])
                                 );
-                                prop_assert!(serde_json::to_string(&plan).is_ok());
-                                prop_assert!(encode_tokens(&plan, true, Some(0)).is_err());
-                                prop_assert!(encode_tokens(&plan, false, Some(0)).is_err());
+                                for fail_step in 0..=6 {
+                                    prop_assert!(
+                                        encode_tokens(&plan, true, Some(fail_step)).is_err()
+                                    );
+                                }
+                                for fail_step in 0..=2 {
+                                    prop_assert!(
+                                        encode_tokens(&plan, false, Some(fail_step)).is_err()
+                                    );
+                                }
                             }
                         }
                     }
