@@ -3456,7 +3456,67 @@ mod proptests {
     mod check_fingerprint_match {
         use std::collections::BTreeMap;
 
+        use symbiote_atlas::sequence;
+        use symbiote_kernel::{KernelToken, RevisionId};
+        use symbiote_petri::{Marking, PlaceId};
+
+        use super::super::OracleError;
         use super::*;
+
+        fn build_fingerprint(
+            admission_count: usize,
+            is_root_exited: bool,
+            has_late: bool,
+            cont_cap: u16,
+            mark_ctx: u64,
+        ) -> Option<StateFingerprint> {
+            let eid = EventId::try_new(1, 1).ok()?;
+            let mut late_notifications = BTreeMap::new();
+            if has_late {
+                drop(late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
+            }
+            let mut scope_continuations = BTreeMap::new();
+            if cont_cap > 0 {
+                let cap = CapabilityId::try_new(cont_cap).ok()?;
+                let wf = sequence(vec![cap]).ok()?;
+                drop(
+                    scope_continuations
+                        .insert(ROOT_SCOPE_ID, vec![(RevisionId::const_new::<2>(), wf)]),
+                );
+            }
+            let mut scope_continuation_markings = BTreeMap::new();
+            if mark_ctx > 0 {
+                let ctx = ContextId::try_new(mark_ctx).ok()?;
+                let marking = Marking::with_token(
+                    PlaceId::const_new::<1>(),
+                    KernelToken::new(eid, ctx, GuardTag::const_new::<1>()),
+                );
+                drop(
+                    scope_continuation_markings
+                        .insert(ROOT_SCOPE_ID, vec![(RevisionId::const_new::<2>(), marking)]),
+                );
+            }
+            Some(StateFingerprint {
+                session_id: None,
+                admission_count,
+                is_root_exited,
+                root_exit_tokens: Vec::new(),
+                scope_rollup: Vec::new(),
+                created_jobs: Vec::new(),
+                ready_atomic_transitions: Vec::new(),
+                ready_composite_entries: Vec::new(),
+                ready_composite_exits: Vec::new(),
+                pending_expansions: Vec::new(),
+                unmatched_guarded_tokens: Vec::new(),
+                scope_markings: BTreeMap::new(),
+                scope_workflows: BTreeMap::new(),
+                scope_continuations,
+                scope_continuation_markings,
+                jobs: BTreeMap::new(),
+                late_notifications,
+                retry_evidence_events: BTreeMap::new(),
+            })
+        }
 
         proptest! {
             #[test]
@@ -3467,58 +3527,41 @@ mod proptests {
                 b_exit in any::<bool>(),
                 a_late in any::<bool>(),
                 b_late in any::<bool>(),
+                a_cont in 0u16..=2,
+                b_cont in 0u16..=2,
+                a_mark in 0u64..=2,
+                b_mark in 0u64..=2,
             ) {
-                let mut lhs_late = BTreeMap::new();
-                let mut rhs_late = BTreeMap::new();
-                if let Ok(eid) = EventId::try_new(1, 1) {
-                    if a_late {
-                        drop(lhs_late.insert(JobId::const_new::<1>(), vec![eid]));
-                    }
-                    if b_late {
-                        drop(rhs_late.insert(JobId::const_new::<1>(), vec![eid]));
-                    }
+                let lhs = build_fingerprint(a_adm, a_exit, a_late, a_cont, a_mark);
+                let rhs = build_fingerprint(b_adm, b_exit, b_late, b_cont, b_mark);
+                prop_assert!(lhs.is_some());
+                prop_assert!(rhs.is_some());
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    prop_assert_eq!(check_fingerprint_match(&lhs, &rhs).is_ok(), lhs == rhs);
                 }
-                let lhs = StateFingerprint {
-                    session_id: None,
-                    admission_count: a_adm,
-                    is_root_exited: a_exit,
-                    root_exit_tokens: Vec::new(),
-                    scope_rollup: Vec::new(),
-                    created_jobs: Vec::new(),
-                    ready_atomic_transitions: Vec::new(),
-                    ready_composite_entries: Vec::new(),
-                    ready_composite_exits: Vec::new(),
-                    pending_expansions: Vec::new(),
-                    unmatched_guarded_tokens: Vec::new(),
-                    scope_markings: BTreeMap::new(),
-                    scope_workflows: BTreeMap::new(),
-                    scope_continuations: BTreeMap::new(),
-                    scope_continuation_markings: BTreeMap::new(),
-                    jobs: BTreeMap::new(),
-                    late_notifications: lhs_late,
-                    retry_evidence_events: BTreeMap::new(),
-                };
-                let rhs = StateFingerprint {
-                    session_id: None,
-                    admission_count: b_adm,
-                    is_root_exited: b_exit,
-                    root_exit_tokens: Vec::new(),
-                    scope_rollup: Vec::new(),
-                    created_jobs: Vec::new(),
-                    ready_atomic_transitions: Vec::new(),
-                    ready_composite_entries: Vec::new(),
-                    ready_composite_exits: Vec::new(),
-                    pending_expansions: Vec::new(),
-                    unmatched_guarded_tokens: Vec::new(),
-                    scope_markings: BTreeMap::new(),
-                    scope_workflows: BTreeMap::new(),
-                    scope_continuations: BTreeMap::new(),
-                    scope_continuation_markings: BTreeMap::new(),
-                    jobs: BTreeMap::new(),
-                    late_notifications: rhs_late,
-                    retry_evidence_events: BTreeMap::new(),
-                };
-                prop_assert_eq!(check_fingerprint_match(&lhs, &rhs).is_ok(), lhs == rhs);
+            }
+
+            #[test]
+            fn detects_scope_continuation_and_marking_mismatches(
+                lhs_cont in 0u16..=3,
+                rhs_cont in 0u16..=3,
+                lhs_mark in 0u64..=3,
+                rhs_mark in 0u64..=3,
+            ) {
+                let lhs = build_fingerprint(1, false, false, lhs_cont, lhs_mark);
+                let rhs = build_fingerprint(1, false, false, rhs_cont, rhs_mark);
+                prop_assert!(lhs.is_some());
+                prop_assert!(rhs.is_some());
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    let expected = if lhs_cont != rhs_cont {
+                        Err(OracleError::StateMismatch { field: "scope_continuations" })
+                    } else if lhs_mark != rhs_mark {
+                        Err(OracleError::StateMismatch { field: "scope_continuation_markings" })
+                    } else {
+                        Ok(())
+                    };
+                    prop_assert_eq!(check_fingerprint_match(&lhs, &rhs), expected);
+                }
             }
         }
     }
