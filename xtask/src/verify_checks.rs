@@ -5465,6 +5465,98 @@ fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, PathBuf)>, Stri
     Ok(dirs)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CfgExpr {
+    True,
+    False,
+    Atom(String),
+    Not(Box<Self>),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+}
+
+fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
+    if input.peek(syn::LitBool) {
+        let lit: syn::LitBool = input.parse()?;
+        return Ok(if lit.value { CfgExpr::True } else { CfgExpr::False });
+    }
+    let path: syn::Path = input.parse()?;
+    let key =
+        path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect::<Vec<_>>().join("::");
+    if input.peek(syn::token::Paren) {
+        let content;
+        let _paren = syn::parenthesized!(content in input);
+        if path.is_ident("all") {
+            let items = content.parse_terminated(parse_cfg_expr, syn::Token![,])?;
+            return Ok(CfgExpr::All(items.into_iter().collect()));
+        }
+        if path.is_ident("any") {
+            let items = content.parse_terminated(parse_cfg_expr, syn::Token![,])?;
+            return Ok(CfgExpr::Any(items.into_iter().collect()));
+        }
+        if path.is_ident("not") {
+            let inner = parse_cfg_expr(&content)?;
+            if content.peek(syn::Token![,]) {
+                let _comma: syn::Token![,] = content.parse()?;
+            }
+            if !content.is_empty() {
+                return Err(content.error("expected single predicate inside `not(...)`"));
+            }
+            return Ok(CfgExpr::Not(Box::new(inner)));
+        }
+        let raw: TokenStream = content.parse()?;
+        return Ok(CfgExpr::Atom(format!("{key}({raw})")));
+    }
+    if input.peek(syn::Token![=]) {
+        let _eq: syn::Token![=] = input.parse()?;
+        if input.peek(syn::LitStr) {
+            let lit: syn::LitStr = input.parse()?;
+            return Ok(CfgExpr::Atom(format!("{key}={:?}", lit.value())));
+        }
+        let mut raw = Vec::new();
+        while !input.is_empty() && !input.peek(syn::Token![,]) {
+            let tt: TokenTree = input.parse()?;
+            raw.push(tt);
+        }
+        let raw_stream: TokenStream = raw.into_iter().collect();
+        return Ok(CfgExpr::Atom(format!("{key}={raw_stream}")));
+    }
+    if path.is_ident("test") {
+        return Ok(CfgExpr::False);
+    }
+    Ok(CfgExpr::Atom(key))
+}
+
+fn parse_cfg_expr_tokens(tokens: TokenStream) -> Option<CfgExpr> {
+    let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<CfgExpr> {
+        let expr = parse_cfg_expr(input)?;
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in `cfg` predicate"));
+        }
+        Ok(expr)
+    };
+    syn::parse::Parser::parse2(parser, tokens).ok()
+}
+
+fn parse_cfg_attr_args(tokens: TokenStream) -> Option<(CfgExpr, Vec<syn::Meta>)> {
+    let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<(CfgExpr, Vec<syn::Meta>)> {
+        let pred = parse_cfg_expr(input)?;
+        let mut metas = Vec::new();
+        while input.peek(syn::Token![,]) {
+            let _comma: syn::Token![,] = input.parse()?;
+            if input.is_empty() {
+                break;
+            }
+            metas.push(input.parse::<syn::Meta>()?);
+        }
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in `cfg_attr`"));
+        }
+        Ok((pred, metas))
+    };
+    syn::parse::Parser::parse2(parser, tokens).ok()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProductionCfgTruth {
     AlwaysTrue,
@@ -5472,49 +5564,38 @@ enum ProductionCfgTruth {
     Unknown,
 }
 
-fn eval_production_cfg_meta(meta: &syn::Meta) -> ProductionCfgTruth {
-    match meta {
-        syn::Meta::Path(path) if path.is_ident("test") => ProductionCfgTruth::AlwaysFalse,
-        syn::Meta::List(list) => {
-            let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-            let Ok(nested) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
-                return ProductionCfgTruth::Unknown;
-            };
-            if list.path.is_ident("all") {
-                let mut all_true = true;
-                for item in &nested {
-                    match eval_production_cfg_meta(item) {
-                        ProductionCfgTruth::AlwaysFalse => return ProductionCfgTruth::AlwaysFalse,
-                        ProductionCfgTruth::Unknown => all_true = false,
-                        ProductionCfgTruth::AlwaysTrue => {}
-                    }
+fn eval_production_cfg_expr(expr: &CfgExpr) -> ProductionCfgTruth {
+    match expr {
+        CfgExpr::True => ProductionCfgTruth::AlwaysTrue,
+        CfgExpr::False => ProductionCfgTruth::AlwaysFalse,
+        CfgExpr::Atom(_) => ProductionCfgTruth::Unknown,
+        CfgExpr::Not(inner) => match eval_production_cfg_expr(inner) {
+            ProductionCfgTruth::AlwaysTrue => ProductionCfgTruth::AlwaysFalse,
+            ProductionCfgTruth::AlwaysFalse => ProductionCfgTruth::AlwaysTrue,
+            ProductionCfgTruth::Unknown => ProductionCfgTruth::Unknown,
+        },
+        CfgExpr::All(items) => {
+            let mut all_true = true;
+            for item in items {
+                match eval_production_cfg_expr(item) {
+                    ProductionCfgTruth::AlwaysFalse => return ProductionCfgTruth::AlwaysFalse,
+                    ProductionCfgTruth::Unknown => all_true = false,
+                    ProductionCfgTruth::AlwaysTrue => {}
                 }
-                if all_true { ProductionCfgTruth::AlwaysTrue } else { ProductionCfgTruth::Unknown }
-            } else if list.path.is_ident("any") {
-                let mut all_false = true;
-                for item in &nested {
-                    match eval_production_cfg_meta(item) {
-                        ProductionCfgTruth::AlwaysTrue => return ProductionCfgTruth::AlwaysTrue,
-                        ProductionCfgTruth::Unknown => all_false = false,
-                        ProductionCfgTruth::AlwaysFalse => {}
-                    }
-                }
-                if all_false {
-                    ProductionCfgTruth::AlwaysFalse
-                } else {
-                    ProductionCfgTruth::Unknown
-                }
-            } else if list.path.is_ident("not") && nested.len() == 1 {
-                match eval_production_cfg_meta(&nested[0]) {
-                    ProductionCfgTruth::AlwaysTrue => ProductionCfgTruth::AlwaysFalse,
-                    ProductionCfgTruth::AlwaysFalse => ProductionCfgTruth::AlwaysTrue,
-                    ProductionCfgTruth::Unknown => ProductionCfgTruth::Unknown,
-                }
-            } else {
-                ProductionCfgTruth::Unknown
             }
+            if all_true { ProductionCfgTruth::AlwaysTrue } else { ProductionCfgTruth::Unknown }
         }
-        syn::Meta::Path(_) | syn::Meta::NameValue(_) => ProductionCfgTruth::Unknown,
+        CfgExpr::Any(items) => {
+            let mut all_false = true;
+            for item in items {
+                match eval_production_cfg_expr(item) {
+                    ProductionCfgTruth::AlwaysTrue => return ProductionCfgTruth::AlwaysTrue,
+                    ProductionCfgTruth::Unknown => all_false = false,
+                    ProductionCfgTruth::AlwaysFalse => {}
+                }
+            }
+            if all_false { ProductionCfgTruth::AlwaysFalse } else { ProductionCfgTruth::Unknown }
+        }
     }
 }
 
@@ -5526,21 +5607,15 @@ fn meta_excludes_production(meta: &syn::Meta) -> bool {
         return false;
     };
     if matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
-        return syn::parse2::<syn::Meta>(list.tokens.clone())
-            .is_ok_and(|pred| eval_production_cfg_meta(&pred) == ProductionCfgTruth::AlwaysFalse);
+        return parse_cfg_expr_tokens(list.tokens.clone()).is_some_and(|pred| {
+            eval_production_cfg_expr(&pred) == ProductionCfgTruth::AlwaysFalse
+        });
     }
-    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]) {
-        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-        let Ok(args) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
-            return false;
-        };
-        let mut iter = args.iter();
-        let Some(pred) = iter.next() else {
-            return false;
-        };
-        if eval_production_cfg_meta(pred) == ProductionCfgTruth::AlwaysTrue {
-            return iter.any(meta_excludes_production);
-        }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
+        && eval_production_cfg_expr(&pred) == ProductionCfgTruth::AlwaysTrue
+    {
+        return metas.iter().any(meta_excludes_production);
     }
     false
 }
@@ -5767,16 +5842,9 @@ fn collect_mod_path_candidates_from_meta(
     }
     if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
         && let syn::Meta::List(list) = meta
+        && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {
-        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-        let Ok(args) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
-            return Ok(());
-        };
-        let mut iter = args.iter();
-        let Some(pred) = iter.next() else {
-            return Ok(());
-        };
-        let combined = match (inherited_truth, eval_production_cfg_meta(pred)) {
+        let combined = match (inherited_truth, eval_production_cfg_expr(&pred)) {
             (_, ProductionCfgTruth::AlwaysFalse) | (ProductionCfgTruth::AlwaysFalse, _) => {
                 ProductionCfgTruth::AlwaysFalse
             }
@@ -5785,7 +5853,7 @@ fn collect_mod_path_candidates_from_meta(
             }
             _ => ProductionCfgTruth::Unknown,
         };
-        for nested in iter {
+        for nested in &metas {
             collect_mod_path_candidates_from_meta(nested, combined, source_file, out)?;
         }
     }
@@ -11534,6 +11602,75 @@ runs:
             super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
             Ok(())
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn literal_boolean_cfg_and_cfg_attr_predicates_are_evaluated_explicitly() -> Result<(), String>
+    {
+        let dir = TempDir::new("literal-bool-cfg")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // `#[cfg(false)]`, `#[cfg(not(true))]`, and `#[cfg_attr(true, cfg(false))]` must NOT
+        // satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg(false)]\n",
+                "impl demo_rt::ClockPort for () {}\n",
+                "#[cfg(not(true))]\n",
+                "impl demo_rt::ClockPort for u8 {}\n",
+                "#[cfg_attr(true, cfg(false))]\n",
+                "impl demo_rt::ClockPort for u16 {}\n",
+                "#[cfg_attr(false, path = \"dead_impl.rs\")]\n",
+                "mod m;\n",
+            ),
+        )?;
+        dir.write("crates/symbiote-sim/src/dead_impl.rs", "impl demo_rt::ClockPort for u32 {}\n")?;
+        dir.write("crates/symbiote-sim/src/m.rs", "")?;
+        let false_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected cfg(false) impls not to satisfy parity".to_owned())?;
+        assert!(false_err.contains("demo-rt::ClockPort"), "unexpected error: {false_err}");
+
+        // `#[cfg_attr(true, path = "alternate.rs")]` MUST load `alternate.rs` and skip the
+        // unreachable default `m.rs`, and `#[cfg_attr(false, cfg(test))]` keeps the impl live.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "#[cfg_attr(true, path = \"alternate.rs\")]\nmod m;\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/m.rs", "impl demo_rt::ClockPort for u32 {}\n")?;
+        dir.write("crates/symbiote-sim/src/alternate.rs", "")?;
+        let alt_miss =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected unreachable default m.rs under cfg_attr(true, path=...) to fail"
+                    .to_owned()
+            })?;
+        assert!(alt_miss.contains("demo-rt::ClockPort"), "unexpected error: {alt_miss}");
+
+        dir.write(
+            "crates/symbiote-sim/src/alternate.rs",
+            "#[cfg(true)]\n#[cfg_attr(false, cfg(test))]\nimpl demo_rt::ClockPort for u32 {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Trait discovery also honors `#[cfg_attr(true, path = "alternate.rs")]`.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "#[cfg_attr(true, path = \"alt_trait.rs\")]\nmod m;\n",
+        )?;
+        dir.write("crates/demo-rt/src/m.rs", "pub trait UnreachableTrait {}\n")?;
+        dir.write("crates/demo-rt/src/alt_trait.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/src/lib.rs", "impl demo_rt::m::ClockPort for () {}\n")?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
