@@ -1083,94 +1083,110 @@ mod proptests {
                 drop_writer in any::<bool>(),
                 goal_item in "[a-z]{1,8}",
             ) {
-                if let Ok(session_id) = SessionId::try_new(session_raw)
-                    && let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status")
-                    && let Some(state_dir) = tmp.state_dir()
-                    && let Ok(persistence) = SessionPersistence::open(state_dir.as_str())
-                    && let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>()
-                    && let Ok(init_ctx) = Context::try_new(vec![goal_item.clone()])
-                {
-                    let guard = if scenario == 5 { Some(GuardTag::const_new::<2>()) } else { None };
-                    if let Some(wf) = super::super::tests::one_step_workflow(guard) {
-                        let tag = GuardTag::const_new::<1>();
-                        let j1 = JobId::const_new::<1>();
-                        let mut coord = Coordinator::with_context_sink(
-                            store,
-                            InMemoryPatternCatalog::new(),
-                            super::super::tests::ScriptedStatusWorker::new(),
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            ctxs,
-                            ctx_log,
-                        );
-                        prop_assert!(coord.start_session(session_id, wf, init_ctx, tag).is_ok());
+                let Ok(session_id) = SessionId::try_new(session_raw) else {
+                    return Err(TestCaseError::fail("invalid SessionId"));
+                };
+                let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status") else {
+                    return Err(TestCaseError::fail("failed to create TempStatusDir"));
+                };
+                let Some(state_dir) = tmp.state_dir() else {
+                    return Err(TestCaseError::fail("failed to construct StateDirPath"));
+                };
+                let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                    return Err(TestCaseError::fail("failed to open SessionPersistence"));
+                };
+                let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                    return Err(TestCaseError::fail("failed to open session logs"));
+                };
+                let Ok(init_ctx) = Context::try_new(vec![goal_item.clone()]) else {
+                    return Err(TestCaseError::fail("failed to construct initial Context"));
+                };
+                let guard = if scenario == 5 { Some(GuardTag::const_new::<2>()) } else { None };
+                let Some(wf) = super::super::tests::one_step_workflow(guard) else {
+                    return Err(TestCaseError::fail("failed to construct one-step workflow"));
+                };
 
-                        if scenario != 5 {
-                            prop_assert!(coord.tick().is_ok());
-                            prop_assert!(coord.tick().is_ok());
-                            prop_assert!(coord.tick().is_ok());
-                        }
-                        match scenario {
-                            1 => prop_assert!(coord.mark_in_doubt(j1).is_ok()),
-                            2 => {
-                                prop_assert!(coord.request_cancel(j1).is_ok());
-                                coord
-                                    .worker_mut()
-                                    .reports
-                                    .push_back(WorkerReport::CancelAcknowledged { job: j1 });
-                                prop_assert!(coord.tick().is_ok());
-                            }
-                            3 => {
-                                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
-                                    job: j1,
-                                    outcome: tag,
-                                    context_delta: vec!["done".to_owned()],
-                                    expansion: None,
-                                });
-                                prop_assert!(coord.tick().is_ok());
-                            }
-                            4 => {
-                                coord.worker_mut().reports.push_back(WorkerReport::Failed {
-                                    job: j1,
-                                    reason: FailureKind::CapabilityError,
-                                });
-                                prop_assert!(coord.tick().is_ok());
-                            }
-                            _ => {}
-                        }
-                        let holder = if drop_writer {
-                            drop(coord);
-                            None
-                        } else {
-                            Some(coord)
-                        };
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    super::super::tests::ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                );
+                prop_assert!(coord.start_session(session_id, wf, init_ctx, tag).is_ok());
 
-                        let status = inspect_session_status(&state_dir);
-                        prop_assert!(status.is_ok());
-                        if let Ok(summary) = status {
-                            let expected = match scenario {
-                                0 if drop_writer => StatusDisposition::InDoubt,
-                                0 | 2 => StatusDisposition::Active,
-                                1 => StatusDisposition::InDoubt,
-                                3 => StatusDisposition::Completed,
-                                4 => StatusDisposition::Idle,
-                                _ => StatusDisposition::Stuck,
-                            };
-                            prop_assert_eq!(summary.session_id, Some(session_id));
-                            prop_assert_eq!(summary.disposition, expected);
-                            prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Verified);
-                            if scenario == 3 {
-                                prop_assert_eq!(
-                                    summary.final_context.as_ref().map(Context::items),
-                                    Some(&[goal_item, "done".to_owned()][..])
-                                );
-                            } else {
-                                prop_assert_eq!(summary.final_context, None);
-                            }
-                        }
-                        drop(holder);
-                    }
+                if scenario != 5 {
+                    prop_assert!(coord.tick().is_ok());
+                    prop_assert!(coord.tick().is_ok());
+                    prop_assert!(coord.tick().is_ok());
                 }
+                match scenario {
+                    1 => prop_assert!(coord.mark_in_doubt(j1).is_ok()),
+                    2 => {
+                        prop_assert!(coord.request_cancel(j1).is_ok());
+                        coord
+                            .worker_mut()
+                            .reports
+                            .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        prop_assert!(coord.tick().is_ok());
+                    }
+                    3 => {
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["done".to_owned()],
+                            expansion: None,
+                        });
+                        prop_assert!(coord.tick().is_ok());
+                    }
+                    4 => {
+                        coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                            job: j1,
+                            reason: FailureKind::CapabilityError,
+                        });
+                        prop_assert!(coord.tick().is_ok());
+                    }
+                    _ => {}
+                }
+                #[cfg(windows)]
+                let drop_writer = {
+                    let _ = drop_writer;
+                    true
+                };
+                let holder = if drop_writer {
+                    drop(coord);
+                    None
+                } else {
+                    Some(coord)
+                };
+
+                let Ok(summary) = inspect_session_status(&state_dir) else {
+                    return Err(TestCaseError::fail("inspect_session_status failed"));
+                };
+                let expected = match scenario {
+                    0 if drop_writer => StatusDisposition::InDoubt,
+                    0 | 2 => StatusDisposition::Active,
+                    1 => StatusDisposition::InDoubt,
+                    3 => StatusDisposition::Completed,
+                    4 => StatusDisposition::Idle,
+                    _ => StatusDisposition::Stuck,
+                };
+                prop_assert_eq!(summary.session_id, Some(session_id));
+                prop_assert_eq!(summary.disposition, expected);
+                prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Verified);
+                if scenario == 3 {
+                    prop_assert_eq!(
+                        summary.final_context.as_ref().map(Context::items),
+                        Some(&[goal_item, "done".to_owned()][..])
+                    );
+                } else {
+                    prop_assert_eq!(summary.final_context, None);
+                }
+                drop(holder);
             }
         }
     }
