@@ -20,8 +20,8 @@ use crate::provider::{
     build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::routing::{
-    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, TaskRouteKey, UnroutedJobPolicy,
-    render_routed_job_prompt_for_profile,
+    CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    UnroutedJobPolicy, render_routed_job_prompt_for_profile,
 };
 use crate::runner::{
     CliTimeoutSecs, CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput,
@@ -821,27 +821,51 @@ impl Drop for CodexSchemaTempFile {
     }
 }
 
+#[derive(Debug)]
+enum ResolvedCliRoute {
+    Synthetic(SyntheticOutcome),
+    Cli(Option<CliTaskRoute>),
+    UnroutedFailClosed,
+}
+
+fn resolve_cli_route(
+    task_router: &CapabilityTaskRouter,
+    job: &DispatchedJob<String>,
+) -> ResolvedCliRoute {
+    match task_router.get_for_job(job) {
+        Some(TaskRoute::Synthetic(outcome)) => ResolvedCliRoute::Synthetic(outcome.clone()),
+        Some(TaskRoute::Cli(route)) => ResolvedCliRoute::Cli(Some(route.clone())),
+        None => {
+            if task_router.unrouted_policy() == UnroutedJobPolicy::FailClosed {
+                ResolvedCliRoute::UnroutedFailClosed
+            } else {
+                ResolvedCliRoute::Cli(None)
+            }
+        }
+    }
+}
+
 enum PreparedCliJob {
     Synthetic(SyntheticOutcome),
     Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
 }
 
-fn prepare_cli_job(
+fn prepare_cli_job_with_route(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
-    task_router: &CapabilityTaskRouter,
+    route: &ResolvedCliRoute,
     job: &DispatchedJob<String>,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    let (instructions, working_dir_override) = match task_router.get_for_job(job) {
-        Some(TaskRoute::Synthetic(outcome)) => {
+    let (instructions, working_dir_override) = match route {
+        ResolvedCliRoute::Synthetic(outcome) => {
             return Ok(PreparedCliJob::Synthetic(outcome.clone()));
         }
-        Some(TaskRoute::Cli(route)) => (route.instructions(), route.working_dir()),
-        None => {
-            if task_router.unrouted_policy() == UnroutedJobPolicy::FailClosed {
-                return Err(CliFailureDiagnostic::from_kind(CliFailureKind::UnroutedJob, None));
-            }
-            (None, None)
+        ResolvedCliRoute::Cli(Some(cli_route)) => {
+            (cli_route.instructions(), cli_route.working_dir())
+        }
+        ResolvedCliRoute::Cli(None) => (None, None),
+        ResolvedCliRoute::UnroutedFailClosed => {
+            return Err(CliFailureDiagnostic::from_kind(CliFailureKind::UnroutedJob, None));
         }
     };
 
@@ -870,6 +894,16 @@ fn prepare_cli_job(
         spec.working_dir = Some(dir.clone());
     }
     Ok(PreparedCliJob::Command { spec, schema_file })
+}
+
+fn prepare_cli_job(
+    config: &CliProviderConfig,
+    catalog_ids: &[PatternId],
+    task_router: &CapabilityTaskRouter,
+    job: &DispatchedJob<String>,
+) -> Result<PreparedCliJob, CliFailureDiagnostic> {
+    let route = resolve_cli_route(task_router, job);
+    prepare_cli_job_with_route(config, catalog_ids, &route, job)
 }
 
 fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
@@ -982,6 +1016,7 @@ impl UnconfirmedCliStop {
 #[derive(Debug)]
 struct PendingCliJob {
     job: DispatchedJob<String>,
+    route: ResolvedCliRoute,
     cancelled: bool,
 }
 
@@ -1116,9 +1151,13 @@ impl<R, C> CliWorkerPort<R, C> {
 }
 
 impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
-    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>> {
+    fn execute_job(
+        &mut self,
+        job: &DispatchedJob<String>,
+        route: &ResolvedCliRoute,
+    ) -> Option<WorkerReport<String>> {
         let (spec, schema_file) =
-            match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
+            match prepare_cli_job_with_route(&self.config, &self.catalog_ids, route, job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => {
                     return Some(synthetic_report(job.job_id, &outcome));
                 }
@@ -1237,8 +1276,9 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
 
 impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        let route = resolve_cli_route(&self.task_router, &job);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingCliJob { job, cancelled: false });
+        self.pending.push_back(PendingCliJob { job, route, cancelled: false });
         Ok(())
     }
 
@@ -1274,7 +1314,7 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
             return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
         }
 
-        self.execute_job(&entry.job)
+        self.execute_job(&entry.job, &entry.route)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -6136,6 +6176,103 @@ mod tests {
                 Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
             );
             assert_eq!(port2.poll_report(), None);
+        }
+
+        #[test]
+        fn queued_sync_cli_job_preserves_dispatched_route_across_router_mutation() {
+            use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+            use crate::routing::{
+                CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+            };
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let key_syn = TaskRouteKey::new(
+                ROOT_SCOPE_ID,
+                TransitionId::const_new::<1>(),
+                CapabilityId::const_new::<1>(),
+            );
+            let key_cli = TaskRouteKey::new(
+                ROOT_SCOPE_ID,
+                TransitionId::const_new::<2>(),
+                CapabilityId::const_new::<2>(),
+            );
+            let syn_outcome = SyntheticOutcome::new(
+                GuardTag::const_new::<7>(),
+                Context::try_new(vec!["syn-ok".to_owned()]).unwrap_or_default(),
+            );
+            let mut router = CapabilityTaskRouter::new();
+            drop(router.insert(key_syn, TaskRoute::Synthetic(syn_outcome.clone())));
+            drop(router.insert(key_cli, TaskRoute::Cli(CliTaskRoute::new(None, None))));
+
+            let mut port = CliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                FakeProcessRunner::new(),
+                Arc::clone(&clock),
+                Vec::new(),
+            )
+            .with_task_router(router);
+
+            let syn_deadline = port.next_job_deadline(JobDeadlineTarget {
+                scope: key_syn.scope(),
+                transition: key_syn.transition(),
+                capability: key_syn.capability(),
+            });
+            assert_eq!(syn_deadline, None);
+            let mut job_syn =
+                make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            job_syn.transition = TransitionId::const_new::<1>();
+            job_syn.deadline_epoch_ms = syn_deadline;
+            assert_eq!(port.dispatch(job_syn), Ok(()));
+
+            let cli_deadline = port.next_job_deadline(JobDeadlineTarget {
+                scope: key_cli.scope(),
+                transition: key_cli.transition(),
+                capability: key_cli.capability(),
+            });
+            assert_eq!(cli_deadline, Some(origin.saturating_add_millis(2_000)));
+            let mut job_cli =
+                make_job(JobId::const_new::<2>(), CapabilityId::const_new::<2>(), vec![]);
+            job_cli.transition = TransitionId::const_new::<2>();
+            job_cli.deadline_epoch_ms = cli_deadline;
+            assert_eq!(port.dispatch(job_cli), Ok(()));
+
+            // Swap both routes after dispatch and advance past the CLI deadline.
+            drop(
+                port.task_router_mut()
+                    .insert(key_syn, TaskRoute::Cli(CliTaskRoute::new(None, None))),
+            );
+            drop(port.task_router_mut().insert(key_cli, TaskRoute::Synthetic(syn_outcome)));
+            assert_eq!(clock.advance_millis(3_000), MonotonicInstant::from_millis(3_000));
+
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            // Job 1 still resolves synthetically without invoking the runner.
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<7>(),
+                    context_delta: vec!["syn-ok".to_owned()],
+                    expansion: None,
+                })
+            );
+            // Job 2 still executes as its originally dispatched CLI route and times out.
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<2>(),
+                    reason: FailureKind::TimedOut,
+                })
+            );
+            assert_eq!(port.runner().recorded(), []);
         }
     }
 }
