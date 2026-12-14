@@ -1178,12 +1178,14 @@ tasks:
 - id: T-BUG-COORD-RECOVERY-PASS46
   title: Fix coordinator recovery pending-report capture, cancel/retry fencing, sequence cursor persistence, and digest collision safety
   description: 'Follow-up from Codex Pass 46 on T-BUG-COORD-RECOVERY-PASS36 (7 P1, 5 P2): (1) P1: capture unresolved unacknowledged worker report into pending_report during recovery so replacing the worker before the first tick never drops the success; (2) P1: register orphaned CancelObserved jobs into recovered_jobs when a buffered CancelAcknowledged commits after worker replacement; (3) P1: fence retired Failed-after-CancelObserved and superseded Retried jobs against reattached queued workers before polling; (4) P1: persist consumed OrderedWorkerPort sequence cursors (including permanently refused and capped/dropped reports) and retire consumed sequences across ready + unacknowledged queues inside PerJobReportOrderer::restore_job; (5) P1: persist original report expansion identity atomically with accepted events in FileEventLogStore (not no-op defaults) AND always enforce exact context/outcome equality alongside digest equality (never trust hash equality alone against hash-colliding items); (6) P2: align OrderedWorkerPort dirty-state preflight with bind_session, share completion check when drop-budget exhaustion sees Waiting on an already-completed session, use an immediately-rejecting DeserializeSeed in EventLogIdSnapshot visitor to avoid consuming excess values, and close mirrored RTI unit+proptest gaps in worker.rs, coordinator.rs, event_store.rs, log.rs, and sim/worker.rs.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-RECOVERY-PASS36
   - T-BUG-CONTEXT-PLAN-PASS38
   git_branch: dkubb/fix/coord-recovery-pass46
+  git_base_revision: b18d68ba3cdc60c8782703a362014453ea8bedf0
+  git_head_revision: debb969d936a4ad6680d7c6e8ac8cd609005c831
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
@@ -1368,11 +1370,12 @@ tasks:
 - id: T-BUG-RECONCILE-PASS54
   title: Fix guard-only log identity verification, pre-commit pair checks, parent-anchored publication, symlink-safe rollback, and Windows portability
   description: 'Follow-up from Codex Pass 54 on T-BUG-RECONCILE-PASS47 (4 P1, 3 code/portability P2, 2 test P3, strictly #![forbid(unsafe_code)]): (1) P1: carry original DirAnchor identity across both log creations, verify existing descriptors before torn-tail repair, and call verify_identities() before either guard-only or commit-based open returns (closing reconcile.rs stale/split log counterexamples); (2) P1: verify prepared log pair identities BEFORE publishing plan_bindings.json, retain bindings ownership through final post-sync verification so failed startup rolls back all owned artifacts cleanly, and verify bindings target identity after dir sync; (3) P1: verify parent directory anchor BEFORE hard_link publication and temp-file removal in file_store.rs and plan_runner.rs and require verified ownership before classifying AlreadyExists as clean contention; (4) P1: use symlink_metadata (no-follow) plus guard serialization for ownership-checked rollback unlinks and per-file directory identity re-verification across pair rollback; (5) P2: clean up owned temp artifacts on metadata failure without losing primary error or discarding cleanup errors, make bindings rollback dir sync independent (FnMut/retained dir handle sync_all() instead of pathname reopen), and fix non-Unix deny(warnings) unused items/tests in file_store.rs, plan_runner.rs, and status.rs; (6) P3: verify preserved replacement temp bytes in plan_runner.rs:5818-5842, observe lock contention inside guarded startup in plan_runner.rs:5197-5266, and require unconditional workflow/tick assertions in coordinator.rs:10502-10590.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-RECONCILE-PASS47
   - T-BUG-COORD-RECOVERY-PASS46
+  git_branch: dkubb/fix/reconcile-pass54
 - id: T-BUG-DST-COV-PASS55
   title: Fix dst-cov lone-hyphen exact routing, --run-id alias, and empty --timings= validation
   description: 'Follow-up from Codex Pass 55 on T-BUG-DST-COV-PASS50 (0 P1, 2 P2, 1 P3 in xtask/src/main.rs): (1) P2: route literal lone hyphen (-) under --exact into the trailing filter segment after the second -- separator (-- --exact -- -) and cover an existing second separator; (2) P2: add --run-id alias for --rerun to nextest 0.9.152 value-taking long options with mixed-option, missing-value, and empty-value regressions; (3) P3: reject empty --timings= while preserving bare --timings and --timings=html.'
