@@ -927,7 +927,7 @@ fn run_verify(repo_root: &Path) -> Result<(), String> {
     check_tier0_isolation(repo_root)?;
     verify_checks::run_all(repo_root)?;
     println!(
-        "verify: passed no-Python, TCB manifest, AST hygiene, Tier 0 isolation, and SDLC ratchets"
+        "verify: passed no-Python, TCB manifest (zero-escape policy & crate linkage parity), AST hygiene, Tier 0 isolation, and SDLC ratchets"
     );
     Ok(())
 }
@@ -1182,11 +1182,185 @@ fn check_no_python(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const REQUIRED_TCB_ZERO_ESCAPE_MARKERS: &[&str] = &[
+    "#![forbid(unsafe_code)]",
+    "#[coverage(off)]",
+    "admit(",
+    "assume(",
+    "assume_",
+    "uninterp",
+    "fndecl",
+    "verus_verify",
+    "exec_spec_unverified",
+    "inline_air_stmt",
+    "#[verifier::external_body]",
+];
+
+const CANONICAL_VERUS_LINKAGE_TIERS: &[&str] =
+    &["exec ensures", "verified helper call", "model + tests/DST"];
+
+fn discover_all_verus_package_names(repo_root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let manifest_path = entry.path().join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            let table = parse_manifest_table(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+            if table_has_verus_verify(&table) {
+                let name = table_package_name(&table).ok_or_else(|| {
+                    format!("missing package name in `{}`", manifest_path.display())
+                })?;
+                names.insert(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn is_markdown_table_separator(cells: &[&str]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            !cell.is_empty()
+                && cell.chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
+        })
+}
+
+fn parse_tcb_proof_surface_table(
+    manifest_path: &Path,
+    content: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut in_section = false;
+    let mut header_cols: Option<(usize, usize)> = None;
+    let mut saw_separator = false;
+    let mut documented: BTreeMap<String, String> = BTreeMap::new();
+
+    for (line_idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("## ") {
+            if in_section {
+                break;
+            }
+            if trimmed.to_ascii_lowercase().contains("verus proof surface") {
+                in_section = true;
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            if header_cols.is_some() && saw_separator {
+                break;
+            }
+            continue;
+        }
+
+        let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(str::trim).collect();
+        if let Some((crate_col, linkage_col)) = header_cols {
+            if !saw_separator && is_markdown_table_separator(&cells) {
+                saw_separator = true;
+                continue;
+            }
+            if cells.len() <= crate_col || cells.len() <= linkage_col {
+                return Err(format!(
+                    "malformed Verus proof surface row at `{}:{}`",
+                    manifest_path.display(),
+                    line_idx + 1,
+                ));
+            }
+            let crate_name = cells[crate_col].trim_matches(|ch| ch == '`' || ch == '*').trim();
+            if crate_name.is_empty() {
+                return Err(format!(
+                    "empty crate name in Verus proof surface table at `{}:{}`",
+                    manifest_path.display(),
+                    line_idx + 1,
+                ));
+            }
+            let linkage = cells[linkage_col];
+            if !CANONICAL_VERUS_LINKAGE_TIERS.iter().any(|tier| linkage.contains(tier)) {
+                return Err(format!(
+                    "TCB manifest `{}:{}` for `{crate_name}` must declare a canonical linkage tier (`exec ensures`, `verified helper call`, or `model + tests/DST`), found `{linkage}`",
+                    manifest_path.display(),
+                    line_idx + 1,
+                ));
+            }
+            if documented.insert(crate_name.to_owned(), linkage.to_owned()).is_some() {
+                return Err(format!(
+                    "duplicate crate `{crate_name}` in Verus proof surface table at `{}:{}`",
+                    manifest_path.display(),
+                    line_idx + 1,
+                ));
+            }
+        } else {
+            let crate_col = cells.iter().position(|c| c.eq_ignore_ascii_case("crate"));
+            let linkage_col =
+                cells.iter().position(|c| c.eq_ignore_ascii_case("bound to executable by"));
+            if let (Some(c_idx), Some(l_idx)) = (crate_col, linkage_col) {
+                header_cols = Some((c_idx, l_idx));
+            }
+        }
+    }
+
+    if header_cols.is_none() || !saw_separator {
+        return Err(format!(
+            "TCB manifest `{}` must include a `## 2. Verus Proof Surface by Crate` table with `Crate` and `Bound to executable by` columns",
+            manifest_path.display(),
+        ));
+    }
+
+    Ok(documented)
+}
+
 fn check_tcb_manifest(repo_root: &Path) -> Result<(), String> {
     let manifest = repo_root.join("docs/verification.md");
     if !manifest.is_file() {
         return Err(format!("missing TCB manifest `{}`", manifest.display()));
     }
+    let content = fs::read_to_string(&manifest)
+        .map_err(|err| format!("failed to read TCB manifest `{}`: {err}", manifest.display()))?;
+
+    for marker in REQUIRED_TCB_ZERO_ESCAPE_MARKERS {
+        if !content.contains(marker) {
+            return Err(format!(
+                "TCB manifest `{}` is missing zero-escape policy marker `{marker}`",
+                manifest.display(),
+            ));
+        }
+    }
+
+    let documented = parse_tcb_proof_surface_table(&manifest, &content)?;
+    let workspace_verus = discover_all_verus_package_names(repo_root)?;
+
+    for pkg in &workspace_verus {
+        if !documented.contains_key(pkg) {
+            return Err(format!(
+                "Verus-verified crate `{pkg}` (`[package.metadata.verus] verify = true`) is missing from TCB manifest `{}`",
+                manifest.display(),
+            ));
+        }
+    }
+
+    for pkg in documented.keys() {
+        if !workspace_verus.contains(pkg) {
+            return Err(format!(
+                "stale crate `{pkg}` listed in TCB manifest `{}` does not declare `[package.metadata.verus] verify = true`",
+                manifest.display(),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -4481,6 +4655,110 @@ ctx = { package = "symbiote-context", path = "crates/symbiote-context" }
         });
         assert_eq!(xtask_err, Err("xtask deny failed".to_owned()));
         assert_eq!(fail_xtask_calls, 2);
+        Ok(())
+    }
+
+    fn sample_valid_tcb_manifest(rows: &str) -> String {
+        format!(
+            "\
+# Verification and TCB Manifest
+
+## 1. Zero-Escape Policy
+
+- `#![forbid(unsafe_code)]`
+- `#[coverage(off)]`
+- `admit(`, `assume(`, `assume_`, `uninterp`, `fndecl`, `verus_verify`,
+  `exec_spec_unverified`, `inline_air_stmt`, `#[verifier::external_body]`
+
+## 2. Verus Proof Surface by Crate
+
+| Crate | Verified Proof Surface | Bound to executable by |
+| --- | --- | --- |
+{rows}
+"
+        )
+    }
+
+    #[test]
+    fn tcb_manifest_verifies_zero_escape_policy_crate_parity_and_linkage_tiers()
+    -> Result<(), String> {
+        let dir = TestTempDir::new("tcb-manifest-audit")?;
+        dir.write(
+            "crates/symbiote-a/Cargo.toml",
+            "[package]\nname = \"symbiote-a\"\n[package.metadata.verus]\nverify = true\n",
+        )?;
+        dir.write(
+            "crates/symbiote-b/Cargo.toml",
+            "[package]\nname = \"symbiote-b\"\n[package.metadata.verus]\nverify = false\n",
+        )?;
+
+        // Missing file fails.
+        let missing = super::check_tcb_manifest(&dir.path);
+        assert!(missing.as_ref().is_err_and(|m| m.contains("missing TCB manifest")));
+
+        // Valid manifest passes.
+        dir.write(
+            "docs/verification.md",
+            &sample_valid_tcb_manifest(
+                "| `symbiote-a` | Bounded domain proofs. | `exec ensures` (`lib.rs`). |",
+            ),
+        )?;
+        assert_eq!(super::check_tcb_manifest(&dir.path), Ok(()));
+
+        // Missing zero-escape marker fails.
+        let no_marker = sample_valid_tcb_manifest(
+            "| `symbiote-a` | Bounded domain proofs. | `exec ensures` (`lib.rs`). |",
+        )
+        .replace("#[verifier::external_body]", "");
+        dir.write("docs/verification.md", &no_marker)?;
+        let marker_err = super::check_tcb_manifest(&dir.path);
+        assert!(
+            marker_err.as_ref().is_err_and(|m| m.contains("missing zero-escape policy marker"))
+        );
+
+        // Invalid linkage tier fails.
+        dir.write(
+            "docs/verification.md",
+            &sample_valid_tcb_manifest(
+                "| `symbiote-a` | Bounded domain proofs. | manual inspection only |",
+            ),
+        )?;
+        let linkage_err = super::check_tcb_manifest(&dir.path);
+        assert!(linkage_err.as_ref().is_err_and(|m| m.contains("canonical linkage tier")));
+
+        // Missing verify=true crate fails.
+        dir.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
+        let missing_crate = super::check_tcb_manifest(&dir.path);
+        assert!(
+            missing_crate
+                .as_ref()
+                .is_err_and(|m| m.contains("symbiote-a") && m.contains("missing"))
+        );
+
+        // Stale crate without verify=true fails.
+        dir.write(
+            "docs/verification.md",
+            &sample_valid_tcb_manifest(
+                "| `symbiote-a` | Proofs. | `verified helper call`. |\n| `symbiote-b` | Unverified. | `model + tests/DST`. |",
+            ),
+        )?;
+        let stale_crate = super::check_tcb_manifest(&dir.path);
+        assert!(
+            stale_crate
+                .as_ref()
+                .is_err_and(|m| m.contains("stale crate") && m.contains("symbiote-b"))
+        );
+
+        // Duplicate crate row fails.
+        dir.write(
+            "docs/verification.md",
+            &sample_valid_tcb_manifest(
+                "| `symbiote-a` | Proofs. | `exec ensures`. |\n| `symbiote-a` | Dup. | `exec ensures`. |",
+            ),
+        )?;
+        let dup_crate = super::check_tcb_manifest(&dir.path);
+        assert!(dup_crate.as_ref().is_err_and(|m| m.contains("duplicate crate")));
+
         Ok(())
     }
 }
