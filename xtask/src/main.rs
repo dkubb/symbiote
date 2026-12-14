@@ -600,6 +600,7 @@ fn is_nextest_value_long_option(flag: &str) -> bool {
             | "--profile"
             | "--rerun"
             | "--retries"
+            | "--run-id"
             | "--run-ignored"
             | "--show-progress"
             | "--status-level"
@@ -3071,6 +3072,36 @@ TOTAL                                         600                70    88.33%   
             plan_dst_coverage_run_args(&owned_args(&["-Rlatest.zip", "--ignored"])),
             Ok(dst_cov_base(&["-Rlatest.zip", "--", "--ignored"]))
         );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(
+                &["--run-id", "latest", "--test-threads", "1",]
+            )),
+            Ok(dst_cov_base(&["--run-id", "latest", "--test-threads", "1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id", "latest", "--ignored"])),
+            Ok(dst_cov_base(&["--run-id", "latest", "--", "--ignored"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id=latest", "--test-threads", "1"])),
+            Ok(dst_cov_base(&["--run-id=latest", "--test-threads", "1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id"])),
+            Err("option `--run-id` requires a value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id", "--test-threads", "1"])),
+            Err("option `--run-id` requires a value, got `--test-threads`".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id="])),
+            Err("option `--run-id` requires a non-empty value".to_owned())
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--run-id", ""])),
+            Err("option `--run-id` requires a non-empty value".to_owned())
+        );
     }
 
     #[test]
@@ -3325,6 +3356,9 @@ TOTAL                                         600                70    88.33%   
             &["--cargo-message-format"][..],
             &["--user-config-file"][..],
             &["--rerun"][..],
+            &["--run-id"][..],
+            &["--run-id="][..],
+            &["--run-id", ""][..],
             &["-R"][..],
             &["-vR"][..],
             &["--skip"][..],
@@ -3450,6 +3484,8 @@ TOTAL                                         600                70    88.33%   
             (&["-E", "--workspace", "test(sim_01)"], "--workspace"),
             (&["-P", "--manifest-path=xtask/Cargo.toml", "default"], "--manifest-path"),
             (&["--flaky-result", "--lib", "fail"], "--lib"),
+            (&["--run-id", "--lib"], "--lib"),
+            (&["--run-id", "-p", "symbiote-kernel"], "-p"),
             (&["-R", "-p", "symbiote-kernel"], "-p"),
             (&["-F", "--lib"], "--lib"),
             (&["-Z", "-p", "symbiote-kernel"], "-p"),
