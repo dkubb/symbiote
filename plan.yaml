@@ -1291,10 +1291,11 @@ tasks:
 - id: T-TEST-ATLAS-RTI-HARDENING
   title: Fix Atlas RTI trait module paths, projection cap literal assertions, and batch property coverage
   description: 'Follow-up from Codex Pass 49 on T-EFF-ATLAS-PASS42 (0 production bugs; 2 test/RTI P1, 3 test P2, 3 P3): (1) align mirrored RTI trait test module paths in crates/symbiote-atlas/src/{action,routing,catalog}.rs with RTI selector rules (serde::serialize, serde::deserialize, proptest::arbitrary::arbitrary::arbitrary_with, pattern_catalog::register_batch::a::g) and evaluate visitor test ownership; (2) assert literal 65_536usize cap independently of MAX_PROJECTED_ATOMIC_NODES and test exact 65_535 projection in routing.rs; (3) cover intra-batch duplicate keys against an empty catalog in PatternCatalog::register_batch property test and clarify duplicate diagnostic wording; (4) assert exact expected LLM JSON and step>0 failure injection in ActionExecutionPlan serializer property, complete malformed compact payloads, and verify register_builtin_sdlc_patterns delegates directly to register_batch.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-EFF-ATLAS-PASS42
+  git_branch: dkubb/fix/atlas-rti-hardening
 - id: T-VERUS-PROD-PROOF-LINKAGE
   title: Link Verus proofs directly to production Context, EventLog, PetriNet, and Scheduler implementations
   description: 'Opus Audit Medium #11 + DST Ledger BUG-025, BUG-026, PROOF-CANDIDATE-002..009, PROOF-CANDIDATE-014..018: close proof-to-production gaps and replace unreachable defensive code with proofs/types: (1) BUG-025: prove generic Context::join/extend/common_prefix_len directly in symbiote-context instead of dead u64-only copies; (2) PROOF-CANDIDATE-017: link symbiote-event-log vector-clock admission and causal-clock merge directly to Verus invariants; (3) BUG-026 + PROOF-CANDIDATE-002 + PROOF-CANDIDATE-018: formalize guard disjointness on sibling branches in symbiote-petri (closed-set/proof obligation), add a real Verus ConflictsResolved invariant (or align docs/verification.md), and enforce transition output-place cap via bounded type or Verus splice postcondition; (4) PROOF-CANDIDATE-014/015/016: use Verus-verified TieBreakKey in symbiote-scheduler production ordering, prove waiting implies drained scopes, prove greedy port assignment completeness, and eliminate silent workflow revision fallback via total lookup/Verus invariant; (5) PROOF-CANDIDATE-003..009: prove derived bounds (off-by-one blocked-poll cap, status job count <= event count, context-log entries <= events + 1, CLI prompt <= command stdin, selected-batch and compiled-step/rollup caps) and delete unreachable bucket-C error arms where proven. Codex Pass 32 polish: (6) reconnect Verus-verified classify_disposition to production plan_submissions in symbiote-scheduler and add multi-unmatched-token Stuck assertion; (7) align CompiledBudget upper-bound spec in spec/features/plan.feature and error diagnostic; (8) add isolated RTI unit+property test paths for CliProviderKind::schema_profile, ResponseSchemaProfile::json_schema, CompiledStepSummary accessors, BoundTask::try_from_plan_task, ColoredToken::json_schema, full 1001..=1256 capability proptest coverage, comma-bearing schema_id proptests, and bounded poll loops in concurrent parity tests.'
@@ -1326,11 +1327,13 @@ tasks:
 - id: T-BUG-DST-COV-PASS50
   title: Fix dst-cov remaining nextest 0.9.152 option values, negative thread counts, and second separator
   description: 'Follow-up from Codex Pass 50 on T-BUG-DST-COV-ARGS (0 P1, 4 P2, 2 P3): (1) add --flaky-result, --cargo-message-format, --user-config-file, and --rerun/-R to value-taking nextest options in xtask/src/main.rs (preventing -Rlatest.zip false -p rejection); (2) preserve pre-separator positional filters when --exact appears only after an explicit -- separator; (3) allow negative numeric values (-1, etc.) for --test-threads/-j/--jobs/--build-jobs while retaining selector rejection; (4) preserve arguments verbatim after a second -- separator; (5) reject empty native option values and assert the exact selector-specific diagnostic in smuggling tests.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-COV-ARGS
   git_branch: dkubb/fix/dst-cov-pass50
+  git_base_revision: 40014239e9f02bee29f0d11d21950e1be3880a9b
+  git_head_revision: b4a921699fd161471121a1e06a11c21e6a4fb20b
 - id: T-BUG-VERIFY-PORT-PARITY-PASS51
   title: Fix port-parity module reachability, import/alias/macro scanning, simulator fidelity, and RTI isolation
   description: 'Follow-up from Codex Pass 51 on T-VERIFY-PORT-PARITY (6 P1, 6 P2, 1 P3): (1) P1: traverse reachable production modules with inherited cfg in xtask/src/verify_checks.rs instead of fallback-scanning disconnected/test-only src/*.rs files; (2) P1: let local trait declarations shadow glob-imported traits so local shadowing cannot satisfy parity; (3) P1: preserve module-qualified trait identity (or reject ambiguous duplicate names across modules) in trait discovery and simulator matching; (4) P1: expand multi-segment glob paths (use crate::*; Type::new()), fixpoint-resolve out-of-order type aliases, and inherit parent scopes across out-of-line mod/super:: imports; (5) P1: continue visiting field expressions inside exempt outer struct literals (including Self { ... }) and parse repeat-form macro arguments like vec![SystemClock::new(); 2]; (6) P1: restructure crates/symbiote-sim/src/ports.rs into method-level mirrored RTI unit+proptest modules covering all 7 simulator ports (including ::new, SimProcessRunner, and SimHttpTransport); (7) P2: handle #[cfg(any())], #[cfg_attr(all(), cfg(test))], numeric concat!() include literals, #[cfg_attr(..., path = ...)], and macro-generated pub traits; separate concrete construction from non-constructing associated calls (FileContextLog::load_readonly, <SystemClock as ClockPort>::now); enter visit_expr via self so #[cfg(test)] expressions do not false-positive; delegate prepare_threaded/prepare_threaded_with in SimProcessRunner and SimHttpTransport; reject duplicate values and repeated IDs in SimContextStoreSink to match FileContextLog; tighten SimEventLogStore::advance_past_state, SimRanker::rank, and intermediate fault-percent proptests; and derive Default on SystemClock in the qualified-default fixture (P3).'
@@ -1346,4 +1349,19 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-CONTEXT-PLAN-PASS38
+  - T-BUG-COORD-RECOVERY-PASS46
+- id: T-TEST-SPLICE-ORACLE-PASS53
+  title: Fix public splice reservation multi-target overflow tests and two-revision fingerprint proptests
+  description: 'Follow-up from Codex Pass 53 on T-TEST-SPLICE-RTI-HARDENING (0 production bugs; 1 test P1, 2 test P2): (1) P1: add public splice_with_reservation and splice_isolated_with_reservation unit and property test cases exercising multi-target unit-fanout physical output overflow (2x32=64 accept, 5x13=65 reject, 2x33=66 reject) asserting exact OutputPortLimitExceeded in crates/symbiote-petri/src/splice.rs; (2) P2: generate two distinct revisions with identical first entries and independently differing second workflows/markings in check_fingerprint_match proptest (crates/symbiote-sim/src/oracle.rs) asserting exact mismatch field; (3) P2: add an independent late_notifications-only mismatch property case in oracle.rs so expanded continuation fields cannot dilute late-notification detection probability.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-TEST-SPLICE-RTI-HARDENING
+- id: T-BUG-RECONCILE-PASS54
+  title: Fix guard-only log identity verification, pre-commit pair checks, parent-anchored publication, symlink-safe rollback, and Windows portability
+  description: 'Follow-up from Codex Pass 54 on T-BUG-RECONCILE-PASS47 (4 P1, 3 code/portability P2, 2 test P3, strictly #![forbid(unsafe_code)]): (1) P1: carry original DirAnchor identity across both log creations, verify existing descriptors before torn-tail repair, and call verify_identities() before either guard-only or commit-based open returns (closing reconcile.rs stale/split log counterexamples); (2) P1: verify prepared log pair identities BEFORE publishing plan_bindings.json, retain bindings ownership through final post-sync verification so failed startup rolls back all owned artifacts cleanly, and verify bindings target identity after dir sync; (3) P1: verify parent directory anchor BEFORE hard_link publication and temp-file removal in file_store.rs and plan_runner.rs and require verified ownership before classifying AlreadyExists as clean contention; (4) P1: use symlink_metadata (no-follow) plus guard serialization for ownership-checked rollback unlinks and per-file directory identity re-verification across pair rollback; (5) P2: clean up owned temp artifacts on metadata failure without losing primary error or discarding cleanup errors, make bindings rollback dir sync independent (FnMut/retained dir handle sync_all() instead of pathname reopen), and fix non-Unix deny(warnings) unused items/tests in file_store.rs, plan_runner.rs, and status.rs; (6) P3: verify preserved replacement temp bytes in plan_runner.rs:5818-5842, observe lock contention inside guarded startup in plan_runner.rs:5197-5266, and require unconditional workflow/tick assertions in coordinator.rs:10502-10590.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-RECONCILE-PASS47
   - T-BUG-COORD-RECOVERY-PASS46
