@@ -801,11 +801,24 @@ mod tests {
             use super::*;
 
             #[test]
-            fn constructs_empty_store_with_configured_seed_and_fault_rate() {
+            fn constructs_empty_store_with_configured_seed_and_fault_rate() -> Result<(), String> {
                 let mut clean = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
                 assert!(clean.put(b"ok").is_ok());
                 let mut faulty = SimArtifactStore::new(SimSeed::new(11), Percent::HUNDRED);
                 assert!(faulty.put(b"fail").is_err());
+                let half =
+                    Percent::try_new(50).map_err(|err| format!("valid 50% fault rate: {err}"))?;
+                let mut seeded = SimArtifactStore::new(SimSeed::new(23), half);
+                let mut expected_rng = SimRng::new(SimSeed::new(23));
+                for step in 0u8..8 {
+                    let should_fail = expected_rng.chance_percent(50);
+                    let outcome = seeded.put(&[step]);
+                    assert_eq!(outcome.is_err(), should_fail);
+                    if let Ok(digest) = outcome {
+                        assert_eq!(seeded.get(&digest), ArtifactLookup::Available(vec![step]));
+                    }
+                }
+                Ok(())
             }
         }
 
@@ -1767,16 +1780,28 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn identical_seeds_and_rates_produce_equal_stores(
+                fn initializes_deterministic_store_with_configured_seed_and_fault_schedule(
                     seed in any::<u64>(),
                     pct_raw in 0u8..=100,
                 ) {
                     let Ok(pct) = Percent::try_new(pct_raw) else {
                         return Err(TestCaseError::fail("valid percent"));
                     };
-                    let a = SimArtifactStore::new(SimSeed::new(seed), pct);
+                    let mut a = SimArtifactStore::new(SimSeed::new(seed), pct);
                     let b = SimArtifactStore::new(SimSeed::new(seed), pct);
-                    prop_assert_eq!(a, b);
+                    prop_assert_eq!(&a, &b);
+                    let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                    for step in 0u8..8 {
+                        let should_fail = expected_rng.chance_percent(pct.as_u8());
+                        let outcome = a.put(&[step]);
+                        prop_assert_eq!(outcome.is_err(), should_fail);
+                        if let Ok(digest) = outcome {
+                            prop_assert_eq!(
+                                a.get(&digest),
+                                ArtifactLookup::Available(vec![step])
+                            );
+                        }
+                    }
                 }
             }
         }
