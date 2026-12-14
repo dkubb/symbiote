@@ -10573,17 +10573,21 @@ mod proptests {
                                 job: j1,
                                 evidence,
                             });
-                            if let Ok(TickOutcome::Progressed(ev)) = after.tick() {
-                                prop_assert!(after.retry_job(j1, ev.id()).is_ok());
-                                let mut completed = false;
-                                for _ in 0..8 {
-                                    if let Ok(TickOutcome::Completed(_)) = after.tick() {
-                                        completed = true;
-                                        break;
-                                    }
+                            let evidence_tick = after.tick();
+                            let Ok(TickOutcome::Progressed(ev)) = evidence_tick else {
+                                return Err(TestCaseError::fail(format!(
+                                    "expected Progressed for RetryEvidence tick, got {evidence_tick:?}"
+                                )));
+                            };
+                            prop_assert!(after.retry_job(j1, ev.id()).is_ok());
+                            let mut completed = false;
+                            for _ in 0..8 {
+                                if let Ok(TickOutcome::Completed(_)) = after.tick() {
+                                    completed = true;
+                                    break;
                                 }
-                                prop_assert!(completed);
                             }
+                            prop_assert!(completed);
                         }
                         prop_assert_eq!(
                             ExecutionState::replay(after.store().accepted())
