@@ -11117,46 +11117,65 @@ mod proptests {
                     rejected_seq in 1u64..=8,
                     use_rejected_only in any::<bool>(),
                 ) {
-                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                        && let Ok(session_id) = SessionId::try_new(session_raw)
-                        && let Ok(wf) = sequence(vec![cap])
-                        && let Ok(rej_id) = EventId::try_new(1, rejected_seq)
-                    {
-                        let tag = GuardTag::const_new::<1>();
-                        let store = if use_rejected_only {
-                            let mut s = InMemoryEventLogStore::new();
-                            prop_assert_eq!(s.persist_rejected(rej_id, "prior"), Ok(()));
-                            s
-                        } else {
-                            let mut seed = Coordinator::new(
-                                InMemoryEventLogStore::new(),
-                                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                                AutoWorker::default(),
-                                DeterministicEnv::new(),
-                                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                                ContextStore::<u16>::new(),
-                            );
-                            prop_assert!(
-                                seed.start_session(session_id, wf.clone(), Context::empty(), tag)
-                                    .is_ok()
-                            );
-                            seed.store().clone()
-                        };
+                    let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                        return Err(TestCaseError::fail("invalid CapabilityId"));
+                    };
+                    let Ok(session_id) = SessionId::try_new(session_raw) else {
+                        return Err(TestCaseError::fail("invalid SessionId"));
+                    };
+                    let Ok(wf) = sequence(vec![cap]) else {
+                        return Err(TestCaseError::fail("invalid sequence workflow"));
+                    };
+                    let Ok(rej_id) = EventId::try_new(1, rejected_seq) else {
+                        return Err(TestCaseError::fail("invalid rejected EventId"));
+                    };
 
-                        let mut fresh = Coordinator::new(
-                            store,
+                    let tag = GuardTag::const_new::<1>();
+                    let store = if use_rejected_only {
+                        let mut s = InMemoryEventLogStore::new();
+                        prop_assert_eq!(s.persist_rejected(rej_id, "prior"), Ok(()));
+                        s
+                    } else {
+                        let mut seed = Coordinator::new(
+                            InMemoryEventLogStore::new(),
                             InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                             AutoWorker::default(),
                             DeterministicEnv::new(),
                             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                             ContextStore::<u16>::new(),
                         );
-                        drop(fresh.request_cancel(JobId::const_new::<99>()));
-                        prop_assert_eq!(
-                            fresh.start_session(session_id, wf, Context::empty(), tag),
-                            Err(RuntimeError::StoreNotEmpty)
+                        prop_assert!(
+                            seed.start_session(session_id, wf.clone(), Context::empty(), tag)
+                                .is_ok()
                         );
-                    }
+                        seed.store().clone()
+                    };
+
+                    let mut fresh_env = DeterministicEnv::new();
+                    fresh_env.set_producer_next_seq(
+                        super::super::super::COORDINATOR_PRODUCER,
+                        symbiote_event_log::LocalSeq::const_new::<100>(),
+                    );
+                    let Ok(expected_cancel_id) = EventId::try_new(1, 100) else {
+                        return Err(TestCaseError::fail("invalid cancel EventId"));
+                    };
+                    let mut fresh = Coordinator::new(
+                        store,
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        AutoWorker::default(),
+                        fresh_env,
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    let cancel_refused = matches!(
+                        fresh.request_cancel(JobId::const_new::<99>()),
+                        Err(RuntimeError::Refused { id, .. }) if id == expected_cancel_id
+                    );
+                    prop_assert!(cancel_refused);
+                    prop_assert_eq!(
+                        fresh.start_session(session_id, wf, Context::empty(), tag),
+                        Err(RuntimeError::StoreNotEmpty)
+                    );
                 }
             }
         }
@@ -11211,69 +11230,72 @@ mod proptests {
                     transient_failures in 0u8..=3,
                     pin_near_max_seq in any::<bool>(),
                 ) {
-                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                        && let Ok(wf) = sequence(vec![cap])
-                    {
-                        let tag = GuardTag::const_new::<1>();
-                        let j1 = JobId::const_new::<1>();
-                        let mut env = DeterministicEnv::new();
-                        let expected_fallback_seq = if pin_near_max_seq {
-                            env.set_producer_next_seq(
-                                super::super::super::WORKER_PRODUCER,
-                                symbiote_event_log::LocalSeq::const_new::<
-                                    9_223_372_036_854_775_806,
-                                >(),
-                            );
-                            9_223_372_036_854_775_807
-                        } else {
-                            2
-                        };
-                        let mut coord = Coordinator::new(
-                            PropFallbackStore {
-                                inner: InMemoryEventLogStore::new(),
-                                transient_failures_left: transient_failures,
-                            },
-                            InMemoryPatternCatalog::new(),
-                            AutoWorker::default(),
-                            env,
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            ContextStore::<u16>::new(),
+                    let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                        return Err(TestCaseError::fail("invalid CapabilityId"));
+                    };
+                    let Ok(wf) = sequence(vec![cap]) else {
+                        return Err(TestCaseError::fail("invalid sequence workflow"));
+                    };
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut env = DeterministicEnv::new();
+                    let expected_fallback_seq = if pin_near_max_seq {
+                        env.set_producer_next_seq(
+                            super::super::super::WORKER_PRODUCER,
+                            symbiote_event_log::LocalSeq::const_new::<
+                                9_223_372_036_854_775_806,
+                            >(),
                         );
-                        prop_assert!(
-                            coord
-                                .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
-                                .is_ok()
+                        9_223_372_036_854_775_807
+                    } else {
+                        2
+                    };
+                    let mut coord = Coordinator::new(
+                        PropFallbackStore {
+                            inner: InMemoryEventLogStore::new(),
+                            transient_failures_left: transient_failures,
+                        },
+                        InMemoryPatternCatalog::new(),
+                        AutoWorker::default(),
+                        env,
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    for _ in 0..transient_failures {
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                        prop_assert_eq!(
+                            coord.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Running)
                         );
-                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                        for _ in 0..transient_failures {
-                            prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                            prop_assert_eq!(
-                                coord.view().job(j1).map(|r| r.phase),
-                                Some(JobPhase::Running)
-                            );
-                        }
-                        let final_tick = coord.tick();
-                        prop_assert!(final_tick.is_ok());
-                        if let Ok(TickOutcome::Progressed(acc)) = final_tick {
-                            prop_assert_eq!(
-                                EventId::try_new(2, expected_fallback_seq).ok(),
-                                Some(acc.id())
-                            );
-                            let is_val_rejected = matches!(
-                                acc.payload(),
-                                Fact::JobFailed {
-                                    job,
-                                    reason: FailureKind::ValidationRejected,
-                                    ..
-                                } if *job == j1
-                            );
-                            prop_assert!(is_val_rejected);
-                        }
-                        prop_assert_eq!(coord.view().admission_count(), 0);
-                        prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
                     }
+                    let Ok(TickOutcome::Progressed(acc)) = coord.tick() else {
+                        return Err(TestCaseError::fail(
+                            "expected TickOutcome::Progressed with fallback JobFailed",
+                        ));
+                    };
+                    prop_assert_eq!(
+                        EventId::try_new(2, expected_fallback_seq).ok(),
+                        Some(acc.id())
+                    );
+                    let is_val_rejected = matches!(
+                        acc.payload(),
+                        Fact::JobFailed {
+                            job,
+                            reason: FailureKind::ValidationRejected,
+                            ..
+                        } if *job == j1
+                    );
+                    prop_assert!(is_val_rejected);
+                    prop_assert_eq!(coord.view().admission_count(), 0);
+                    prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
                 }
             }
         }
