@@ -6,10 +6,10 @@ use std::error::Error;
 
 use proptest::prelude::*;
 use symbiote_petri::{
-    ColoredToken, FireError, GuardTag, InputPort, MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS,
-    MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId,
-    PortKind, SpliceError, SpliceReservation, Transition, TransitionBody, TransitionError,
-    TransitionId, WorkflowNet, WorkflowNetError,
+    ColoredToken, ExitOutputFanout, FireError, GuardTag, InputPort, MAX_COMPOSITE_DEPTH,
+    MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, Marking, PetriNet,
+    PetriNetError, PlaceId, PortKind, SpliceError, SpliceReservation, Transition, TransitionBody,
+    TransitionError, TransitionId, WorkflowNet, WorkflowNetError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1771,7 +1771,7 @@ fn petri_splice_with_reservation_enforces_transitive_fanout_and_exit_refs() -> T
     )?;
 
     // Transitive exit fan-out enforces MAX_OUTPUT_PLACES across nested continuations.
-    assert_eq!(SpliceReservation::default().exit_output_fanout(), 1);
+    assert_eq!(SpliceReservation::default().exit_output_fanout(), ExitOutputFanout::ONE);
     let double_exit_child = WorkflowNet::try_new(
         PetriNet::try_new(
             vec![p(1), p(2)],
@@ -1786,8 +1786,9 @@ fn petri_splice_with_reservation_enforces_transitive_fanout_and_exit_refs() -> T
         p(2),
         vec![],
     )?;
-    let fanout_40 = SpliceReservation::empty().with_exit_output_fanout(40);
-    assert_eq!(fanout_40.exit_output_fanout(), 40);
+    let fanout_40 =
+        SpliceReservation::empty().with_exit_output_fanout(ExitOutputFanout::const_new::<40>());
+    assert_eq!(fanout_40.exit_output_fanout(), ExitOutputFanout::const_new::<40>());
     assert_eq!(
         parent.splice_with_reservation(t(1), &double_exit_child, &fanout_40),
         Err(SpliceError::OutputPortLimitExceeded {
@@ -1797,7 +1798,22 @@ fn petri_splice_with_reservation_enforces_transitive_fanout_and_exit_refs() -> T
         })
     );
 
-    // Multiple parent.exit() references on target also violate ancestor Terminal in-degree 1.
+    // Repeated parent exit (2) * repeated child exit (33) = 66 > 64 must always be rejected
+    // with minimum bounded ExitOutputFanout::ONE (zero fan-out is unrepresentable).
+    let thirty_three_exit_child = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(
+                t(1),
+                vec![dep_un(p(1))],
+                vec![p(2); 33],
+                "many".to_owned(),
+            )?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
     let double_exit_parent = WorkflowNet::try_new(
         PetriNet::try_new(
             vec![p(1), p(2)],
@@ -1812,6 +1828,20 @@ fn petri_splice_with_reservation_enforces_transitive_fanout_and_exit_refs() -> T
         p(2),
         vec![],
     )?;
+    assert_eq!(
+        double_exit_parent.splice_with_reservation(
+            t(1),
+            &thirty_three_exit_child,
+            &SpliceReservation::empty(),
+        ),
+        Err(SpliceError::OutputPortLimitExceeded {
+            transition: t(1),
+            count: 66,
+            max: MAX_OUTPUT_PLACES,
+        })
+    );
+
+    // Multiple parent.exit() references on target also violate ancestor Terminal in-degree 1.
     let ancestor_term = [p(99)];
     let with_ancestor_term = SpliceReservation::empty().with_extra_terminal_targets(&ancestor_term);
     assert_eq!(

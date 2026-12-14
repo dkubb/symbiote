@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::id::{GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
+use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
 use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
 use crate::port::InputPort;
 use crate::proofs::{
@@ -112,7 +112,7 @@ pub struct SpliceReservation<'a> {
     extra_logical_places: usize,
     extra_transitions: usize,
     extra_terminal_targets: &'a [PlaceId],
-    exit_output_fanout: usize,
+    exit_output_fanout: ExitOutputFanout,
 }
 
 impl Default for SpliceReservation<'_> {
@@ -133,7 +133,7 @@ impl<'a> SpliceReservation<'a> {
             extra_logical_places: 0,
             extra_transitions: 0,
             extra_terminal_targets: &[],
-            exit_output_fanout: 1,
+            exit_output_fanout: ExitOutputFanout::ONE,
         }
     }
 
@@ -177,10 +177,10 @@ impl<'a> SpliceReservation<'a> {
         self
     }
 
-    /// Supply the transitive output fan-out represented by one write to the workflow `exit`.
+    /// Supply the bounded positive transitive output fan-out represented by one write to the workflow `exit`.
     #[inline]
     #[must_use]
-    pub const fn with_exit_output_fanout(mut self, fanout: usize) -> Self {
+    pub const fn with_exit_output_fanout(mut self, fanout: ExitOutputFanout) -> Self {
         self.exit_output_fanout = fanout;
         self
     }
@@ -220,10 +220,10 @@ impl<'a> SpliceReservation<'a> {
         self.extra_terminal_targets
     }
 
-    /// Return the transitive output fan-out represented by one write to the workflow `exit`.
+    /// Return the bounded positive transitive output fan-out represented by one write to the workflow `exit`.
     #[inline]
     #[must_use]
-    pub const fn exit_output_fanout(&self) -> usize {
+    pub const fn exit_output_fanout(&self) -> ExitOutputFanout {
         self.exit_output_fanout
     }
 }
@@ -438,7 +438,11 @@ fn validate_splice_bounds_and_terminals<A, G>(
     }
 
     let effective_target_outputs_len = target_outputs.iter().fold(0usize, |acc, &out_place| {
-        let weight = if out_place == parent.exit() { reservation.exit_output_fanout() } else { 1 };
+        let weight = if out_place == parent.exit() {
+            reservation.exit_output_fanout().as_usize()
+        } else {
+            1
+        };
         acc.saturating_add(weight)
     });
     for child_tr in child.net().transitions() {
@@ -475,6 +479,31 @@ fn validate_explicit_target_outputs<A, G>(
         }
     }
     Ok(())
+}
+
+fn rewrite_child_outputs(
+    child_outputs: &[PlaceId],
+    child_exit: PlaceId,
+    target_outputs: &[PlaceId],
+    place_map: &PlaceMap,
+    child_tr_id: TransitionId,
+) -> Result<Vec<PlaceId>, SpliceError> {
+    let mut mapped_outputs = Vec::new();
+    for &out_place in child_outputs {
+        if out_place == child_exit {
+            mapped_outputs.extend_from_slice(target_outputs);
+        } else {
+            mapped_outputs.push(place_map[&out_place]);
+        }
+    }
+    if mapped_outputs.len() > MAX_OUTPUT_PLACES {
+        return Err(SpliceError::OutputPortLimitExceeded {
+            transition: child_tr_id,
+            count: mapped_outputs.len(),
+            max: MAX_OUTPUT_PLACES,
+        });
+    }
+    Ok(mapped_outputs)
 }
 
 fn validate_splice_preconditions<'a, A, G>(
@@ -598,14 +627,13 @@ impl<A, G> WorkflowNet<A, G> {
                     InputPort::new(mapped_place, port.kind(), port.guard().cloned())
                 })
                 .collect();
-            let mut mapped_outputs = Vec::new();
-            for &out_place in child_tr.outputs() {
-                if out_place == child.exit() {
-                    mapped_outputs.extend_from_slice(target_outputs);
-                } else {
-                    mapped_outputs.push(place_map[&out_place]);
-                }
-            }
+            let mapped_outputs = rewrite_child_outputs(
+                child_tr.outputs(),
+                child.exit(),
+                target_outputs,
+                &place_map,
+                child_tr.id(),
+            )?;
             new_transitions.push(Transition::from_spliced_parts(
                 mapped_id,
                 mapped_inputs,
@@ -764,5 +792,38 @@ impl<A, G> WorkflowNet<A, G> {
             place_map,
             transition_map,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
+
+    use super::{PlaceMap, SpliceError, rewrite_child_outputs};
+    use crate::id::{PlaceId, TransitionId};
+    use crate::net::MAX_OUTPUT_PLACES;
+
+    #[test]
+    fn rewrite_child_outputs_independently_rejects_physical_arity_overflow() {
+        let c_exit = PlaceId::const_new::<2>();
+        let p_exit = PlaceId::const_new::<2>();
+        let child_outputs = vec![c_exit; 33];
+        let target_outputs = [p_exit, p_exit];
+        let place_map: PlaceMap = BTreeMap::new();
+        assert_eq!(
+            rewrite_child_outputs(
+                &child_outputs,
+                c_exit,
+                &target_outputs,
+                &place_map,
+                TransitionId::const_new::<1>(),
+            ),
+            Err(SpliceError::OutputPortLimitExceeded {
+                transition: TransitionId::const_new::<1>(),
+                count: 66,
+                max: MAX_OUTPUT_PLACES,
+            })
+        );
     }
 }

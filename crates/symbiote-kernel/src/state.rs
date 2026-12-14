@@ -9,9 +9,9 @@ use symbiote_event_log::{
     Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
 };
 use symbiote_petri::{
-    FireError, GuardTag, GuardedToken, InputPort, IsolatedSplice, Marking, PetriNet, PlaceId,
-    PortKind, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition, TransitionBody,
-    TransitionId, WorkflowNet,
+    ExitOutputFanout, FireError, GuardTag, GuardedToken, InputPort, IsolatedSplice, Marking,
+    PetriNet, PlaceId, PortKind, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition,
+    TransitionBody, TransitionId, WorkflowNet,
 };
 
 use crate::domain::{
@@ -219,19 +219,17 @@ impl ScopeState {
         (reserved_places, reserved_transitions, extra_logical_places, extra_transitions)
     }
 
-    fn ancestor_exit_fanout(&self, owner: Option<RevisionId>) -> usize {
-        let Some(cont_rev) = owner else {
-            return 1;
-        };
-        let Some(cont) = self.continuations.get(&cont_rev) else {
-            return 1;
+    fn ancestor_exit_fanout(&self, owner: Option<RevisionId>) -> ExitOutputFanout {
+        let Some(cont) = owner.and_then(|cont_rev| self.continuations.get(&cont_rev)) else {
+            return ExitOutputFanout::ONE;
         };
         let parent_wf = self.workflow_for(cont.target_owner);
-        let parent_exit_weight = self.ancestor_exit_fanout(cont.target_owner);
-        cont.target_outputs.iter().fold(0usize, |acc, &out_place| {
+        let parent_exit_weight = self.ancestor_exit_fanout(cont.target_owner).as_usize();
+        let total = cont.target_outputs.iter().fold(0usize, |acc, &out_place| {
             let weight = if out_place == parent_wf.exit() { parent_exit_weight } else { 1 };
             acc.saturating_add(weight)
-        })
+        });
+        ExitOutputFanout::try_from_usize(total).unwrap_or(ExitOutputFanout::MAX)
     }
 
     fn plan_splice(
