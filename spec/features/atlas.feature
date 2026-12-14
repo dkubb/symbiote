@@ -125,12 +125,12 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       And every LlmTransition resolves to ActionExecutionPlan::Llm with the exact ModelRoute for its CapabilityClass
 
     @ATLAS-17
-    Scenario: WorkflowCostSummary proves zero-token native workflows and monotonic budget reduction
+    Scenario: WorkflowCostSummary proves zero-token native workflows and monotonic static budget reduction
       Given a pure native WorkflowNet and a mixed WorkflowNet with native and LLM transitions
       When RoutingPolicy::summarize_workflow evaluates each WorkflowNet
       Then native_transitions plus llm_transitions equals total_transitions for both workflows
-      And the pure native WorkflowNet reports zero llm_transitions and zero max_llm_token_budget
-      And converting an LlmTransition to a NativeTransition strictly reduces max_llm_token_budget
+      And the pure native WorkflowNet reports zero llm_transitions and zero static max_llm_token_budget
+      And converting an LlmTransition to a NativeTransition strictly reduces the static per-transition max_llm_token_budget sum
 
   Rule: Built-in SDLC patterns provide validated reusable WorkflowNets for PatternCatalog
 

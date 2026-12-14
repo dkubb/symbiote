@@ -13,8 +13,8 @@ use crate::action::{
     WorkflowAction,
 };
 
-/// Maximum aggregate LLM token budget representable in [`WorkflowCostSummary`]
-/// (`65_535 * 2_000_000 = 131_070_000_000`).
+/// Maximum static per-transition LLM token budget sum representable in
+/// [`WorkflowCostSummary`] (`65_535 * 2_000_000 = 131_070_000_000`).
 pub const MAX_WORKFLOW_TOKEN_BUDGET: u64 = 131_070_000_000;
 
 const _: () = assert!(MAX_WORKFLOW_TOKEN_BUDGET == (u16::MAX as u64) * (MAX_TOKEN_BUDGET as u64));
@@ -52,8 +52,13 @@ pub struct RoutingPolicy {
     summarize: ModelRoute,
 }
 
-/// Verified accounting summary of `NativeTransition`, `LlmTransition`, total
-/// `Transition` counts, and maximum LLM token budget for a `WorkflowNet`.
+/// Verified static accounting summary of `NativeTransition`, `LlmTransition`,
+/// total declared atomic `Transition` counts, and static per-transition LLM
+/// token budget sum across a `WorkflowNet`.
+///
+/// Each declared atomic `Transition` is counted once, so `max_llm_token_budget`
+/// is a static per-transition budget sum and not a dynamic whole-execution
+/// upper bound for cyclic feedback loops.
 ///
 /// Cross-field invariants enforce:
 /// - `native_transitions + llm_transitions == total_transitions`
@@ -80,10 +85,10 @@ pub struct WorkflowCostSummary {
     /// Count of capability-routed `LlmTransition` payloads (`0..=65_535`).
     #[verin(0..=65535)]
     llm_transitions: u16,
-    /// Total atomic `Transition` count (`0..=65_535`).
+    /// Total declared atomic `Transition` count (`0..=65_535`).
     #[verin(0..=65535)]
     total_transitions: u16,
-    /// Aggregate maximum LLM token budget across all `LlmTransition` payloads.
+    /// Static per-transition LLM token budget sum across declared `LlmTransition` payloads.
     #[verin(0..=131_070_000_000)]
     max_llm_token_budget: u64,
 }
@@ -678,11 +683,14 @@ verin::verus! {
 }
 
 impl RoutingPolicy {
-    /// Summarize native counts, LLM counts, total atomic `Transition` counts,
-    /// and aggregate maximum LLM token budget across a validated `WorkflowNet`.
+    /// Summarize native counts, LLM counts, total declared atomic `Transition`
+    /// counts, and the static per-transition LLM token budget sum across a
+    /// validated `WorkflowNet`.
     ///
-    /// Composite transitions are traversed recursively so every nested atomic
-    /// [`WorkflowAction`] is accounted for exactly once.
+    /// Composite transitions are traversed recursively so every declared nested
+    /// atomic [`WorkflowAction`] is counted once. The resulting
+    /// `max_llm_token_budget` is a static sum across declared transitions and
+    /// does not bound dynamic re-execution in cyclic feedback loops.
     ///
     /// # Errors
     ///

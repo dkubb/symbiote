@@ -46,7 +46,7 @@ docstrings. Never introduce silent synonyms.
 | `ModelRoute` | Noun | A validated triple pairing a `ProviderFamily`, a bounded `ModelName`, and a strictly positive `TokenBudget`. | `model_cfg`, `route_row` |
 | `RoutingPolicy` | Noun | A total deterministic mapping from every `CapabilityClass` variant to a validated `ModelRoute`. | `model_map`, `routing_table` |
 | `WorkflowAction` | Noun | A closed union classifying an atomic `WorkflowNet` `Transition` payload as either a zero-token `NativeTransition` or a routed `LlmTransition`. | `node_action`, `step_kind` |
-| `WorkflowCostSummary` | Noun | A verified accounting summary of `NativeTransition`, `LlmTransition`, total `Transition` counts, and maximum LLM token budget for a `WorkflowNet`. | `cost_report`, `budget_stats` |
+| `WorkflowCostSummary` | Noun | A verified static accounting summary of `NativeTransition`, `LlmTransition`, total declared atomic `Transition` counts, and static per-transition LLM token budget sum across a `WorkflowNet` (not a dynamic upper bound for cyclic feedback loops). | `cost_report`, `budget_stats` |
 | `Runtime` | Noun | The thin steppable `Coordinator` and its five injectable effect traits (`EventLogStore`, `ArtifactStore`, `PatternCatalog`, `WorkerPort`, `RuntimeEnv`). | `engine`, `executor_loop` |
 | `WorkerJobOwnership` | Noun | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
 | `PlanTask` | Noun | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
