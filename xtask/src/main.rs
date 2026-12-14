@@ -621,20 +621,29 @@ fn is_nextest_value_short_option(ch: char) -> bool {
     matches!(ch, 'E' | 'F' | 'P' | 'R' | 'Z' | 'j')
 }
 
-fn short_option_takes_next_value(arg: &str) -> bool {
-    let Some(cluster) = arg.strip_prefix('-') else {
-        return false;
-    };
+fn short_option_value_flag(arg: &str) -> Option<char> {
+    let cluster = arg.strip_prefix('-')?;
     if cluster.is_empty() || cluster.starts_with('-') {
-        return false;
+        return None;
     }
     let mut chars = cluster.chars();
     while let Some(ch) = chars.next() {
         if is_nextest_value_short_option(ch) {
-            return chars.as_str().is_empty();
+            return chars.as_str().is_empty().then_some(ch);
         }
     }
-    false
+    None
+}
+
+fn option_accepts_negative_numeric_value(arg: &str) -> bool {
+    matches!(arg, "--test-threads" | "--jobs" | "--build-jobs")
+        || short_option_value_flag(arg) == Some('j')
+}
+
+fn is_negative_numeric_value(value: &str) -> bool {
+    value.strip_prefix('-').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn parse_emulated_libtest_arg(
@@ -721,13 +730,16 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
             let takes_value = if arg.starts_with("--") {
                 !arg.contains('=') && is_nextest_value_long_option(arg)
             } else {
-                short_option_takes_next_value(arg)
+                short_option_value_flag(arg).is_some()
             };
             if takes_value {
                 let Some(value) = pre_iter.next() else {
                     return Err(format!("option `{arg}` requires a value"));
                 };
-                if value.starts_with('-') {
+                if value.starts_with('-')
+                    && !(option_accepts_negative_numeric_value(arg)
+                        && is_negative_numeric_value(value))
+                {
                     reject_dst_coverage_target_selector(value)?;
                     return Err(format!("option `{arg}` requires a value, got `{value}`"));
                 }
@@ -2999,6 +3011,49 @@ TOTAL                                         600                70    88.33%   
     }
 
     #[test]
+    fn allows_negative_numeric_thread_counts_in_dst_coverage() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads", "-1"])),
+            Ok(dst_cov_base(&["--test-threads", "-1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--test-threads=-1"])),
+            Ok(dst_cov_base(&["--test-threads=-1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-j", "-1"])),
+            Ok(dst_cov_base(&["-j", "-1"]))
+        );
+        assert_eq!(plan_dst_coverage_run_args(&owned_args(&["-j-1"])), Ok(dst_cov_base(&["-j-1"])));
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-vj", "-1"])),
+            Ok(dst_cov_base(&["-vj", "-1"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--jobs", "-2"])),
+            Ok(dst_cov_base(&["--jobs", "-2"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--build-jobs", "-1", "--ignored"])),
+            Ok(dst_cov_base(&["--build-jobs", "-1", "--", "--ignored"]))
+        );
+
+        for (flag, value) in [
+            ("--retries", "-1"),
+            ("--test-threads", "-"),
+            ("--test-threads", "--1"),
+            ("-j", "-abc"),
+            ("-E", "-1"),
+        ] {
+            assert_eq!(
+                plan_dst_coverage_run_args(&owned_args(&[flag, value])),
+                Err(format!("option `{flag}` requires a value, got `{value}`")),
+                "expected error for invalid negative option value: [{flag}, {value}]"
+            );
+        }
+    }
+
+    #[test]
     fn preserves_explicit_separator_and_normalizes_trailing_skip() {
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&[
@@ -3143,6 +3198,10 @@ TOTAL                                         600                70    88.33%   
             (&["-R", "-p", "symbiote-kernel"], "-p"),
             (&["-F", "--lib"], "--lib"),
             (&["-Z", "-p", "symbiote-kernel"], "-p"),
+            (&["-j", "-p", "symbiote-kernel"], "-p"),
+            (&["--jobs", "--lib"], "--lib"),
+            (&["--build-jobs", "--workspace"], "--workspace"),
+            (&["-vj", "-1p"], "-p"),
         ];
 
         for (args, expected_selector) in forbidden_cases {
