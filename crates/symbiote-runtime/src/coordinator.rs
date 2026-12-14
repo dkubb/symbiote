@@ -2018,7 +2018,7 @@ fn is_succeeded_report_already_persisted<
             let Ok(input) = persisted.derive_effective_input(job, contexts) else {
                 return false;
             };
-            let Ok(expected_ctx) = input.context().extend(context_delta) else {
+            let Ok(expected_ctx) = input.context().extend_checked_bytes(context_delta) else {
                 return false;
             };
             contexts.get(*output_context_id) == Some(&expected_ctx)
@@ -2035,9 +2035,13 @@ fn is_succeeded_report_already_persisted<
                     && meta.report_digest == Some(report_digest);
             }
             let missing_pattern = expansion.is_some_and(|p| p.resolve(catalog).is_none());
-            let context_overflow = persisted
-                .derive_effective_input(job, contexts)
-                .is_ok_and(|input| input.context().extend(context_delta).is_err());
+            let context_overflow = match persisted.derive_effective_input(job, contexts) {
+                Ok(input) => input.context().extend_checked_bytes(context_delta).is_err(),
+                Err(KernelError::Context(
+                    ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
+                )) => true,
+                Err(_) => false,
+            };
             missing_pattern || context_overflow
         }
         _ => false,

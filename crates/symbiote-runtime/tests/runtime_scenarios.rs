@@ -5284,6 +5284,93 @@ mod durable_persistence_scenarios {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-21`).
+    #[test]
+    fn rt_21_file_backed_recover_acknowledges_persisted_byte_overflow_rejection_without_refusal() {
+        use super::DurableAckWorker;
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_kernel::FailureKind;
+        use symbiote_runtime::{TickKind, WorkerPort};
+
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("rt21-byte-overflow-crash-ack").ok()?;
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+
+            let bundle = SessionPersistence::open(dir.path()).ok()?;
+            let store = bundle.open_event_log().ok()?;
+            let (ctx_log, ctx_store) = bundle.open_context_log::<String>().ok()?;
+            let mut live = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::new(),
+                DurableAckWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctx_store,
+                ctx_log,
+            );
+            drop(
+                live.start_session(
+                    SessionId::const_new::<371>(),
+                    wf,
+                    Context::try_new(vec!["a".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+            );
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            live.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+            let oversized_report = WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+                expansion: None,
+            };
+            live.worker_mut().reports.push_back(oversized_report.clone());
+            let mut pre_ack_worker = live.worker().clone();
+            assert_eq!(pre_ack_worker.poll_durable_report(), Some(oversized_report));
+
+            // Persist JobFailed(ValidationRejected), then drop before acking pre_ack_worker.
+            let outcome = live.tick().ok()?;
+            assert!(matches!(
+                outcome,
+                TickOutcome::Progressed(ref acc)
+                    if matches!(
+                        acc.payload(),
+                        Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                            if *job == j1
+                    )
+            ));
+            let rejected_before = live.store().load_snapshot().ok()?.rejected.len();
+            drop(live);
+
+            // Digestless FileEventLogStore recovery recognizes byte overflow via extend_checked_bytes.
+            let reopened = SessionPersistence::open(dir.path()).ok()?;
+            let reopened_store = reopened.open_event_log().ok()?;
+            let (reopened_ctx_log, reopened_ctx_store) =
+                reopened.open_context_log::<String>().ok()?;
+            let mut recovered = Coordinator::recover_with_context_sink(
+                reopened_store,
+                InMemoryPatternCatalog::new(),
+                pre_ack_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_ctx_store,
+                reopened_ctx_log,
+            )
+            .ok()?;
+            assert_eq!(recovered.worker().unacknowledged_report(), None);
+            assert_eq!(recovered.tick(), Ok(TickOutcome::Idle));
+            assert_eq!(recovered.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
 
 fn build_cancel_split_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
