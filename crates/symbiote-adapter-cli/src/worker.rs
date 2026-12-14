@@ -1674,11 +1674,7 @@ impl<R: ProcessRunner + Clone + Send + 'static>
     /// Construct a [`ConcurrentCliWorkerPort`] wrapping a cloneable [`ProcessRunner`]
     /// in a [`ThreadedProcessSpawner`].
     #[must_use]
-    pub const fn from_runner(
-        config: CliProviderConfig,
-        runner: R,
-        catalog_ids: Vec<PatternId>,
-    ) -> Self {
+    pub fn from_runner(config: CliProviderConfig, runner: R, catalog_ids: Vec<PatternId>) -> Self {
         Self::new(config, ThreadedProcessSpawner::new(runner), catalog_ids)
     }
 }
@@ -5579,6 +5575,96 @@ mod tests {
                 port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
                 Some(CliFailureClass::TimedOut)
             );
+            assert_eq!(port.in_flight_count(), 0);
+        }
+
+        #[test]
+        fn next_job_deadline_does_not_block_while_shared_runner_mutex_is_held() {
+            use std::sync::mpsc;
+
+            use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+            use crate::runner::ThreadedProcessSpawner;
+
+            struct CappedBlockingRunner {
+                ceiling: CliTimeoutSecs,
+                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+            }
+
+            impl ProcessRunner for CappedBlockingRunner {
+                fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                    Some(self.ceiling)
+                }
+
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if let Some((entered_tx, release_rx)) = self.gate.take() {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: serde_json::json!({
+                            "status": "SUCCESS",
+                            "conversation_id": "conv-nonblocking",
+                            "structured_output": { "outcome": 1, "context_delta": ["done"] }
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let shared = Arc::new(Mutex::new(CappedBlockingRunner {
+                ceiling: CliTimeoutSecs::const_new::<3>(),
+                gate: Some((entered_tx, release_rx)),
+            }));
+            let spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
+            let mut port = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<30>()),
+                spawner,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+
+            let job_a = JobId::const_new::<1>();
+            let job_b = JobId::const_new::<2>();
+            assert_eq!(
+                port.dispatch(make_job(job_a, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+            // While Job A holds the shared execution mutex, direct try_lock returns None
+            // without blocking, and next_job_deadline preserves the 3s runner ceiling.
+            assert_eq!(shared.max_timeout(), None);
+            let target_b = JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<2>(),
+                capability: CapabilityId::const_new::<2>(),
+            };
+            assert_eq!(port.next_job_deadline(target_b), Some(origin.saturating_add_millis(3_000)));
+            assert_eq!(
+                port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_b }));
+
+            let _ = release_tx.send(());
+            let mut finished = 0usize;
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while finished < 2 {
+                assert!(Instant::now() < wait_limit, "timed out waiting for jobs A and B");
+                if let Some(WorkerReport::Succeeded { .. }) = port.poll_report() {
+                    finished += 1;
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
             assert_eq!(port.in_flight_count(), 0);
         }
     }

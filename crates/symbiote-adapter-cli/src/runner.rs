@@ -2554,16 +2554,21 @@ impl Drop for ThreadedProcessHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedProcessSpawner<R> {
     runner: R,
+    cached_max_timeout: Option<CliTimeoutSecs>,
+}
+
+impl<R: ProcessRunner> ThreadedProcessSpawner<R> {
+    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution,
+    /// snapshotting its configured timeout ceiling outside any execution mutex.
+    #[inline]
+    #[must_use]
+    pub fn new(runner: R) -> Self {
+        let cached_max_timeout = runner.max_timeout();
+        Self { runner, cached_max_timeout }
+    }
 }
 
 impl<R> ThreadedProcessSpawner<R> {
-    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution.
-    #[inline]
-    #[must_use]
-    pub const fn new(runner: R) -> Self {
-        Self { runner }
-    }
-
     /// Borrow the underlying [`ProcessRunner`].
     #[inline]
     #[must_use]
@@ -2583,7 +2588,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     type Handle = ThreadedProcessHandle;
 
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
-        self.runner.max_timeout()
+        self.runner.max_timeout().or(self.cached_max_timeout)
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
@@ -2756,7 +2761,7 @@ impl ProcessRunner for FakeProcessRunner {
 
 impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
-        self.lock().ok().and_then(|guard| guard.max_timeout())
+        self.try_lock().ok().and_then(|guard| guard.max_timeout())
     }
 
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
