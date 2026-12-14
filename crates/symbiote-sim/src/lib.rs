@@ -21,6 +21,7 @@ mod guarded_branching;
 mod nested_terminal_chaos;
 mod oracle;
 mod plan_chaos;
+mod ports;
 mod rng;
 mod scenario;
 mod scheduler_stress;
@@ -106,6 +107,9 @@ pub use crate::oracle::{
 pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
 };
+pub use crate::ports::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+#[cfg(feature = "adapters")]
+pub use crate::ports::{SimHttpTransport, SimProcessRunner};
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{
     CAP_AUDIT, CAP_CODE, CAP_DRAFT, CAP_INLINE_CHECK, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,

@@ -1,0 +1,678 @@
+//! Deterministic simulator port implementations for `symbiote-sim`.
+//!
+//! Supplies zero-I/O simulation doubles for injectable runtime, scheduler, and
+//! adapter port traits so every declared `Port` has an in-tree simulator
+//! implementation in `crates/symbiote-sim`.
+
+use core::time::Duration;
+use std::collections::BTreeMap;
+
+#[cfg(feature = "adapters")]
+use symbiote_adapter_cli::{
+    CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput, ProcessRunner,
+};
+#[cfg(feature = "adapters")]
+use symbiote_adapter_llm::{
+    FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport, TransportError,
+};
+use symbiote_context::{Context, ContextId};
+use symbiote_event_log::{DiagnosticTimestamp, EventId, ProducerId};
+use symbiote_kernel::{
+    CreatedJobSummary, EpochMillis, ExecutionView, JobId, RevisionId, ScopeInstanceId,
+};
+use symbiote_runtime::{
+    ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, ClockPort,
+    ContextStoreSink, DeterministicEnv, EnvError, InMemoryArtifactStore, ManualClock,
+    MonotonicInstant, RuntimeEnv, StoreError,
+};
+use symbiote_scheduler::Ranker;
+
+use crate::fault::Percent;
+use crate::rng::{SimRng, SimSeed};
+
+/// Deterministic virtual [`ClockPort`] backed by [`ManualClock`] with zero OS time I/O.
+#[derive(Debug, Default)]
+pub struct SimClock {
+    inner: ManualClock,
+}
+
+impl SimClock {
+    /// Construct a [`SimClock`] starting at `0 ms` whose [`ClockPort::sleep`]
+    /// advances virtual time immediately without blocking.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: ManualClock::new() }
+    }
+
+    /// Construct a [`SimClock`] anchored at monotonic `initial` and wall-clock `origin`.
+    #[inline]
+    #[must_use]
+    pub const fn with_origin(initial: MonotonicInstant, origin: EpochMillis) -> Self {
+        Self { inner: ManualClock::at_epoch(initial, origin) }
+    }
+
+    /// Advance the virtual clock by `duration` and return the updated [`MonotonicInstant`].
+    #[inline]
+    #[must_use]
+    pub fn advance(&self, duration: Duration) -> MonotonicInstant {
+        self.inner.advance(duration)
+    }
+}
+
+impl ClockPort for SimClock {
+    #[inline]
+    fn now(&self) -> MonotonicInstant {
+        self.inner.now()
+    }
+
+    #[inline]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        self.inner.now_epoch_millis()
+    }
+
+    #[inline]
+    fn sleep(&self, duration: Duration) {
+        self.inner.sleep(duration);
+    }
+}
+
+/// Deterministic [`RuntimeEnv`] simulator wrapping [`DeterministicEnv`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimEnv {
+    inner: DeterministicEnv,
+}
+
+impl SimEnv {
+    /// Construct a fresh [`SimEnv`] with initial monotonic counters.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: DeterministicEnv::new() }
+    }
+}
+
+impl RuntimeEnv for SimEnv {
+    #[inline]
+    fn next_event_id(&mut self, producer: ProducerId) -> Result<EventId, EnvError> {
+        self.inner.next_event_id(producer)
+    }
+
+    #[inline]
+    fn next_job_id(&mut self) -> Result<JobId, EnvError> {
+        self.inner.next_job_id()
+    }
+
+    #[inline]
+    fn next_scope_id(&mut self) -> Result<ScopeInstanceId, EnvError> {
+        self.inner.next_scope_id()
+    }
+
+    #[inline]
+    fn next_revision_id(&mut self) -> Result<RevisionId, EnvError> {
+        self.inner.next_revision_id()
+    }
+
+    #[inline]
+    fn diagnostic_timestamp(&self) -> DiagnosticTimestamp {
+        self.inner.diagnostic_timestamp()
+    }
+
+    #[inline]
+    fn advance_past_state(&mut self, view: &ExecutionView<'_>) {
+        self.inner.advance_past_state(view);
+    }
+}
+
+/// Deterministic fault-injecting [`ContextStoreSink`] enforcing persisted binding parity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimContextStoreSink<Item = String> {
+    persisted: BTreeMap<ContextId, Context<Item>>,
+    rng: SimRng,
+    fault_pct: Percent,
+}
+
+impl<Item> SimContextStoreSink<Item> {
+    /// Construct a fresh [`SimContextStoreSink`] driven by `seed` and `fault_pct`.
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: SimSeed, fault_pct: Percent) -> Self {
+        Self { persisted: BTreeMap::new(), rng: SimRng::new(seed), fault_pct }
+    }
+
+    /// Return the number of distinct persisted [`ContextId`] bindings.
+    #[inline]
+    #[must_use]
+    pub fn persisted_count(&self) -> usize {
+        self.persisted.len()
+    }
+}
+
+impl<Item: Clone + PartialEq> ContextStoreSink<Item> for SimContextStoreSink<Item> {
+    fn persist_context(
+        &mut self,
+        id: ContextId,
+        context: &Context<Item>,
+    ) -> Result<(), StoreError> {
+        if self.rng.chance_percent(self.fault_pct.as_u8()) {
+            return Err(StoreError::Backend("injected simulated context sink fault".to_owned()));
+        }
+        if let Some(existing) = self.persisted.get(&id) {
+            if existing != context {
+                return Err(StoreError::Backend(
+                    "simulated context sink binding conflict".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        drop(self.persisted.insert(id, context.clone()));
+        Ok(())
+    }
+
+    fn ensure_persisted(
+        &mut self,
+        id: ContextId,
+        context: &Context<Item>,
+    ) -> Result<(), StoreError> {
+        match self.persisted.get(&id) {
+            Some(existing) if existing == context => Ok(()),
+            Some(_) => {
+                Err(StoreError::Backend("simulated context sink binding mismatch".to_owned()))
+            }
+            None => Err(StoreError::Backend("simulated context sink missing binding".to_owned())),
+        }
+    }
+}
+
+/// Deterministic fault-injecting [`ArtifactStore`] wrapping [`InMemoryArtifactStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimArtifactStore {
+    inner: InMemoryArtifactStore,
+    rng: SimRng,
+    fault_pct: Percent,
+}
+
+impl SimArtifactStore {
+    /// Construct a fresh [`SimArtifactStore`] driven by `seed` and `fault_pct`.
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: SimSeed, fault_pct: Percent) -> Self {
+        Self { inner: InMemoryArtifactStore::new(), rng: SimRng::new(seed), fault_pct }
+    }
+
+    /// Override the lookup disposition for `digest` to inject availability faults.
+    pub fn set_status_override(&mut self, digest: ArtifactDigest, status: ArtifactStatus) {
+        self.inner.set_status_override(digest, status);
+    }
+}
+
+impl ArtifactStore for SimArtifactStore {
+    fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+        if self.rng.chance_percent(self.fault_pct.as_u8()) {
+            return Err(ArtifactStoreError::Backend(
+                "injected simulated artifact store fault".to_owned(),
+            ));
+        }
+        self.inner.put(bytes)
+    }
+
+    #[inline]
+    fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+        self.inner.get(digest)
+    }
+}
+
+/// Deterministic seeded [`Ranker`] that permutes `Job` admission keys by `seed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SimRanker {
+    seed: SimSeed,
+}
+
+impl SimRanker {
+    /// Construct a [`SimRanker`] keyed by `seed`.
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: SimSeed) -> Self {
+        Self { seed }
+    }
+}
+
+impl Ranker for SimRanker {
+    type Key = u64;
+
+    #[inline]
+    fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
+        let mut rng = SimRng::from_u64(self.seed.as_u64() ^ job.job_id.into_inner());
+        rng.next_u64()
+    }
+}
+
+/// Deterministic scripted [`ProcessRunner`] simulator backed by [`FakeProcessRunner`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimProcessRunner {
+    inner: FakeProcessRunner,
+}
+
+#[cfg(feature = "adapters")]
+impl SimProcessRunner {
+    /// Construct an empty [`SimProcessRunner`] with zero scripted outcomes.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: FakeProcessRunner::new() }
+    }
+
+    /// Enqueue a scripted [`ProcessOutput`] or [`ProcessError`] outcome.
+    pub fn push_result(&mut self, result: Result<ProcessOutput, ProcessError>) {
+        match result {
+            Ok(output) => self.inner.push_output(output),
+            Err(err) => self.inner.push_error(err),
+        }
+    }
+
+    /// Return all recorded [`CommandSpec`] values in exact call order.
+    #[inline]
+    #[must_use]
+    pub fn recorded(&self) -> &[CommandSpec] {
+        self.inner.recorded()
+    }
+}
+
+#[cfg(feature = "adapters")]
+impl ProcessRunner for SimProcessRunner {
+    #[inline]
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        self.inner.run(spec)
+    }
+}
+
+/// Deterministic scripted [`HttpTransport`] simulator backed by [`FakeHttpTransport`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimHttpTransport {
+    inner: FakeHttpTransport,
+}
+
+#[cfg(feature = "adapters")]
+impl SimHttpTransport {
+    /// Construct an empty [`SimHttpTransport`] with zero scripted responses.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: FakeHttpTransport::new() }
+    }
+
+    /// Enqueue a scripted [`HttpResponse`] or [`TransportError`] outcome.
+    pub fn push_result(&mut self, result: Result<HttpResponse, TransportError>) {
+        match result {
+            Ok(response) => self.inner.push_response(response),
+            Err(err) => self.inner.push_error(err),
+        }
+    }
+
+    /// Return all recorded [`HttpRequest`] values in exact call order.
+    #[inline]
+    #[must_use]
+    pub fn recorded(&self) -> &[HttpRequest] {
+        self.inner.recorded()
+    }
+}
+
+#[cfg(feature = "adapters")]
+impl HttpTransport for SimHttpTransport {
+    #[inline]
+    fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.inner.post_json(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use symbiote_context::{Context, ContextId};
+    use symbiote_event_log::{CausalDepth, ProducerId};
+    use symbiote_kernel::{
+        CapabilityId, CreatedJobSummary, EpochMillis, ExecutionState, JobId, ROOT_SCOPE_ID,
+        RevisionId,
+    };
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{
+        ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
+        MonotonicInstant, RuntimeEnv as _, StoreError,
+    };
+    use symbiote_scheduler::Ranker as _;
+
+    use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+    use crate::fault::Percent;
+    use crate::rng::SimSeed;
+
+    mod sim_clock {
+        use super::*;
+
+        #[test]
+        fn advances_deterministically_across_sleep_and_origin() {
+            let default_clock = SimClock::default();
+            assert_eq!(default_clock.now(), MonotonicInstant::ZERO);
+            assert_eq!(default_clock.now_epoch_millis(), EpochMillis::ZERO);
+
+            let clock = SimClock::with_origin(
+                MonotonicInstant::from_millis(10),
+                EpochMillis::from_millis(1_000),
+            );
+            assert_eq!(clock.now(), MonotonicInstant::from_millis(10));
+            assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_010));
+            clock.sleep(Duration::from_millis(25));
+            assert_eq!(clock.now(), MonotonicInstant::from_millis(35));
+            let after = clock.advance(Duration::from_millis(15));
+            assert_eq!(after, MonotonicInstant::from_millis(50));
+            assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_050));
+        }
+    }
+
+    mod sim_env {
+        use super::*;
+
+        #[test]
+        fn allocates_monotonic_ids_and_advances_past_state() {
+            let mut env = SimEnv::new();
+            let producer = ProducerId::const_new::<1>();
+            let ev1 = env.next_event_id(producer);
+            let ev2 = env.next_event_id(producer);
+            assert!(ev1.is_ok() && ev2.is_ok() && ev1 != ev2);
+
+            let job1 = env.next_job_id();
+            let job2 = env.next_job_id();
+            assert!(job1.is_ok() && job2.is_ok() && job1 != job2);
+
+            let scope1 = env.next_scope_id();
+            let scope2 = env.next_scope_id();
+            assert!(scope1.is_ok() && scope2.is_ok() && scope1 != scope2);
+
+            let rev1 = env.next_revision_id();
+            let rev2 = env.next_revision_id();
+            assert!(rev1.is_ok() && rev2.is_ok() && rev1 != rev2);
+
+            let ts = env.diagnostic_timestamp();
+            assert_eq!(ts, env.diagnostic_timestamp());
+
+            let state = ExecutionState::new();
+            env.advance_past_state(&state.view());
+            assert!(env.next_job_id().is_ok());
+        }
+    }
+
+    mod sim_context_store_sink {
+        use super::*;
+
+        #[test]
+        fn enforces_idempotent_persistence_conflicts_and_faults() -> Result<(), String> {
+            let ctx_a = Context::try_new(vec!["a".to_owned()])
+                .map_err(|err| format!("valid context a: {err}"))?;
+            let ctx_b = Context::try_new(vec!["b".to_owned()])
+                .map_err(|err| format!("valid context b: {err}"))?;
+            let id = ContextId::const_new::<1>();
+
+            let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
+            assert_eq!(sink.persisted_count(), 0);
+            assert!(matches!(sink.ensure_persisted(id, &ctx_a), Err(StoreError::Backend(_))));
+
+            assert_eq!(sink.persist_context(id, &ctx_a), Ok(()));
+            assert_eq!(sink.persisted_count(), 1);
+            assert_eq!(sink.persist_context(id, &ctx_a), Ok(()));
+            assert_eq!(sink.ensure_persisted(id, &ctx_a), Ok(()));
+            assert!(matches!(sink.persist_context(id, &ctx_b), Err(StoreError::Backend(_))));
+            assert!(matches!(sink.ensure_persisted(id, &ctx_b), Err(StoreError::Backend(_))));
+
+            let mut faulty = SimContextStoreSink::new(SimSeed::new(7), Percent::HUNDRED);
+            assert!(matches!(faulty.persist_context(id, &ctx_a), Err(StoreError::Backend(_))));
+            assert_eq!(faulty.persisted_count(), 0);
+            Ok(())
+        }
+    }
+
+    mod sim_artifact_store {
+        use super::*;
+
+        #[test]
+        fn stores_looks_up_overrides_and_injects_faults() -> Result<(), String> {
+            let mut store = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
+            let digest =
+                store.put(b"payload").map_err(|err| format!("zero-fault put failed: {err}"))?;
+            assert_eq!(store.get(&digest), ArtifactLookup::Available(b"payload".to_vec()));
+
+            store.set_status_override(digest.clone(), ArtifactStatus::Redacted);
+            assert_eq!(store.get(&digest), ArtifactLookup::Unavailable(ArtifactStatus::Redacted));
+
+            let mut faulty = SimArtifactStore::new(SimSeed::new(11), Percent::HUNDRED);
+            assert!(faulty.put(b"payload").is_err());
+            Ok(())
+        }
+    }
+
+    mod sim_ranker {
+        use super::*;
+
+        #[test]
+        fn ranks_deterministically_for_identical_seed_and_job() {
+            let job = CreatedJobSummary {
+                job_id: JobId::const_new::<42>(),
+                scope: ROOT_SCOPE_ID,
+                revision: RevisionId::const_new::<1>(),
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+                causal_depth: CausalDepth::ZERO,
+            };
+            let r1 = SimRanker::new(SimSeed::new(99));
+            let r2 = SimRanker::new(SimSeed::new(99));
+            let r3 = SimRanker::new(SimSeed::new(100));
+            assert_eq!(r1.rank(&job), r2.rank(&job));
+            assert_ne!(r1.rank(&job), r3.rank(&job));
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_process_runner {
+        use symbiote_adapter_cli::{
+            CommandArgs, CommandSpec, CommandStdin, ProcessError, ProcessExit, ProcessOutput,
+            ProcessRunner as _, ProgramName,
+        };
+
+        use super::super::SimProcessRunner;
+
+        #[test]
+        fn replays_scripted_outputs_and_errors_and_records_specs() -> Result<(), String> {
+            let program =
+                ProgramName::try_new("codex").map_err(|err| format!("valid program: {err}"))?;
+            let spec = CommandSpec {
+                program,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let out = ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: "ok".to_owned(),
+                stderr: String::new(),
+            };
+
+            let mut runner = SimProcessRunner::default();
+            runner.push_result(Ok(out.clone()));
+            runner.push_result(Err(ProcessError::IoFailed("boom".to_owned())));
+            assert_eq!(runner.run(&spec), Ok(out));
+            assert_eq!(runner.run(&spec), Err(ProcessError::IoFailed("boom".to_owned())));
+            assert_eq!(runner.recorded(), &[spec.clone(), spec]);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_http_transport {
+        use symbiote_adapter_llm::{
+            EndpointUrl, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode,
+            HttpTransport as _, TimeoutSecs, TransportError,
+        };
+
+        use super::super::SimHttpTransport;
+
+        #[test]
+        fn replays_scripted_responses_and_errors_and_records_requests() -> Result<(), String> {
+            let url = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned())
+                .map_err(|err| format!("valid url: {err}"))?;
+            let body = HttpBody::try_new("{\"ok\":true}".to_owned())
+                .map_err(|err| format!("valid body: {err}"))?;
+            let req = HttpRequest {
+                url,
+                headers: HttpHeaders::empty(),
+                body,
+                timeout_secs: TimeoutSecs::const_new::<30>(),
+            };
+            let resp = HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
+
+            let mut transport = SimHttpTransport::default();
+            transport.push_result(Ok(resp.clone()));
+            transport.push_result(Err(TransportError::IoFailed("drop".to_owned())));
+            assert_eq!(transport.post_json(&req), Ok(resp));
+            assert_eq!(transport.post_json(&req), Err(TransportError::IoFailed("drop".to_owned())));
+            assert_eq!(transport.recorded(), &[req.clone(), req]);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use core::time::Duration;
+
+    use proptest::prelude::*;
+    use symbiote_context::{Context, ContextId};
+    use symbiote_event_log::{CausalDepth, ProducerId};
+    use symbiote_kernel::{
+        CapabilityId, CreatedJobSummary, EpochMillis, JobId, ROOT_SCOPE_ID, RevisionId,
+    };
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{
+        ArtifactLookup, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
+        MonotonicInstant, RuntimeEnv as _,
+    };
+    use symbiote_scheduler::Ranker as _;
+
+    use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+    use crate::fault::Percent;
+    use crate::rng::SimSeed;
+
+    mod sim_clock {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn sleep_and_advance_accumulate_monotonically(
+                initial in 0u64..1_000_000,
+                origin in 0u64..1_000_000,
+                sleep_ms in 0u64..100_000,
+                adv_ms in 0u64..100_000,
+            ) {
+                let clock = SimClock::with_origin(
+                    MonotonicInstant::from_millis(initial),
+                    EpochMillis::from_millis(origin),
+                );
+                clock.sleep(Duration::from_millis(sleep_ms));
+                let after = clock.advance(Duration::from_millis(adv_ms));
+                let expected = initial + sleep_ms + adv_ms;
+                prop_assert_eq!(after.as_millis(), expected);
+                prop_assert_eq!(clock.now().as_millis(), expected);
+                prop_assert_eq!(clock.now_epoch_millis().as_millis(), origin + expected);
+            }
+        }
+    }
+
+    mod sim_env {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn allocates_distinct_identifiers_per_call(producer_raw in 1u16..=100) {
+                let mut env = SimEnv::new();
+                let Ok(producer) = ProducerId::try_new(producer_raw) else {
+                    return Err(TestCaseError::fail("valid producer id"));
+                };
+                let e1 = env.next_event_id(producer);
+                let e2 = env.next_event_id(producer);
+                prop_assert!(e1.is_ok() && e2.is_ok() && e1 != e2);
+                let j1 = env.next_job_id();
+                let j2 = env.next_job_id();
+                prop_assert!(j1.is_ok() && j2.is_ok() && j1 != j2);
+            }
+        }
+    }
+
+    mod sim_context_store_sink {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn zero_fault_persists_and_verifies_arbitrary_items(
+                seed in any::<u64>(),
+                id_raw in 1u64..=10_000,
+                item in "[a-z0-9]{1,16}",
+            ) {
+                let Ok(id) = ContextId::try_new(id_raw) else {
+                    return Err(TestCaseError::fail("valid context id"));
+                };
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("valid context"));
+                };
+                let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
+                prop_assert_eq!(sink.persist_context(id, &ctx), Ok(()));
+                prop_assert_eq!(sink.ensure_persisted(id, &ctx), Ok(()));
+                prop_assert_eq!(sink.persisted_count(), 1);
+            }
+        }
+    }
+
+    mod sim_artifact_store {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn zero_fault_round_trips_arbitrary_bytes(
+                seed in any::<u64>(),
+                bytes in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                let mut store = SimArtifactStore::new(SimSeed::new(seed), Percent::ZERO);
+                let Ok(digest) = store.put(&bytes) else {
+                    return Err(TestCaseError::fail("zero-fault put must succeed"));
+                };
+                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(bytes));
+            }
+        }
+    }
+
+    mod sim_ranker {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn produces_deterministic_keys_for_any_seed_and_job(
+                seed in any::<u64>(),
+                job_raw in 1u64..=1_000_000,
+            ) {
+                let Ok(job_id) = JobId::try_new(job_raw) else {
+                    return Err(TestCaseError::fail("valid job id"));
+                };
+                let job = CreatedJobSummary {
+                    job_id,
+                    scope: ROOT_SCOPE_ID,
+                    revision: RevisionId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                    causal_depth: CausalDepth::ZERO,
+                };
+                let a = SimRanker::new(SimSeed::new(seed));
+                let b = SimRanker::new(SimSeed::new(seed));
+                prop_assert_eq!(a.rank(&job), b.rank(&job));
+            }
+        }
+    }
+}
