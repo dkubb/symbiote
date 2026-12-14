@@ -530,6 +530,7 @@ fn forbidden_dst_coverage_target_selector(arg: &str) -> Option<&'static str> {
             "dep-coverage" => Some("--dep-coverage"),
             "cargo-metadata" => Some("--cargo-metadata"),
             "archive-file" => Some("--archive-file"),
+            "nextest-archive-file" => Some("--nextest-archive-file"),
             "binaries-metadata" => Some("--binaries-metadata"),
             _ => None,
         };
@@ -3476,6 +3477,9 @@ TOTAL                                         600                70    88.33%   
             (&["--dep-coverage=serde"], "--dep-coverage"),
             (&["--cargo-metadata", "meta.json"], "--cargo-metadata"),
             (&["--archive-file", "suite.tar.zst"], "--archive-file"),
+            (&["--nextest-archive-file", "suite.tar.zst"], "--nextest-archive-file"),
+            (&["--nextest-archive-file=suite.tar.zst"], "--nextest-archive-file"),
+            (&["--test-threads", "--nextest-archive-file=suite.tar.zst"], "--nextest-archive-file"),
             (&["--binaries-metadata", "bins.json"], "--binaries-metadata"),
             (&["--test-threads=1", "--lib", "--", "sim_01"], "--lib"),
             (&["--test-threads", "--lib", "1"], "--lib"),
