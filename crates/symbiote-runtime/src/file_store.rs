@@ -212,9 +212,11 @@ impl FileEventLogStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
+        let canonical_dir = canonicalize_session_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked(&path, "open event log")?;
-        sync_dir(&dir)?;
+        let lock_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
+        let mut file = LockedFile::open_or_create_locked(&lock_path, "open event log")?;
+        sync_dir(&canonical_dir)?;
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
             &path,
@@ -602,7 +604,7 @@ fn locked_file_identity_check(
 
 #[cfg(unix)]
 fn locked_file_path_identity(file: &File, path: &Path) -> Result<PathIdentityCheck, StoreError> {
-    locked_file_identity_check(file.metadata(), fs::metadata(path), path)
+    locked_file_identity_check(file.metadata(), fs::symlink_metadata(path), path)
 }
 
 #[cfg(not(unix))]
@@ -683,6 +685,22 @@ where
     R: FnMut(&Path) -> io::Result<()>,
 {
     remove_owned_locked_file_for_check(locked_file_path_identity(file, path), path, remove_fn)
+}
+
+fn remove_owned_locked_file_in_dir_with<R>(
+    dir_anchor: &DirAnchor,
+    dir: &Path,
+    file: &File,
+    path: &Path,
+    remove_fn: &mut R,
+) -> Result<bool, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    if let Err(err) = dir_anchor.ensure_matches(dir) {
+        return Err(StoreError::Backend(format!("{err}; refused to unlink logs")));
+    }
+    remove_owned_locked_file_with(file, path, remove_fn)
 }
 
 #[cfg(unix)]
@@ -769,7 +787,7 @@ impl DirAnchor {
 
     fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
         ensure_dir_identity_matches(
-            dir_identity_check((self.dev, self.ino), fs::metadata(dir), dir),
+            dir_identity_check((self.dev, self.ino), fs::symlink_metadata(dir), dir),
             dir,
         )
     }
@@ -805,6 +823,11 @@ impl DirAnchor {
     }
 }
 
+fn canonicalize_session_dir(dir: &Path) -> Result<PathBuf, StoreError> {
+    fs::canonicalize(dir)
+        .map_err(|err| io_backend_error("canonicalize session directory", dir, &err))
+}
+
 fn canonicalize_and_anchor_dir_with<A>(
     dir: &Path,
     anchor_fn: A,
@@ -812,8 +835,7 @@ fn canonicalize_and_anchor_dir_with<A>(
 where
     A: FnOnce(&Path) -> Result<DirAnchor, StoreError>,
 {
-    let canonical_dir = fs::canonicalize(dir)
-        .map_err(|err| io_backend_error("canonicalize session directory", dir, &err))?;
+    let canonical_dir = canonicalize_session_dir(dir)?;
     let dir_anchor = anchor_fn(&canonical_dir)?;
     Ok((canonical_dir, dir_anchor))
 }
@@ -870,13 +892,12 @@ impl MaterializedLogPair {
         if !self.created_event && !self.created_context {
             return Ok(());
         }
-        if let Err(err) = dir_anchor.ensure_matches(dir) {
-            return Err(format!("{err}; refused to unlink logs"));
-        }
         let mut failures = Vec::new();
         let mut unlinked_any = false;
         if self.created_event {
-            match remove_owned_locked_file_with(
+            match remove_owned_locked_file_in_dir_with(
+                dir_anchor,
+                dir,
                 self.event_file.as_file(),
                 event_path,
                 &mut remove_fn,
@@ -886,7 +907,9 @@ impl MaterializedLogPair {
             }
         }
         if self.created_context {
-            match remove_owned_locked_file_with(
+            match remove_owned_locked_file_in_dir_with(
+                dir_anchor,
+                dir,
                 self.context_file.as_file(),
                 context_path,
                 &mut remove_fn,
@@ -2084,9 +2107,11 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, ContextStore<Item>), StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
+        let canonical_dir = canonicalize_session_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked(&path, "open context log")?;
-        sync_dir(&dir)?;
+        let lock_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
+        let mut file = LockedFile::open_or_create_locked(&lock_path, "open context log")?;
+        sync_dir(&canonical_dir)?;
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
             &path,
@@ -5833,6 +5858,91 @@ mod tests {
                     ));
                     assert_eq!(fs::read(b2.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
                     assert!(!b2.event_log_path().exists());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn rollback_preserves_symlink_and_mid_rollback_replaced_directory() {
+                let checked = (|| -> Option<()> {
+                    // 1. Pass 54 P1 #4a: replacing event_log.jsonl with a symlink pointing to the
+                    //    renamed original inode MUST fail identity check and preserve the symlink.
+                    let d3 = TempSessionDir::new("replace-ev-symlink").ok()?;
+                    let b3 = SessionPersistence::open(d3.path()).ok()?;
+                    let r3 = b3.open_session_logs_with_commit::<String, StoreError, _, _>(
+                        |_, _, _| Ok(()),
+                        |dir| {
+                            let ev = dir.join(EVENT_LOG_FILE_NAME);
+                            let moved = dir.join("event_log.orig");
+                            fs::rename(&ev, &moved)
+                                .and_then(|()| std::os::unix::fs::symlink(&moved, &ev))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        },
+                    );
+                    assert!(matches!(
+                        r3,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("unlinked or replaced")
+                                && msg.contains("refused to roll back replaced log")
+                    ));
+                    assert!(
+                        fs::symlink_metadata(b3.event_log_path()).ok()?.file_type().is_symlink()
+                    );
+                    assert!(b3.dir().join("event_log.orig").is_file());
+                    assert!(!b3.context_log_path().exists());
+
+                    // 2. Pass 54 P1 #4b: replacing the directory between event-log rollback unlink
+                    //    and context-log rollback unlink MUST preserve the replacement directory's
+                    //    contexts.jsonl while syncing the original DirAnchor for the unlinked event.
+                    let d4 = TempSessionDir::new("dir-swap-mid-rollback").ok()?;
+                    let state4 = d4.path().join("state");
+                    let old4 = d4.path().join("old");
+                    let other4 = d4.path().join("other");
+                    fs::create_dir_all(&state4).ok()?;
+                    fs::create_dir_all(&other4).ok()?;
+                    let other_ctx = b"{\"other\":\"mid-rollback-ctx\"}\n";
+                    fs::write(other4.join(CONTEXT_LOG_FILE_NAME), other_ctx).ok()?;
+                    let b4 = SessionPersistence::open(&state4).ok()?;
+                    let canonical4 = fs::canonicalize(&state4).ok()?;
+                    let mut sync_calls4 = 0usize;
+                    let r4 = b4
+                        .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            |_| Err(StoreError::Backend("commit rejected".to_owned())),
+                            super::super::super::PairMaterializeOps {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
+                                    sync_calls4 += 1;
+                                    anchor.sync_all(d)
+                                },
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: super::super::super::remove_path,
+                            },
+                            |p: &Path| {
+                                fs::remove_file(p)?;
+                                if p.file_name() == Some(std::ffi::OsStr::new(EVENT_LOG_FILE_NAME))
+                                {
+                                    fs::rename(&canonical4, &old4)?;
+                                    fs::rename(&other4, &canonical4)?;
+                                }
+                                Ok(())
+                            },
+                        );
+                    assert!(matches!(
+                        r4,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("commit rejected")
+                                && msg.contains("removed or replaced")
+                                && msg.contains("refused to unlink logs")
+                    ));
+                    assert_eq!(sync_calls4, 2);
+                    assert_eq!(
+                        fs::read(state4.join(CONTEXT_LOG_FILE_NAME)).ok().as_deref(),
+                        Some(&other_ctx[..])
+                    );
+                    assert!(!old4.join(EVENT_LOG_FILE_NAME).exists());
+                    assert!(old4.join(CONTEXT_LOG_FILE_NAME).is_file());
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
