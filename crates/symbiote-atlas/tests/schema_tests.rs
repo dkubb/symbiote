@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
 #[cfg(feature = "serde")]
 use symbiote_atlas::builtin_sdlc_patterns;
-use symbiote_atlas::{Pattern, WorkflowAction, pattern_json_schema};
+use symbiote_atlas::{Pattern, WorkflowAction, WorkflowCostSummary, pattern_json_schema};
 use symbiote_petri::GuardTag;
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -511,4 +511,74 @@ fn atlas_20_pattern_length_prefixed_schema_id_prevents_delimiter_collisions() {
     assert!(validate_schema(&framed_pair, &json!([first_pat, second_pat])));
     assert!(!validate_schema(&framed_pair, &json!([first_pat, first_pat])));
     assert!(!validate_schema(&framed_pair, &json!([second_pat, second_pat])));
+}
+
+#[test]
+fn workflow_cost_summary_schema_enforces_zero_budget_coupling_and_documents_arithmetic_boundary() {
+    let schema = schemars::schema_for!(WorkflowCostSummary);
+
+    let pure_native = json!({
+        "native_transitions": 2,
+        "llm_transitions": 0,
+        "total_transitions": 2,
+        "max_llm_token_budget": 0
+    });
+    let mixed = json!({
+        "native_transitions": 2,
+        "llm_transitions": 1,
+        "total_transitions": 3,
+        "max_llm_token_budget": 64_000
+    });
+    assert!(validate_schema(&schema, &pure_native));
+    assert!(validate_schema(&schema, &mixed));
+
+    let zero_llm_nonzero_budget = json!({
+        "native_transitions": 2,
+        "llm_transitions": 0,
+        "total_transitions": 2,
+        "max_llm_token_budget": 10
+    });
+    let positive_llm_zero_budget = json!({
+        "native_transitions": 0,
+        "llm_transitions": 1,
+        "total_transitions": 1,
+        "max_llm_token_budget": 0
+    });
+    let positive_llm_zero_total = json!({
+        "native_transitions": 0,
+        "llm_transitions": 1,
+        "total_transitions": 0,
+        "max_llm_token_budget": 100
+    });
+    let extra_field = json!({
+        "native_transitions": 0,
+        "llm_transitions": 0,
+        "total_transitions": 0,
+        "max_llm_token_budget": 0,
+        "extra": true
+    });
+    assert!(!validate_schema(&schema, &zero_llm_nonzero_budget));
+    assert!(!validate_schema(&schema, &positive_llm_zero_budget));
+    assert!(!validate_schema(&schema, &positive_llm_zero_total));
+    assert!(!validate_schema(&schema, &extra_field));
+
+    // Arithmetic cross-field equality (`native + llm == total`) is beyond static
+    // JSON Schema Draft 2020-12 and is rejected at domain/Serde deserialization.
+    let arithmetic_mismatch = json!({
+        "native_transitions": 2,
+        "llm_transitions": 1,
+        "total_transitions": 9,
+        "max_llm_token_budget": 100
+    });
+    assert!(validate_schema(&schema, &arithmetic_mismatch));
+    #[cfg(feature = "serde")]
+    {
+        assert!(serde_json::from_value::<WorkflowCostSummary>(pure_native).is_ok());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(mixed).is_ok());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(zero_llm_nonzero_budget).is_err());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(positive_llm_zero_budget).is_err());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(positive_llm_zero_total).is_err());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(extra_field).is_err());
+        assert!(serde_json::from_value::<WorkflowCostSummary>(arithmetic_mismatch).is_err());
+    }
 }

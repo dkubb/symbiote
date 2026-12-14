@@ -59,7 +59,7 @@ pub struct RoutingPolicy {
 /// - `native_transitions + llm_transitions == total_transitions`
 /// - `max_llm_token_budget == 0` if and only if `llm_transitions == 0`
 /// - `llm_transitions <= max_llm_token_budget <= llm_transitions * MAX_TOKEN_BUDGET`
-#[verin::model(no_proptest)]
+#[verin::model(no_proptest, no_schemars)]
 #[verin::check(
     TransitionCountMismatch,
     "native_transitions plus llm_transitions must equal total_transitions",
@@ -705,6 +705,65 @@ impl RoutingPolicy {
             };
         }
         Ok(summary)
+    }
+}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for WorkflowCostSummary {
+    fn schema_name() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed("WorkflowCostSummary")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "title": "WorkflowCostSummary",
+            "description": "Static per-transition accounting summary for a WorkflowNet. JSON Schema enforces field bounds and zero/positive LLM budget coupling; exact arithmetic sum (native_transitions + llm_transitions == total_transitions) and per-transition scaling (llm_transitions <= max_llm_token_budget <= llm_transitions * 2000000) are enforced during domain validation.",
+            "properties": {
+                "native_transitions": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                },
+                "llm_transitions": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                },
+                "total_transitions": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                },
+                "max_llm_token_budget": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 131_070_000_000_u64
+                }
+            },
+            "required": [
+                "native_transitions",
+                "llm_transitions",
+                "total_transitions",
+                "max_llm_token_budget"
+            ],
+            "additionalProperties": false,
+            "oneOf": [
+                {
+                    "properties": {
+                        "llm_transitions": { "const": 0 },
+                        "max_llm_token_budget": { "const": 0 }
+                    }
+                },
+                {
+                    "properties": {
+                        "llm_transitions": { "minimum": 1 },
+                        "total_transitions": { "minimum": 1 },
+                        "max_llm_token_budget": { "minimum": 1 }
+                    }
+                }
+            ]
+        })
     }
 }
 
@@ -1659,7 +1718,19 @@ mod tests {
         #[test]
         fn exports_json_schema() {
             let schema = schemars::schema_for!(WorkflowCostSummary);
-            assert!(schema.as_object().is_some());
+            let root = schema.as_value();
+            assert_eq!(
+                root.get("title").and_then(serde_json::Value::as_str),
+                Some("WorkflowCostSummary")
+            );
+            assert_eq!(
+                root.get("additionalProperties").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                root.get("oneOf").and_then(serde_json::Value::as_array).map(Vec::len),
+                Some(2)
+            );
         }
     }
 }
