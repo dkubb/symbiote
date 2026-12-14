@@ -1,4 +1,4 @@
-//! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and five effect ports.
+//! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and injectable effect ports.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};

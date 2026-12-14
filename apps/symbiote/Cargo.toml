@@ -1,7 +1,7 @@
 [package]
 name                   = "symbiote"
 version                = "0.0.0"
-description            = "Thin composition root for the Symbiote Petri-net agentic harness."
+description            = "Composition root and CLI/session policy binary for the Symbiote Petri-net agentic harness."
 edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true

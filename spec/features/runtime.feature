@@ -1,8 +1,8 @@
 Feature: Steppable Runtime Coordinator and injectable effect boundaries
   The Runtime Coordinator advances a Session deterministically one tick at a
-  time through five injectable effect traits (EventLogStore, ArtifactStore,
-  PatternCatalog, WorkerPort, and RuntimeEnv) with zero async, network, or
-  filesystem I/O.
+  time through injectable effect ports (EventLogStore, ContextStoreSink,
+  WorkerPort, RuntimeEnv, ClockPort, plus standalone ArtifactStore) and
+  PatternCatalog with zero async, network, or filesystem I/O.
 
   Rule: Coordinator executes atomic WorkflowNet Sessions to completion
 

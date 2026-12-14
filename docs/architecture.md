@@ -28,9 +28,13 @@ workflow nets on demand to accomplish a goal.
     cross-field models use `verin` (`#[verin::domain]`, `#[verin::closed_set]`,
     `#[verin::model]`, `verin::verus!`) so runtime validation and Z3-verified
     Verus type invariants share one definition.
-- **Sans-I/O core and DST seams:** Tiers 0 and 1 are pure, deterministic, and
-    clock-free. All I/O enters through five injectable traits in `runtime`,
-    making single-threaded Deterministic Simulation Testing (DST) first-class.
+- **Sans-I/O core and DST seams:** Tiers 0, 1, and 2 (`symbiote-plan` and
+    the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
+    and clock-free. All external effects enter through injectable `Port` traits
+    tracked in `PUBLIC_TRAIT_MANIFEST` (16 `Port` traits and 4 `DomainTrait`
+    abstractions across `scheduler`, `runtime`, `adapter-cli`, and
+    `adapter-llm`), making single-threaded Deterministic Simulation Testing
+    (DST) first-class.
 
 ## 2. Crate Dependency DAG
 
@@ -48,13 +52,22 @@ flowchart TB
     sched["symbiote-scheduler"]
   end
 
-  subgraph T2["Tier 2: Injectable Effect Boundary"]
+  subgraph T2["Tier 2: Plan Compiler and Injectable Runtime"]
+    plan["symbiote-plan"]
     runtime["symbiote-runtime"]
   end
 
-  subgraph T3["Tier 3: DST and Thin Application"]
+  subgraph T3["Tier 3: Provider Adapters"]
+    acli["symbiote-adapter-cli"]
+    allm["symbiote-adapter-llm"]
+  end
+
+  subgraph T4["Tier 4: Deterministic Simulation Harness"]
     sim["symbiote-sim"]
-    app["apps/symbiote"]
+  end
+
+  subgraph T5["Tier 5: Application Composition Root and CLI"]
+    app["apps/symbiote (symbiote)"]
   end
 
   atlas --> petri
@@ -62,16 +75,43 @@ flowchart TB
   kernel --> elog
   kernel --> ctx
   sched --> kernel
+  plan --> petri
+  plan --> kernel
   runtime --> kernel
   runtime --> sched
   runtime --> atlas
+  acli --> runtime
+  acli --> atlas
+  acli --> kernel
+  acli --> petri
+  acli --> ctx
+  allm --> runtime
+  allm --> atlas
+  allm --> kernel
+  allm -. "tracked lateral debt" .-> acli
   sim --> runtime
-  app --> runtime
+  sim --> plan
+  sim --> acli
+  sim --> allm
   app --> sim
+  app --> runtime
+  app --> plan
+  app --> acli
+  app --> allm
 ```
 
 Tier 0 crates have zero dependencies on one another and zero harness
-vocabulary, enforced mechanically by `cargo xtask verify`.
+vocabulary, enforced mechanically by `cargo xtask verify`. Across all tiers,
+dependencies flow downward (`dep.tier < pkg.tier`), with two explicit
+exceptions:
+
+- **Intentional intra-tier design edge:** `symbiote-scheduler` ->
+    `symbiote-kernel` (Tier 1c read-only capacity policy over Tier 1b
+    `ExecutionView`).
+- **Tracked lateral debt:** `symbiote-adapter-llm` ->
+    `symbiote-adapter-cli` (sharing `PromptText`, `ModelName`,
+    `ProviderResponseDto` schemas, and `ProcessRunner` until resolved by
+    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`).
 
 ## 3. Crate Responsibilities
 
@@ -96,8 +136,9 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
 
 - **`symbiote-atlas`:** Externalized `WorkflowNet` pattern catalog
     (`PatternId`, `Pattern`, `PatternCatalog` trait, combinators `sequence`,
-    `fan_out_join`, `guarded_branch`, `composite_step`, and `schemars` JSON
-    Schema export for LLM structured output). Depends only on `symbiote-petri`.
+    `fan_out_join`, `guarded_branch`, `composite_step`, deterministic model
+    routing/action types, and `schemars` JSON Schema export for LLM structured
+    output). Depends only on `symbiote-petri`.
 - **`symbiote-kernel`:** Lowered Petri execution authority (`SessionId`,
     `RevisionId`, `JobId`, `CapabilityId`, `OutcomeTag`, `JobPhase`,
     `ScopeInstanceId`). Parses `Command` into sealed `WitnessedTransition`,
@@ -108,24 +149,97 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     retries behind `RetrySafetyEvidence`.
 - **`symbiote-scheduler`:** Pure read-only capacity planner over
     `ExecutionView`. Computes replay-independent `admission_count`, ranks
-    eligible `Created` jobs with deterministic `(rank, causal_depth, job_id)`
-    tie-breaking, and returns four-state `SessionDisposition` (`Selected`,
-    `Blocked`, `Stuck(UnmatchedToken)`, `Waiting`).
+    eligible `Created` jobs through the injectable `Ranker` port with
+    deterministic `(rank, causal_depth, job_id)` tie-breaking, and returns
+    four-state `SessionDisposition` (`Selected`, `Blocked`,
+    `Stuck(UnmatchedToken)`, `Waiting`).
 
-### Tier 2 and Tier 3 — Runtime, DST, and Thin Binary
+### Tier 2 — Plan Compiler and Injectable Runtime
 
-- **`symbiote-runtime`:** Five injectable port traits (`EventLogStore`,
-    `ArtifactStore`, `PatternCatalog`, `WorkerPort`, `RuntimeEnv`) and a
-    steppable `Coordinator` (`recover` via replay, `tick`).
-- **`symbiote-sim`:** Seeded Deterministic Simulation Testing world with fault
-    injection (completion reordering, dropped `Running` acknowledgments,
-    resurfaced superseded predecessors, cancellation races, malformed LLM
-    splices, mid-flight crashes with replay recovery) and a replay-confluence
-    oracle.
-- **`apps/symbiote`:** Thin composition root wiring concrete adapters into
-    `Coordinator` with zero domain logic of its own.
+- **`symbiote-plan`:** Pure `#![no_std]` `dag-chart` `plan.yaml` parser,
+    acyclic `TaskGraph` validator, `PlanFilter` selector, and `WorkflowNet`
+    compiler emitting a `CompiledPlan` with deterministic `CapabilityId`-to-
+    `TaskBinding` metadata. Depends only on `symbiote-petri` and
+    `symbiote-kernel`.
+- **`symbiote-runtime`:** Steppable `Coordinator` (`recover` via replay,
+    `tick`), optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
+    `FileContextLog`, `SessionPersistence`), and six injectable effect ports
+    (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`,
+    `ClockPort`, and standalone `ArtifactStore`, plus re-exported
+    `PatternCatalog` from `symbiote-atlas`). `ArtifactStore` currently has zero
+    `Coordinator` or `apps/symbiote` callers pending
+    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`.
 
-## 4. Provisional Decisions Recorded for Review
+### Tier 3 — Provider Adapters
+
+- **`symbiote-adapter-cli`:** Local CLI provider adapter driving `agy` and
+    `codex` subprocesses as `WorkerPort` implementations (`CliWorkerPort`,
+    `ConcurrentCliWorkerPort`) behind injectable OS/process and cgroup v2 seams
+    (`ProcessRunner`, `ProcessSpawner`, `SpawnedProcess`, `ProcessControlPort`,
+    `ManagedChildPort`, `CgroupV2Fs`), bounded `ChildEnvPolicy` filtering,
+    capability task routing, and fail-closed `ProviderResponseDto` ACL parsing.
+- **`symbiote-adapter-llm`:** `OpenResponses` `/responses` HTTP provider
+    adapter implementing `WorkerPort` (`OpenResponsesWorkerPort`,
+    `ConcurrentOpenResponsesWorkerPort`) behind injectable HTTP seams
+    (`HttpTransport`, `HttpTransportSpawner`, `SpawnedHttpRequest`) with
+    validated `verin` configuration, 1:1 Gateway DTOs, and fail-closed ACL
+    decoding. Temporarily depends laterally on `symbiote-adapter-cli` for shared
+    prompt/schema/process helpers until split under
+    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`.
+
+### Tier 4 — Deterministic Simulation Harness
+
+- **`symbiote-sim`:** Seeded Deterministic Simulation Testing world implementing
+    every `Port` in `PUBLIC_TRAIT_MANIFEST`, with fault injection (completion
+    reordering, dropped `Running` acknowledgments, resurfaced superseded
+    predecessors, cancellation races, malformed LLM splices, hostile YAML/plan
+    inputs, process-containment edge cases, mid-flight crashes with replay
+    recovery) and a replay-confluence oracle.
+
+### Tier 5 — Application Composition Root and CLI Policy
+
+- **`apps/symbiote` (package `symbiote`, binaries `sym` and `symbiote`):**
+    Composition root and CLI/session policy layer wiring concrete adapters,
+    durable persistence, and simulation commands into `Coordinator`. In addition
+    to fail-closed `verin`-validated CLI argument parsing (`cli.rs`) and output
+    formatting (`format.rs`), `apps/symbiote` currently hosts substantial
+    operational session policy: plan compilation, capability routing,
+    `plan_bindings.json` persistence, budget/poll halting, and resumable
+    concurrent execution (`plan_runner.rs`); lock-free read-only `Session`
+    disposition inspection (`status.rs`); offline operator-attested `InDoubt`
+    reconciliation (`reconcile.rs`); and starter catalog/session orchestration
+    (`session.rs`).
+
+## 4. Injectable Port and Domain Trait Inventory
+
+Every `pub trait` declared under `crates/` is classified in
+`PUBLIC_TRAIT_MANIFEST` (`xtask/src/verify_checks.rs`) and verified mechanically
+against `crates/symbiote-sim/src/` (`check_port_parity`):
+
+| Crate | Trait | Kind | Role |
+| --- | --- | --- | --- |
+| `symbiote-adapter-cli` | `CgroupV2Fs` | `Port` | Injectable cgroup v2 filesystem operations for delegated leaf containment. |
+| `symbiote-adapter-cli` | `ManagedChildPort` | `Port` | Injectable per-child handle for leader polling, reaping, and process-group probes. |
+| `symbiote-adapter-cli` | `ProcessControlPort` | `Port` | Injectable OS process spawning, stream setup, signaling, and group inspection seam. |
+| `symbiote-adapter-cli` | `ProcessRunner` | `Port` | Synchronous bounded subprocess execution seam for CLI provider commands. |
+| `symbiote-adapter-cli` | `ProcessSpawner` | `Port` | Non-blocking subprocess spawner seam for concurrent CLI worker execution. |
+| `symbiote-adapter-cli` | `SpawnedProcess` | `Port` | Handle to one spawned non-blocking subprocess supporting polling and cancellation. |
+| `symbiote-adapter-llm` | `HttpTransport` | `Port` | Synchronous bounded HTTP POST JSON transport seam for `OpenResponses` requests. |
+| `symbiote-adapter-llm` | `HttpTransportSpawner` | `Port` | Non-blocking HTTP request spawner seam for concurrent `OpenResponses` execution. |
+| `symbiote-adapter-llm` | `SpawnedHttpRequest` | `Port` | Handle to one in-flight HTTP request supporting polling and cancellation. |
+| `symbiote-atlas` | `PatternCatalog` | `DomainTrait` | Read-only catalog abstraction resolving versioned `Pattern` definitions for `Splice`. |
+| `symbiote-context` | `ContextItemBytes` | `DomainTrait` | Pure byte-length measurement contract for bounded `Context` item accounting. |
+| `symbiote-event-log` | `CausalRecord` | `DomainTrait` | Pure causal ancestor accessor contract for `EventLog` payloads. |
+| `symbiote-petri` | `GuardedToken` | `DomainTrait` | Pure guard-tag accessor contract for colored `Token` matching in `PetriNet`. |
+| `symbiote-runtime` | `ArtifactStore` | `Port` | Content-addressed artifact storage port (standalone; zero `Coordinator` or `apps/symbiote` callers pending `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`). |
+| `symbiote-runtime` | `ClockPort` | `Port` | Monotonic clock seam for bounded retry/deadline timing without wall-clock coupling. |
+| `symbiote-runtime` | `ContextStoreSink` | `Port` | Append-only durable sink persisting newly derived `Context` values. |
+| `symbiote-runtime` | `EventLogStore` | `Port` | Durable persistence boundary for `Accepted` facts, rejected `EventId`s, and snapshots. |
+| `symbiote-runtime` | `RuntimeEnv` | `Port` | Injectable ID/salt allocator and diagnostic environment boundary for `Coordinator`. |
+| `symbiote-runtime` | `WorkerPort` | `Port` | Provider dispatch, cancellation, ownership-query, and report-polling boundary. |
+| `symbiote-scheduler` | `Ranker` | `Port` | Injectable read-only priority ranker over `Created` `Job` candidates. |
+
+## 5. Provisional Decisions Recorded for Review
 
 - **Scoped `WorkflowNet` `Terminal` branches and output return:** Allowed at any
     nesting depth; a `Terminal` has exactly one direct predecessor, cannot be a

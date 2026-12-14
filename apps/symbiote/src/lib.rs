@@ -1,8 +1,10 @@
-//! Thin composition root library for the Symbiote Petri-net agentic harness.
+//! Composition root and CLI/session policy library for the Symbiote Petri-net
+//! agentic harness.
 //!
 //! Wires CLI argument validation, simulation commands, structured schema
-//! export, and provider-backed `Coordinator` execution with zero domain logic
-//! inside the application crate.
+//! export, provider-backed `Coordinator` execution, plan-runner budget and
+//! publication policy, offline operator reconciliation, and read-only session
+//! inspection.
 
 #![forbid(unsafe_code)]
 
