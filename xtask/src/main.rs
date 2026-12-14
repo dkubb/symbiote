@@ -361,12 +361,17 @@ fn plan_test_invocations(
     isolated_schemars_packages: &[String],
     has_libs: bool,
 ) -> Vec<Vec<String>> {
-    let mut commands =
-        vec![vec!["test".to_owned(), "--workspace".to_owned(), "--all-targets".to_owned()]];
+    let mut commands = vec![vec![
+        "nextest".to_owned(),
+        "run".to_owned(),
+        "--workspace".to_owned(),
+        "--all-targets".to_owned(),
+    ]];
     if !unified_features.is_empty() {
         let joined = unified_features.join(",");
         commands.push(vec![
-            "test".to_owned(),
+            "nextest".to_owned(),
+            "run".to_owned(),
             "--workspace".to_owned(),
             "--all-targets".to_owned(),
             "--features".to_owned(),
@@ -375,7 +380,8 @@ fn plan_test_invocations(
     }
     for package in isolated_schemars_packages {
         commands.push(vec![
-            "test".to_owned(),
+            "nextest".to_owned(),
+            "run".to_owned(),
             "-p".to_owned(),
             package.clone(),
             "--no-default-features".to_owned(),
@@ -399,9 +405,12 @@ fn plan_test_invocations(
         }
     }
     commands.push(vec![
-        "test".to_owned(),
+        "nextest".to_owned(),
+        "run".to_owned(),
         "--manifest-path".to_owned(),
         "xtask/Cargo.toml".to_owned(),
+        "--config-file".to_owned(),
+        ".config/nextest.toml".to_owned(),
     ]);
     commands
 }
@@ -3146,16 +3155,18 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(
             with_features,
             vec![
-                vec!["test", "--workspace", "--all-targets"],
+                vec!["nextest", "run", "--workspace", "--all-targets"],
                 vec![
-                    "test",
+                    "nextest",
+                    "run",
                     "--workspace",
                     "--all-targets",
                     "--features",
                     "symbiote-petri/proptest,symbiote-petri/serde",
                 ],
                 vec![
-                    "test",
+                    "nextest",
+                    "run",
                     "-p",
                     "symbiote-petri",
                     "--no-default-features",
@@ -3172,7 +3183,14 @@ TOTAL                                         600                70    88.33%   
                     "--features",
                     "symbiote-petri/proptest,symbiote-petri/serde",
                 ],
-                vec!["test", "--manifest-path", "xtask/Cargo.toml"],
+                vec![
+                    "nextest",
+                    "run",
+                    "--manifest-path",
+                    "xtask/Cargo.toml",
+                    "--config-file",
+                    ".config/nextest.toml",
+                ],
             ]
         );
 
@@ -3180,8 +3198,15 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(
             default_only_no_libs,
             vec![
-                vec!["test", "--workspace", "--all-targets"],
-                vec!["test", "--manifest-path", "xtask/Cargo.toml"],
+                vec!["nextest", "run", "--workspace", "--all-targets"],
+                vec![
+                    "nextest",
+                    "run",
+                    "--manifest-path",
+                    "xtask/Cargo.toml",
+                    "--config-file",
+                    ".config/nextest.toml",
+                ],
             ]
         );
     }
