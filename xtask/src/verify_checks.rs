@@ -10728,13 +10728,13 @@ fn contains_nonempty_planned_paren(text: &str) -> bool {
 }
 
 /// Shrinking allow-list of completed `plan.yaml` tasks with pre-existing
-/// zero-padded unresolvable `git_head_revision` OIDs.
+/// zero-padded unresolvable `git_head_revision` OIDs (emptied once all broken
+/// OIDs were repaired).
 ///
 /// Origin task: `T-VERIFY-GATE-AND-DOC-HONESTY`.
-/// Revisit when: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` (or coordinator repair
-/// on `main`) restores both authoritative commit OIDs; stale entries fail
-/// `cargo xtask verify` until removed.
-const PLAN_BROKEN_OID_ALLOWLIST: &[&str] = &["T-BUG-PLAN-RUNNER-SCOPE-LOOKUP", "T-STORE-DURABLE"];
+/// Revisit when: keep permanently empty; any non-empty entry would re-admit
+/// unresolvable `git_head_revision` debt.
+const PLAN_BROKEN_OID_ALLOWLIST: &[&str] = &[];
 
 /// Shrinking allow-list of pre-v3 completed `plan.yaml` tasks that predate the
 /// `evidence:` / `evidence_waived:` requirement.
