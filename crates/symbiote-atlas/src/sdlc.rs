@@ -491,7 +491,7 @@ mod tests {
         use symbiote_petri::TransitionBody;
 
         use super::*;
-        use crate::action::{CapabilityClass, NativeOperation};
+        use crate::action::{CapabilityClass, NativeOperation, StepLabel, WorkflowAction};
 
         #[test]
         fn composes_guarded_revision_composite_with_more_native_than_llm_transitions() {
@@ -579,42 +579,29 @@ mod tests {
                 });
             assert_eq!(m_revise.map(|r| r.marking().count_at(wf.exit())), Some(1));
 
-            let child_wf = wf.net().transition(TransitionId::const_new::<6>()).and_then(|tr| {
-                match tr.body() {
+            let composites: Vec<_> = wf
+                .net()
+                .transitions()
+                .iter()
+                .filter_map(|tr| match tr.body() {
                     TransitionBody::Composite(child) => Some(child.as_ref()),
                     TransitionBody::Atomic(_) => None,
+                })
+                .collect();
+            assert_eq!(composites.len(), 1);
+            for child in composites {
+                assert_eq!(child.net().transitions().len(), 3);
+                let expected_actions = [
+                    StepLabel::try_new("fixup".to_owned())
+                        .map(|l| WorkflowAction::llm(l, CapabilityClass::Fixup)),
+                    StepLabel::try_new("verify-gate-fixup".to_owned())
+                        .map(|l| WorkflowAction::native(l, NativeOperation::VerifyGate)),
+                    StepLabel::try_new("rebase-and-integrate-fixup".to_owned())
+                        .map(|l| WorkflowAction::native(l, NativeOperation::RebaseAndIntegrate)),
+                ];
+                for (tr, expected) in child.net().transitions().iter().zip(expected_actions) {
+                    assert_eq!(expected.map(TransitionBody::Atomic), Ok(tr.body().clone()));
                 }
-            });
-            assert!(child_wf.is_some());
-            if let Some(child) = child_wf {
-                let child_labels: Vec<&str> = child
-                    .net()
-                    .transitions()
-                    .iter()
-                    .filter_map(|tr| match tr.body() {
-                        TransitionBody::Atomic(action) => Some(action.label().as_str()),
-                        TransitionBody::Composite(_) => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    child_labels,
-                    alloc::vec!["fixup", "verify-gate-fixup", "rebase-and-integrate-fixup"]
-                );
-                assert!(matches!(
-                    child.net().transitions()[0].body(),
-                    TransitionBody::Atomic(a)
-                        if a.as_llm().is_some_and(|l| *l.capability() == CapabilityClass::Fixup)
-                ));
-                assert!(matches!(
-                    child.net().transitions()[1].body(),
-                    TransitionBody::Atomic(a)
-                        if a.as_native().is_some_and(|n| *n.operation() == NativeOperation::VerifyGate)
-                ));
-                assert!(matches!(
-                    child.net().transitions()[2].body(),
-                    TransitionBody::Atomic(a)
-                        if a.as_native().is_some_and(|n| *n.operation() == NativeOperation::RebaseAndIntegrate)
-                ));
 
                 let child_tok = ColoredToken::new(3u64, 3u64, GUARD_PIPELINE_REVISE);
                 let child_done = child
@@ -640,58 +627,50 @@ mod tests {
         }
     }
 
+    mod builtin_sdlc_patterns {
+        use super::*;
+
+        #[test]
+        fn returns_all_four_builtin_patterns_in_sorted_id_order() {
+            let patterns = builtin_sdlc_patterns();
+            let ids: Vec<&str> = patterns.iter().map(|pat| pat.id().as_str()).collect();
+            assert_eq!(
+                ids,
+                alloc::vec![
+                    "core/sdlc-full-pipeline",
+                    "core/sdlc-implement-gate",
+                    "core/sdlc-integrate",
+                    "core/sdlc-review-fixup",
+                ]
+            );
+            assert_eq!(patterns[0], sdlc_full_pipeline_pattern());
+            assert_eq!(patterns[1], sdlc_implement_and_gate_pattern());
+            assert_eq!(patterns[2], sdlc_integrate_pattern());
+            assert_eq!(patterns[3], sdlc_review_and_fixup_pattern());
+        }
+    }
+
     mod register_builtin_sdlc_patterns {
         use super::*;
         use crate::action::WorkflowAction;
         use crate::pattern::Pattern;
         use symbiote_petri::GuardTag;
 
-        struct RejectingCatalog {
-            fail_on: usize,
-            calls: usize,
-        }
-
-        impl PatternCatalog<WorkflowAction, GuardTag> for RejectingCatalog {
-            fn register(
-                &mut self,
-                pattern: Pattern<WorkflowAction, GuardTag>,
-            ) -> Result<(), CatalogError> {
-                let idx = self.calls;
-                self.calls += 1;
-                if idx == self.fail_on {
-                    return Err(CatalogError::DuplicateVersion {
-                        id: pattern.id().clone(),
-                        version: pattern.version(),
-                    });
-                }
-                Ok(())
-            }
-
-            fn get(
-                &self,
-                _id: &PatternId,
-                _version: PatternVersion,
-            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                None
-            }
-
-            fn latest(&self, _id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
-                None
-            }
-
-            fn list_ids(&self) -> Vec<PatternId> {
-                Vec::new()
-            }
-        }
-
         struct RecordingCatalog {
             inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
             registered_order: Vec<PatternId>,
+            fail_on_call: Option<usize>,
+            calls: usize,
         }
 
         impl RecordingCatalog {
-            const fn new() -> Self {
-                Self { inner: InMemoryPatternCatalog::new(), registered_order: Vec::new() }
+            const fn new(fail_on_call: Option<usize>) -> Self {
+                Self {
+                    inner: InMemoryPatternCatalog::new(),
+                    registered_order: Vec::new(),
+                    fail_on_call,
+                    calls: 0,
+                }
             }
         }
 
@@ -700,6 +679,14 @@ mod tests {
                 &mut self,
                 pattern: Pattern<WorkflowAction, GuardTag>,
             ) -> Result<(), CatalogError> {
+                let idx = self.calls;
+                self.calls += 1;
+                if self.fail_on_call == Some(idx) {
+                    return Err(CatalogError::DuplicateVersion {
+                        id: pattern.id().clone(),
+                        version: pattern.version(),
+                    });
+                }
                 let id = pattern.id().clone();
                 self.inner.register(pattern)?;
                 self.registered_order.push(id);
@@ -725,7 +712,7 @@ mod tests {
 
         #[test]
         fn registers_all_four_patterns_sorted_and_rejects_duplicate_registration() {
-            let mut catalog = RecordingCatalog::new();
+            let mut catalog = RecordingCatalog::new(None);
             assert_eq!(register_builtin_sdlc_patterns(&mut catalog), Ok(()));
             assert_eq!(catalog.inner.len(), 4);
 
@@ -754,6 +741,7 @@ mod tests {
                     CatalogError::DuplicateVersion { id, version: PatternVersion::const_new::<1>() }
                 });
             assert_eq!(register_builtin_sdlc_patterns(&mut catalog).err(), expected_dup);
+            assert!(catalog.register(sdlc_integrate_pattern()).is_err());
             assert_eq!(catalog.registered_order.len(), 4);
         }
 
@@ -775,7 +763,7 @@ mod tests {
             assert_eq!(catalog.len(), 1);
             assert_eq!(catalog.list_ids(), alloc::vec![integrate.id().clone()]);
 
-            let mut rejecting = RejectingCatalog { fail_on: 1, calls: 0 };
+            let mut rejecting = RecordingCatalog::new(Some(1));
             let prop_err = register_builtin_sdlc_patterns(&mut rejecting);
             assert_eq!(
                 prop_err,
@@ -791,11 +779,20 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use alloc::borrow::ToOwned;
+    use alloc::vec::Vec;
 
     use proptest::prelude::*;
+    use symbiote_petri::{ColoredToken, GuardTag, TransitionBody, TransitionId};
 
-    use super::{builtin_sdlc_patterns, sdlc_integrate_pattern};
-    use crate::action::{MAX_TOKEN_BUDGET, ModelName, ProviderFamily, TokenBudget};
+    use super::{
+        GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS,
+        builtin_sdlc_patterns, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
+        sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
+    };
+    use crate::action::{MAX_TOKEN_BUDGET, ModelName, ProviderFamily, TokenBudget, WorkflowAction};
+    use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
+    use crate::id::{PatternId, PatternVersion};
+    use crate::pattern::Pattern;
     use crate::routing::{ModelRoute, RoutingPolicy};
 
     fn policy_from_budgets(budgets: [u32; 5]) -> Option<RoutingPolicy> {
@@ -815,6 +812,190 @@ mod proptests {
             })
     }
 
+    mod sdlc_implement_and_gate_pattern {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_charges_exact_implement_budget_across_policies(
+                budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+            ) {
+                let policy = policy_from_budgets(budgets);
+                prop_assert!(policy.is_some());
+                if let Some(policy) = policy {
+                    let pat = sdlc_implement_and_gate_pattern();
+                    prop_assert_eq!(pat.id().as_str(), "core/sdlc-implement-gate");
+                    prop_assert_eq!(pat.version(), PatternVersion::const_new::<1>());
+                    let summary = policy.summarize_workflow(pat.workflow());
+                    prop_assert!(summary.is_ok());
+                    if let Ok(summary) = summary {
+                        prop_assert_eq!(*summary.native_transitions(), 5);
+                        prop_assert_eq!(*summary.llm_transitions(), 1);
+                        prop_assert_eq!(*summary.total_transitions(), 6);
+                        prop_assert_eq!(*summary.max_llm_token_budget(), u64::from(budgets[1]));
+                    }
+                }
+            }
+        }
+    }
+
+    mod sdlc_review_and_fixup_pattern {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn charges_review_plus_fixup_and_routes_both_guards_deterministically(
+                budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                clean_branch in any::<bool>(),
+                token_id in 1u64..=10_000u64,
+            ) {
+                let policy = policy_from_budgets(budgets);
+                prop_assert!(policy.is_some());
+                if let Some(policy) = policy {
+                    let pat = sdlc_review_and_fixup_pattern();
+                    prop_assert_eq!(pat.id().as_str(), "core/sdlc-review-fixup");
+                    prop_assert_eq!(pat.version(), PatternVersion::const_new::<1>());
+                    let summary = policy.summarize_workflow(pat.workflow());
+                    prop_assert!(summary.is_ok());
+                    if let Ok(summary) = summary {
+                        prop_assert_eq!(*summary.native_transitions(), 3);
+                        prop_assert_eq!(*summary.llm_transitions(), 2);
+                        prop_assert_eq!(*summary.total_transitions(), 5);
+                        prop_assert_eq!(
+                            *summary.max_llm_token_budget(),
+                            u64::from(budgets[2]) + u64::from(budgets[3])
+                        );
+                    }
+
+                    let wf = pat.workflow();
+                    let guard = if clean_branch { GUARD_REVIEW_CLEAN } else { GUARD_REVIEW_FINDINGS };
+                    let tok = ColoredToken::new(token_id, token_id, guard);
+                    let after_review = wf
+                        .fire(&wf.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)
+                        .ok();
+                    prop_assert!(after_review.is_some());
+                    if let Some(after_review) = after_review {
+                        if clean_branch {
+                            prop_assert!(!wf.is_enabled(after_review.marking(), TransitionId::const_new::<3>(), &[0]));
+                            let done = wf.fire(after_review.marking(), TransitionId::const_new::<2>(), &[0], &tok).ok();
+                            prop_assert_eq!(done.map(|r| r.marking().count_at(wf.exit())), Some(1));
+                        } else {
+                            prop_assert!(!wf.is_enabled(after_review.marking(), TransitionId::const_new::<2>(), &[0]));
+                            let done = wf
+                                .fire(after_review.marking(), TransitionId::const_new::<3>(), &[0], &tok)
+                                .ok()
+                                .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &tok).ok())
+                                .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<5>(), &[0], &tok).ok());
+                            prop_assert_eq!(done.map(|r| r.marking().count_at(wf.exit())), Some(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod sdlc_integrate_pattern {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_incurs_zero_llm_budget_across_all_policies(
+                budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+            ) {
+                let policy = policy_from_budgets(budgets);
+                prop_assert!(policy.is_some());
+                if let Some(policy) = policy {
+                    let pat = sdlc_integrate_pattern();
+                    prop_assert_eq!(pat.id().as_str(), "core/sdlc-integrate");
+                    prop_assert_eq!(pat.version(), PatternVersion::const_new::<1>());
+                    let summary = policy.summarize_workflow(pat.workflow());
+                    prop_assert!(summary.is_ok());
+                    if let Ok(summary) = summary {
+                        prop_assert_eq!(*summary.native_transitions(), 3);
+                        prop_assert_eq!(*summary.llm_transitions(), 0);
+                        prop_assert_eq!(*summary.total_transitions(), 3);
+                        prop_assert_eq!(*summary.max_llm_token_budget(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    mod sdlc_full_pipeline_pattern {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn charges_three_llm_steps_and_routes_both_guards_and_nested_child(
+                budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+                approved in any::<bool>(),
+                token_id in 1u64..=10_000u64,
+            ) {
+                let policy = policy_from_budgets(budgets);
+                prop_assert!(policy.is_some());
+                if let Some(policy) = policy {
+                    let pat = sdlc_full_pipeline_pattern();
+                    prop_assert_eq!(pat.id().as_str(), "core/sdlc-full-pipeline");
+                    prop_assert_eq!(pat.version(), PatternVersion::const_new::<1>());
+                    let summary = policy.summarize_workflow(pat.workflow());
+                    prop_assert!(summary.is_ok());
+                    if let Ok(summary) = summary {
+                        prop_assert_eq!(*summary.native_transitions(), 6);
+                        prop_assert_eq!(*summary.llm_transitions(), 3);
+                        prop_assert_eq!(*summary.total_transitions(), 9);
+                        prop_assert_eq!(
+                            *summary.max_llm_token_budget(),
+                            u64::from(budgets[1]) + u64::from(budgets[2]) + u64::from(budgets[3])
+                        );
+                    }
+
+                    let wf = pat.workflow();
+                    let guard = if approved { GUARD_PIPELINE_APPROVED } else { GUARD_PIPELINE_REVISE };
+                    let tok = ColoredToken::new(token_id, token_id, guard);
+                    let at_decision = wf
+                        .fire(&wf.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)
+                        .ok()
+                        .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &tok).ok())
+                        .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<3>(), &[0], &tok).ok())
+                        .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &tok).ok());
+                    prop_assert!(at_decision.is_some());
+                    if let Some(at_decision) = at_decision {
+                        let branch_tid = if approved {
+                            prop_assert!(!wf.is_enabled(at_decision.marking(), TransitionId::const_new::<6>(), &[0]));
+                            TransitionId::const_new::<5>()
+                        } else {
+                            prop_assert!(!wf.is_enabled(at_decision.marking(), TransitionId::const_new::<5>(), &[0]));
+                            let composites: Vec<_> = wf
+                                .net()
+                                .transitions()
+                                .iter()
+                                .filter_map(|tr| match tr.body() {
+                                    TransitionBody::Composite(c) => Some(c.as_ref()),
+                                    TransitionBody::Atomic(_) => None,
+                                })
+                                .collect();
+                            prop_assert_eq!(composites.len(), 1);
+                            for child in composites {
+                                let child_done = child
+                                    .fire(&child.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)
+                                    .ok()
+                                    .and_then(|r| child.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &tok).ok())
+                                    .and_then(|r| child.fire(r.marking(), TransitionId::const_new::<3>(), &[0], &tok).ok());
+                                prop_assert_eq!(child_done.map(|r| r.marking().count_at(child.exit())), Some(1));
+                            }
+                            TransitionId::const_new::<6>()
+                        };
+                        let done = wf
+                            .fire(at_decision.marking(), branch_tid, &[0], &tok)
+                            .ok()
+                            .and_then(|r| wf.fire(r.marking(), TransitionId::const_new::<7>(), &[0], &tok).ok());
+                        prop_assert_eq!(done.map(|r| r.marking().count_at(wf.exit())), Some(1));
+                    }
+                }
+            }
+        }
+    }
+
     mod builtin_sdlc_patterns {
         use super::*;
 
@@ -826,7 +1007,11 @@ mod proptests {
                 let policy = policy_from_budgets(budgets);
                 prop_assert!(policy.is_some());
                 if let Some(policy) = policy {
-                    for pattern in builtin_sdlc_patterns() {
+                    let patterns = builtin_sdlc_patterns();
+                    for window in patterns.windows(2) {
+                        prop_assert!(window[0].id() < window[1].id());
+                    }
+                    for pattern in patterns {
                         let summary = policy.summarize_workflow(pattern.workflow());
                         prop_assert!(summary.is_ok());
                         if let Ok(summary) = summary {
@@ -847,6 +1032,106 @@ mod proptests {
                         prop_assert_eq!(*summary.max_llm_token_budget(), 0);
                     }
                 }
+            }
+        }
+    }
+
+    mod register_builtin_sdlc_patterns {
+        use super::*;
+
+        struct PropRecordingCatalog {
+            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+            order: Vec<PatternId>,
+            fail_on_call: Option<usize>,
+            calls: usize,
+        }
+
+        impl PropRecordingCatalog {
+            const fn new(fail_on_call: Option<usize>) -> Self {
+                Self {
+                    inner: InMemoryPatternCatalog::new(),
+                    order: Vec::new(),
+                    fail_on_call,
+                    calls: 0,
+                }
+            }
+        }
+
+        impl PatternCatalog<WorkflowAction, GuardTag> for PropRecordingCatalog {
+            fn register(
+                &mut self,
+                pattern: Pattern<WorkflowAction, GuardTag>,
+            ) -> Result<(), CatalogError> {
+                let call = self.calls;
+                self.calls += 1;
+                if self.fail_on_call == Some(call) {
+                    return Err(CatalogError::DuplicateVersion {
+                        id: pattern.id().clone(),
+                        version: pattern.version(),
+                    });
+                }
+                let id = pattern.id().clone();
+                self.inner.register(pattern)?;
+                self.order.push(id);
+                Ok(())
+            }
+
+            fn get(
+                &self,
+                id: &PatternId,
+                version: PatternVersion,
+            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.get(id, version)
+            }
+
+            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.latest(id)
+            }
+
+            fn list_ids(&self) -> Vec<PatternId> {
+                self.inner.list_ids()
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn registers_in_sorted_order_and_preflights_any_pre_registered_builtin_atomically(
+                pre_idx in 0usize..4usize,
+                fail_idx in 0usize..4usize,
+            ) {
+                let mut fresh = PropRecordingCatalog::new(None);
+                prop_assert_eq!(register_builtin_sdlc_patterns(&mut fresh), Ok(()));
+                let expected: Vec<PatternId> =
+                    builtin_sdlc_patterns().into_iter().map(|p| p.id().clone()).collect();
+                prop_assert_eq!(fresh.order.clone(), expected.clone());
+                prop_assert_eq!(fresh.list_ids(), expected.clone());
+                prop_assert!(fresh.latest(&expected[pre_idx]).is_some());
+                prop_assert_eq!(fresh.inner.len(), 4);
+
+                let pre_pattern = builtin_sdlc_patterns()[pre_idx].clone();
+                prop_assert!(fresh.register(pre_pattern.clone()).is_err());
+                let mut partial = PropRecordingCatalog::new(None);
+                prop_assert_eq!(partial.inner.register(pre_pattern.clone()), Ok(()));
+                let err = register_builtin_sdlc_patterns(&mut partial);
+                prop_assert_eq!(
+                    err,
+                    Err(CatalogError::DuplicateVersion {
+                        id: pre_pattern.id().clone(),
+                        version: pre_pattern.version(),
+                    })
+                );
+                prop_assert_eq!(partial.inner.len(), 1);
+                prop_assert!(partial.order.is_empty());
+
+                let mut failing = PropRecordingCatalog::new(Some(fail_idx));
+                let prop_err = register_builtin_sdlc_patterns(&mut failing);
+                prop_assert_eq!(
+                    prop_err,
+                    Err(CatalogError::DuplicateVersion {
+                        id: expected[fail_idx].clone(),
+                        version: PatternVersion::const_new::<1>(),
+                    })
+                );
             }
         }
     }
