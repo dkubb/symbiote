@@ -259,6 +259,7 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
 
         let effective_timeout =
             effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
+        let start_mono = self.clock.now();
         let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms {
             let now_epoch = self.clock.now_epoch_millis();
             if now_epoch.has_reached(deadline_epoch) {
@@ -273,11 +274,11 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
                 .min(http_timeout_ms(effective_timeout));
             request.timeout_secs =
                 http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-            let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+            let live_deadline = start_mono.saturating_add_millis(remaining_ms);
             (Some(remaining_ms), live_deadline)
         } else {
             request.timeout_secs = effective_timeout;
-            (None, self.clock.now().saturating_add_millis(http_timeout_ms(effective_timeout)))
+            (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
         };
 
         let response = match budget_ms {
@@ -483,9 +484,20 @@ struct LiveExchange<H> {
     handle: H,
     state: LiveExchangeState,
     deadline: MonotonicInstant,
+    deadline_epoch_ms: Option<EpochMillis>,
 }
 
 impl<H: SpawnedHttpRequest> LiveExchange<H> {
+    fn is_expired<C: ClockPort>(
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
+        clock: &C,
+    ) -> bool {
+        clock.now().has_reached(deadline)
+            || deadline_epoch_ms
+                .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline))
+    }
+
     fn poll_step<C: ClockPort>(&mut self, job_id: JobId, clock: &C) -> Option<CompletedHttpJob> {
         match self.state {
             LiveExchangeState::Running => self.poll_running(job_id, clock),
@@ -495,7 +507,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     }
 
     fn poll_running<C: ClockPort>(&mut self, job_id: JobId, clock: &C) -> Option<CompletedHttpJob> {
-        if clock.now().has_reached(self.deadline) {
+        if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
             if self.handle.cancel().is_ok() {
                 return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
             }
@@ -508,7 +520,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.try_poll() {
             Ok(Some(response)) => {
-                if clock.now().has_reached(self.deadline) {
+                if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
                     return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
                 }
                 Some(CompletedHttpJob {
@@ -555,22 +567,22 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.poll_stop_status() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
-                let now = clock.now();
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
                     *reason,
                     &response,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ));
             }
             HttpStopStatus::ConfirmedStopped => {
-                let now = clock.now();
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     *reason,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ));
             }
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => {}
@@ -595,32 +607,36 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.poll_stop_status() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
-                let now = clock.now();
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
                     reason,
                     &response,
-                    now,
+                    clock,
                     self.deadline,
+                    self.deadline_epoch_ms,
                 ))
             }
-            HttpStopStatus::ConfirmedStopped => {
-                let now = clock.now();
-                Some(Self::complete_after_confirmed_stop(job_id, reason, now, self.deadline))
-            }
+            HttpStopStatus::ConfirmedStopped => Some(Self::complete_after_confirmed_stop(
+                job_id,
+                reason,
+                clock,
+                self.deadline,
+                self.deadline_epoch_ms,
+            )),
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => None,
         }
     }
 
-    fn complete_after_confirmed_stop(
+    fn complete_after_confirmed_stop<C: ClockPort>(
         job_id: JobId,
         reason: HttpStopReason,
-        now: MonotonicInstant,
+        clock: &C,
         deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
         match reason {
             HttpStopReason::Cancelled => {
-                if now.has_reached(deadline) {
+                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     HttpStopReason::Cancelled.into_confirmed_completion(job_id)
@@ -632,16 +648,17 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
     }
 
-    fn complete_after_confirmed_exit(
+    fn complete_after_confirmed_exit<C: ClockPort>(
         job_id: JobId,
         reason: HttpStopReason,
         response: &HttpResponse,
-        now: MonotonicInstant,
+        clock: &C,
         deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
         match reason {
             HttpStopReason::Cancelled => {
-                if now.has_reached(deadline) {
+                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     CompletedHttpJob {
@@ -809,6 +826,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                         self.config.timeout_secs,
                         self.spawner.max_timeout_secs(),
                     );
+                    let start_mono = self.clock.now();
                     let (budget_ms, live_deadline) = if let Some(deadline_epoch) =
                         job.deadline_epoch_ms
                     {
@@ -826,16 +844,11 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                             .min(http_timeout_ms(effective_timeout));
                         request.timeout_secs =
                             http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                        let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+                        let live_deadline = start_mono.saturating_add_millis(remaining_ms);
                         (Some(remaining_ms), live_deadline)
                     } else {
                         request.timeout_secs = effective_timeout;
-                        (
-                            None,
-                            self.clock
-                                .now()
-                                .saturating_add_millis(http_timeout_ms(effective_timeout)),
-                        )
+                        (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
                     };
 
                     let spawn_result = match budget_ms {
@@ -849,6 +862,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                             handle,
                             state: LiveExchangeState::Running,
                             deadline: live_deadline,
+                            deadline_epoch_ms: job.deadline_epoch_ms,
                         }),
                         Err(TransportError::UnconfirmedTermination(_)) => {
                             let handle = self.spawner.take_unconfirmed_stop();
@@ -3292,6 +3306,158 @@ mod tests {
                 assert_eq!(port.in_flight_count(), 0);
                 assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct ScriptedHttpClock {
+            mono: Mutex<VecDeque<u64>>,
+            epoch: Mutex<VecDeque<u64>>,
+        }
+
+        impl ClockPort for ScriptedHttpClock {
+            fn now(&self) -> MonotonicInstant {
+                let ms = self
+                    .mono
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
+                    .unwrap_or(0);
+                MonotonicInstant::from_millis(ms)
+            }
+
+            fn now_epoch_millis(&self) -> symbiote_runtime::EpochMillis {
+                let ms = self
+                    .epoch
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
+                    .unwrap_or(0);
+                symbiote_runtime::EpochMillis::from_millis(ms)
+            }
+
+            fn sleep(&self, _duration: Duration) {}
+        }
+
+        struct ReadyHttpHandle {
+            response: Option<HttpResponse>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl SpawnedHttpRequest for ReadyHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(self.response.take())
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+
+        struct ReadyHttpSpawner(VecDeque<ReadyHttpHandle>);
+
+        impl HttpTransportSpawner for ReadyHttpSpawner {
+            type Handle = ReadyHttpHandle;
+
+            fn spawn_post_json(
+                &mut self,
+                _req: &HttpRequest,
+            ) -> Result<Self::Handle, TransportError> {
+                self.0.pop_front().ok_or(TransportError::NoScriptedResponse)
+            }
+        }
+
+        #[test]
+        fn concurrent_open_responses_worker_rejects_response_after_durable_deadline() {
+            use std::sync::atomic::Ordering;
+
+            use symbiote_runtime::EpochMillis;
+
+            let checked =
+                sample_config(false).zip(TimeoutSecs::try_new(5).ok()).map(|(cfg, timeout)| {
+                    let valid_response = HttpResponse {
+                        status_code: HttpStatusCode::OK,
+                        body: json!({
+                            "id": "resp_durable",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": r#"{"outcome":1,"context_delta":["late"]}"#
+                                }]
+                            }]
+                        })
+                        .to_string(),
+                    };
+
+                    // Case 1 (Pass 41 table): durable=1000, dispatch epoch=800, poll mono=950,
+                    // poll epoch=1050 -> MUST reject as TimedOut.
+                    let clock1 = Arc::new(ScriptedHttpClock {
+                        mono: Mutex::new(VecDeque::from([800, 950])),
+                        epoch: Mutex::new(VecDeque::from([800, 1_050])),
+                    });
+                    let cancelled1 = Arc::new(AtomicBool::new(false));
+                    let mut port1 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                        cfg.clone().with_timeout_secs(timeout),
+                        ReadyHttpSpawner(VecDeque::from([ReadyHttpHandle {
+                            response: Some(valid_response.clone()),
+                            cancelled: Arc::clone(&cancelled1),
+                        }])),
+                        clock1,
+                        Vec::new(),
+                    );
+                    let mut job1 =
+                        make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+                    job1.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+                    assert_eq!(port1.dispatch(job1), Ok(()));
+                    assert_eq!(
+                        port1.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                    );
+                    assert_eq!(
+                        port1.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: JobId::const_new::<1>(),
+                            reason: FailureKind::TimedOut,
+                        })
+                    );
+                    assert!(cancelled1.load(Ordering::Acquire));
+
+                    // Case 2: Preemption between monotonic anchor (800) and epoch sample (950)
+                    // with durable=1000 anchors live_deadline=850 -> poll at mono=900, epoch=999
+                    // still rejects as TimedOut.
+                    let clock2 = Arc::new(ScriptedHttpClock {
+                        mono: Mutex::new(VecDeque::from([800, 900])),
+                        epoch: Mutex::new(VecDeque::from([950, 999])),
+                    });
+                    let cancelled2 = Arc::new(AtomicBool::new(false));
+                    let mut port2 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(timeout),
+                        ReadyHttpSpawner(VecDeque::from([ReadyHttpHandle {
+                            response: Some(valid_response),
+                            cancelled: Arc::clone(&cancelled2),
+                        }])),
+                        clock2,
+                        Vec::new(),
+                    );
+                    let mut job2 =
+                        make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+                    job2.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+                    assert_eq!(port2.dispatch(job2), Ok(()));
+                    assert_eq!(
+                        port2.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                    );
+                    assert_eq!(
+                        port2.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: JobId::const_new::<2>(),
+                            reason: FailureKind::TimedOut,
+                        })
+                    );
+                    assert!(cancelled2.load(Ordering::Acquire));
+                });
             assert_eq!(checked, Some(()));
         }
     }
