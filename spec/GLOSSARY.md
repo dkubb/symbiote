@@ -63,3 +63,5 @@ docstrings. Never introduce silent synonyms.
 | `ChildEnvPolicy` | Noun | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
 | `StdinDeliveryState` | Noun | A closed classification (`NotProvided`, `Delivered`, or `ChildExitedEarly`) recording how child process standard input bytes completed. | `stdin_broken_pipe_flag`, `epipe_bool` |
 | `ConfirmedTermination` | Noun | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |
+| `ProcessControlPort` | Noun | An injectable seam under `StdProcessRunner` abstracting child spawning, stream setup, signaling, and process-group inspection. | `os_proc_hook`, `raw_child_ops` |
+| `ManagedChildPort` | Noun | An injectable handle to one spawned child process exposing leader polling, reaping, group signaling, and process-group probes. | `child_mock`, `proc_handle_raw` |

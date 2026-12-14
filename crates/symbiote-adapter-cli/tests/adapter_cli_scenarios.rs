@@ -9,14 +9,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, ChildEnvPolicy, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
-    CliProviderConfig, CliProviderKind, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs,
-    CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ConfirmedTermination, ExitCode,
-    FakeProcessRunner, MAX_COMMAND_STDIN_BYTES, MAX_PROMPT_BYTES, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, PromptText,
-    ResponseSchemaProfile, SecretEnvVarName, SharedProcessRunner, SpawnedProcess, StdProcessRunner,
-    StdSpawnedProcess, StdinDeliveryState, SyntheticOutcome, TaskRoute, TaskRouteKey,
-    TerminationProofBasis, WorkingDir, build_command_spec, provider_response_json_schema,
+    CapabilityTaskRouter, ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CliExecutionMode,
+    CliFailureClass, CliFailureDiagnostic, CliProviderConfig, CliProviderKind, CliTaskRoute,
+    CliTimeoutSecs, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort,
+    ConfirmedTermination, ExitCode, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
+    LeaderPollStatus, MAX_COMMAND_STDIN_BYTES, MAX_PROMPT_BYTES, ManagedChildPort,
+    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessSpawner, ProcessStopStatus, ProgramName, PromptText, ResponseSchemaProfile,
+    SecretEnvVarName, SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess,
+    StdinDeliveryState, SyntheticOutcome, TaskRoute, TaskRouteKey, TerminationProofBasis,
+    WorkingDir, build_command_spec, provider_response_json_schema,
     provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
     render_routed_job_prompt_for_profile,
 };
@@ -32,7 +34,7 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, ManualClock, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -2705,4 +2707,254 @@ fn acli_19_stdin_delivery_state_confirmed_termination_and_prompt_to_stdin() {
             );
         }
     }
+}
+
+struct Acli20Child {
+    leader_polls: std::collections::VecDeque<std::io::Result<LeaderPollStatus>>,
+    try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
+    group_kills: std::collections::VecDeque<std::io::Result<GroupKillOutcome>>,
+    direct_kills: std::collections::VecDeque<std::io::Result<()>>,
+    zombie_probes: std::collections::VecDeque<std::io::Result<bool>>,
+    group_probes: std::collections::VecDeque<std::io::Result<GroupProbeStatus>>,
+    absent_probes: std::collections::VecDeque<std::io::Result<bool>>,
+    stdin_init_err: Option<String>,
+    stdout_init_err: Option<String>,
+}
+
+impl Acli20Child {
+    fn running() -> Self {
+        Self {
+            leader_polls: std::collections::VecDeque::new(),
+            try_wait_outcomes: std::collections::VecDeque::from([Ok(Some(ProcessExit::Signaled))]),
+            group_kills: std::collections::VecDeque::from([Ok(GroupKillOutcome::Signaled)]),
+            direct_kills: std::collections::VecDeque::from([Ok(())]),
+            zombie_probes: std::collections::VecDeque::new(),
+            group_probes: std::collections::VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
+            absent_probes: std::collections::VecDeque::from([Ok(true)]),
+            stdin_init_err: None,
+            stdout_init_err: None,
+        }
+    }
+}
+
+impl ManagedChildPort for Acli20Child {
+    fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+        self.leader_polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
+    }
+
+    fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+        self.try_wait_outcomes.pop_front().unwrap_or(Ok(None))
+    }
+
+    fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+        self.group_kills.pop_front().unwrap_or(Ok(GroupKillOutcome::Signaled))
+    }
+
+    fn kill_direct_child(&mut self) -> std::io::Result<()> {
+        self.direct_kills.pop_front().unwrap_or(Ok(()))
+    }
+
+    fn probe_group_has_only_zombies(&mut self) -> std::io::Result<bool> {
+        self.zombie_probes.pop_front().unwrap_or(Ok(false))
+    }
+
+    fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+        self.group_probes.pop_front().unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
+    }
+
+    fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+        self.absent_probes.pop_front().unwrap_or(Ok(true))
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        false
+    }
+}
+
+struct Acli20Control {
+    queue: std::collections::VecDeque<Acli20Child>,
+}
+
+impl ProcessControlPort for Acli20Control {
+    type Child = Acli20Child;
+
+    fn spawn_child(
+        &mut self,
+        _spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+    ) -> std::io::Result<Self::Child> {
+        self.queue.pop_front().ok_or_else(|| std::io::Error::other("queue empty"))
+    }
+
+    fn start_stdin(
+        &mut self,
+        child: &mut Self::Child,
+        stdin: &CommandStdin,
+    ) -> std::io::Result<Option<ChildStdinStream>> {
+        if let Some(detail) = child.stdin_init_err.take() {
+            return Err(std::io::Error::other(detail));
+        }
+        if stdin.is_empty() { Ok(None) } else { Ok(Some(ChildStdinStream::ready(Ok(())))) }
+    }
+
+    fn start_stdout(
+        &mut self,
+        child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        if let Some(detail) = child.stdout_init_err.take() {
+            return Err(std::io::Error::other(detail));
+        }
+        Ok(Some(ChildOutputStream::ready(Vec::new())))
+    }
+
+    fn start_stderr(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        Ok(Some(ChildOutputStream::ready(Vec::new())))
+    }
+}
+
+fn build_acli_20_control() -> Acli20Control {
+    // 1. Transient kill error followed by zombie-only EPERM -> confirms LeaderAndGroupReaped.
+    let mut zombie_eperm = Acli20Child::running();
+    zombie_eperm.group_kills = std::collections::VecDeque::from([
+        Err(std::io::Error::other("transient kill fail")),
+        Ok(GroupKillOutcome::PermissionDenied),
+    ]);
+    zombie_eperm.zombie_probes = std::collections::VecDeque::from([Ok(true)]);
+
+    // 2. Live-member EPERM -> fails closed and stays active.
+    let mut live_eperm = Acli20Child::running();
+    live_eperm.group_kills =
+        std::collections::VecDeque::from([Ok(GroupKillOutcome::PermissionDenied)]);
+    live_eperm.zombie_probes = std::collections::VecDeque::from([Ok(false)]);
+
+    // 3. RestrictedVisibility probe -> leader reaped + absent probe confirms LeaderReapedGroupAbsent.
+    let mut restricted = Acli20Child::running();
+    restricted.group_probes =
+        std::collections::VecDeque::from([Ok(GroupProbeStatus::RestrictedVisibility)]);
+    restricted.absent_probes = std::collections::VecDeque::from([Ok(true)]);
+
+    // 4. Inconclusive probe + reap error -> fails closed until next kill.
+    let mut probe_and_reap_err = Acli20Child::running();
+    probe_and_reap_err.group_probes = std::collections::VecDeque::from([
+        Err(std::io::Error::other("inconclusive probe")),
+        Ok(GroupProbeStatus::NoLiveMembers),
+    ]);
+    probe_and_reap_err.try_wait_outcomes = std::collections::VecDeque::from([
+        Err(std::io::Error::other("reap io err")),
+        Ok(Some(ProcessExit::Signaled)),
+    ]);
+
+    // 5. Abort retry exhaustion during run_with_stop_handle -> retains stop handle fail-closed.
+    let mut abort_exhausted = Acli20Child::running();
+    abort_exhausted.leader_polls = (0..32).map(|_| Ok(LeaderPollStatus::Running)).collect();
+    abort_exhausted.group_kills =
+        (0..24).map(|_| Err(std::io::Error::other("permanent kill err"))).collect();
+
+    // 6. Stream setup init failure with unconfirmed cleanup -> retains stop handle fail-closed.
+    let mut init_unconfirmed = Acli20Child::running();
+    init_unconfirmed.stdout_init_err = Some("thread spawn limit".to_owned());
+    init_unconfirmed.group_kills =
+        (0..24).map(|_| Err(std::io::Error::other("init kill blocked"))).collect();
+
+    Acli20Control {
+        queue: std::collections::VecDeque::from([
+            zombie_eperm,
+            live_eperm,
+            restricted,
+            probe_and_reap_err,
+            abort_exhausted,
+            init_unconfirmed,
+        ]),
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-20`).
+#[test]
+fn acli_20_process_control_port_injects_kill_permission_probe_reap_abort_and_init_faults() {
+    let clock = Arc::new(ManualClock::new());
+    let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        build_acli_20_control(),
+        CliTimeoutSecs::const_new::<1>(),
+    );
+    let Ok(program) = ProgramName::from_str("sim-cli") else {
+        return;
+    };
+    let spec = CommandSpec {
+        program,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+
+    // 1. Transient kill error then zombie-only PermissionDenied -> ConfirmedStopped(LeaderAndGroupReaped).
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut h1) = spawned {
+        assert!(h1.kill().is_err());
+        assert_eq!(h1.kill(), Ok(()));
+        let status = h1.poll_stop_status();
+        assert_eq!(
+            status.termination().map(ConfirmedTermination::basis),
+            Some(TerminationProofBasis::LeaderAndGroupReaped)
+        );
+    }
+
+    // 2. Live-member PermissionDenied -> stays StillRunning fail-closed.
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut h2) = spawned {
+        assert!(h2.kill().is_err());
+        assert_eq!(h2.poll_stop_status(), ProcessStopStatus::StillRunning);
+    }
+
+    // 3. RestrictedVisibility -> ConfirmedStopped(LeaderReapedGroupAbsent).
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut h3) = spawned {
+        assert_eq!(h3.kill(), Ok(()));
+        assert_eq!(
+            h3.poll_stop_status().termination().map(ConfirmedTermination::basis),
+            Some(TerminationProofBasis::LeaderReapedGroupAbsent)
+        );
+    }
+
+    // 4. Inconclusive probe then reap error -> both fail closed, third kill confirms.
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut h4) = spawned {
+        assert!(
+            matches!(h4.kill(), Err(ProcessError::IoFailed(ref d)) if d.contains("inconclusive"))
+        );
+        assert!(
+            matches!(h4.kill(), Err(ProcessError::IoFailed(ref d)) if d.contains("reap io err"))
+        );
+        assert_eq!(h4.kill(), Ok(()));
+        assert!(h4.poll_stop_status().is_confirmed());
+    }
+
+    // 5. Abort retry exhaustion during run_with_stop_handle -> Unconfirmed + retained handle.
+    let exhausted =
+        runner.run_with_stop_handle(&spec, Some(CliTimeoutSecs::const_new::<1>()), Some(5), None);
+    assert!(matches!(
+        exhausted,
+        Err(ProcessFailure::Unconfirmed {
+            error: ProcessError::UnconfirmedTermination(_),
+            stop_handle: Some(_),
+        })
+    ));
+
+    // 6. Stream init failure with unconfirmed cleanup -> Unconfirmed + retained handle.
+    let init_fail =
+        runner.spawn_with_stop_handle(&spec, Some(CliTimeoutSecs::const_new::<1>()), None);
+    assert!(matches!(
+        init_fail,
+        Err(ProcessFailure::Unconfirmed {
+            error: ProcessError::UnconfirmedTermination(ref d),
+            stop_handle: Some(_),
+        }) if d.contains("thread spawn limit")
+    ));
 }

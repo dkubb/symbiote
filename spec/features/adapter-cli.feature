@@ -179,3 +179,12 @@ Feature: Local CLI provider adapter for agy and codex
       When PromptText converts infallibly into CommandStdin and StdProcessRunner runs commands with empty stdin, consumed stdin, and early-exit broken-pipe stdin
       Then ProcessOutput records StdinDeliveryState as NotProvided, Delivered, and ChildExitedEarly respectively
       And ProcessStopStatus returns ConfirmedStopped carrying a sealed ConfirmedTermination witness only after process-group termination and reaping complete
+
+  Rule: StdProcessRunner exposes injectable ProcessControlPort and ManagedChildPort seams
+
+    @ACLI-20
+    Scenario: Injectable ProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults
+      Given a StdProcessRunner constructed with ManualClock and an injectable ProcessControlPort returning ManagedChildPort handles
+      When the ProcessControlPort injects transient and permanent kill errors, PermissionDenied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window failures, abort retry exhaustion, and stream setup init failures
+      Then zombie-only PermissionDenied and restricted-visibility post-reap absence confirm termination with sealed ConfirmedTermination witnesses
+      And live-member PermissionDenied, inconclusive probes, reap errors, abort exhaustion, and unconfirmed init-cleanup retain stop handles fail-closed without releasing capacity prematurely

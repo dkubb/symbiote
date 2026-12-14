@@ -109,7 +109,10 @@ pub use crate::plan_chaos::{
 };
 pub use crate::ports::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
 #[cfg(feature = "adapters")]
-pub use crate::ports::{SimHttpTransport, SimProcessRunner};
+pub use crate::ports::{
+    SimChildScript, SimHttpTransport, SimManagedChild, SimOutputPlan, SimProcessControlPort,
+    SimProcessRunner, SimStdinPlan,
+};
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{
     CAP_AUDIT, CAP_CODE, CAP_DRAFT, CAP_INLINE_CHECK, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,

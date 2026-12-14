@@ -5242,6 +5242,16 @@ struct PublicTraitManifestEntry {
 const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-cli",
+        trait_name: "ManagedChildPort",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "ProcessControlPort",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
         trait_name: "ProcessRunner",
         kind: PublicTraitKind::Port,
     },
@@ -7962,6 +7972,16 @@ struct CompositionRootAllowance {
 
 /// Closed list of concrete real-world port implementations across the workspace.
 const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorldPort] = &[
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "OsManagedChild",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "OsProcessControl",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
     ConcreteRealWorldPort {
         crate_name: "symbiote-adapter-cli",
         type_name: "StdProcessRunner",

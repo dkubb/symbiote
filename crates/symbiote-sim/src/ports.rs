@@ -6,10 +6,20 @@
 
 use core::time::Duration;
 use std::collections::BTreeMap;
+#[cfg(feature = "adapters")]
+use std::collections::VecDeque;
+#[cfg(feature = "adapters")]
+use std::io;
+#[cfg(feature = "adapters")]
+use std::sync::Arc;
+#[cfg(feature = "adapters")]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 #[cfg(feature = "adapters")]
 use symbiote_adapter_cli::{
-    CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput, ProcessRunner,
+    ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CommandSpec, CommandStdin,
+    FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, ManagedChildPort,
+    ProcessControlPort, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
 };
 #[cfg(feature = "adapters")]
 use symbiote_adapter_llm::{
@@ -348,6 +358,331 @@ impl HttpTransport for SimHttpTransport {
     #[inline]
     fn prepare_threaded_with(&mut self, request: &HttpRequest, fallback: Self) -> Self {
         Self { inner: self.inner.prepare_threaded_with(request, fallback.inner) }
+    }
+}
+
+/// Scripted standard-input plan for one [`SimManagedChild`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimStdinPlan {
+    /// Follow the invoked [`CommandSpec`]: omit stdin when empty, or resolve
+    /// cleanly as delivered when non-empty.
+    FromSpec,
+    /// Resolve standard input with an early-exit [`io::ErrorKind::BrokenPipe`].
+    BrokenPipe,
+    /// Resolve standard input with a fatal write error.
+    WriteError(String),
+    /// Fail [`ProcessControlPort::start_stdin`] during handle initialization.
+    InitError(String),
+}
+
+/// Scripted standard-output or standard-error plan for one [`SimManagedChild`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimOutputPlan {
+    /// Complete cleanly with the given byte buffer.
+    Bytes(Vec<u8>),
+    /// Fail stream draining with an I/O error detail.
+    StreamError(String),
+    /// Fail [`ProcessControlPort::start_stdout`] or
+    /// [`ProcessControlPort::start_stderr`] during handle initialization.
+    InitError(String),
+}
+
+/// Deterministic fault-injection script for one simulated child process under
+/// [`SimProcessControlPort`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimChildScript {
+    /// Queued [`ManagedChildPort::poll_leader_state`] responses.
+    pub leader_polls: VecDeque<Result<LeaderPollStatus, String>>,
+    /// Queued [`ManagedChildPort::try_wait_exit`] responses.
+    pub try_wait_outcomes: VecDeque<Result<Option<ProcessExit>, String>>,
+    /// Queued [`ManagedChildPort::kill_process_group`] responses.
+    pub group_kill_outcomes: VecDeque<Result<GroupKillOutcome, String>>,
+    /// Queued [`ManagedChildPort::kill_direct_child`] responses.
+    pub direct_kill_outcomes: VecDeque<Result<(), String>>,
+    /// Queued [`ManagedChildPort::probe_group_has_only_zombies`] responses.
+    pub zombie_probe_outcomes: VecDeque<Result<bool, String>>,
+    /// Queued [`ManagedChildPort::probe_group_stopped`] responses.
+    pub group_probe_outcomes: VecDeque<Result<GroupProbeStatus, String>>,
+    /// Queued [`ManagedChildPort::probe_reaped_group_absent`] responses.
+    pub reaped_absent_outcomes: VecDeque<Result<bool, String>>,
+    /// Scripted standard-input setup and delivery behavior.
+    pub stdin_plan: SimStdinPlan,
+    /// Scripted standard-output setup and capture behavior.
+    pub stdout_plan: SimOutputPlan,
+    /// Scripted standard-error setup and capture behavior.
+    pub stderr_plan: SimOutputPlan,
+}
+
+#[cfg(feature = "adapters")]
+impl SimChildScript {
+    /// Construct a script for a child that immediately exits as an unreaped
+    /// zombie and yields `exit`, `stdout`, and `stderr` cleanly.
+    #[must_use]
+    pub fn completed(
+        exit: ProcessExit,
+        stdout: impl Into<Vec<u8>>,
+        stderr: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            leader_polls: VecDeque::from([Ok(LeaderPollStatus::ExitedUnreaped)]),
+            try_wait_outcomes: VecDeque::from([Ok(Some(exit))]),
+            group_kill_outcomes: VecDeque::from([Ok(GroupKillOutcome::Signaled)]),
+            direct_kill_outcomes: VecDeque::from([Ok(())]),
+            zombie_probe_outcomes: VecDeque::new(),
+            group_probe_outcomes: VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
+            reaped_absent_outcomes: VecDeque::from([Ok(true)]),
+            stdin_plan: SimStdinPlan::FromSpec,
+            stdout_plan: SimOutputPlan::Bytes(stdout.into()),
+            stderr_plan: SimOutputPlan::Bytes(stderr.into()),
+        }
+    }
+
+    /// Construct a script for a child that stays running until explicitly
+    /// terminated and reaped cleanly with [`ProcessExit::Signaled`].
+    #[must_use]
+    pub fn running() -> Self {
+        Self {
+            leader_polls: VecDeque::new(),
+            try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::Signaled))]),
+            group_kill_outcomes: VecDeque::from([Ok(GroupKillOutcome::Signaled)]),
+            direct_kill_outcomes: VecDeque::from([Ok(())]),
+            zombie_probe_outcomes: VecDeque::new(),
+            group_probe_outcomes: VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
+            reaped_absent_outcomes: VecDeque::from([Ok(true)]),
+            stdin_plan: SimStdinPlan::FromSpec,
+            stdout_plan: SimOutputPlan::Bytes(Vec::new()),
+            stderr_plan: SimOutputPlan::Bytes(Vec::new()),
+        }
+    }
+}
+
+#[cfg(feature = "adapters")]
+#[derive(Debug, Default)]
+struct SimProcessControlCounters {
+    spawn_count: AtomicUsize,
+    group_kill_calls: AtomicUsize,
+    direct_kill_calls: AtomicUsize,
+    zombie_probe_calls: AtomicUsize,
+    group_probe_calls: AtomicUsize,
+    reaped_absent_probe_calls: AtomicUsize,
+}
+
+/// Deterministic [`ManagedChildPort`] simulator handle spawned by
+/// [`SimProcessControlPort`].
+///
+/// Overrides [`ManagedChildPort::adopt_orphan_on_drop`] to `false` so dropping
+/// unconfirmed simulated handles never spawns real-clock background threads.
+#[cfg(feature = "adapters")]
+#[derive(Debug)]
+pub struct SimManagedChild {
+    script: SimChildScript,
+    counters: Arc<SimProcessControlCounters>,
+}
+
+#[cfg(feature = "adapters")]
+impl ManagedChildPort for SimManagedChild {
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+        self.script
+            .leader_polls
+            .pop_front()
+            .unwrap_or(Ok(LeaderPollStatus::Running))
+            .map_err(io::Error::other)
+    }
+
+    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+        self.script.try_wait_outcomes.pop_front().unwrap_or(Ok(None)).map_err(io::Error::other)
+    }
+
+    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+        let _ = self.counters.group_kill_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script
+            .group_kill_outcomes
+            .pop_front()
+            .unwrap_or(Ok(GroupKillOutcome::Signaled))
+            .map_err(io::Error::other)
+    }
+
+    fn kill_direct_child(&mut self) -> io::Result<()> {
+        let _ = self.counters.direct_kill_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script.direct_kill_outcomes.pop_front().unwrap_or(Ok(())).map_err(io::Error::other)
+    }
+
+    fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+        let _ = self.counters.zombie_probe_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script.zombie_probe_outcomes.pop_front().unwrap_or(Ok(false)).map_err(io::Error::other)
+    }
+
+    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+        let _ = self.counters.group_probe_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script
+            .group_probe_outcomes
+            .pop_front()
+            .unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
+            .map_err(io::Error::other)
+    }
+
+    fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+        let _ = self.counters.reaped_absent_probe_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.script.reaped_absent_outcomes.pop_front().unwrap_or(Ok(true)).map_err(io::Error::other)
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        false
+    }
+}
+
+/// Deterministic [`ProcessControlPort`] simulator for injecting child spawn,
+/// signal, permission, probe, reap, and stream-init faults into
+/// [`symbiote_adapter_cli::StdProcessRunner`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Default, Clone)]
+pub struct SimProcessControlPort {
+    queue: VecDeque<Result<SimChildScript, String>>,
+    recorded_specs: Vec<CommandSpec>,
+    recorded_env_policies: Vec<ChildEnvPolicy>,
+    counters: Arc<SimProcessControlCounters>,
+}
+
+#[cfg(feature = "adapters")]
+impl SimProcessControlPort {
+    /// Construct an empty [`SimProcessControlPort`] with zero scripted children.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue one scripted [`SimChildScript`] to return from the next
+    /// [`ProcessControlPort::spawn_child`] call.
+    pub fn push_child(&mut self, script: SimChildScript) {
+        self.queue.push_back(Ok(script));
+    }
+
+    /// Enqueue a spawn-time failure to return from the next
+    /// [`ProcessControlPort::spawn_child`] call.
+    pub fn push_spawn_error(&mut self, detail: impl Into<String>) {
+        self.queue.push_back(Err(detail.into()));
+    }
+
+    /// Return all recorded [`CommandSpec`] invocations in exact spawn order.
+    #[inline]
+    #[must_use]
+    pub fn recorded_specs(&self) -> &[CommandSpec] {
+        &self.recorded_specs
+    }
+
+    /// Return all recorded [`ChildEnvPolicy`] values in exact spawn order.
+    #[inline]
+    #[must_use]
+    pub fn recorded_env_policies(&self) -> &[ChildEnvPolicy] {
+        &self.recorded_env_policies
+    }
+
+    /// Return the total number of [`ProcessControlPort::spawn_child`] attempts.
+    #[inline]
+    #[must_use]
+    pub fn spawn_count(&self) -> usize {
+        self.counters.spawn_count.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the total number of [`ManagedChildPort::kill_process_group`] calls.
+    #[inline]
+    #[must_use]
+    pub fn group_kill_calls(&self) -> usize {
+        self.counters.group_kill_calls.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the total number of [`ManagedChildPort::kill_direct_child`] calls.
+    #[inline]
+    #[must_use]
+    pub fn direct_kill_calls(&self) -> usize {
+        self.counters.direct_kill_calls.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the total number of [`ManagedChildPort::probe_group_has_only_zombies`] calls.
+    #[inline]
+    #[must_use]
+    pub fn zombie_probe_calls(&self) -> usize {
+        self.counters.zombie_probe_calls.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the total number of [`ManagedChildPort::probe_group_stopped`] calls.
+    #[inline]
+    #[must_use]
+    pub fn group_probe_calls(&self) -> usize {
+        self.counters.group_probe_calls.load(AtomicOrdering::Acquire)
+    }
+
+    /// Return the total number of [`ManagedChildPort::probe_reaped_group_absent`] calls.
+    #[inline]
+    #[must_use]
+    pub fn reaped_absent_probe_calls(&self) -> usize {
+        self.counters.reaped_absent_probe_calls.load(AtomicOrdering::Acquire)
+    }
+}
+
+#[cfg(feature = "adapters")]
+fn start_sim_output(plan: &SimOutputPlan) -> io::Result<Option<ChildOutputStream>> {
+    match plan {
+        SimOutputPlan::Bytes(bytes) => Ok(Some(ChildOutputStream::ready(bytes.clone()))),
+        SimOutputPlan::StreamError(detail) => Ok(Some(ChildOutputStream::ready_error(detail))),
+        SimOutputPlan::InitError(detail) => Err(io::Error::other(detail.clone())),
+    }
+}
+
+#[cfg(feature = "adapters")]
+impl ProcessControlPort for SimProcessControlPort {
+    type Child = SimManagedChild;
+
+    fn spawn_child(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+    ) -> io::Result<Self::Child> {
+        let _ = self.counters.spawn_count.fetch_add(1, AtomicOrdering::AcqRel);
+        self.recorded_specs.push(spec.clone());
+        self.recorded_env_policies.push(env_policy.clone());
+        let next = self
+            .queue
+            .pop_front()
+            .ok_or_else(|| io::Error::other("no scripted child remaining"))?;
+        let script = next.map_err(io::Error::other)?;
+        Ok(SimManagedChild { script, counters: Arc::clone(&self.counters) })
+    }
+
+    fn start_stdin(
+        &mut self,
+        child: &mut Self::Child,
+        stdin: &CommandStdin,
+    ) -> io::Result<Option<ChildStdinStream>> {
+        match &child.script.stdin_plan {
+            SimStdinPlan::FromSpec => {
+                if stdin.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(ChildStdinStream::ready(Ok(()))))
+                }
+            }
+            SimStdinPlan::BrokenPipe => Ok(Some(ChildStdinStream::ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated broken pipe",
+            ))))),
+            SimStdinPlan::WriteError(detail) => {
+                Ok(Some(ChildStdinStream::ready(Err(io::Error::other(detail.clone())))))
+            }
+            SimStdinPlan::InitError(detail) => Err(io::Error::other(detail.clone())),
+        }
+    }
+
+    fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
+        start_sim_output(&child.script.stdout_plan)
+    }
+
+    fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
+        start_sim_output(&child.script.stderr_plan)
     }
 }
 
@@ -1215,6 +1550,243 @@ mod tests {
                     Ok(())
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_child_script {
+        use symbiote_adapter_cli::{
+            GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, ProcessExit,
+        };
+
+        use super::super::{SimChildScript, SimOutputPlan, SimStdinPlan};
+
+        #[test]
+        fn completed_and_running_builders_populate_expected_defaults() {
+            let done =
+                SimChildScript::completed(ProcessExit::SUCCESS, b"out".to_vec(), b"err".to_vec());
+            assert_eq!(done.leader_polls.front(), Some(&Ok(LeaderPollStatus::ExitedUnreaped)));
+            assert_eq!(done.try_wait_outcomes.front(), Some(&Ok(Some(ProcessExit::SUCCESS))));
+            assert_eq!(done.group_kill_outcomes.front(), Some(&Ok(GroupKillOutcome::Signaled)));
+            assert_eq!(done.direct_kill_outcomes.front(), Some(&Ok(())));
+            assert_eq!(
+                done.group_probe_outcomes.front(),
+                Some(&Ok(GroupProbeStatus::NoLiveMembers))
+            );
+            assert_eq!(done.reaped_absent_outcomes.front(), Some(&Ok(true)));
+            assert_eq!(done.stdin_plan, SimStdinPlan::FromSpec);
+            assert_eq!(done.stdout_plan, SimOutputPlan::Bytes(b"out".to_vec()));
+            assert_eq!(done.stderr_plan, SimOutputPlan::Bytes(b"err".to_vec()));
+
+            let running = SimChildScript::running();
+            assert!(running.leader_polls.is_empty());
+            assert_eq!(running.try_wait_outcomes.front(), Some(&Ok(Some(ProcessExit::Signaled))));
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_managed_child {
+        use std::collections::VecDeque;
+
+        use symbiote_adapter_cli::{
+            ChildEnvPolicy, CommandArgs, CommandSpec, CommandStdin, GroupKillOutcome,
+            GroupProbeStatus, LeaderPollStatus, ManagedChildPort as _, ProcessControlPort as _,
+            ProcessExit, ProgramName,
+        };
+
+        use super::super::{SimChildScript, SimProcessControlPort};
+
+        #[test]
+        fn replays_scripted_faults_and_disables_orphan_adoption_on_drop() -> Result<(), String> {
+            let mut control = SimProcessControlPort::new();
+            let mut script = SimChildScript::running();
+            script.leader_polls =
+                VecDeque::from([Ok(LeaderPollStatus::Running), Err("poll err".to_owned())]);
+            script.try_wait_outcomes = VecDeque::from([
+                Ok(None),
+                Ok(Some(ProcessExit::Signaled)),
+                Err("reap err".to_owned()),
+            ]);
+            script.group_kill_outcomes = VecDeque::from([
+                Ok(GroupKillOutcome::PermissionDenied),
+                Err("gkill err".to_owned()),
+            ]);
+            script.direct_kill_outcomes = VecDeque::from([Ok(()), Err("dkill err".to_owned())]);
+            script.zombie_probe_outcomes = VecDeque::from([Ok(true), Err("zprobe err".to_owned())]);
+            script.group_probe_outcomes = VecDeque::from([
+                Ok(GroupProbeStatus::RestrictedVisibility),
+                Err("gprobe err".to_owned()),
+            ]);
+            script.reaped_absent_outcomes =
+                VecDeque::from([Ok(false), Err("absent err".to_owned())]);
+            control.push_child(script);
+
+            let spec = CommandSpec {
+                program: ProgramName::try_new("agy".to_owned()).map_err(|err| err.to_string())?,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let mut child = control
+                .spawn_child(&spec, &ChildEnvPolicy::minimal())
+                .map_err(|err| err.to_string())?;
+            assert!(!child.adopt_orphan_on_drop());
+            assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
+            assert!(child.poll_leader_state().is_err());
+            assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
+
+            assert_eq!(child.try_wait_exit().ok(), Some(None));
+            assert_eq!(child.try_wait_exit().ok(), Some(Some(ProcessExit::Signaled)));
+            assert!(child.try_wait_exit().is_err());
+            assert_eq!(child.try_wait_exit().ok(), Some(None));
+
+            assert_eq!(child.kill_process_group().ok(), Some(GroupKillOutcome::PermissionDenied));
+            assert!(child.kill_process_group().is_err());
+            assert_eq!(child.kill_process_group().ok(), Some(GroupKillOutcome::Signaled));
+
+            assert!(child.kill_direct_child().is_ok());
+            assert!(child.kill_direct_child().is_err());
+            assert!(child.kill_direct_child().is_ok());
+
+            assert_eq!(child.probe_group_has_only_zombies().ok(), Some(true));
+            assert!(child.probe_group_has_only_zombies().is_err());
+            assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
+
+            assert_eq!(
+                child.probe_group_stopped().ok(),
+                Some(GroupProbeStatus::RestrictedVisibility)
+            );
+            assert!(child.probe_group_stopped().is_err());
+            assert_eq!(child.probe_group_stopped().ok(), Some(GroupProbeStatus::NoLiveMembers));
+
+            assert_eq!(child.probe_reaped_group_absent().ok(), Some(false));
+            assert!(child.probe_reaped_group_absent().is_err());
+            assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
+
+            assert_eq!(control.spawn_count(), 1);
+            assert_eq!(control.group_kill_calls(), 3);
+            assert_eq!(control.direct_kill_calls(), 3);
+            assert_eq!(control.zombie_probe_calls(), 3);
+            assert_eq!(control.group_probe_calls(), 3);
+            assert_eq!(control.reaped_absent_probe_calls(), 3);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_process_control_port {
+        use std::sync::Arc;
+
+        use symbiote_adapter_cli::{
+            ChildEnvPolicy, CommandArgs, CommandSpec, CommandStdin, ProcessControlPort as _,
+            ProcessError, ProcessExit, ProcessOutput, ProcessRunner as _, ProgramName,
+            StdProcessRunner, StdinDeliveryState,
+        };
+
+        use super::super::{
+            SimChildScript, SimClock, SimOutputPlan, SimProcessControlPort, SimStdinPlan,
+        };
+
+        fn sample_spec(stdin: &str) -> Result<CommandSpec, String> {
+            Ok(CommandSpec {
+                program: ProgramName::try_new("codex".to_owned()).map_err(|err| err.to_string())?,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::try_new(stdin.to_owned()).map_err(|err| err.to_string())?,
+                working_dir: None,
+            })
+        }
+
+        #[test]
+        fn drives_std_process_runner_across_stdin_output_and_spawn_plans() -> Result<(), String> {
+            let clock = Arc::new(SimClock::new());
+            let mut control = SimProcessControlPort::new();
+            control.push_child(SimChildScript::completed(
+                ProcessExit::SUCCESS,
+                b"a".to_vec(),
+                Vec::new(),
+            ));
+            let mut broken_pipe =
+                SimChildScript::completed(ProcessExit::SUCCESS, b"b".to_vec(), Vec::new());
+            broken_pipe.stdin_plan = SimStdinPlan::BrokenPipe;
+            control.push_child(broken_pipe);
+            let mut write_err =
+                SimChildScript::completed(ProcessExit::SUCCESS, Vec::new(), Vec::new());
+            write_err.stdin_plan = SimStdinPlan::WriteError("disk full".to_owned());
+            control.push_child(write_err);
+            let mut init_err =
+                SimChildScript::completed(ProcessExit::SUCCESS, Vec::new(), Vec::new());
+            init_err.stdin_plan = SimStdinPlan::InitError("stdin init".to_owned());
+            control.push_child(init_err);
+            let mut stream_err =
+                SimChildScript::completed(ProcessExit::SUCCESS, Vec::new(), Vec::new());
+            stream_err.stdout_plan = SimOutputPlan::StreamError("stdout read".to_owned());
+            control.push_child(stream_err);
+            let mut out_init_err =
+                SimChildScript::completed(ProcessExit::SUCCESS, Vec::new(), Vec::new());
+            out_init_err.stderr_plan = SimOutputPlan::InitError("stderr init".to_owned());
+            control.push_child(out_init_err);
+            control.push_spawn_error("enoent");
+
+            let mut runner = StdProcessRunner::with_clock_and_control(clock, control);
+            let spec_nonempty = sample_spec("prompt")?;
+            let spec_empty = sample_spec("")?;
+
+            assert_eq!(
+                runner.run(&spec_nonempty),
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "a", "")
+                    .with_stdin_delivery(StdinDeliveryState::Delivered))
+            );
+            assert_eq!(
+                runner.run(&spec_nonempty),
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "b", "")
+                    .with_stdin_delivery(StdinDeliveryState::ChildExitedEarly))
+            );
+            assert!(matches!(
+                runner.run(&spec_nonempty),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("disk full")
+            ));
+            assert!(matches!(
+                runner.run(&spec_empty),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("stdin init")
+            ));
+            assert!(matches!(
+                runner.run(&spec_empty),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("stdout read")
+            ));
+            assert!(matches!(
+                runner.run(&spec_empty),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("stderr init")
+            ));
+            assert!(matches!(
+                runner.run(&spec_empty),
+                Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("enoent")
+            ));
+            assert!(matches!(
+                runner.run(&spec_empty),
+                Err(ProcessError::SpawnFailed { ref detail, .. })
+                    if detail.contains("no scripted child remaining")
+            ));
+            assert_eq!(runner.control().recorded_specs().len(), 8);
+            assert_eq!(runner.control().recorded_env_policies().len(), 8);
+            assert_eq!(runner.control().recorded_env_policies()[0], ChildEnvPolicy::minimal());
+
+            // Also cover direct ProcessControlPort::start_stdin with empty stdin.
+            let mut direct = SimProcessControlPort::new();
+            direct.push_child(SimChildScript::completed(
+                ProcessExit::SUCCESS,
+                Vec::new(),
+                Vec::new(),
+            ));
+            let mut child = direct
+                .spawn_child(&spec_empty, &ChildEnvPolicy::minimal())
+                .map_err(|err| err.to_string())?;
+            assert!(
+                direct
+                    .start_stdin(&mut child, &spec_empty.stdin)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            );
+            Ok(())
         }
     }
 }
@@ -2237,6 +2809,81 @@ mod proptests {
                         prop_assert_eq!(worker_a.post_json(&req_a), Ok(expected_resp));
                         prop_assert_eq!(worker_b.post_json(&req_b), Err(expected_err));
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_child_script {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{ExitCode, ProcessExit};
+
+        use super::super::{SimChildScript, SimOutputPlan};
+
+        proptest! {
+            #[test]
+            fn completed_preserves_exit_and_stream_payloads(
+                code in any::<u8>(),
+                stdout in prop::collection::vec(any::<u8>(), 0..=32),
+                stderr in prop::collection::vec(any::<u8>(), 0..=32),
+            ) {
+                let exit = ProcessExit::Exited(ExitCode::new(code));
+                let script = SimChildScript::completed(exit, stdout.clone(), stderr.clone());
+                prop_assert_eq!(script.try_wait_outcomes.front(), Some(&Ok(Some(exit))));
+                prop_assert_eq!(script.stdout_plan, SimOutputPlan::Bytes(stdout));
+                prop_assert_eq!(script.stderr_plan, SimOutputPlan::Bytes(stderr));
+            }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_process_control_port {
+        use std::sync::Arc;
+
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{
+            CommandArgs, CommandSpec, CommandStdin, ProcessExit, ProcessOutput, ProcessRunner as _,
+            ProgramName, StdProcessRunner, StdinDeliveryState,
+        };
+
+        use super::super::{SimChildScript, SimClock, SimProcessControlPort};
+
+        proptest! {
+            #[test]
+            fn runs_queued_completed_scripts_in_fifo_order(
+                payloads in prop::collection::vec("[a-z0-9]{1,16}", 1..=6),
+            ) {
+                let clock = Arc::new(SimClock::new());
+                let mut control = SimProcessControlPort::new();
+                for payload in &payloads {
+                    control.push_child(SimChildScript::completed(
+                        ProcessExit::SUCCESS,
+                        payload.as_bytes().to_vec(),
+                        Vec::new(),
+                    ));
+                }
+                let mut runner = StdProcessRunner::with_clock_and_control(clock, control);
+                if let Ok(program) = ProgramName::try_new("codex".to_owned()) {
+                    let spec = CommandSpec {
+                        program,
+                        args: CommandArgs::empty(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    for payload in &payloads {
+                        prop_assert_eq!(
+                            runner.run(&spec),
+                            Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                payload.clone(),
+                                String::new()
+                            )
+                            .with_stdin_delivery(StdinDeliveryState::NotProvided))
+                        );
+                    }
+                    prop_assert_eq!(runner.control().spawn_count(), payloads.len());
+                    prop_assert_eq!(runner.control().recorded_specs().len(), payloads.len());
                 }
             }
         }

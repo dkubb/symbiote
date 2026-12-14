@@ -1194,7 +1194,7 @@ impl OrphanStopHandle for BoxedSpawnedProcess {
     }
 }
 
-impl<C: ManagedChild + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
+impl<C: ManagedChildPort + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
     fn try_confirm_stopped(&mut self) -> bool {
         self.kill().is_ok() || self.poll_stop_status().is_confirmed()
     }
@@ -1782,12 +1782,137 @@ where
     command
 }
 
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupKillOutcome {
+/// Closed outcome of sending a termination signal to a child's process group.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GroupKillOutcome {
+    /// Termination signal was delivered to the managed process group.
+    #[verin(wire = "signaled")]
     Signaled,
+    /// The original process group no longer existed (`ESRCH`); the direct child
+    /// leader must still be signaled in case it moved to another process group.
+    #[verin(wire = "no_such_process_group")]
     NoSuchProcessGroup,
+    /// Signaling the process group returned permission denied (`EPERM`); callers
+    /// must verify whether every remaining member is a zombie before treating
+    /// the signal as satisfied.
+    #[verin(wire = "permission_denied")]
     PermissionDenied,
+}
+
+/// Closed outcome of probing whether live members remain in a managed process group.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GroupProbeStatus {
+    /// Zero live non-zombie members remain in the managed process group.
+    #[verin(wire = "no_live_members")]
+    NoLiveMembers,
+    /// At least one live member still exists in the managed process group.
+    #[verin(wire = "live_members_remain")]
+    LiveMembersRemain,
+    /// Host process visibility is restricted (for example `/proc` with
+    /// `hidepid`), so callers must reap the leader after signaling and confirm
+    /// group absence separately.
+    #[verin(wire = "restricted_visibility")]
+    RestrictedVisibility,
+}
+
+/// Non-destructive leader process poll state reported by [`ManagedChildPort::poll_leader_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeaderPollStatus {
+    /// Direct child leader is still executing.
+    Running,
+    /// Direct child leader has exited as a zombie and has not yet been reaped.
+    ExitedUnreaped,
+    /// Direct child leader was already reaped with its captured [`ProcessExit`].
+    Reaped(ProcessExit),
+}
+
+verin::verus! {
+    impl GroupKillOutcome {
+        /// Spec predicate for [`Self::requires_direct_child_kill`].
+        pub open spec fn spec_requires_direct_child_kill(self) -> bool {
+            self == GroupKillOutcome::Signaled || self == GroupKillOutcome::NoSuchProcessGroup
+        }
+
+        /// Spec predicate for [`Self::requires_zombie_probe`].
+        pub open spec fn spec_requires_zombie_probe(self) -> bool {
+            self == GroupKillOutcome::PermissionDenied
+        }
+
+        /// Return `true` when the direct child leader must also be signaled after
+        /// this process-group kill outcome.
+        #[inline]
+        #[must_use]
+        pub const fn requires_direct_child_kill(self) -> (out: bool)
+            ensures
+                out == self.spec_requires_direct_child_kill(),
+        {
+            matches!(self, Self::Signaled | Self::NoSuchProcessGroup)
+        }
+
+        /// Return `true` when a zombie-only group inspection is required before
+        /// accepting this outcome.
+        #[inline]
+        #[must_use]
+        pub const fn requires_zombie_probe(self) -> (out: bool)
+            ensures
+                out == self.spec_requires_zombie_probe(),
+        {
+            matches!(self, Self::PermissionDenied)
+        }
+    }
+
+    /// Formal proof that [`GroupKillOutcome::requires_direct_child_kill`] and
+    /// [`GroupKillOutcome::requires_zombie_probe`] cleanly partition all
+    /// process-group kill outcomes.
+    pub proof fn lemma_group_kill_outcome_partition(outcome: GroupKillOutcome)
+        ensures
+            outcome.spec_requires_direct_child_kill() != outcome.spec_requires_zombie_probe(),
+    {
+    }
+
+    impl GroupProbeStatus {
+        /// Spec predicate for [`Self::confirms_no_live_members`].
+        pub open spec fn spec_confirms_no_live_members(self) -> bool {
+            self == GroupProbeStatus::NoLiveMembers
+        }
+
+        /// Spec predicate for [`Self::requires_post_reap_absence_probe`].
+        pub open spec fn spec_requires_post_reap_absence_probe(self) -> bool {
+            self == GroupProbeStatus::RestrictedVisibility
+        }
+
+        /// Return `true` if and only if the probe proved zero live members remain.
+        #[inline]
+        #[must_use]
+        pub const fn confirms_no_live_members(self) -> (out: bool)
+            ensures
+                out == self.spec_confirms_no_live_members(),
+        {
+            matches!(self, Self::NoLiveMembers)
+        }
+
+        /// Return `true` when restricted process visibility requires reaping the
+        /// leader and running a post-reap group-absence probe.
+        #[inline]
+        #[must_use]
+        pub const fn requires_post_reap_absence_probe(self) -> (out: bool)
+            ensures
+                out == self.spec_requires_post_reap_absence_probe(),
+        {
+            matches!(self, Self::RestrictedVisibility)
+        }
+    }
+
+    /// Formal proof that direct confirmation and restricted-visibility fallback
+    /// are mutually exclusive states of [`GroupProbeStatus`].
+    pub proof fn lemma_group_probe_status_disjoint(status: GroupProbeStatus)
+        ensures
+            !(status.spec_confirms_no_live_members()
+                && status.spec_requires_post_reap_absence_probe()),
+    {
+    }
 }
 
 #[cfg(unix)]
@@ -1811,14 +1936,6 @@ fn kill_process_group(pgid: u32) -> io::Result<GroupKillOutcome> {
         return Ok(GroupKillOutcome::PermissionDenied);
     }
     Err(io::Error::other("process group kill exited unsuccessfully"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupStopState {
-    NoLiveMembers,
-    LiveMembersRemain,
-    #[cfg(any(target_os = "linux", test))]
-    RestrictedVisibility,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1849,7 +1966,7 @@ fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> Option<bool
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_ps_group_stop_state(stdout: &str, pgid: u32) -> Option<GroupStopState> {
+fn parse_ps_group_stop_state(stdout: &str, pgid: u32) -> Option<GroupProbeStatus> {
     let mut saw_any_row = false;
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -1865,10 +1982,10 @@ fn parse_ps_group_stop_state(stdout: &str, pgid: u32) -> Option<GroupStopState> 
         }
         saw_any_row = true;
         if !stat.starts_with('Z') {
-            return Some(GroupStopState::LiveMembersRemain);
+            return Some(GroupProbeStatus::LiveMembersRemain);
         }
     }
-    saw_any_row.then_some(GroupStopState::NoLiveMembers)
+    saw_any_row.then_some(GroupProbeStatus::NoLiveMembers)
 }
 
 #[cfg(unix)]
@@ -2002,7 +2119,7 @@ fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
+fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupProbeStatus> {
     #[cfg(target_os = "macos")]
     {
         let pgid_arg = pgid.to_string();
@@ -2019,18 +2136,18 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
                 .ok_or_else(|| io::Error::other("inconclusive process group inspection"));
         }
         if process_group_is_absent_via_kill_zero(pgid)? {
-            return Ok(GroupStopState::NoLiveMembers);
+            return Ok(GroupProbeStatus::NoLiveMembers);
         }
         Err(io::Error::other("inconclusive process group inspection"))
     }
     #[cfg(target_os = "linux")]
     {
         if process_group_is_absent_via_kill_zero(pgid)? {
-            return Ok(GroupStopState::NoLiveMembers);
+            return Ok(GroupProbeStatus::NoLiveMembers);
         }
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
         if !proc_mountinfo_has_unrestricted_visibility(&mountinfo) {
-            return Ok(GroupStopState::RestrictedVisibility);
+            return Ok(GroupProbeStatus::RestrictedVisibility);
         }
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
@@ -2068,18 +2185,18 @@ fn probe_process_group_stopped(pgid: u32) -> io::Result<GroupStopState> {
             let status = String::from_utf8_lossy(&status_bytes);
             match parse_proc_status_is_waitable_zombie(&status) {
                 Some(true) => {}
-                Some(false) => return Ok(GroupStopState::LiveMembersRemain),
+                Some(false) => return Ok(GroupProbeStatus::LiveMembersRemain),
                 None => {
                     return Err(io::Error::other("malformed /proc status during group inspection"));
                 }
             }
         }
-        Ok(GroupStopState::NoLiveMembers)
+        Ok(GroupProbeStatus::NoLiveMembers)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         if process_group_is_absent_via_kill_zero(pgid)? {
-            Ok(GroupStopState::NoLiveMembers)
+            Ok(GroupProbeStatus::NoLiveMembers)
         } else {
             Err(io::Error::other("inconclusive process group inspection"))
         }
@@ -2263,12 +2380,10 @@ impl OutputStreamSlot {
         Self { rx: Some(rx), bytes: Vec::new(), error: None }
     }
 
-    #[cfg(test)]
     const fn ready_ok(bytes: Vec<u8>) -> Self {
         Self { rx: None, bytes, error: None }
     }
 
-    #[cfg(test)]
     const fn ready_err(detail: String) -> Self {
         Self { rx: None, bytes: Vec::new(), error: Some(detail) }
     }
@@ -2335,6 +2450,10 @@ struct StreamSlots {
 }
 
 impl StreamSlots {
+    const fn empty() -> Self {
+        Self { stdin: None, stdout: None, stderr: None }
+    }
+
     fn clear(&mut self) {
         self.stdin = None;
         self.stdout = None;
@@ -2395,110 +2514,427 @@ impl StreamSlots {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeaderPoll {
-    Running,
-    ExitedUnreaped,
-    #[cfg(not(unix))]
-    Reaped(ProcessExit),
+/// Injectable child standard-input stream tracked by [`StdProcessRunner`].
+pub struct ChildStdinStream(StreamSlot<()>);
+
+impl fmt::Debug for ChildStdinStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match &self.0 {
+            StreamSlot::Pending(_) => "Pending",
+            StreamSlot::Ready(Ok(())) => "Ready(Ok)",
+            StreamSlot::Ready(Err(_)) => "Ready(Err)",
+        };
+        f.debug_tuple("ChildStdinStream").field(&state).finish()
+    }
 }
 
-trait ManagedChild {
-    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll>;
-    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
-    fn send_kill(&mut self) -> io::Result<()>;
-    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
-        Ok(GroupStopState::NoLiveMembers)
+impl ChildStdinStream {
+    /// Spawn a background writer thread pumping `payload` into `pipe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if spawning the stdin writer thread fails.
+    pub fn from_writer<W: io::Write + Send + 'static>(
+        pipe: W,
+        payload: Vec<u8>,
+    ) -> io::Result<Self> {
+        spawn_stdin_writer(pipe, payload).map(|rx| Self(StreamSlot::Pending(rx)))
     }
-    #[cfg(any(target_os = "linux", test))]
-    fn confirm_reaped_group_absent(&mut self) -> io::Result<bool> {
+
+    /// Construct an already-resolved [`ChildStdinStream`] carrying `result`.
+    #[inline]
+    #[must_use]
+    pub const fn ready(result: io::Result<()>) -> Self {
+        Self(StreamSlot::Ready(result))
+    }
+
+    /// Construct a pending [`ChildStdinStream`] fed by an external [`mpsc::Receiver`].
+    #[inline]
+    #[must_use]
+    pub const fn pending(receiver: mpsc::Receiver<io::Result<()>>) -> Self {
+        Self(StreamSlot::Pending(receiver))
+    }
+
+    fn into_slot(self) -> StreamSlot<()> {
+        self.0
+    }
+}
+
+/// Sender half paired with a [`ChildOutputStream`].
+#[derive(Debug, Clone)]
+pub struct ChildOutputSender(mpsc::Sender<StreamChunk>);
+
+impl ChildOutputSender {
+    /// Push one chunk of output bytes to the paired [`ChildOutputStream`].
+    ///
+    /// Returns `true` while the receiving stream is still open.
+    #[must_use]
+    pub fn send_bytes(&self, chunk: Vec<u8>) -> bool {
+        self.0.send(StreamChunk::Data(chunk)).is_ok()
+    }
+
+    /// Close the paired [`ChildOutputStream`] cleanly with EOF.
+    pub fn finish(self) {
+        drop(self.0.send(StreamChunk::Eof));
+    }
+
+    /// Fail the paired [`ChildOutputStream`] with an [`io::Error`].
+    pub fn fail(self, err: io::Error) {
+        drop(self.0.send(StreamChunk::Err(err)));
+    }
+}
+
+/// Injectable child standard-output or standard-error stream tracked by [`StdProcessRunner`].
+pub struct ChildOutputStream(OutputStreamSlot);
+
+impl fmt::Debug for ChildOutputStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildOutputStream")
+            .field("pending", &self.0.rx.is_some())
+            .field("buffered_bytes", &self.0.bytes.len())
+            .field("has_error", &self.0.error.is_some())
+            .finish()
+    }
+}
+
+impl ChildOutputStream {
+    /// Spawn a background reader thread draining `pipe` up to
+    /// [`MAX_PROCESS_OUTPUT_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if spawning the output reader thread fails.
+    pub fn from_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<Self> {
+        spawn_pipe_reader(pipe).map(Self)
+    }
+
+    /// Construct an already-completed [`ChildOutputStream`] containing `bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn ready(bytes: Vec<u8>) -> Self {
+        Self(OutputStreamSlot::ready_ok(bytes))
+    }
+
+    /// Construct an already-failed [`ChildOutputStream`] reporting `detail`.
+    #[inline]
+    #[must_use]
+    pub fn ready_error(detail: impl Into<String>) -> Self {
+        Self(OutputStreamSlot::ready_err(detail.into()))
+    }
+
+    /// Construct a deterministic paired `(ChildOutputSender, ChildOutputStream)`.
+    #[must_use]
+    pub fn paired() -> (ChildOutputSender, Self) {
+        let (tx, rx) = mpsc::channel::<StreamChunk>();
+        (ChildOutputSender(tx), Self(OutputStreamSlot::pending(rx)))
+    }
+
+    fn into_slot(self) -> OutputStreamSlot {
+        self.0
+    }
+}
+
+/// Injectable handle to one spawned child process under [`StdProcessRunner`].
+///
+/// Abstracts leader polling, reaping, process-group signaling, and group
+/// membership probes so deterministic simulators can inject exact OS
+/// process-control faults across clock and scheduler interleavings.
+pub trait ManagedChildPort: Send {
+    /// Non-destructively poll whether the direct child leader is still running,
+    /// has exited as an unreaped zombie, or was already reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if inspecting the leader process state fails.
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus>;
+
+    /// Attempt a non-blocking reap of the direct child leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if reaping the child process fails.
+    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
+
+    /// Send a termination signal to the child's managed process group.
+    ///
+    /// Returning [`GroupKillOutcome::PermissionDenied`] triggers a
+    /// [`Self::probe_group_has_only_zombies`] inspection so macOS/XNU
+    /// zombie-only `EPERM` responses can be distinguished from living
+    /// unkillable members.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if issuing the process-group kill fails.
+    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome>;
+
+    /// Send a direct termination signal to the child leader itself.
+    ///
+    /// Invoked after [`GroupKillOutcome::Signaled`] and
+    /// [`GroupKillOutcome::NoSuchProcessGroup`] so a child that left its
+    /// original process group is still terminated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if signaling the direct child fails.
+    fn kill_direct_child(&mut self) -> io::Result<()>;
+
+    /// Probe whether every remaining member of the child's process group is a
+    /// zombie (including the unreaped leader) after
+    /// [`GroupKillOutcome::PermissionDenied`].
+    ///
+    /// Defaults to `Ok(false)` (fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if inspecting the process group fails.
+    fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Probe whether live members remain in the child's managed process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if probing the process group fails or is
+    /// inconclusive.
+    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+        Ok(GroupProbeStatus::NoLiveMembers)
+    }
+
+    /// Probe whether the process group is completely absent after reaping the
+    /// direct child leader under [`GroupProbeStatus::RestrictedVisibility`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the absence probe fails or is inconclusive.
+    fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
         Ok(true)
     }
+
+    /// Return `true` if dropping an active handle whose synchronous kill fails
+    /// should hand the child to a background orphan-reaper thread.
+    ///
+    /// Real OS child handles return `true`; deterministic in-memory simulator
+    /// handles override this to `false` so dropping unreapable simulated
+    /// handles never spawns real-clock background threads.
+    #[must_use]
+    fn adopt_orphan_on_drop(&self) -> bool {
+        true
+    }
 }
 
-impl ManagedChild for Child {
-    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
+/// Injectable process-control seam under [`StdProcessRunner`].
+///
+/// Abstracts child spawning and stream pump initialization while reusing
+/// [`StdProcessRunner`]'s exact deadline, drain, group-kill, reap, and
+/// init-cleanup state machines.
+pub trait ProcessControlPort {
+    /// Concrete [`ManagedChildPort`] handle returned by [`Self::spawn_child`].
+    type Child: ManagedChildPort + Send + 'static;
+
+    /// Spawn a child process for `spec` under scoped `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if spawning the executable fails.
+    fn spawn_child(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+    ) -> io::Result<Self::Child>;
+
+    /// Initialize standard-input delivery for `child` using `stdin`.
+    ///
+    /// When `stdin` is empty, implementations should close the child's standard
+    /// input pipe immediately and return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-input delivery fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stdin(
+        &mut self,
+        child: &mut Self::Child,
+        stdin: &CommandStdin,
+    ) -> io::Result<Option<ChildStdinStream>>;
+
+    /// Initialize standard-output capture for `child`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-output capture fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
+
+    /// Initialize standard-error capture for `child`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-error capture fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
+}
+
+/// Production [`ManagedChildPort`] backed by [`std::process::Child`].
+pub struct OsManagedChild {
+    child: Child,
+}
+
+impl fmt::Debug for OsManagedChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsManagedChild").field("id", &self.child.id()).finish_non_exhaustive()
+    }
+}
+
+impl ManagedChildPort for OsManagedChild {
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
         #[cfg(unix)]
         {
-            if probe_leader_is_zombie(self.id())? {
-                Ok(LeaderPoll::ExitedUnreaped)
+            if probe_leader_is_zombie(self.child.id())? {
+                Ok(LeaderPollStatus::ExitedUnreaped)
             } else {
-                Ok(LeaderPoll::Running)
+                Ok(LeaderPollStatus::Running)
             }
         }
         #[cfg(not(unix))]
         {
             match self.try_wait_exit()? {
-                Some(exit) => Ok(LeaderPoll::Reaped(exit)),
-                None => Ok(LeaderPoll::Running),
+                Some(exit) => Ok(LeaderPollStatus::Reaped(exit)),
+                None => Ok(LeaderPollStatus::Running),
             }
         }
     }
 
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
-        self.try_wait().map(|status| status.map(status_to_process_exit))
+        self.child.try_wait().map(|status| status.map(status_to_process_exit))
     }
 
-    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
+    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
         #[cfg(unix)]
         {
-            probe_process_group_stopped(self.id())
+            kill_process_group(self.child.id())
         }
         #[cfg(not(unix))]
         {
-            Ok(GroupStopState::NoLiveMembers)
+            Ok(GroupKillOutcome::Signaled)
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    fn confirm_reaped_group_absent(&mut self) -> io::Result<bool> {
+    fn kill_direct_child(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            process_group_has_only_zombies(self.child.id())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(false)
+        }
+    }
+
+    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
         #[cfg(unix)]
         {
-            process_group_is_absent_via_kill_zero(self.id())
+            probe_process_group_stopped(self.child.id())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(GroupProbeStatus::NoLiveMembers)
+        }
+    }
+
+    fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            process_group_is_absent_via_kill_zero(self.child.id())
         }
         #[cfg(not(unix))]
         {
             Ok(true)
         }
     }
+}
 
-    fn send_kill(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            match kill_process_group(self.id())? {
-                GroupKillOutcome::Signaled => {
-                    // Also signal the direct child in case it joined another process group
-                    // after spawning descendants in the original group.
-                    self.kill()
-                }
-                GroupKillOutcome::NoSuchProcessGroup => {
-                    // ESRCH on the original group can occur when the child moved to another
-                    // process group via setpgid while still alive; kill the direct child
-                    // instead of treating ESRCH as proof of exit.
-                    self.kill()
-                }
-                GroupKillOutcome::PermissionDenied => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM both when
-                        // only zombie processes remain in the group AND when living
-                        // group members cannot be signaled. Never trust leader exit
-                        // alone; confirm every member in the process group is a zombie
-                        // without reaping the leader.
-                        if process_group_has_only_zombies(self.id()).unwrap_or(false) {
-                            return Ok(());
-                        }
-                    }
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "process group kill not permitted",
-                    ))
-                }
-            }
+/// Production [`ProcessControlPort`] backed by [`std::process::Command`] and
+/// bounded pipe reader/writer threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OsProcessControl;
+
+impl OsProcessControl {
+    /// Construct the production [`OsProcessControl`] port.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ProcessControlPort for OsProcessControl {
+    type Child = OsManagedChild;
+
+    fn spawn_child(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+    ) -> io::Result<Self::Child> {
+        let mut command = build_std_command(spec, env_policy);
+        command.spawn().map(|child| OsManagedChild { child })
+    }
+
+    fn start_stdin(
+        &mut self,
+        child: &mut Self::Child,
+        stdin: &CommandStdin,
+    ) -> io::Result<Option<ChildStdinStream>> {
+        let Some(pipe) = child.child.stdin.take() else {
+            return Ok(None);
+        };
+        if stdin.is_empty() {
+            drop(pipe);
+            return Ok(None);
         }
-        #[cfg(not(unix))]
-        {
-            self.kill()
+        ChildStdinStream::from_writer(pipe, stdin.as_bytes().to_vec()).map(Some)
+    }
+
+    fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
+        match child.child.stdout.take() {
+            Some(pipe) => ChildOutputStream::from_reader(pipe).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
+        match child.child.stderr.take() {
+            Some(pipe) => ChildOutputStream::from_reader(pipe).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Result<()> {
+    match child.kill_process_group()? {
+        GroupKillOutcome::Signaled | GroupKillOutcome::NoSuchProcessGroup => {
+            // Also signal the direct child in case it moved to another process
+            // group via setpgid while still alive.
+            child.kill_direct_child()
+        }
+        GroupKillOutcome::PermissionDenied => {
+            // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM both when only
+            // zombie processes remain in the group AND when living group
+            // members cannot be signaled. Never trust leader exit alone;
+            // confirm every member in the process group is a zombie without
+            // reaping the leader.
+            if child.probe_group_has_only_zombies().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "process group kill not permitted",
+                ))
+            }
         }
     }
 }
@@ -2506,23 +2942,25 @@ impl ManagedChild for Child {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildReapState {
     Unreaped,
-    #[cfg(any(target_os = "linux", test))]
     GroupKillSentUnreaped,
-    #[cfg(any(target_os = "linux", test))]
     LeaderReapedAwaitingGroup(ProcessExit),
-    #[cfg(not(unix))]
     FullyReaped(ProcessExit),
 }
 
 enum ActiveChild<C> {
     Running(C),
-    #[cfg(any(target_os = "linux", test))]
     RunningAfterGroupKill(C),
-    Draining {
-        child: C,
-        exited_at: MonotonicInstant,
-        reap_state: ChildReapState,
-    },
+    Draining { child: C, exited_at: MonotonicInstant, reap_state: ChildReapState },
+}
+
+impl<C> ActiveChild<C> {
+    const fn child(&self) -> &C {
+        match self {
+            Self::Running(child)
+            | Self::RunningAfterGroupKill(child)
+            | Self::Draining { child, .. } => child,
+        }
+    }
 }
 
 enum ManagedLifecycle<C> {
@@ -2578,13 +3016,12 @@ impl<C, Clk> ManagedProcess<C, Clk> {
     }
 }
 
-impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
-    #[cfg(any(target_os = "linux", test))]
+impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     fn persist_reap_state(&mut self, updated: ChildReapState) {
         match self.lifecycle.as_active_mut() {
             Some(ActiveChild::Draining { reap_state, .. }) => *reap_state = updated,
             Some(ActiveChild::Running(_)) => match updated {
-                ChildReapState::Unreaped => {}
+                ChildReapState::Unreaped | ChildReapState::FullyReaped(_) => {}
                 ChildReapState::GroupKillSentUnreaped => {
                     if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
                         self.lifecycle =
@@ -2601,8 +3038,6 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                         });
                     }
                 }
-                #[cfg(not(unix))]
-                ChildReapState::FullyReaped(_) => {}
             },
             Some(ActiveChild::RunningAfterGroupKill(_)) => {
                 if matches!(updated, ChildReapState::LeaderReapedAwaitingGroup(_)) {
@@ -2629,24 +3064,20 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                 return Ok(());
             }
             Some(ActiveChild::Running(_)) => ChildReapState::Unreaped,
-            #[cfg(any(target_os = "linux", test))]
             Some(ActiveChild::RunningAfterGroupKill(_)) => ChildReapState::GroupKillSentUnreaped,
             Some(ActiveChild::Draining { reap_state, .. }) => *reap_state,
         };
-        #[cfg(not(unix))]
         if matches!(reap_state, ChildReapState::FullyReaped(_)) {
             self.lifecycle = ManagedLifecycle::Confirmed(ConfirmedTermination::from_reaped_group());
             self.streams.clear();
             return Ok(());
         }
         let outcome = match self.lifecycle.as_active_mut() {
-            Some(ActiveChild::Running(child) | ActiveChild::Draining { child, .. }) => {
-                reap_after_group_kill(child, &mut reap_state, &self.clock)
-            }
-            #[cfg(any(target_os = "linux", test))]
-            Some(ActiveChild::RunningAfterGroupKill(child)) => {
-                reap_after_group_kill(child, &mut reap_state, &self.clock)
-            }
+            Some(
+                ActiveChild::Running(child)
+                | ActiveChild::RunningAfterGroupKill(child)
+                | ActiveChild::Draining { child, .. },
+            ) => reap_after_group_kill(child, &mut reap_state, &self.clock),
             None => Ok((ProcessExit::SUCCESS, ConfirmedTermination::from_reaped_group())),
         };
         match outcome {
@@ -2656,7 +3087,6 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                 Ok(())
             }
             Err(err) => {
-                #[cfg(any(target_os = "linux", test))]
                 self.persist_reap_state(reap_state);
                 Err(err)
             }
@@ -2682,27 +3112,25 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         let leader_state = if should_probe {
             self.last_leader_probe = Some(now);
             match self.lifecycle.as_active_mut() {
-                Some(ActiveChild::Running(child)) => child
-                    .poll_leader_state()
-                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?,
-                #[cfg(any(target_os = "linux", test))]
-                Some(ActiveChild::RunningAfterGroupKill(child)) => child
-                    .poll_leader_state()
-                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?,
-                _ => LeaderPoll::Running,
+                Some(ActiveChild::Running(child) | ActiveChild::RunningAfterGroupKill(child)) => {
+                    child
+                        .poll_leader_state()
+                        .map_err(|err| ProcessError::IoFailed(err.to_string()))?
+                }
+                _ => LeaderPollStatus::Running,
             }
         } else {
-            LeaderPoll::Running
+            LeaderPollStatus::Running
         };
 
         match leader_state {
-            LeaderPoll::Running => {
+            LeaderPollStatus::Running => {
                 if self.clock.now().has_reached(self.deadline) {
                     return Err(self.abort_on_timeout());
                 }
                 return Ok(false);
             }
-            LeaderPoll::ExitedUnreaped => {
+            LeaderPollStatus::ExitedUnreaped => {
                 let exited_at = self.clock.now();
                 match self.lifecycle.take_active() {
                     Some(ActiveChild::Running(child)) => {
@@ -2712,7 +3140,6 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                             reap_state: ChildReapState::Unreaped,
                         });
                     }
-                    #[cfg(any(target_os = "linux", test))]
                     Some(ActiveChild::RunningAfterGroupKill(child)) => {
                         self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
                             child,
@@ -2724,15 +3151,20 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                     None => {}
                 }
             }
-            #[cfg(not(unix))]
-            LeaderPoll::Reaped(exit) => {
+            LeaderPollStatus::Reaped(exit) => {
                 let exited_at = self.clock.now();
-                if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
-                    self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
-                        child,
-                        exited_at,
-                        reap_state: ChildReapState::FullyReaped(exit),
-                    });
+                match self.lifecycle.take_active() {
+                    Some(
+                        ActiveChild::Running(child) | ActiveChild::RunningAfterGroupKill(child),
+                    ) => {
+                        self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
+                            child,
+                            exited_at,
+                            reap_state: ChildReapState::FullyReaped(exit),
+                        });
+                    }
+                    Some(other) => self.lifecycle = ManagedLifecycle::Active(other),
+                    None => {}
                 }
             }
         }
@@ -2774,13 +3206,10 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             }
         };
 
-        #[cfg(any(target_os = "linux", test))]
         let is_running = matches!(
             self.lifecycle.as_active(),
             Some(ActiveChild::Running(_) | ActiveChild::RunningAfterGroupKill(_))
         );
-        #[cfg(not(any(target_os = "linux", test)))]
-        let is_running = matches!(self.lifecycle.as_active(), Some(ActiveChild::Running(_)));
         if is_running && !self.advance_running_leader(&mut stream_status)? {
             return Ok(None);
         }
@@ -2804,16 +3233,14 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
         let (exit, witness) = match *reap_state {
-            #[cfg(not(unix))]
             ChildReapState::FullyReaped(already_reaped) => {
                 (already_reaped, ConfirmedTermination::from_reaped_group())
             }
-            #[cfg(any(target_os = "linux", test))]
-            ChildReapState::GroupKillSentUnreaped
+            ChildReapState::Unreaped
+            | ChildReapState::GroupKillSentUnreaped
             | ChildReapState::LeaderReapedAwaitingGroup(_) => {
                 reap_after_group_kill(child, reap_state, &self.clock)?
             }
-            ChildReapState::Unreaped => reap_after_group_kill(child, reap_state, &self.clock)?,
         };
 
         self.lifecycle = ManagedLifecycle::Confirmed(witness);
@@ -2842,22 +3269,19 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        #[cfg(any(target_os = "linux", test))]
         let mut newly_reaped: Option<ProcessExit> = None;
         let confirmed = match &mut self.lifecycle {
             ManagedLifecycle::Confirmed(witness) => ProcessStopStatus::ConfirmedStopped(*witness),
             ManagedLifecycle::OrphanAdopted => ProcessStopStatus::Inconclusive,
-            #[cfg(not(unix))]
             ManagedLifecycle::Active(ActiveChild::Draining {
                 reap_state: ChildReapState::FullyReaped(_),
                 ..
             }) => ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group()),
-            #[cfg(any(target_os = "linux", test))]
             ManagedLifecycle::Active(ActiveChild::Draining {
                 child,
                 reap_state: ChildReapState::LeaderReapedAwaitingGroup(_),
                 ..
-            }) => match child.confirm_reaped_group_absent() {
+            }) => match child.probe_reaped_group_absent() {
                 Ok(true) => ProcessStopStatus::ConfirmedStopped(
                     ConfirmedTermination::from_reaped_group_absent(),
                 ),
@@ -2865,7 +3289,6 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                 Err(_) => ProcessStopStatus::Inconclusive,
             },
             ManagedLifecycle::Active(active) => {
-                #[cfg(any(target_os = "linux", test))]
                 let can_reap_restricted = matches!(
                     active,
                     ActiveChild::RunningAfterGroupKill(_)
@@ -2875,27 +3298,26 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                         }
                 );
                 let child = match active {
-                    ActiveChild::Running(child) | ActiveChild::Draining { child, .. } => child,
-                    #[cfg(any(target_os = "linux", test))]
-                    ActiveChild::RunningAfterGroupKill(child) => child,
+                    ActiveChild::Running(child)
+                    | ActiveChild::RunningAfterGroupKill(child)
+                    | ActiveChild::Draining { child, .. } => child,
                 };
                 match child.poll_leader_state() {
-                    Ok(LeaderPoll::Running) => ProcessStopStatus::StillRunning,
-                    Ok(LeaderPoll::ExitedUnreaped) => match child.confirm_group_stopped() {
-                        Ok(GroupStopState::NoLiveMembers) => match child.try_wait_exit() {
+                    Ok(LeaderPollStatus::Running) => ProcessStopStatus::StillRunning,
+                    Ok(LeaderPollStatus::ExitedUnreaped) => match child.probe_group_stopped() {
+                        Ok(GroupProbeStatus::NoLiveMembers) => match child.try_wait_exit() {
                             Ok(Some(_)) => ProcessStopStatus::ConfirmedStopped(
                                 ConfirmedTermination::from_reaped_group(),
                             ),
                             Ok(None) => ProcessStopStatus::StillRunning,
                             Err(_) => ProcessStopStatus::Inconclusive,
                         },
-                        Ok(GroupStopState::LiveMembersRemain) => ProcessStopStatus::StillRunning,
-                        #[cfg(any(target_os = "linux", test))]
-                        Ok(GroupStopState::RestrictedVisibility) if can_reap_restricted => {
+                        Ok(GroupProbeStatus::LiveMembersRemain) => ProcessStopStatus::StillRunning,
+                        Ok(GroupProbeStatus::RestrictedVisibility) if can_reap_restricted => {
                             match child.try_wait_exit() {
                                 Ok(Some(exit)) => {
                                     newly_reaped = Some(exit);
-                                    match child.confirm_reaped_group_absent() {
+                                    match child.probe_reaped_group_absent() {
                                         Ok(true) => ProcessStopStatus::ConfirmedStopped(
                                             ConfirmedTermination::from_reaped_group_absent(),
                                         ),
@@ -2907,12 +3329,12 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                                 Err(_) => ProcessStopStatus::Inconclusive,
                             }
                         }
-                        #[cfg(any(target_os = "linux", test))]
-                        Ok(GroupStopState::RestrictedVisibility) => ProcessStopStatus::Inconclusive,
+                        Ok(GroupProbeStatus::RestrictedVisibility) => {
+                            ProcessStopStatus::Inconclusive
+                        }
                         Err(_) => ProcessStopStatus::Inconclusive,
                     },
-                    #[cfg(not(unix))]
-                    Ok(LeaderPoll::Reaped(_)) => ProcessStopStatus::ConfirmedStopped(
+                    Ok(LeaderPollStatus::Reaped(_)) => ProcessStopStatus::ConfirmedStopped(
                         ConfirmedTermination::from_reaped_group(),
                     ),
                     Err(_) => ProcessStopStatus::Inconclusive,
@@ -2922,11 +3344,8 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         if let ProcessStopStatus::ConfirmedStopped(witness) = confirmed {
             self.lifecycle = ManagedLifecycle::Confirmed(witness);
             self.streams.clear();
-        } else {
-            #[cfg(any(target_os = "linux", test))]
-            if let Some(exit) = newly_reaped {
-                self.persist_reap_state(ChildReapState::LeaderReapedAwaitingGroup(exit));
-            }
+        } else if let Some(exit) = newly_reaped {
+            self.persist_reap_state(ChildReapState::LeaderReapedAwaitingGroup(exit));
         }
         confirmed
     }
@@ -2944,39 +3363,29 @@ fn pause_reap_attempt<Clk: ClockPort>(attempt: usize, clock: &Clk) {
     }
 }
 
-fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
+fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
     child: &mut C,
     reap_state: &mut ChildReapState,
     clock: &Clk,
 ) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
-    #[cfg(any(target_os = "linux", test))]
     let needs_group_kill = !matches!(*reap_state, ChildReapState::LeaderReapedAwaitingGroup(_));
-    #[cfg(not(any(target_os = "linux", test)))]
-    let needs_group_kill = matches!(*reap_state, ChildReapState::Unreaped);
     if needs_group_kill {
-        child.send_kill().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-        #[cfg(any(target_os = "linux", test))]
-        {
-            *reap_state = ChildReapState::GroupKillSentUnreaped;
-        }
+        execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+        *reap_state = ChildReapState::GroupKillSentUnreaped;
     }
     let mut group_confirmed = false;
     for attempt in 0..BOUNDED_REAP_ATTEMPTS {
-        #[cfg(any(target_os = "linux", test))]
         let leader_unreaped = !matches!(*reap_state, ChildReapState::LeaderReapedAwaitingGroup(_));
-        #[cfg(not(any(target_os = "linux", test)))]
-        let leader_unreaped = matches!(*reap_state, ChildReapState::Unreaped);
         if !group_confirmed && leader_unreaped {
-            match child.confirm_group_stopped() {
-                Ok(GroupStopState::NoLiveMembers) => {
+            match child.probe_group_stopped() {
+                Ok(GroupProbeStatus::NoLiveMembers) => {
                     group_confirmed = true;
                 }
-                Ok(GroupStopState::LiveMembersRemain) => {
+                Ok(GroupProbeStatus::LiveMembersRemain) => {
                     pause_reap_attempt(attempt, clock);
                     continue;
                 }
-                #[cfg(any(target_os = "linux", test))]
-                Ok(GroupStopState::RestrictedVisibility) => match child.try_wait_exit() {
+                Ok(GroupProbeStatus::RestrictedVisibility) => match child.try_wait_exit() {
                     Ok(Some(exit)) => {
                         *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
                     }
@@ -2989,9 +3398,8 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
                 Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
             }
         }
-        #[cfg(any(target_os = "linux", test))]
         if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
-            match child.confirm_reaped_group_absent() {
+            match child.probe_reaped_group_absent() {
                 Ok(true) => return Ok((exit, ConfirmedTermination::from_reaped_group_absent())),
                 Ok(false) => {
                     pause_reap_attempt(attempt, clock);
@@ -3018,7 +3426,7 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
 
 const MAX_SYNC_CLEANUP_RETRIES: usize = 16;
 
-fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
+fn confirm_managed_abort<C: ManagedChildPort, Clk: ClockPort>(
     managed: &mut ManagedProcess<C, Clk>,
     primary_err: Option<&ProcessError>,
 ) -> Result<(), String> {
@@ -3044,7 +3452,7 @@ fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
     Err(format!("cleanup retries exhausted: {detail}"))
 }
 
-fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
+fn drive_managed_to_completion<C: ManagedChildPort, Clk: ClockPort>(
     managed: &mut ManagedProcess<C, Clk>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Option<ProcessOutput>, ProcessError> {
@@ -3080,7 +3488,7 @@ fn drive_managed_to_completion<C: ManagedChild, Clk: ClockPort>(
     }
 }
 
-fn cleanup_managed_on_init_error<C: ManagedChild, Clk: ClockPort>(
+fn cleanup_managed_on_init_error<C: ManagedChildPort, Clk: ClockPort>(
     managed: &mut ManagedProcess<C, Clk>,
     init_err: &io::Error,
 ) -> ProcessError {
@@ -3091,59 +3499,99 @@ fn cleanup_managed_on_init_error<C: ManagedChild, Clk: ClockPort>(
 }
 
 #[cfg(test)]
-fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
+fn kill_and_reap<C: ManagedChildPort, Clk: ClockPort>(child: &mut C, clock: &Clk) {
     let mut state = ChildReapState::Unreaped;
     drop(reap_after_group_kill(child, &mut state, clock));
 }
 
-/// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
+/// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by an injectable
+/// [`ProcessControlPort`] (defaulting to [`OsProcessControl`]).
 ///
 /// Pipes `stdin`, captures `stdout` and `stderr`, enforces a bounded per-process
 /// wall-clock timeout driven by its injected [`ClockPort`], and closes `stdin`
 /// before waiting so headless CLIs never hang reading terminal input.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StdProcessRunner<C = SystemClock> {
+pub struct StdProcessRunner<C = SystemClock, P = OsProcessControl> {
     clock: C,
+    control: P,
     timeout: CliTimeoutSecs,
     env_policy: ChildEnvPolicy,
 }
 
-impl Default for StdProcessRunner<SystemClock> {
+impl Default for StdProcessRunner<SystemClock, OsProcessControl> {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl StdProcessRunner<SystemClock> {
+impl StdProcessRunner<SystemClock, OsProcessControl> {
     /// Construct a new [`StdProcessRunner`] using [`SystemClock`],
-    /// [`CliTimeoutSecs::DEFAULT`], and [`ChildEnvPolicy::minimal`].
+    /// [`OsProcessControl`], [`CliTimeoutSecs::DEFAULT`], and
+    /// [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
     pub fn new() -> Self {
         Self {
             clock: SystemClock::new(),
+            control: OsProcessControl::new(),
             timeout: CliTimeoutSecs::DEFAULT,
             env_policy: ChildEnvPolicy::minimal(),
         }
     }
 }
 
-impl<C> StdProcessRunner<C> {
+impl<C> StdProcessRunner<C, OsProcessControl> {
     /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`],
-    /// [`CliTimeoutSecs::DEFAULT`], and [`ChildEnvPolicy::minimal`].
+    /// [`OsProcessControl`], [`CliTimeoutSecs::DEFAULT`], and
+    /// [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
     pub fn with_clock(clock: C) -> Self {
-        Self { clock, timeout: CliTimeoutSecs::DEFAULT, env_policy: ChildEnvPolicy::minimal() }
+        Self {
+            clock,
+            control: OsProcessControl::new(),
+            timeout: CliTimeoutSecs::DEFAULT,
+            env_policy: ChildEnvPolicy::minimal(),
+        }
     }
 
     /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`],
-    /// wall-clock timeout, and [`ChildEnvPolicy::minimal`].
+    /// [`OsProcessControl`], wall-clock timeout, and [`ChildEnvPolicy::minimal`].
     #[inline]
     #[must_use]
     pub fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
-        Self { clock, timeout, env_policy: ChildEnvPolicy::minimal() }
+        Self {
+            clock,
+            control: OsProcessControl::new(),
+            timeout,
+            env_policy: ChildEnvPolicy::minimal(),
+        }
+    }
+}
+
+impl<C, P> StdProcessRunner<C, P> {
+    /// Construct a [`StdProcessRunner`] with explicit [`ClockPort`] and
+    /// [`ProcessControlPort`] seams, [`CliTimeoutSecs::DEFAULT`], and
+    /// [`ChildEnvPolicy::minimal`].
+    #[inline]
+    #[must_use]
+    pub fn with_clock_and_control(clock: C, control: P) -> Self {
+        Self {
+            clock,
+            control,
+            timeout: CliTimeoutSecs::DEFAULT,
+            env_policy: ChildEnvPolicy::minimal(),
+        }
+    }
+
+    /// Construct a [`StdProcessRunner`] with explicit [`ClockPort`],
+    /// [`ProcessControlPort`], wall-clock timeout, and
+    /// [`ChildEnvPolicy::minimal`].
+    #[inline]
+    #[must_use]
+    pub fn with_clock_control_and_timeout(clock: C, control: P, timeout: CliTimeoutSecs) -> Self {
+        Self { clock, control, timeout, env_policy: ChildEnvPolicy::minimal() }
     }
 
     /// Override the bounded wall-clock timeout enforced by this runner.
@@ -3184,9 +3632,25 @@ impl<C> StdProcessRunner<C> {
     pub const fn clock(&self) -> &C {
         &self.clock
     }
+
+    /// Borrow the injected [`ProcessControlPort`].
+    #[inline]
+    #[must_use]
+    pub const fn control(&self) -> &P {
+        &self.control
+    }
+
+    /// Mutably borrow the injected [`ProcessControlPort`].
+    #[inline]
+    #[must_use]
+    pub const fn control_mut(&mut self) -> &mut P {
+        &mut self.control
+    }
 }
 
-impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C> {
+impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessRunner
+    for StdProcessRunner<C, P>
+{
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
         Some(self.timeout)
     }
@@ -3296,19 +3760,22 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
     }
 }
 
-/// Live OS child process handle returned by [`StdProcessRunner::spawn`].
+/// Live child process handle returned by [`StdProcessRunner::spawn`].
 ///
-/// Drains `stdout` and `stderr` on background threads into bounded buffers
-/// capped at [`MAX_PROCESS_OUTPUT_BYTES`] to prevent OS pipe-buffer deadlocks
-/// and unbounded buffer growth, enforces its bounded wall-clock deadline via
-/// its injected [`ClockPort`], polls both exit status and pipe completion
-/// without blocking via [`SpawnedProcess::try_wait`], and terminates plus
-/// reaps the child process group on [`SpawnedProcess::kill`] or drop.
-pub struct StdSpawnedProcess<C: ClockPort = SystemClock> {
-    inner: ManagedProcess<Child, C>,
+/// Drains `stdout` and `stderr` into bounded buffers capped at
+/// [`MAX_PROCESS_OUTPUT_BYTES`] to prevent pipe-buffer deadlocks and unbounded
+/// buffer growth, enforces its bounded wall-clock deadline via its injected
+/// [`ClockPort`], polls both exit status and stream completion without blocking
+/// via [`SpawnedProcess::try_wait`], and terminates plus reaps the child
+/// process group on [`SpawnedProcess::kill`] or drop.
+pub struct StdSpawnedProcess<
+    C: ClockPort = SystemClock,
+    M: ManagedChildPort + Send + 'static = OsManagedChild,
+> {
+    inner: ManagedProcess<M, C>,
 }
 
-impl<C: ClockPort> fmt::Debug for StdSpawnedProcess<C> {
+impl<C: ClockPort, M: ManagedChildPort + Send + 'static> fmt::Debug for StdSpawnedProcess<C, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StdSpawnedProcess")
             .field("active", &self.inner.is_active())
@@ -3316,7 +3783,9 @@ impl<C: ClockPort> fmt::Debug for StdSpawnedProcess<C> {
     }
 }
 
-impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
+impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
+    for StdSpawnedProcess<C, M>
+{
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         self.inner.try_wait()
     }
@@ -3330,38 +3799,65 @@ impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
     }
 }
 
-impl<C: ManagedChild + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
+impl<C: ManagedChildPort + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
     fn abort_or_adopt_on_drop(&mut self) {
-        if !self.is_active() {
+        let Some(active) = self.lifecycle.as_active() else {
             return;
-        }
+        };
+        let should_adopt = active.child().adopt_orphan_on_drop();
         if self.kill().is_err() {
             self.streams.clear();
             let lifecycle =
                 core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
-            let orphan = ManagedProcess {
-                lifecycle,
-                streams: StreamSlots { stdin: None, stdout: None, stderr: None },
-                clock: SystemClock::new(),
-                deadline: MonotonicInstant::ZERO,
-                timeout: self.timeout,
-                post_exit_grace_ms: self.post_exit_grace_ms,
-                leader_probe_interval_ms: self.leader_probe_interval_ms,
-                last_leader_probe: None,
-            };
-            adopt_orphan_stop_handle(orphan);
+            if should_adopt {
+                let orphan = ManagedProcess {
+                    lifecycle,
+                    streams: StreamSlots::empty(),
+                    clock: SystemClock::new(),
+                    deadline: MonotonicInstant::ZERO,
+                    timeout: self.timeout,
+                    post_exit_grace_ms: self.post_exit_grace_ms,
+                    leader_probe_interval_ms: self.leader_probe_interval_ms,
+                    last_leader_probe: None,
+                };
+                adopt_orphan_stop_handle(orphan);
+            }
         }
     }
 }
 
-impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
+impl<C: ClockPort, M: ManagedChildPort + Send + 'static> Drop for StdSpawnedProcess<C, M> {
     fn drop(&mut self) {
         self.inner.abort_or_adopt_on_drop();
     }
 }
 
-impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
-    fn abort_init_handle(mut handle: StdSpawnedProcess<C>, init_err: &io::Error) -> ProcessFailure {
+impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRunner<C, P> {
+    fn build_handle(
+        &self,
+        child: P::Child,
+        streams: StreamSlots,
+        deadline: MonotonicInstant,
+        timeout: CliTimeoutSecs,
+    ) -> StdSpawnedProcess<C, P::Child> {
+        StdSpawnedProcess {
+            inner: ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
+                streams,
+                clock: self.clock.clone(),
+                deadline,
+                timeout,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: LEADER_STATE_PROBE_INTERVAL_MS,
+                last_leader_probe: None,
+            },
+        }
+    }
+
+    fn abort_init_handle(
+        mut handle: StdSpawnedProcess<C, P::Child>,
+        init_err: &io::Error,
+    ) -> ProcessFailure {
         let err = cleanup_managed_on_init_error(&mut handle.inner, init_err);
         if handle.inner.is_active() {
             ProcessFailure::with_unconfirmed_stop(err, BoxedSpawnedProcess::new(Box::new(handle)))
@@ -3376,62 +3872,53 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
         env_policy: &ChildEnvPolicy,
         effective: CliTimeoutSecs,
         budget_ms: u64,
-    ) -> Result<StdSpawnedProcess<C>, ProcessFailure> {
+    ) -> Result<StdSpawnedProcess<C, P::Child>, ProcessFailure> {
         let deadline = self.clock.now().saturating_add_millis(budget_ms);
-        let mut command = build_std_command(spec, env_policy);
-        let mut child = command.spawn().map_err(|err| {
+        let mut child = self.control.spawn_child(spec, env_policy).map_err(|err| {
             ProcessFailure::from_error(ProcessError::SpawnFailed {
                 program: spec.program.as_str().to_owned(),
                 detail: err.to_string(),
             })
         })?;
 
-        let stdin_pipe = child.stdin.take();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let mut handle = StdSpawnedProcess {
-            inner: ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
-                streams: StreamSlots { stdin: None, stdout: None, stderr: None },
-                clock: self.clock.clone(),
-                deadline,
-                timeout: effective,
-                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                leader_probe_interval_ms: LEADER_STATE_PROBE_INTERVAL_MS,
-                last_leader_probe: None,
-            },
+        let stdin = match self.control.start_stdin(&mut child, &spec.stdin) {
+            Ok(stream) => stream.map(ChildStdinStream::into_slot),
+            Err(err) => {
+                return Err(Self::abort_init_handle(
+                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
+                    &err,
+                ));
+            }
         };
 
-        if let Some(pipe) = stdin_pipe
-            && !spec.stdin.is_empty()
-        {
-            let payload = spec.stdin.as_bytes().to_vec();
-            match spawn_stdin_writer(pipe, payload) {
-                Ok(rx) => handle.inner.streams.stdin = Some(StreamSlot::Pending(rx)),
-                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
+        let stdout = match self.control.start_stdout(&mut child) {
+            Ok(stream) => stream.map(ChildOutputStream::into_slot),
+            Err(err) => {
+                return Err(Self::abort_init_handle(
+                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
+                    &err,
+                ));
             }
-        }
+        };
 
-        if let Some(pipe) = stdout_pipe {
-            match spawn_pipe_reader(pipe) {
-                Ok(slot) => handle.inner.streams.stdout = Some(slot),
-                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
+        let stderr = match self.control.start_stderr(&mut child) {
+            Ok(stream) => stream.map(ChildOutputStream::into_slot),
+            Err(err) => {
+                return Err(Self::abort_init_handle(
+                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
+                    &err,
+                ));
             }
-        }
+        };
 
-        if let Some(pipe) = stderr_pipe {
-            match spawn_pipe_reader(pipe) {
-                Ok(slot) => handle.inner.streams.stderr = Some(slot),
-                Err(err) => return Err(Self::abort_init_handle(handle, &err)),
-            }
-        }
-
-        Ok(handle)
+        Ok(self.build_handle(child, StreamSlots { stdin, stdout, stderr }, deadline, effective))
     }
 }
 
-impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<C> {
-    type Handle = StdSpawnedProcess<C>;
+impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessSpawner
+    for StdProcessRunner<C, P>
+{
+    type Handle = StdSpawnedProcess<C, P::Child>;
 
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
         Some(self.timeout)
@@ -3708,16 +4195,28 @@ impl Drop for ThreadedProcessHandle {
 /// stores timeout ceilings lock-free outside the execution mutex) or use
 /// interior synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadedProcessSpawner<R> {
+pub struct ThreadedProcessSpawner<R, C = SystemClock> {
     runner: R,
+    clock: C,
 }
 
-impl<R> ThreadedProcessSpawner<R> {
-    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution.
+impl<R> ThreadedProcessSpawner<R, SystemClock> {
+    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution
+    /// using [`SystemClock`] for worker scheduling budget deduction.
     #[inline]
     #[must_use]
     pub const fn new(runner: R) -> Self {
-        Self { runner }
+        Self { runner, clock: SystemClock::new() }
+    }
+}
+
+impl<R, C> ThreadedProcessSpawner<R, C> {
+    /// Wrap a cloneable [`ProcessRunner`] with an explicit [`ClockPort`] for
+    /// deterministic worker scheduling budget deduction.
+    #[inline]
+    #[must_use]
+    pub const fn with_clock(runner: R, clock: C) -> Self {
+        Self { runner, clock }
     }
 
     /// Borrow the underlying [`ProcessRunner`].
@@ -3733,9 +4232,18 @@ impl<R> ThreadedProcessSpawner<R> {
     pub const fn runner_mut(&mut self) -> &mut R {
         &mut self.runner
     }
+
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
 }
 
-impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProcessSpawner<R> {
+impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 'static>
+    ProcessSpawner for ThreadedProcessSpawner<R, C>
+{
     type Handle = ThreadedProcessHandle;
 
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
@@ -3799,8 +4307,12 @@ fn dispatch_runner_with_optional_env_policy<R: ProcessRunner>(
     }
 }
 
-fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
-    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+fn remaining_budget_ms<Clk: ClockPort>(
+    started_at: MonotonicInstant,
+    clock: &Clk,
+    budget_ms: u64,
+) -> u64 {
+    let elapsed_ms = clock.now().saturating_duration_since(started_at);
     budget_ms.saturating_sub(elapsed_ms)
 }
 
@@ -3824,7 +4336,9 @@ fn shortest_cli_limit(
     effective_budget_ms.map(|ms| (effective_timeout.unwrap_or(CliTimeoutSecs::DEFAULT), ms))
 }
 
-impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
+impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 'static>
+    ThreadedProcessSpawner<R, C>
+{
     fn spawn_inner(
         &mut self,
         spec: &CommandSpec,
@@ -3832,7 +4346,8 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
-        let started_at = std::time::Instant::now();
+        let started_at = self.clock.now();
+        let worker_clock = self.clock.clone();
         let effective_limit = shortest_cli_limit(timeout, self.runner.max_timeout(), budget_ms);
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
@@ -3859,7 +4374,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                 }
                 let call_result = match effective_limit {
                     Some((limit, limit_ms)) => {
-                        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+                        let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
                         if remaining_ms == 0 {
                             Err(ProcessFailure::from_error(ProcessError::TimedOut {
                                 timeout: limit,
@@ -4302,12 +4817,14 @@ mod tests {
     use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName};
 
     use super::{
-        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination,
-        DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit, FakeProcessRunner,
+        ChildOutputStream, ChildStdinStream, CliTimeoutSecs, CommandArgs, CommandSpec,
+        CommandStdin, ConfirmedTermination, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
+        FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
         MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
-        NonZeroExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner,
-        ProcessStopStatus, ProgramName, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
-        TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
+        ManagedChildPort, NonZeroExitCode, OsProcessControl, ProcessControlPort, ProcessError,
+        ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
+        SpawnedProcess, StdProcessRunner, StdinDeliveryState, TerminationProofBasis,
+        ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -4750,6 +5267,136 @@ mod tests {
         }
     }
 
+    mod group_kill_outcome {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        #[test]
+        fn predicates_partition_closed_set_and_round_trip_wire_names() {
+            assert_eq!(GroupKillOutcome::COUNT, 3);
+            for (idx, &outcome) in GroupKillOutcome::members().iter().enumerate() {
+                assert_ne!(outcome.requires_direct_child_kill(), outcome.requires_zombie_probe());
+                assert_eq!(outcome.index(), idx);
+                assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+            }
+            assert!(GroupKillOutcome::Signaled.requires_direct_child_kill());
+            assert!(GroupKillOutcome::NoSuchProcessGroup.requires_direct_child_kill());
+            assert!(GroupKillOutcome::PermissionDenied.requires_zombie_probe());
+        }
+    }
+
+    mod group_probe_status {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        #[test]
+        fn predicates_separate_confirmed_and_restricted_states() {
+            assert_eq!(GroupProbeStatus::COUNT, 3);
+            for (idx, &status) in GroupProbeStatus::members().iter().enumerate() {
+                assert!(
+                    !(status.confirms_no_live_members()
+                        && status.requires_post_reap_absence_probe())
+                );
+                assert_eq!(status.index(), idx);
+                assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+            }
+            assert!(GroupProbeStatus::NoLiveMembers.confirms_no_live_members());
+            assert!(!GroupProbeStatus::LiveMembersRemain.confirms_no_live_members());
+            assert!(GroupProbeStatus::RestrictedVisibility.requires_post_reap_absence_probe());
+        }
+    }
+
+    mod child_stdin_stream {
+        use super::*;
+
+        #[test]
+        fn constructs_from_writer_ready_and_pending_states_with_debug() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+            let pending = ChildStdinStream::pending(rx);
+            assert!(format!("{pending:?}").contains("Pending"));
+            drop(tx);
+
+            let ready_ok = ChildStdinStream::ready(Ok(()));
+            assert!(format!("{ready_ok:?}").contains("Ready(Ok)"));
+
+            let ready_err = ChildStdinStream::ready(Err(std::io::Error::other("boom")));
+            assert!(format!("{ready_err:?}").contains("Ready(Err)"));
+
+            let writer_stream = ChildStdinStream::from_writer(std::io::sink(), b"abc".to_vec());
+            assert!(writer_stream.is_ok());
+        }
+    }
+
+    mod child_output_sender {
+        use super::*;
+
+        #[test]
+        fn sends_bytes_finish_and_fail_to_paired_stream() {
+            let (tx, stream) = ChildOutputStream::paired();
+            assert!(tx.send_bytes(b"hello".to_vec()));
+            tx.finish();
+            let mut slot = stream.into_slot();
+            assert_eq!(slot.poll("stdout"), Ok(true));
+            assert_eq!(slot.take_bytes(), b"hello");
+
+            let (err_tx, err_stream) = ChildOutputStream::paired();
+            err_tx.fail(std::io::Error::other("stream failed"));
+            let mut err_slot = err_stream.into_slot();
+            assert!(matches!(
+                err_slot.poll("stderr"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("stream failed")
+            ));
+
+            let (dropped_tx, dropped_stream) = ChildOutputStream::paired();
+            drop(dropped_stream);
+            assert!(!dropped_tx.send_bytes(b"closed".to_vec()));
+        }
+    }
+
+    mod child_output_stream {
+        use super::*;
+
+        #[test]
+        fn constructs_ready_error_and_reader_streams_with_debug() {
+            let ready = ChildOutputStream::ready(b"ok".to_vec());
+            assert!(format!("{ready:?}").contains("buffered_bytes: 2"));
+
+            let err = ChildOutputStream::ready_error("read boom");
+            assert!(format!("{err:?}").contains("has_error: true"));
+
+            let reader = ChildOutputStream::from_reader(std::io::Cursor::new(b"cursor".to_vec()));
+            assert!(reader.is_ok());
+        }
+    }
+
+    mod os_process_control {
+        use super::*;
+
+        #[test]
+        fn spawns_child_and_takes_pipes_idempotently() {
+            let mut control = OsProcessControl::new();
+            assert_eq!(control, OsProcessControl);
+
+            let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+                assert!(format!("{child:?}").contains("OsManagedChild"));
+                assert!(child.adopt_orphan_on_drop());
+                assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
+                assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
+                assert!(control.start_stdout(&mut child)?.is_some());
+                assert!(control.start_stdout(&mut child)?.is_none());
+                assert!(control.start_stderr(&mut child)?.is_some());
+                assert!(control.start_stderr(&mut child)?.is_none());
+                let clock = ManualClock::new();
+                super::super::kill_and_reap(&mut child, &clock);
+                Ok::<(), std::io::Error>(())
+            });
+            assert!(matches!(checked, Some(Ok(()))));
+        }
+    }
+
     mod std_process_runner {
         use super::*;
 
@@ -4772,6 +5419,58 @@ mod tests {
                 assert_eq!(manual.timeout(), CliTimeoutSecs::const_new::<5>());
                 assert_eq!(manual.clock().now(), MonotonicInstant::ZERO);
                 assert_eq!(manual.env_policy(), &ChildEnvPolicy::minimal());
+            }
+        }
+
+        mod with_clock_and_control {
+            use super::*;
+
+            #[test]
+            fn wires_custom_clock_and_control_with_default_timeout() {
+                let runner = StdProcessRunner::with_clock_and_control(
+                    ManualClock::new(),
+                    OsProcessControl::new(),
+                );
+                assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+                assert_eq!(runner.clock().now(), MonotonicInstant::ZERO);
+                assert_eq!(runner.control(), &OsProcessControl::new());
+            }
+        }
+
+        mod with_clock_control_and_timeout {
+            use super::*;
+
+            #[test]
+            fn wires_custom_clock_control_and_explicit_timeout() {
+                let timeout = CliTimeoutSecs::const_new::<7>();
+                let runner = StdProcessRunner::with_clock_control_and_timeout(
+                    ManualClock::new(),
+                    OsProcessControl::new(),
+                    timeout,
+                );
+                assert_eq!(runner.timeout(), timeout);
+                assert_eq!(runner.control(), &OsProcessControl::new());
+            }
+        }
+
+        mod control {
+            use super::*;
+
+            #[test]
+            fn borrows_configured_process_control_port() {
+                let runner = StdProcessRunner::new();
+                assert_eq!(runner.control(), &OsProcessControl::new());
+            }
+        }
+
+        mod control_mut {
+            use super::*;
+
+            #[test]
+            fn mutably_borrows_configured_process_control_port() {
+                let mut runner = StdProcessRunner::new();
+                let control: &mut OsProcessControl = runner.control_mut();
+                assert_eq!(*control, OsProcessControl::new());
             }
         }
 
@@ -5655,12 +6354,13 @@ mod tests {
             }
 
             struct FakeManagedChild {
-                leader_polls:
-                    std::collections::VecDeque<std::io::Result<super::super::super::LeaderPoll>>,
+                leader_polls: std::collections::VecDeque<
+                    std::io::Result<super::super::super::LeaderPollStatus>,
+                >,
                 try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
                 kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
                 group_checks: std::collections::VecDeque<
-                    std::io::Result<super::super::super::GroupStopState>,
+                    std::io::Result<super::super::super::GroupProbeStatus>,
                 >,
                 reaped_group_absent_checks: std::collections::VecDeque<std::io::Result<bool>>,
                 reap_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -5669,7 +6369,7 @@ mod tests {
 
             impl FakeManagedChild {
                 fn new(
-                    leader_polls: Vec<std::io::Result<super::super::super::LeaderPoll>>,
+                    leader_polls: Vec<std::io::Result<super::super::super::LeaderPollStatus>>,
                     try_wait_outcomes: Vec<std::io::Result<Option<ProcessExit>>>,
                     kill_outcomes: Vec<std::io::Result<()>>,
                     reap_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -5687,7 +6387,7 @@ mod tests {
 
                 fn with_group_checks(
                     mut self,
-                    checks: Vec<std::io::Result<super::super::super::GroupStopState>>,
+                    checks: Vec<std::io::Result<super::super::super::GroupProbeStatus>>,
                 ) -> Self {
                     self.group_checks = std::collections::VecDeque::from(checks);
                     self
@@ -5710,13 +6410,13 @@ mod tests {
                 }
             }
 
-            impl super::super::super::ManagedChild for FakeManagedChild {
+            impl super::super::super::ManagedChildPort for FakeManagedChild {
                 fn poll_leader_state(
                     &mut self,
-                ) -> std::io::Result<super::super::super::LeaderPoll> {
+                ) -> std::io::Result<super::super::super::LeaderPollStatus> {
                     self.leader_polls
                         .pop_front()
-                        .unwrap_or(Ok(super::super::super::LeaderPoll::Running))
+                        .unwrap_or(Ok(super::super::super::LeaderPollStatus::Running))
                 }
 
                 fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
@@ -5727,20 +6427,26 @@ mod tests {
                     out
                 }
 
-                fn send_kill(&mut self) -> std::io::Result<()> {
+                fn kill_process_group(
+                    &mut self,
+                ) -> std::io::Result<super::super::super::GroupKillOutcome> {
+                    Ok(super::super::super::GroupKillOutcome::Signaled)
+                }
+
+                fn kill_direct_child(&mut self) -> std::io::Result<()> {
                     let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     self.kill_outcomes.pop_front().unwrap_or(Ok(()))
                 }
 
-                fn confirm_group_stopped(
+                fn probe_group_stopped(
                     &mut self,
-                ) -> std::io::Result<super::super::super::GroupStopState> {
+                ) -> std::io::Result<super::super::super::GroupProbeStatus> {
                     self.group_checks
                         .pop_front()
-                        .unwrap_or(Ok(super::super::super::GroupStopState::NoLiveMembers))
+                        .unwrap_or(Ok(super::super::super::GroupProbeStatus::NoLiveMembers))
                 }
 
-                fn confirm_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+                fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
                     self.reaped_group_absent_checks.pop_front().unwrap_or(Ok(true))
                 }
             }
@@ -5751,13 +6457,13 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(LeaderPollStatus::Running)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
                     Arc::clone(&reap_calls),
@@ -5803,13 +6509,13 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running), Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::Running), Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
                     Arc::clone(&reap_calls),
@@ -5925,7 +6631,7 @@ mod tests {
             #[test]
             fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
                 use super::super::super::{
-                    GroupStopState, parse_proc_stat_pgid, parse_proc_status_is_waitable_zombie,
+                    GroupProbeStatus, parse_proc_stat_pgid, parse_proc_status_is_waitable_zombie,
                     parse_ps_group_has_only_zombies, parse_ps_group_stop_state,
                     parse_ps_leader_is_zombie, parse_ps_linux_is_waitable_zombie,
                 };
@@ -5991,15 +6697,15 @@ mod tests {
                 // Post-kill group member parsers reject live descendants and malformed rows.
                 assert_eq!(
                     parse_ps_group_stop_state("42 42 Z\n", 42),
-                    Some(GroupStopState::NoLiveMembers)
+                    Some(GroupProbeStatus::NoLiveMembers)
                 );
                 assert_eq!(
                     parse_ps_group_stop_state("42 42 Z\n43 42 Z\n", 42),
-                    Some(GroupStopState::NoLiveMembers)
+                    Some(GroupProbeStatus::NoLiveMembers)
                 );
                 assert_eq!(
                     parse_ps_group_stop_state("42 42 Z\n43 42 S\n", 42),
-                    Some(GroupStopState::LiveMembersRemain)
+                    Some(GroupProbeStatus::LiveMembersRemain)
                 );
                 assert_eq!(parse_ps_group_stop_state("", 42), None);
                 assert_eq!(parse_ps_group_stop_state("42 99 Z\n", 42), None);
@@ -6123,22 +6829,22 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupStopState, LeaderPoll, ManagedProcess,
-                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupProbeStatus, LeaderPollStatus,
+                    ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 // Case 1: send_kill succeeds (mixed-permission group), but live descendant remains
                 // throughout the bounded window -> fails without reaping leader or clearing lifecycle.
                 let reaps_live = Arc::new(AtomicUsize::new(0));
                 let live_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Ok(())],
                     Arc::clone(&reaps_live),
                 )
                 .with_group_checks(
                     (0..BOUNDED_REAP_ATTEMPTS)
-                        .map(|_| Ok(GroupStopState::LiveMembersRemain))
+                        .map(|_| Ok(GroupProbeStatus::LiveMembersRemain))
                         .collect(),
                 );
                 let mut live_managed = ManagedProcess {
@@ -6163,7 +6869,7 @@ mod tests {
                 // Case 2: inconclusive group inspection fails conservatively without reaping.
                 let reaps_inc = Arc::new(AtomicUsize::new(0));
                 let inc_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Ok(())],
                     Arc::clone(&reaps_inc),
@@ -6191,14 +6897,14 @@ mod tests {
                 // Case 3: transient live descendant exits on second check -> reaps and clears.
                 let reaps_ok = Arc::new(AtomicUsize::new(0));
                 let ok_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Ok(())],
                     Arc::clone(&reaps_ok),
                 )
                 .with_group_checks(vec![
-                    Ok(GroupStopState::LiveMembersRemain),
-                    Ok(GroupStopState::NoLiveMembers),
+                    Ok(GroupProbeStatus::LiveMembersRemain),
+                    Ok(GroupProbeStatus::NoLiveMembers),
                 ]);
                 let mut ok_managed = ManagedProcess {
                     lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
@@ -6244,19 +6950,19 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    BOUNDED_REAP_ATTEMPTS, GroupStopState, LeaderPoll, ProcessStopStatus,
+                    BOUNDED_REAP_ATTEMPTS, GroupProbeStatus, LeaderPollStatus, ProcessStopStatus,
                 };
 
                 // Case 1: Descendant-free child (e.g. /bin/true under Linux hidepid=2) reaps
                 // immediately and confirms ESRCH via kill(-pgid, 0).
                 let reaps_true = Arc::new(AtomicUsize::new(0));
                 let true_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::clone(&reaps_true),
                 )
-                .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
+                .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(vec![Ok(true)]);
                 let mut true_managed = managed_for_test(true_child);
                 assert_eq!(
@@ -6281,13 +6987,13 @@ mod tests {
                 absent_checks.push(Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")));
                 absent_checks.push(Ok(true));
                 let desc_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Ok(())],
                     Arc::clone(&reaps_desc),
                 )
                 .with_kill_counter(Arc::clone(&kills_desc))
-                .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
+                .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(absent_checks);
                 let mut desc_managed = managed_for_test(desc_child);
                 assert!(desc_managed.kill().is_err());
@@ -6304,14 +7010,14 @@ mod tests {
 
                 // Case 3: reap_after_group_kill retries pending try_wait_exit and surfaces errors.
                 let retry_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(None), Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::new(AtomicUsize::new(0)),
                 )
                 .with_group_checks(vec![
-                    Ok(GroupStopState::RestrictedVisibility),
-                    Ok(GroupStopState::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
                 ])
                 .with_reaped_group_absent_checks(vec![Err(io::Error::other("eperm")), Ok(true)]);
                 let mut retry_managed = managed_for_test(retry_child);
@@ -6320,12 +7026,12 @@ mod tests {
                 assert_eq!(retry_managed.kill(), Ok(()));
 
                 let wait_err_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Err(io::Error::other("waitpid failed"))],
                     vec![Ok(())],
                     Arc::new(AtomicUsize::new(0)),
                 )
-                .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)]);
+                .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)]);
                 let mut wait_err_managed = managed_for_test(wait_err_child);
                 assert!(matches!(
                     wait_err_managed.kill(),
@@ -6339,7 +7045,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    GroupStopState, LeaderPoll, ProcessStopStatus, confirm_managed_abort,
+                    GroupProbeStatus, LeaderPollStatus, ProcessStopStatus, confirm_managed_abort,
                 };
 
                 // First kill fails with WouldBlock while leader has exited under restricted
@@ -6349,15 +7055,18 @@ mod tests {
                 let reaps = Arc::new(AtomicUsize::new(0));
                 let kills = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped), Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![
+                        Ok(LeaderPollStatus::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
+                    ],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")), Ok(())],
                     Arc::clone(&reaps),
                 )
                 .with_kill_counter(Arc::clone(&kills))
                 .with_group_checks(vec![
-                    Ok(GroupStopState::RestrictedVisibility),
-                    Ok(GroupStopState::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
                 ])
                 .with_reaped_group_absent_checks(vec![Ok(false), Ok(true)]);
                 let mut managed = managed_for_test(child);
@@ -6372,15 +7081,15 @@ mod tests {
                 let reaps_direct = Arc::new(AtomicUsize::new(0));
                 let kills_direct = Arc::new(AtomicUsize::new(0));
                 let direct_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")), Ok(())],
                     Arc::clone(&reaps_direct),
                 )
                 .with_kill_counter(Arc::clone(&kills_direct))
                 .with_group_checks(vec![
-                    Ok(GroupStopState::RestrictedVisibility),
-                    Ok(GroupStopState::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
                 ])
                 .with_reaped_group_absent_checks(vec![Ok(true)]);
                 let mut direct_managed = managed_for_test(direct_child);
@@ -6398,7 +7107,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupStopState, LeaderPoll,
+                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupProbeStatus, LeaderPollStatus,
                     ProcessStopStatus,
                 };
 
@@ -6408,13 +7117,13 @@ mod tests {
                 let reaps_poll = Arc::new(AtomicUsize::new(0));
                 let kills_poll = Arc::new(AtomicUsize::new(0));
                 let poll_ok_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![],
                     Arc::clone(&reaps_poll),
                 )
                 .with_kill_counter(Arc::clone(&kills_poll))
-                .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
+                .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(vec![Ok(true)]);
                 let mut poll_ok_managed = managed_for_test(poll_ok_child);
                 if let Some(ActiveChild::Running(child)) = poll_ok_managed.lifecycle.take_active() {
@@ -6430,8 +7139,9 @@ mod tests {
                 // unreaped through the bounded reap window, then poll_stop_status transitions
                 // through Ok(None), Err, and Ok(Some) -> LeaderReapedAwaitingGroup.
                 let kills_pending = Arc::new(AtomicUsize::new(0));
-                let group_checks: Vec<io::Result<GroupStopState>> = (0..BOUNDED_REAP_ATTEMPTS + 3)
-                    .map(|_| Ok(GroupStopState::RestrictedVisibility))
+                let group_checks: Vec<io::Result<GroupProbeStatus>> = (0..BOUNDED_REAP_ATTEMPTS
+                    + 3)
+                    .map(|_| Ok(GroupProbeStatus::RestrictedVisibility))
                     .collect();
                 let mut wait_outcomes: Vec<io::Result<Option<ProcessExit>>> =
                     (0..BOUNDED_REAP_ATTEMPTS).map(|_| Ok(None)).collect();
@@ -6440,9 +7150,9 @@ mod tests {
                 wait_outcomes.push(Ok(Some(ProcessExit::SUCCESS)));
                 let poll_pending_child = FakeManagedChild::new(
                     vec![
-                        Ok(LeaderPoll::ExitedUnreaped),
-                        Ok(LeaderPoll::ExitedUnreaped),
-                        Ok(LeaderPoll::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
                     ],
                     wait_outcomes,
                     vec![Ok(())],
@@ -6485,13 +7195,13 @@ mod tests {
                 // kill() checks confirm_reaped_group_absent() WITHOUT calling send_kill() again.
                 let kills_eperm = Arc::new(AtomicUsize::new(0));
                 let poll_eperm_child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![],
                     Arc::new(AtomicUsize::new(0)),
                 )
                 .with_kill_counter(Arc::clone(&kills_eperm))
-                .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
+                .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(vec![Err(io::Error::other("eperm")), Ok(true)]);
                 let mut poll_eperm_managed = managed_for_test(poll_eperm_child);
                 if let Some(ActiveChild::Running(child)) =
@@ -6513,8 +7223,8 @@ mod tests {
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, GroupStopState, LeaderPoll, ManagedChild, ManagedProcess,
-                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                    ActiveChild, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
+                    ManagedChildPort, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 struct SignalingChild {
@@ -6523,9 +7233,9 @@ mod tests {
                     reaped_tx: Option<mpsc::SyncSender<()>>,
                 }
 
-                impl ManagedChild for SignalingChild {
-                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
-                        Ok(LeaderPoll::Running)
+                impl ManagedChildPort for SignalingChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                        Ok(LeaderPollStatus::Running)
                     }
 
                     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
@@ -6539,7 +7249,11 @@ mod tests {
                         }
                     }
 
-                    fn send_kill(&mut self) -> io::Result<()> {
+                    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                        Ok(GroupKillOutcome::Signaled)
+                    }
+
+                    fn kill_direct_child(&mut self) -> io::Result<()> {
                         let _ = self.kill_calls.fetch_add(1, Ordering::AcqRel);
                         if self.allow_reap.load(Ordering::Acquire) {
                             Ok(())
@@ -6548,8 +7262,8 @@ mod tests {
                         }
                     }
 
-                    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
-                        Ok(GroupStopState::NoLiveMembers)
+                    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                        Ok(GroupProbeStatus::NoLiveMembers)
                     }
                 }
 
@@ -6590,14 +7304,14 @@ mod tests {
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamChunk, StreamSlots,
                 };
 
                 let (_tx, rx) = mpsc::channel::<StreamChunk>();
                 let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::clone(&reap_calls),
@@ -6689,7 +7403,7 @@ mod tests {
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlot, StreamSlots,
                 };
 
@@ -6729,7 +7443,7 @@ mod tests {
                 // discarding the incomplete write and returning success.
                 let (_tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
                 let child_pending = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::new(AtomicUsize::new(0)),
@@ -6811,16 +7525,16 @@ mod tests {
                 use std::io;
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedChild, ManagedProcess,
-                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                    ActiveChild, GroupKillOutcome, LeaderPollStatus, ManagedChildPort,
+                    ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 struct ReapFailsOnce {
                     reap_failed: bool,
                 }
-                impl ManagedChild for ReapFailsOnce {
-                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
-                        Ok(LeaderPoll::Running)
+                impl ManagedChildPort for ReapFailsOnce {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                        Ok(LeaderPollStatus::Running)
                     }
                     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
                         if !self.reap_failed {
@@ -6829,7 +7543,10 @@ mod tests {
                         }
                         Ok(Some(ProcessExit::Signaled))
                     }
-                    fn send_kill(&mut self) -> io::Result<()> {
+                    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                        Ok(GroupKillOutcome::Signaled)
+                    }
+                    fn kill_direct_child(&mut self) -> io::Result<()> {
                         Ok(())
                     }
                 }
@@ -6861,7 +7578,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -6869,7 +7586,7 @@ mod tests {
                 let reap_calls = Arc::new(AtomicUsize::new(0));
                 let timeout = CliTimeoutSecs::const_new::<2>();
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running), Ok(LeaderPoll::Running)],
+                    vec![Ok(LeaderPollStatus::Running), Ok(LeaderPollStatus::Running)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Ok(())],
                     Arc::clone(&reap_calls),
@@ -6903,7 +7620,7 @@ mod tests {
                 let clock2 = Arc::new(ManualClock::new());
                 let reap_calls2 = Arc::new(AtomicUsize::new(0));
                 let child2 = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(LeaderPollStatus::Running)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
                     Arc::clone(&reap_calls2),
@@ -6938,7 +7655,7 @@ mod tests {
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamChunk, StreamSlots,
                 };
 
@@ -6947,7 +7664,7 @@ mod tests {
                 let clock = Arc::new(ManualClock::new());
                 let reaps = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::clone(&reaps),
@@ -6978,7 +7695,7 @@ mod tests {
                 let clock2 = Arc::new(ManualClock::new());
                 let reaps2 = Arc::new(AtomicUsize::new(0));
                 let child2 = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![Ok(Some(ProcessExit::SUCCESS))],
                     vec![Ok(())],
                     Arc::clone(&reaps2),
@@ -7014,7 +7731,7 @@ mod tests {
                 let clock3 = Arc::new(ManualClock::new());
                 let reaps3 = Arc::new(AtomicUsize::new(0));
                 let child3 = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(LeaderPollStatus::ExitedUnreaped)],
                     vec![
                         Ok(None),
                         Ok(None),
@@ -7053,29 +7770,33 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, GroupStopState, LeaderPoll, ManagedChild, ManagedProcess,
-                    POST_EXIT_STREAM_DRAIN_GRACE_MS, ProcessStopStatus, StreamSlots,
+                    ActiveChild, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
+                    ManagedChildPort, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    ProcessStopStatus, StreamSlots,
                 };
 
                 struct CountingKillChild {
-                    leader_polls: std::collections::VecDeque<io::Result<LeaderPoll>>,
-                    group_checks: std::collections::VecDeque<io::Result<GroupStopState>>,
+                    leader_polls: std::collections::VecDeque<io::Result<LeaderPollStatus>>,
+                    group_checks: std::collections::VecDeque<io::Result<GroupProbeStatus>>,
                     try_wait_outcomes: std::collections::VecDeque<io::Result<Option<ProcessExit>>>,
                     kill_calls: Arc<AtomicUsize>,
                 }
-                impl ManagedChild for CountingKillChild {
-                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
-                        self.leader_polls.pop_front().unwrap_or(Ok(LeaderPoll::Running))
+                impl ManagedChildPort for CountingKillChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                        self.leader_polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
                     }
                     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
                         self.try_wait_outcomes.pop_front().unwrap_or(Ok(None))
                     }
-                    fn send_kill(&mut self) -> io::Result<()> {
+                    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                        Ok(GroupKillOutcome::Signaled)
+                    }
+                    fn kill_direct_child(&mut self) -> io::Result<()> {
                         let _ = self.kill_calls.fetch_add(1, Ordering::AcqRel);
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))
                     }
-                    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
-                        self.group_checks.pop_front().unwrap_or(Ok(GroupStopState::NoLiveMembers))
+                    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                        self.group_checks.pop_front().unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
                     }
                 }
 
@@ -7084,14 +7805,14 @@ mod tests {
                 let kill_calls = Arc::new(AtomicUsize::new(0));
                 let child = CountingKillChild {
                     leader_polls: std::collections::VecDeque::from([
-                        Ok(LeaderPoll::Running),
+                        Ok(LeaderPollStatus::Running),
                         Err(io::Error::other("probe failed")),
-                        Ok(LeaderPoll::ExitedUnreaped),
-                        Ok(LeaderPoll::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
+                        Ok(LeaderPollStatus::ExitedUnreaped),
                     ]),
                     group_checks: std::collections::VecDeque::from([
-                        Ok(GroupStopState::LiveMembersRemain),
-                        Ok(GroupStopState::NoLiveMembers),
+                        Ok(GroupProbeStatus::LiveMembersRemain),
+                        Ok(GroupProbeStatus::NoLiveMembers),
                     ]),
                     try_wait_outcomes: std::collections::VecDeque::from([Ok(Some(
                         ProcessExit::Signaled,
@@ -7129,7 +7850,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
+                    ActiveChild, LeaderPollStatus, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, drive_managed_to_completion,
                 };
 
@@ -7140,7 +7861,7 @@ mod tests {
                 let clock1 = Arc::new(ManualClock::new());
                 let reaps1 = Arc::new(AtomicUsize::new(0));
                 let child1 = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(LeaderPollStatus::Running)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM-1")),
@@ -7174,7 +7895,9 @@ mod tests {
                 let clock2 = Arc::new(ManualClock::new());
                 let reaps2 = Arc::new(AtomicUsize::new(0));
                 let child2 = FakeManagedChild::new(
-                    (0..MAX_SYNC_CLEANUP_RETRIES + 4).map(|_| Ok(LeaderPoll::Running)).collect(),
+                    (0..MAX_SYNC_CLEANUP_RETRIES + 4)
+                        .map(|_| Ok(LeaderPollStatus::Running))
+                        .collect(),
                     vec![],
                     (0..=MAX_SYNC_CLEANUP_RETRIES + 2)
                         .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
@@ -7207,7 +7930,7 @@ mod tests {
                 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, LeaderPoll, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
+                    ActiveChild, LeaderPollStatus, MAX_SYNC_CLEANUP_RETRIES, ManagedProcess,
                     POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, cleanup_managed_on_init_error,
                     drive_managed_to_completion,
                 };
@@ -7217,7 +7940,7 @@ mod tests {
                 let clock3 = Arc::new(ManualClock::new());
                 let reaps3 = Arc::new(AtomicUsize::new(0));
                 let child3 = FakeManagedChild::new(
-                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(LeaderPollStatus::Running)],
                     vec![Ok(Some(ProcessExit::Signaled))],
                     vec![
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM-cancel")),
@@ -7270,7 +7993,9 @@ mod tests {
 
                 let reaps5 = Arc::new(AtomicUsize::new(0));
                 let stuck_init_child = FakeManagedChild::new(
-                    (0..MAX_SYNC_CLEANUP_RETRIES + 4).map(|_| Ok(LeaderPoll::Running)).collect(),
+                    (0..MAX_SYNC_CLEANUP_RETRIES + 4)
+                        .map(|_| Ok(LeaderPollStatus::Running))
+                        .collect(),
                     vec![],
                     (0..=MAX_SYNC_CLEANUP_RETRIES + 1)
                         .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
@@ -7621,11 +8346,279 @@ mod tests {
                     Err(ProcessError::IoFailed(ref detail)) if detail.contains("disconnected")
                 ));
             }
+
+            #[test]
+            fn execute_group_kill_handles_esrch_and_permission_denied_branches() {
+                use std::io;
+
+                use super::super::super::{GroupKillOutcome, execute_group_kill};
+
+                struct ScriptedKillChild {
+                    group_outcome: io::Result<GroupKillOutcome>,
+                    direct_outcome: io::Result<()>,
+                    zombie_probe: io::Result<bool>,
+                    direct_kills: usize,
+                    zombie_probes: usize,
+                }
+
+                impl ManagedChildPort for ScriptedKillChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                        Ok(LeaderPollStatus::Running)
+                    }
+                    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                        Ok(Some(ProcessExit::Signaled))
+                    }
+                    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                        match &self.group_outcome {
+                            Ok(outcome) => Ok(*outcome),
+                            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+                        }
+                    }
+                    fn kill_direct_child(&mut self) -> io::Result<()> {
+                        self.direct_kills += 1;
+                        match &self.direct_outcome {
+                            Ok(()) => Ok(()),
+                            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+                        }
+                    }
+                    fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+                        self.zombie_probes += 1;
+                        match &self.zombie_probe {
+                            Ok(val) => Ok(*val),
+                            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+                        }
+                    }
+                    fn adopt_orphan_on_drop(&self) -> bool {
+                        false
+                    }
+                }
+
+                // ESRCH must still invoke direct child kill.
+                let mut esrch_child = ScriptedKillChild {
+                    group_outcome: Ok(GroupKillOutcome::NoSuchProcessGroup),
+                    direct_outcome: Ok(()),
+                    zombie_probe: Ok(false),
+                    direct_kills: 0,
+                    zombie_probes: 0,
+                };
+                assert!(execute_group_kill(&mut esrch_child).is_ok());
+                assert_eq!(esrch_child.direct_kills, 1);
+                assert_eq!(esrch_child.zombie_probes, 0);
+
+                // EPERM with zombie-only probe returning Ok(true) succeeds without direct kill.
+                let mut zombie_eperm = ScriptedKillChild {
+                    group_outcome: Ok(GroupKillOutcome::PermissionDenied),
+                    direct_outcome: Ok(()),
+                    zombie_probe: Ok(true),
+                    direct_kills: 0,
+                    zombie_probes: 0,
+                };
+                assert!(execute_group_kill(&mut zombie_eperm).is_ok());
+                assert_eq!(zombie_eperm.direct_kills, 0);
+                assert_eq!(zombie_eperm.zombie_probes, 1);
+
+                // EPERM with live members (Ok(false)) or probe error fails closed.
+                let mut live_eperm = ScriptedKillChild {
+                    group_outcome: Ok(GroupKillOutcome::PermissionDenied),
+                    direct_outcome: Ok(()),
+                    zombie_probe: Ok(false),
+                    direct_kills: 0,
+                    zombie_probes: 0,
+                };
+                assert_eq!(
+                    execute_group_kill(&mut live_eperm).err().map(|err| err.kind()),
+                    Some(io::ErrorKind::PermissionDenied)
+                );
+
+                let mut err_eperm = ScriptedKillChild {
+                    group_outcome: Ok(GroupKillOutcome::PermissionDenied),
+                    direct_outcome: Ok(()),
+                    zombie_probe: Err(io::Error::other("ps unavailable")),
+                    direct_kills: 0,
+                    zombie_probes: 0,
+                };
+                assert_eq!(
+                    execute_group_kill(&mut err_eperm).err().map(|err| err.kind()),
+                    Some(io::ErrorKind::PermissionDenied)
+                );
+            }
+
+            #[test]
+            fn reaped_leader_state_completes_and_confirms_without_extra_reap() {
+                use std::sync::atomic::AtomicUsize;
+
+                use super::super::super::{
+                    ActiveChild, ChildReapState, ManagedLifecycle, ManagedProcess,
+                    OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                };
+
+                // 1. LeaderPollStatus::Reaped completes via try_wait with no extra reap call.
+                let reap_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))],
+                    vec![],
+                    vec![],
+                    Arc::clone(&reap_calls),
+                );
+                let mut managed = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(OutputStreamSlot::ready_ok(b"reaped-ok".to_vec())),
+                        stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
+                    },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(
+                    managed.try_wait(),
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "reaped-ok".to_owned(),
+                        String::new()
+                    )))
+                );
+                assert_eq!(reap_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+
+                // 2. poll_stop_status recognizes LeaderPollStatus::Reaped immediately.
+                let child_poll = FakeManagedChild::new(
+                    vec![Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))],
+                    vec![],
+                    vec![],
+                    Arc::clone(&reap_calls),
+                );
+                let mut managed_poll = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child_poll)),
+                    streams: StreamSlots::empty(),
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert!(managed_poll.poll_stop_status().is_confirmed());
+
+                // 3. FullyReaped draining state confirms on both kill() and poll_stop_status().
+                let child_fully =
+                    FakeManagedChild::new(vec![], vec![], vec![], Arc::clone(&reap_calls));
+                let mut managed_fully_kill = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Draining {
+                        child: child_fully,
+                        exited_at: MonotonicInstant::ZERO,
+                        reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
+                    }),
+                    streams: StreamSlots::empty(),
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(managed_fully_kill.kill(), Ok(()));
+
+                let child_fully_poll =
+                    FakeManagedChild::new(vec![], vec![], vec![], Arc::clone(&reap_calls));
+                let mut managed_fully_poll = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Draining {
+                        child: child_fully_poll,
+                        exited_at: MonotonicInstant::ZERO,
+                        reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
+                    }),
+                    streams: StreamSlots::empty(),
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert!(managed_fully_poll.poll_stop_status().is_confirmed());
+            }
+
+            #[test]
+            fn non_adopting_child_drop_transitions_to_orphan_adopted_without_spawning_thread() {
+                use std::io;
+
+                use super::super::super::{
+                    ActiveChild, ManagedLifecycle, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    StreamSlots,
+                };
+
+                struct NonAdoptingUnkillableChild;
+
+                impl ManagedChildPort for NonAdoptingUnkillableChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                        Ok(LeaderPollStatus::Running)
+                    }
+                    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                        Ok(None)
+                    }
+                    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                        Err(io::Error::other("simulated permanent kill failure"))
+                    }
+                    fn kill_direct_child(&mut self) -> io::Result<()> {
+                        Err(io::Error::other("simulated permanent kill failure"))
+                    }
+                    fn adopt_orphan_on_drop(&self) -> bool {
+                        false
+                    }
+                }
+
+                let mut managed_drop = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(
+                        NonAdoptingUnkillableChild,
+                    )),
+                    streams: StreamSlots::empty(),
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                managed_drop.abort_or_adopt_on_drop();
+                assert!(!managed_drop.is_active());
+                assert_eq!(managed_drop.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            }
         }
     }
 
     mod threaded_process_spawner {
         use super::*;
+
+        mod with_clock {
+            use super::*;
+
+            #[test]
+            fn deducts_worker_scheduling_budget_from_injected_clock() {
+                let clock = Arc::new(ManualClock::new());
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("ok");
+                let spawner = ThreadedProcessSpawner::with_clock(fake, Arc::clone(&clock));
+                assert_eq!(spawner.clock().now(), MonotonicInstant::ZERO);
+            }
+        }
+
+        mod clock {
+            use super::*;
+
+            #[test]
+            fn borrows_injected_clock() {
+                let clock = Arc::new(ManualClock::new());
+                let _ = clock.advance_millis(42);
+                let spawner = ThreadedProcessSpawner::with_clock(
+                    FakeProcessRunner::new(),
+                    Arc::clone(&clock),
+                );
+                assert_eq!(spawner.clock().now(), MonotonicInstant::from_millis(42));
+            }
+        }
 
         #[derive(Clone)]
         struct BarrierRunner {
@@ -9997,9 +10990,199 @@ mod proptests {
         }
     }
 
+    mod group_kill_outcome {
+        use proptest::prelude::*;
+        use verin::ClosedSet as _;
+
+        use super::super::GroupKillOutcome;
+
+        proptest! {
+            #[test]
+            fn closed_set_predicates_partition_all_variants(idx in 0usize..GroupKillOutcome::COUNT) {
+                let outcome = GroupKillOutcome::members()[idx];
+                prop_assert_ne!(
+                    outcome.requires_direct_child_kill(),
+                    outcome.requires_zombie_probe()
+                );
+                prop_assert_eq!(outcome.index(), idx);
+                prop_assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+            }
+        }
+    }
+
+    mod group_probe_status {
+        use proptest::prelude::*;
+        use verin::ClosedSet as _;
+
+        use super::super::GroupProbeStatus;
+
+        proptest! {
+            #[test]
+            fn closed_set_predicates_are_mutually_exclusive(idx in 0usize..GroupProbeStatus::COUNT) {
+                let status = GroupProbeStatus::members()[idx];
+                prop_assert!(!(status.confirms_no_live_members()
+                    && status.requires_post_reap_absence_probe()));
+                prop_assert_eq!(status.index(), idx);
+                prop_assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+            }
+        }
+    }
+
+    mod child_stdin_stream {
+        use proptest::prelude::*;
+
+        use super::super::ChildStdinStream;
+
+        proptest! {
+            #[test]
+            fn ready_error_debug_never_exposes_pending_state(detail in "[a-z0-9 ]{1,24}") {
+                let stream = ChildStdinStream::ready(Err(std::io::Error::other(detail)));
+                let dbg = format!("{stream:?}");
+                prop_assert!(dbg.contains("Ready(Err)"));
+            }
+        }
+    }
+
+    mod child_output_sender {
+        use proptest::prelude::*;
+
+        use super::super::{ChildOutputStream, ProcessError};
+
+        proptest! {
+            #[test]
+            fn channel_preserves_arbitrary_chunk_bytes(chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..=32), 0..=6)) {
+                let (tx, stream) = ChildOutputStream::paired();
+                let mut expected = Vec::new();
+                for chunk in chunks {
+                    expected.extend_from_slice(&chunk);
+                    prop_assert!(tx.send_bytes(chunk));
+                }
+                tx.finish();
+                let mut slot = stream.into_slot();
+                prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                prop_assert_eq!(slot.take_bytes(), expected);
+
+                let (err_tx, err_stream) = ChildOutputStream::paired();
+                err_tx.fail(std::io::Error::other("prop-err"));
+                let mut err_slot = err_stream.into_slot();
+                prop_assert!(matches!(err_slot.poll("stderr"), Err(ProcessError::IoFailed(_))));
+            }
+        }
+    }
+
+    mod child_output_stream {
+        use proptest::prelude::*;
+
+        use super::super::ChildOutputStream;
+
+        proptest! {
+            #[test]
+            fn ready_stream_reports_exact_buffered_byte_count(bytes in prop::collection::vec(any::<u8>(), 0..=64)) {
+                let len = bytes.len();
+                let stream = ChildOutputStream::ready(bytes);
+                let dbg = format!("{stream:?}");
+                let expected = format!("buffered_bytes: {len}");
+                prop_assert!(dbg.contains(&expected));
+            }
+        }
+    }
+
+    mod os_process_control {
+        use proptest::prelude::*;
+
+        use super::super::OsProcessControl;
+
+        proptest! {
+            #[test]
+            fn new_equals_default(_seed in any::<u8>()) {
+                prop_assert_eq!(OsProcessControl::new(), OsProcessControl);
+            }
+        }
+    }
+
     mod std_process_runner {
         use super::super::{parse_proc_stat_pgid, proc_mountinfo_has_unrestricted_visibility};
         use super::*;
+
+        mod with_clock_and_control {
+            use proptest::prelude::*;
+            use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+
+            use super::super::super::{CliTimeoutSecs, OsProcessControl, StdProcessRunner};
+
+            proptest! {
+                #[test]
+                fn preserves_clock_instant_and_default_timeout(ms in 0u64..100_000) {
+                    let clock = ManualClock::new();
+                    let _ = clock.advance_millis(ms);
+                    let runner =
+                        StdProcessRunner::with_clock_and_control(clock, OsProcessControl::new());
+                    prop_assert_eq!(runner.clock().now(), MonotonicInstant::from_millis(ms));
+                    prop_assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+                }
+            }
+        }
+
+        mod with_clock_control_and_timeout {
+            use proptest::prelude::*;
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{
+                CliTimeoutSecs, MAX_CLI_TIMEOUT_SECS, OsProcessControl, StdProcessRunner,
+            };
+
+            proptest! {
+                #[test]
+                fn preserves_explicit_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                    {
+                        let runner = StdProcessRunner::with_clock_control_and_timeout(
+                            ManualClock::new(),
+                            OsProcessControl::new(),
+                            timeout,
+                        );
+                        prop_assert_eq!(runner.timeout(), timeout);
+                    }
+                }
+            }
+        }
+
+        mod control {
+            use proptest::prelude::*;
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{OsProcessControl, StdProcessRunner};
+
+            proptest! {
+                #[test]
+                fn returns_injected_control(_seed in any::<u8>()) {
+                    let runner = StdProcessRunner::with_clock_and_control(
+                        ManualClock::new(),
+                        OsProcessControl::new(),
+                    );
+                    prop_assert_eq!(runner.control(), &OsProcessControl::new());
+                }
+            }
+        }
+
+        mod control_mut {
+            use proptest::prelude::*;
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{OsProcessControl, StdProcessRunner};
+
+            proptest! {
+                #[test]
+                fn mutably_returns_injected_control(_seed in any::<u8>()) {
+                    let mut runner = StdProcessRunner::with_clock_and_control(
+                        ManualClock::new(),
+                        OsProcessControl::new(),
+                    );
+                    prop_assert_eq!(runner.control_mut(), &mut OsProcessControl::new());
+                }
+            }
+        }
 
         proptest! {
             #[test]
@@ -10040,6 +11223,44 @@ mod proptests {
                     format!("24 22 0:21 / /proc rw,relatime - proc proc rw,{opt}\n")
                 };
                 prop_assert_eq!(proc_mountinfo_has_unrestricted_visibility(&line), expected);
+            }
+        }
+    }
+
+    mod threaded_process_spawner {
+        mod with_clock {
+            use proptest::prelude::*;
+            use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+
+            use super::super::super::{FakeProcessRunner, ThreadedProcessSpawner};
+
+            proptest! {
+                #[test]
+                fn preserves_clock_origin(ms in 0u64..100_000) {
+                    let clock = ManualClock::new();
+                    let _ = clock.advance_millis(ms);
+                    let spawner =
+                        ThreadedProcessSpawner::with_clock(FakeProcessRunner::new(), clock);
+                    prop_assert_eq!(spawner.clock().now(), MonotonicInstant::from_millis(ms));
+                }
+            }
+        }
+
+        mod clock {
+            use proptest::prelude::*;
+            use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+
+            use super::super::super::{FakeProcessRunner, ThreadedProcessSpawner};
+
+            proptest! {
+                #[test]
+                fn borrows_current_clock_time(ms in 0u64..100_000) {
+                    let clock = ManualClock::new();
+                    let _ = clock.advance_millis(ms);
+                    let spawner =
+                        ThreadedProcessSpawner::with_clock(FakeProcessRunner::new(), clock);
+                    prop_assert_eq!(spawner.clock().now(), MonotonicInstant::from_millis(ms));
+                }
             }
         }
     }
