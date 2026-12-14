@@ -445,6 +445,98 @@ const fn locked_file_matches_path(_file: &File, _path: &Path) -> Result<bool, St
     Ok(true)
 }
 
+fn remove_path(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+fn remove_file_ignoring_not_found_with<R>(path: &Path, mut remove_fn: R) -> io::Result<()>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match remove_fn(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn attach_cleanup_error(
+    primary: &StoreError,
+    label: &str,
+    path: &Path,
+    err: &io::Error,
+) -> StoreError {
+    StoreError::Backend(format!("{primary}; failed to {label} `{}`: {err}", path.display()))
+}
+
+struct MaterializedLogPair {
+    event_file: LockedFile,
+    context_file: LockedFile,
+    created_event: bool,
+    created_context: bool,
+}
+
+impl MaterializedLogPair {
+    fn rollback_created_with<R>(
+        &self,
+        event_path: &Path,
+        context_path: &Path,
+        mut remove_fn: R,
+    ) -> Result<(), String>
+    where
+        R: FnMut(&Path) -> io::Result<()>,
+    {
+        let mut failures = Vec::new();
+        if self.created_event
+            && let Err(err) = remove_file_ignoring_not_found_with(event_path, &mut remove_fn)
+        {
+            failures.push(format!("`{}`: {err}", event_path.display()));
+        }
+        if self.created_context
+            && let Err(err) = remove_file_ignoring_not_found_with(context_path, &mut remove_fn)
+        {
+            failures.push(format!("`{}`: {err}", context_path.display()));
+        }
+        if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+    }
+}
+
+fn rollback_pair_error<R>(
+    pair: &MaterializedLogPair,
+    event_path: &Path,
+    context_path: &Path,
+    primary: StoreError,
+    remove_fn: R,
+) -> StoreError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    match pair.rollback_created_with(event_path, context_path, remove_fn) {
+        Ok(()) => primary,
+        Err(cleanup_err) => {
+            StoreError::Backend(format!("{primary}; failed to roll back logs: {cleanup_err}"))
+        }
+    }
+}
+
+struct PairMaterializeSpec<'a> {
+    dir: &'a Path,
+    event_path: &'a Path,
+    context_path: &'a Path,
+    event_truncate_len: Option<u64>,
+    context_truncate_len: Option<u64>,
+}
+
+struct PairMaterializeOps<S, T, R> {
+    sync_dir: S,
+    truncate: T,
+    remove: R,
+}
+
+fn truncate_and_sync_file(file: &mut File, len: u64) -> io::Result<()> {
+    file.set_len(len).and_then(|()| file.sync_data())
+}
+
 #[derive(Debug)]
 struct LockedFile(File);
 
@@ -490,13 +582,17 @@ impl LockedFile {
         Self::try_open_existing_locked_with_hook(path, op, || {})
     }
 
-    fn create_new_locked_with_hook<F>(
+    fn create_new_locked_with_ops<F, L, R>(
         path: &Path,
         op: &str,
         before_publish: F,
+        lock_fn: L,
+        mut remove_fn: R,
     ) -> Result<Self, StoreError>
     where
         F: FnOnce(&Path),
+        L: FnOnce(File, &Path) -> Result<Self, StoreError>,
+        R: FnMut(&Path) -> io::Result<()>,
     {
         let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("session_log");
         let tmp_path = next_temp_path(parent_dir_or_dot(path), file_name);
@@ -506,14 +602,56 @@ impl LockedFile {
             .append(true)
             .open(&tmp_path)
             .map_err(|err| io_backend_error(op, path, &err))?;
-        let locked = Self::lock(file, path).inspect_err(|_| {
-            drop(fs::remove_file(&tmp_path));
-        })?;
+        let locked = match lock_fn(file, path) {
+            Ok(locked) => locked,
+            Err(err) => {
+                return Err(match remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn) {
+                    Ok(()) => err,
+                    Err(cleanup_err) => attach_cleanup_error(
+                        &err,
+                        "remove temporary log file",
+                        &tmp_path,
+                        &cleanup_err,
+                    ),
+                });
+            }
+        };
         before_publish(&tmp_path);
         let link_res = fs::hard_link(&tmp_path, path);
-        drop(fs::remove_file(&tmp_path));
-        link_res.map_err(|err| io_backend_error(op, path, &err))?;
-        Ok(locked)
+        let unlink_res = remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn);
+        match (link_res, unlink_res) {
+            (Ok(()), Ok(())) => Ok(locked),
+            (Ok(()), Err(unlink_err)) => {
+                let err = io_backend_error("remove temporary log file", &tmp_path, &unlink_err);
+                Err(match remove_file_ignoring_not_found_with(path, &mut remove_fn) {
+                    Ok(()) => err,
+                    Err(rollback_err) => attach_cleanup_error(
+                        &err,
+                        "roll back newly created log",
+                        path,
+                        &rollback_err,
+                    ),
+                })
+            }
+            (Err(link_err), Ok(())) => Err(io_backend_error(op, path, &link_err)),
+            (Err(link_err), Err(unlink_err)) => Err(attach_cleanup_error(
+                &io_backend_error(op, path, &link_err),
+                "remove temporary log file",
+                &tmp_path,
+                &unlink_err,
+            )),
+        }
+    }
+
+    fn create_new_locked_with_hook<F>(
+        path: &Path,
+        op: &str,
+        before_publish: F,
+    ) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&Path),
+    {
+        Self::create_new_locked_with_ops(path, op, before_publish, Self::lock, remove_path)
     }
 
     fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
@@ -560,41 +698,89 @@ impl LockedFile {
         Self::open_or_create_locked_with_hooks(path, op, || {}, |_| {})
     }
 
-    fn materialize_log_pair(
-        dir: &Path,
-        event_path: &Path,
-        context_path: &Path,
+    fn materialize_and_repair_pair_with_ops<S, T, R>(
+        spec: &PairMaterializeSpec<'_>,
         event_existing: Option<Self>,
         context_existing: Option<Self>,
-    ) -> Result<(Self, Self), StoreError> {
+        mut ops: PairMaterializeOps<S, T, R>,
+    ) -> Result<MaterializedLogPair, StoreError>
+    where
+        S: FnOnce(&Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
         let created_event = event_existing.is_none();
         let created_context = context_existing.is_none();
         let event_file = match event_existing {
             Some(file) => file,
-            None => Self::create_new_locked(event_path, "create event log")?,
+            None => Self::create_new_locked(spec.event_path, "create event log")?,
         };
         let context_file = match context_existing {
             Some(file) => file,
-            None => match Self::create_new_locked(context_path, "create context log") {
+            None => match Self::create_new_locked(spec.context_path, "create context log") {
                 Ok(locked) => locked,
                 Err(err) => {
-                    if created_event {
-                        drop(fs::remove_file(event_path));
-                    }
-                    return Err(err);
+                    return Err(if created_event {
+                        match remove_file_ignoring_not_found_with(spec.event_path, &mut ops.remove)
+                        {
+                            Ok(()) => err,
+                            Err(cleanup_err) => attach_cleanup_error(
+                                &err,
+                                "roll back newly created event log",
+                                spec.event_path,
+                                &cleanup_err,
+                            ),
+                        }
+                    } else {
+                        err
+                    });
                 }
             },
         };
-        if let Err(err) = sync_dir(dir) {
-            if created_event {
-                drop(fs::remove_file(event_path));
-            }
-            if created_context {
-                drop(fs::remove_file(context_path));
-            }
-            return Err(err);
+        let mut pair =
+            MaterializedLogPair { event_file, context_file, created_event, created_context };
+        if let Err(err) = (ops.sync_dir)(spec.dir) {
+            return Err(rollback_pair_error(
+                &pair,
+                spec.event_path,
+                spec.context_path,
+                err,
+                ops.remove,
+            ));
         }
-        Ok((event_file, context_file))
+        if let Some(len) = spec.event_truncate_len
+            && let Err(err) = (ops.truncate)(pair.event_file.as_file_mut(), len)
+        {
+            let primary = io_backend_error(
+                "truncate incomplete trailing event log line",
+                spec.event_path,
+                &err,
+            );
+            return Err(rollback_pair_error(
+                &pair,
+                spec.event_path,
+                spec.context_path,
+                primary,
+                ops.remove,
+            ));
+        }
+        if let Some(len) = spec.context_truncate_len
+            && let Err(err) = (ops.truncate)(pair.context_file.as_file_mut(), len)
+        {
+            let primary = io_backend_error(
+                "truncate incomplete trailing context log line",
+                spec.context_path,
+                &err,
+            );
+            return Err(rollback_pair_error(
+                &pair,
+                spec.event_path,
+                spec.context_path,
+                primary,
+                ops.remove,
+            ));
+        }
+        Ok(pair)
     }
 
     const fn as_file(&self) -> &File {
@@ -1039,11 +1225,24 @@ fn write_temp_and_rename(
 }
 
 fn write_sync_and_rename(
-    mut tmp_file: File,
+    tmp_file: File,
     tmp_path: &Path,
     target_path: &Path,
     bytes: &[u8],
 ) -> Result<(), StoreError> {
+    write_sync_and_rename_with_remove(tmp_file, tmp_path, target_path, bytes, remove_path)
+}
+
+fn write_sync_and_rename_with_remove<R>(
+    mut tmp_file: File,
+    tmp_path: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+    mut remove_fn: R,
+) -> Result<(), StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
     let write_res = tmp_file
         .write_all(bytes)
         .and_then(|()| tmp_file.sync_all())
@@ -1051,13 +1250,28 @@ fn write_sync_and_rename(
     drop(tmp_file);
 
     if let Err(err) = write_res {
-        drop(fs::remove_file(tmp_path));
-        return Err(err);
+        return Err(match remove_file_ignoring_not_found_with(tmp_path, &mut remove_fn) {
+            Ok(()) => err,
+            Err(cleanup_err) => attach_cleanup_error(
+                &err,
+                "remove temporary context store file",
+                tmp_path,
+                &cleanup_err,
+            ),
+        });
     }
 
     if let Err(err) = fs::rename(tmp_path, target_path) {
-        drop(fs::remove_file(tmp_path));
-        return Err(io_backend_error("atomically rename context store", target_path, &err));
+        let primary = io_backend_error("atomically rename context store", target_path, &err);
+        return Err(match remove_file_ignoring_not_found_with(tmp_path, &mut remove_fn) {
+            Ok(()) => primary,
+            Err(cleanup_err) => attach_cleanup_error(
+                &primary,
+                "remove temporary context store file",
+                tmp_path,
+                &cleanup_err,
+            ),
+        });
     }
     sync_dir(parent_dir_or_dot(target_path))
 }
@@ -1939,9 +2153,31 @@ impl SessionPersistence {
         E: From<StoreError>,
         F: FnOnce(&EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
     {
+        self.open_session_logs_with_ops(
+            |_canonical_dir, snapshot, contexts| guard(snapshot, contexts),
+            PairMaterializeOps { sync_dir, truncate: truncate_and_sync_file, remove: remove_path },
+        )
+    }
+
+    fn open_session_logs_with_ops<Item, E, F, S, T, R>(
+        &self,
+        guard: F,
+        ops: PairMaterializeOps<S, T, R>,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        S: FnOnce(&Path) -> Result<(), StoreError>,
+        T: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
         ensure_session_dir(&self.dir).map_err(E::from)?;
-        let event_path = self.event_log_path();
-        let context_path = self.context_log_path();
+        let canonical_dir = fs::canonicalize(&self.dir).map_err(|err| {
+            E::from(io_backend_error("canonicalize session directory", &self.dir, &err))
+        })?;
+        let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
+        let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
 
         let event_existing =
             LockedFile::try_open_existing_locked(&event_path, "open event log").map_err(E::from)?;
@@ -1980,54 +2216,39 @@ impl SessionPersistence {
             accepted: replayed_events.causal_log.accepted().to_vec(),
             rejected: replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
         };
-        guard(&snapshot, &replayed_contexts.store)?;
+        guard(&canonical_dir, &snapshot, &replayed_contexts.store)?;
 
-        let (mut event_file, mut context_file) = LockedFile::materialize_log_pair(
-            &self.dir,
-            &event_path,
-            &context_path,
+        let spec = PairMaterializeSpec {
+            dir: &canonical_dir,
+            event_path: &event_path,
+            context_path: &context_path,
+            event_truncate_len: replayed_events
+                .tail_health
+                .is_torn()
+                .then_some(replayed_events.committed_len),
+            context_truncate_len: replayed_contexts
+                .tail_health
+                .is_torn()
+                .then_some(replayed_contexts.committed_len),
+        };
+        let pair = LockedFile::materialize_and_repair_pair_with_ops(
+            &spec,
             event_existing,
             context_existing,
+            ops,
         )
         .map_err(E::from)?;
 
-        if replayed_events.tail_health.is_torn() {
-            event_file
-                .as_file_mut()
-                .set_len(replayed_events.committed_len)
-                .and_then(|()| event_file.as_file_mut().sync_data())
-                .map_err(|err| {
-                    E::from(io_backend_error(
-                        "truncate incomplete trailing event log line",
-                        &event_path,
-                        &err,
-                    ))
-                })?;
-        }
-        if replayed_contexts.tail_health.is_torn() {
-            context_file
-                .as_file_mut()
-                .set_len(replayed_contexts.committed_len)
-                .and_then(|()| context_file.as_file_mut().sync_data())
-                .map_err(|err| {
-                    E::from(io_backend_error(
-                        "truncate incomplete trailing context log line",
-                        &context_path,
-                        &err,
-                    ))
-                })?;
-        }
-
         let event_store = FileEventLogStore::from_locked_replayed(
-            self.dir.clone(),
+            canonical_dir.clone(),
             event_path,
-            event_file,
+            pair.event_file,
             replayed_events,
         );
         let (context_log, contexts) = FileContextLog::from_locked_replayed(
-            self.dir.clone(),
+            canonical_dir,
             context_path,
-            context_file,
+            pair.context_file,
             replayed_contexts,
         );
         Ok((event_store, context_log, contexts))
@@ -3757,6 +3978,319 @@ mod tests {
                     assert!(matches!(pair_res, Err(StoreError::Backend(_))));
                     assert!(!bundle.event_log_path().exists());
                     assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&b"raced"[..]));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rolls_back_newly_created_partner_log_when_torn_tail_repair_or_dir_sync_fails() {
+                use super::super::super::{PairMaterializeOps, remove_path};
+
+                let checked = (|| -> Option<()> {
+                    // 1. Torn event_log.jsonl + absent contexts.jsonl -> failing event truncation
+                    //    rolls back newly created contexts.jsonl while preserving event_log.jsonl.
+                    let dir_ev = TempSessionDir::new("rollback-torn-ev").ok()?;
+                    let bundle_ev = SessionPersistence::open(dir_ev.path()).ok()?;
+                    let torn_ev = b"{\"kind\":\"accepted\",\"torn";
+                    fs::write(bundle_ev.event_log_path(), torn_ev).ok()?;
+                    let res_ev = bundle_ev
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            PairMaterializeOps {
+                                sync_dir,
+                                truncate: |_: &mut File, _| {
+                                    Err(io::Error::other("simulated set_len fail"))
+                                },
+                                remove: remove_path,
+                            },
+                        );
+                    assert!(matches!(
+                        res_ev,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("truncate incomplete trailing event log line")
+                    ));
+                    assert!(!bundle_ev.context_log_path().exists());
+                    assert_eq!(
+                        fs::read(bundle_ev.event_log_path()).ok().as_deref(),
+                        Some(&torn_ev[..])
+                    );
+
+                    // 2. Symmetric: torn contexts.jsonl + absent event_log.jsonl -> failing context
+                    //    truncation rolls back newly created event_log.jsonl while preserving contexts.jsonl.
+                    let dir_ctx = TempSessionDir::new("rollback-torn-ctx").ok()?;
+                    let bundle_ctx = SessionPersistence::open(dir_ctx.path()).ok()?;
+                    let torn_ctx = b"{\"kind\":\"entry\",\"torn";
+                    fs::write(bundle_ctx.context_log_path(), torn_ctx).ok()?;
+                    let res_ctx = bundle_ctx
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            PairMaterializeOps {
+                                sync_dir,
+                                truncate: |_: &mut File, _| {
+                                    Err(io::Error::other("simulated ctx set_len fail"))
+                                },
+                                remove: remove_path,
+                            },
+                        );
+                    assert!(matches!(
+                        res_ctx,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("truncate incomplete trailing context log line")
+                    ));
+                    assert!(!bundle_ctx.event_log_path().exists());
+                    assert_eq!(
+                        fs::read(bundle_ctx.context_log_path()).ok().as_deref(),
+                        Some(&torn_ctx[..])
+                    );
+
+                    // 3. Failing sync_dir on fresh pair rolls back BOTH newly created logs.
+                    let dir_sync = TempSessionDir::new("rollback-sync-dir").ok()?;
+                    let bundle_sync = SessionPersistence::open(dir_sync.path()).ok()?;
+                    let res_sync = bundle_sync
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            PairMaterializeOps {
+                                sync_dir: |_: &Path| {
+                                    Err(StoreError::Backend("simulated dir sync fail".to_owned()))
+                                },
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: remove_path,
+                            },
+                        );
+                    assert!(matches!(
+                        res_sync,
+                        Err(StoreError::Backend(ref msg)) if msg == "simulated dir sync fail"
+                    ));
+                    assert!(!bundle_sync.event_log_path().exists());
+                    assert!(!bundle_sync.context_log_path().exists());
+
+                    // 4. Cleanup failure during rollback is surfaced in the returned error.
+                    let dir_clean = TempSessionDir::new("rollback-cleanup-err").ok()?;
+                    let bundle_clean = SessionPersistence::open(dir_clean.path()).ok()?;
+                    let res_clean = bundle_clean
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| Ok(()),
+                            PairMaterializeOps {
+                                sync_dir: |_: &Path| {
+                                    Err(StoreError::Backend("primary sync fail".to_owned()))
+                                },
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: |_: &Path| {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "unlink denied",
+                                    ))
+                                },
+                            },
+                        );
+                    assert!(matches!(
+                        res_clean,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("primary sync fail")
+                                && msg.contains("failed to roll back logs")
+                                && msg.contains("unlink denied")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn surfaces_temp_file_cleanup_errors_on_create_and_lock_failures() {
+                use super::super::super::remove_path;
+
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("cleanup-error-paths").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+
+                    assert!(
+                        super::super::super::remove_file_ignoring_not_found_with(
+                            dir.path(),
+                            |_: &Path| Err(io::Error::new(io::ErrorKind::NotFound, "already gone")),
+                        )
+                        .is_ok()
+                    );
+
+                    let p_lock_ok = dir.path().join("lock_fail_ok.jsonl");
+                    let err_lock_ok = LockedFile::create_new_locked_with_ops(
+                        &p_lock_ok,
+                        "create lock fail",
+                        |_| {},
+                        |_, _| Err(StoreError::Backend("lock refused".to_owned())),
+                        remove_path,
+                    );
+                    assert!(matches!(
+                        err_lock_ok,
+                        Err(StoreError::Backend(ref msg)) if msg == "lock refused"
+                    ));
+
+                    let p_lock_err = dir.path().join("lock_fail_clean_err.jsonl");
+                    let err_lock_clean = LockedFile::create_new_locked_with_ops(
+                        &p_lock_err,
+                        "create lock fail",
+                        |_| {},
+                        |_, _| Err(StoreError::Backend("lock refused".to_owned())),
+                        |_: &Path| Err(io::Error::other("tmp unlink failed")),
+                    );
+                    assert!(matches!(
+                        err_lock_clean,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("lock refused") && msg.contains("tmp unlink failed")
+                    ));
+
+                    let p_unlink_rb = dir.path().join("unlink_rb.jsonl");
+                    let err_unlink_rb = LockedFile::create_new_locked_with_ops(
+                        &p_unlink_rb,
+                        "create unlink rb",
+                        |_| {},
+                        LockedFile::lock,
+                        |p: &Path| {
+                            if p == p_unlink_rb {
+                                fs::remove_file(p)
+                            } else {
+                                Err(io::Error::other("tmp remove denied"))
+                            }
+                        },
+                    );
+                    assert!(matches!(
+                        err_unlink_rb,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("tmp remove denied")
+                    ));
+                    assert!(!p_unlink_rb.exists());
+
+                    let p_unlink_rb_err = dir.path().join("unlink_rb_err.jsonl");
+                    let err_unlink_rb_err = LockedFile::create_new_locked_with_ops(
+                        &p_unlink_rb_err,
+                        "create unlink rb err",
+                        |_| {},
+                        LockedFile::lock,
+                        |_: &Path| Err(io::Error::other("all unlinks denied")),
+                    );
+                    assert!(matches!(
+                        err_unlink_rb_err,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("remove temporary log file")
+                                && msg.contains("roll back newly created log")
+                    ));
+
+                    let p_exists = dir.path().join("already_exists.jsonl");
+                    fs::write(&p_exists, b"").ok()?;
+                    let err_link_clean = LockedFile::create_new_locked_with_ops(
+                        &p_exists,
+                        "create existing",
+                        |_| {},
+                        LockedFile::lock,
+                        |_: &Path| Err(io::Error::other("cleanup failed after link")),
+                    );
+                    assert!(matches!(
+                        err_link_clean,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("cleanup failed after link")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn surfaces_cleanup_errors_on_pair_create_and_snapshot_rename_failures() {
+                let checked = (|| -> Option<()> {
+                    let pair_dir = TempSessionDir::new("pair-ctx-fail-clean").ok()?;
+                    let bundle = SessionPersistence::open(pair_dir.path()).ok()?;
+                    let ctx_path = bundle.context_log_path();
+                    let pair_err = bundle
+                        .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                            |_, _, _| {
+                                fs::write(&ctx_path, b"raced")
+                                    .map_err(|err| StoreError::Backend(err.to_string()))
+                            },
+                            super::super::super::PairMaterializeOps {
+                                sync_dir,
+                                truncate: super::super::super::truncate_and_sync_file,
+                                remove: |_: &Path| Err(io::Error::other("event rollback denied")),
+                            },
+                        );
+                    assert!(matches!(
+                        pair_err,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("roll back newly created event log")
+                                && msg.contains("event rollback denied")
+                    ));
+
+                    let dir = TempSessionDir::new("snapshot-cleanup-err").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+                    let write_tmp = dir.path().join("ro-clean-err.tmp");
+                    fs::write(&write_tmp, b"").ok()?;
+                    let write_handle = File::open(&write_tmp).ok()?;
+                    let err_wr = super::super::super::write_sync_and_rename_with_remove(
+                        write_handle,
+                        &write_tmp,
+                        &dir.path().join("target.json"),
+                        b"{}",
+                        |_: &Path| Err(io::Error::other("ro tmp remove fail")),
+                    );
+                    assert!(matches!(
+                        err_wr,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("ro tmp remove fail")
+                    ));
+
+                    let target_dir = dir.path().join("rename-target-dir");
+                    fs::create_dir_all(&target_dir).ok()?;
+                    let rename_tmp = dir.path().join("rn-clean-err.tmp");
+                    let rename_handle = fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&rename_tmp)
+                        .ok()?;
+                    let err_rn = super::super::super::write_sync_and_rename_with_remove(
+                        rename_handle,
+                        &rename_tmp,
+                        &target_dir,
+                        b"{}",
+                        |_: &Path| Err(io::Error::other("rn tmp remove fail")),
+                    );
+                    assert!(matches!(
+                        err_rn,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("rn tmp remove fail")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn canonicalizes_symlink_directory_once_before_guard_and_log_creation() {
+                use std::os::unix::fs::symlink;
+
+                let checked = (|| -> Option<()> {
+                    let root = TempSessionDir::new("symlink-canonical-once").ok()?;
+                    let dir_a = root.parent_path().join("dir-a");
+                    let dir_b = root.parent_path().join("dir-b");
+                    let link = root.parent_path().join("current");
+                    fs::create_dir_all(&dir_a).ok()?;
+                    fs::create_dir_all(&dir_b).ok()?;
+                    symlink(&dir_a, &link).ok()?;
+
+                    let bundle = SessionPersistence::open(&link).ok()?;
+                    let (ev_store, ctx_log, _) = bundle
+                        .open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                            // Redirect `current` symlink from dir_a to dir_b mid-initialization!
+                            fs::remove_file(&link)
+                                .and_then(|()| symlink(&dir_b, &link))
+                                .map_err(|err| StoreError::Backend(err.to_string()))
+                        })
+                        .ok()?;
+
+                    let canonical_a = fs::canonicalize(&dir_a).ok()?;
+                    assert_eq!(ev_store.dir(), canonical_a);
+                    assert_eq!(ctx_log.dir(), canonical_a);
+                    assert!(dir_a.join(EVENT_LOG_FILE_NAME).is_file());
+                    assert!(dir_a.join(CONTEXT_LOG_FILE_NAME).is_file());
+                    assert!(!dir_b.join(EVENT_LOG_FILE_NAME).exists());
+                    assert!(!dir_b.join(CONTEXT_LOG_FILE_NAME).exists());
+                    drop((ev_store, ctx_log));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
