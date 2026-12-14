@@ -285,6 +285,16 @@ impl ProcessRunner for SimProcessRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         self.inner.run(spec)
     }
+
+    #[inline]
+    fn prepare_threaded(&mut self, spec: &CommandSpec) -> Self {
+        Self { inner: self.inner.prepare_threaded(spec) }
+    }
+
+    #[inline]
+    fn prepare_threaded_with(&mut self, spec: &CommandSpec, fallback: Self) -> Self {
+        Self { inner: self.inner.prepare_threaded_with(spec, fallback.inner) }
+    }
 }
 
 /// Deterministic scripted [`HttpTransport`] simulator backed by [`FakeHttpTransport`].
@@ -505,6 +515,43 @@ mod tests {
             assert_eq!(runner.recorded(), &[spec.clone(), spec]);
             Ok(())
         }
+
+        #[test]
+        fn prepare_threaded_advances_shared_queue_and_records_on_parent() -> Result<(), String> {
+            let program_a =
+                ProgramName::try_new("codex").map_err(|err| format!("valid program a: {err}"))?;
+            let program_b =
+                ProgramName::try_new("agy").map_err(|err| format!("valid program b: {err}"))?;
+            let spec_a = CommandSpec {
+                program: program_a,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let spec_b = CommandSpec {
+                program: program_b,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let out = ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: "first".to_owned(),
+                stderr: String::new(),
+            };
+            let err = ProcessError::IoFailed("second".to_owned());
+
+            let mut parent = SimProcessRunner::new();
+            parent.push_result(Ok(out.clone()));
+            parent.push_result(Err(err.clone()));
+
+            let mut worker_a = parent.prepare_threaded(&spec_a);
+            let mut worker_b = parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
+            assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+            assert_eq!(worker_a.run(&spec_a), Ok(out));
+            assert_eq!(worker_b.run(&spec_b), Err(err));
+            Ok(())
+        }
     }
 
     #[cfg(feature = "adapters")]
@@ -672,6 +719,60 @@ mod proptests {
                 let a = SimRanker::new(SimSeed::new(seed));
                 let b = SimRanker::new(SimSeed::new(seed));
                 prop_assert_eq!(a.rank(&job), b.rank(&job));
+            }
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    mod sim_process_runner {
+        use symbiote_adapter_cli::{
+            CommandArgs, CommandSpec, CommandStdin, ProcessError, ProcessExit, ProcessOutput,
+            ProcessRunner as _, ProgramName,
+        };
+
+        use super::super::SimProcessRunner;
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn prepare_threaded_dispatches_distinct_queued_outcomes_in_order(
+                stdout in "[a-z0-9]{1,16}",
+                err_msg in "[a-z0-9]{1,16}",
+            ) {
+                let Ok(prog_a) = ProgramName::try_new("codex") else {
+                    return Err(TestCaseError::fail("valid program a"));
+                };
+                let Ok(prog_b) = ProgramName::try_new("agy") else {
+                    return Err(TestCaseError::fail("valid program b"));
+                };
+                let spec_a = CommandSpec {
+                    program: prog_a,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let spec_b = CommandSpec {
+                    program: prog_b,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let expected_out = ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout,
+                    stderr: String::new(),
+                };
+                let expected_err = ProcessError::IoFailed(err_msg);
+
+                let mut parent = SimProcessRunner::new();
+                parent.push_result(Ok(expected_out.clone()));
+                parent.push_result(Err(expected_err.clone()));
+
+                let mut worker_a = parent.prepare_threaded(&spec_a);
+                let mut worker_b = parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
+                prop_assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+                prop_assert_eq!(worker_a.run(&spec_a), Ok(expected_out));
+                prop_assert_eq!(worker_b.run(&spec_b), Err(expected_err));
             }
         }
     }
