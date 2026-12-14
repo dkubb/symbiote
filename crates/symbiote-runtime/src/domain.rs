@@ -276,6 +276,17 @@ verin::verus! {
             self.low
         }
 
+        /// Construct a [`WorkerReportDigest`] from explicit big-endian 64-bit halves.
+        #[inline]
+        #[must_use]
+        pub const fn from_parts(high: u64, low: u64) -> (out: Self)
+            ensures
+                out.spec_high() == high,
+                out.spec_low() == low,
+        {
+            Self { high, low }
+        }
+
         /// Construct a [`WorkerReportDigest`] from a raw 128-bit hash value.
         #[inline]
         #[must_use]
@@ -292,6 +303,26 @@ verin::verus! {
                 out.spec_low() == value as u64,
         {
             Self { high: (value >> 64u32) as u64, low: value as u64 }
+        }
+
+        /// Return the upper 64 bits of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn high(self) -> (out: u64)
+            ensures
+                out == self.spec_high(),
+        {
+            self.high
+        }
+
+        /// Return the lower 64 bits of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn low(self) -> (out: u64)
+            ensures
+                out == self.spec_low(),
+        {
+            self.low
         }
 
         /// Reconstruct the 128-bit big-endian integer value of this digest.
@@ -1331,6 +1362,41 @@ mod tests {
     mod worker_report_digest {
         use super::super::WorkerReportDigest;
 
+        mod from_parts {
+            use super::*;
+
+            #[test]
+            fn constructs_digest_from_high_and_low_halves() {
+                let d =
+                    WorkerReportDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+                assert_eq!(d.high(), 0x1111_2222_3333_4444);
+                assert_eq!(d.low(), 0x5555_6666_7777_8888);
+                assert_eq!(
+                    d.as_u128(),
+                    (u128::from(0x1111_2222_3333_4444_u64) << 64)
+                        | u128::from(0x5555_6666_7777_8888_u64)
+                );
+            }
+        }
+
+        mod high {
+            use super::*;
+
+            #[test]
+            fn returns_upper_64_bits() {
+                assert_eq!(WorkerReportDigest::from_parts(42, 99).high(), 42);
+            }
+        }
+
+        mod low {
+            use super::*;
+
+            #[test]
+            fn returns_lower_64_bits() {
+                assert_eq!(WorkerReportDigest::from_parts(42, 99).low(), 99);
+            }
+        }
+
         mod from_u128 {
             use super::*;
 
@@ -1991,6 +2057,47 @@ mod proptests {
         use proptest::prelude::*;
 
         use super::super::WorkerReportDigest;
+
+        mod from_parts {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_any_high_and_low_halves(high in any::<u64>(), low in any::<u64>()) {
+                    let digest = WorkerReportDigest::from_parts(high, low);
+                    prop_assert_eq!(digest.high(), high);
+                    prop_assert_eq!(digest.low(), low);
+                    prop_assert_eq!(
+                        digest.as_u128(),
+                        (u128::from(high) << 64) | u128::from(low)
+                    );
+                }
+            }
+        }
+
+        mod high {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_upper_64_bits_for_any_u128(value in any::<u128>()) {
+                    let digest = WorkerReportDigest::from_u128(value);
+                    prop_assert_eq!(u128::from(digest.high()), value >> 64);
+                }
+            }
+        }
+
+        mod low {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_lower_64_bits_for_any_u128(value in any::<u128>()) {
+                    let digest = WorkerReportDigest::from_u128(value);
+                    prop_assert_eq!(u128::from(digest.low()), value & u128::from(u64::MAX));
+                }
+            }
+        }
 
         mod from_u128 {
             use super::*;

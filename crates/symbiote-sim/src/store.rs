@@ -223,6 +223,17 @@ impl EventLogStore for FaultyEventLogStore {
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(
+            event,
+            &symbiote_runtime::AcceptedReportMetadata::default(),
+        )
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_accepted_faults += 1;
             return Err(StoreError::Backend(format!(
@@ -230,7 +241,14 @@ impl EventLogStore for FaultyEventLogStore {
                 event.id()
             )));
         }
-        self.inner.persist_accepted(event)
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
@@ -289,6 +307,27 @@ mod tests {
 
     mod faulty_event_log_store {
         use super::*;
+
+        #[test]
+        fn persist_accepted_with_metadata_only_records_metadata_after_fault_clears() {
+            let checked = sample_accepted(1).map(|ev| {
+                let meta = symbiote_runtime::AcceptedReportMetadata {
+                    report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(12345)),
+                    expansion_identity: Some(symbiote_runtime::ExpansionProposalIdentity::Inline),
+                    succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                };
+                let mut flaky = FaultyEventLogStore::new(SimSeed(11), Percent::HUNDRED)
+                    .with_max_consecutive_faults(1);
+                assert!(matches!(
+                    flaky.persist_accepted_with_metadata(&ev, &meta),
+                    Err(StoreError::Backend(_))
+                ));
+                assert_eq!(flaky.accepted_report_metadata(ev.id()), None);
+                assert_eq!(flaky.persist_accepted_with_metadata(&ev, &meta), Ok(()));
+                assert_eq!(flaky.accepted_report_metadata(ev.id()), Some(meta));
+            });
+            assert_eq!(checked, Some(()));
+        }
 
         #[test]
         fn injects_transient_faults_without_mutating_inner_and_respects_consecutive_cap() {
@@ -686,6 +725,51 @@ mod proptests {
                         }
                     }
                     prop_assert_eq!(a, b);
+                }
+            }
+
+            #[test]
+            fn persist_accepted_with_metadata_converges_and_preserves_metadata(
+                seed in any::<u64>(),
+                raw_pct in 0u8..=100,
+                cap in 0usize..=4,
+                raw_digest in any::<u128>(),
+            ) {
+                if let (Ok(pct), Ok(wf), Ok(id)) = (
+                    Percent::try_new(raw_pct),
+                    symbiote_atlas::sequence(vec![symbiote_kernel::CapabilityId::const_new::<1>()]),
+                    EventId::try_new(1, 1),
+                ) {
+                    let mut state = symbiote_kernel::ExecutionState::new();
+                    if let Ok(ev) = state.apply(symbiote_event_log::Proposal::new(
+                        id,
+                        symbiote_kernel::Command::StartSession {
+                            session: symbiote_kernel::SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                            entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    )) {
+                        let meta = symbiote_runtime::AcceptedReportMetadata {
+                            report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(
+                                raw_digest,
+                            )),
+                            expansion_identity: Some(
+                                symbiote_runtime::ExpansionProposalIdentity::Inline,
+                            ),
+                            succeeded_outcome: Some(symbiote_petri::GuardTag::const_new::<1>()),
+                        };
+                        let mut store = FaultyEventLogStore::new(SimSeed(seed), pct)
+                            .with_max_consecutive_faults(cap);
+                        let mut attempts = 0usize;
+                        while store.persist_accepted_with_metadata(&ev, &meta).is_err() {
+                            prop_assert_eq!(store.accepted_report_metadata(ev.id()), None);
+                            attempts += 1;
+                            prop_assert!(attempts <= cap);
+                        }
+                        prop_assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta));
+                    }
                 }
             }
         }

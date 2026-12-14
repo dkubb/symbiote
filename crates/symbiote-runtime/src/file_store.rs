@@ -1,8 +1,8 @@
 //! Durable on-disk persistence implementations for `Session` crash recovery.
 
 use core::hash::{BuildHasher as _, Hash};
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,13 @@ use symbiote_context::{
 };
 use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::Fact;
+use symbiote_petri::GuardTag;
 
-use crate::domain::LogTailHealth;
+use crate::domain::{LogTailHealth, WorkerReportDigest};
 use crate::event_store::{
-    ContextStoreSink, EventLogSnapshot, EventLogStore, MAX_REJECTED_EVENTS,
-    MAX_REJECTED_REASON_TOTAL_BYTES, StoreError, bound_rejected_reason, check_rejected_bounds,
+    AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
+    ExpansionProposalIdentity, MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES, StoreError,
+    bound_rejected_reason, check_rejected_bounds,
 };
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
@@ -67,11 +69,41 @@ pub const MAX_JSON_NESTING_DEPTH: usize = 100;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerReportDigestWire {
+    high: u64,
+    low: u64,
+}
+
+impl From<WorkerReportDigest> for WorkerReportDigestWire {
+    fn from(digest: WorkerReportDigest) -> Self {
+        Self { high: digest.high(), low: digest.low() }
+    }
+}
+
+impl From<WorkerReportDigestWire> for WorkerReportDigest {
+    fn from(wire: WorkerReportDigestWire) -> Self {
+        Self::from_parts(wire.high, wire.low)
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum EventLogLineRef<'a> {
-    Accepted { event: &'a Accepted<Fact> },
-    Rejected { id: EventId, reason: &'a str },
+    Accepted {
+        event: &'a Accepted<Fact>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report_digest: Option<WorkerReportDigestWire>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expansion_identity: Option<&'a ExpansionProposalIdentity>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        succeeded_outcome: Option<GuardTag>,
+    },
+    Rejected {
+        id: EventId,
+        reason: &'a str,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -85,14 +117,26 @@ struct AcceptedFactWire {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum EventLogLine {
-    Accepted { event: AcceptedFactWire },
-    Rejected { id: EventId, reason: String },
+    Accepted {
+        event: AcceptedFactWire,
+        #[serde(default)]
+        report_digest: Option<WorkerReportDigestWire>,
+        #[serde(default)]
+        expansion_identity: Option<ExpansionProposalIdentity>,
+        #[serde(default)]
+        succeeded_outcome: Option<GuardTag>,
+    },
+    Rejected {
+        id: EventId,
+        reason: String,
+    },
 }
 
 struct ReplayedLog {
     causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
     rejected_reason_bytes: usize,
+    accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     committed_len: u64,
     tail_health: LogTailHealth,
 }
@@ -103,6 +147,7 @@ impl ReplayedLog {
             causal_log: EventLog::new(),
             rejected: Vec::new(),
             rejected_reason_bytes: 0,
+            accepted_metadata: BTreeMap::new(),
             committed_len: 0,
             tail_health: LogTailHealth::Clean,
         }
@@ -129,6 +174,7 @@ pub struct FileEventLogStore {
     causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
     rejected_reason_bytes: usize,
+    accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
 }
 
 impl FileEventLogStore {
@@ -190,6 +236,7 @@ impl FileEventLogStore {
             causal_log: replayed.causal_log,
             rejected: replayed.rejected,
             rejected_reason_bytes: replayed.rejected_reason_bytes,
+            accepted_metadata: replayed.accepted_metadata,
         }
     }
 
@@ -337,6 +384,14 @@ impl EventLogStore for FileEventLogStore {
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(event, &AcceptedReportMetadata::default())
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &Accepted<Fact>,
+        metadata: &AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
         let id = event.id();
         if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
@@ -360,7 +415,15 @@ impl EventLogStore for FileEventLogStore {
                             validated.depth(),
                         )));
                     }
-                    let line = encode_jsonl_line(&EventLogLineRef::Accepted { event }, max_line_bytes)?;
+                    let line = encode_jsonl_line(
+                        &EventLogLineRef::Accepted {
+                            event,
+                            report_digest: metadata.report_digest.map(WorkerReportDigestWire::from),
+                            expansion_identity: metadata.expansion_identity.as_ref(),
+                            succeeded_outcome: metadata.succeeded_outcome,
+                        },
+                        max_line_bytes,
+                    )?;
                     append_file_bytes(file, committed_len, poisoned_reason, path, &line)
                 }
                 Err((_, refusal)) => Err(StoreError::Backend(format!(
@@ -369,12 +432,21 @@ impl EventLogStore for FileEventLogStore {
                 ))),
             },
         )? {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if !metadata.is_empty() {
+                    drop(self.accepted_metadata.insert(id, metadata.clone()));
+                }
+                Ok(())
+            }
             Err(refusal) => Err(StoreError::Backend(format!(
                 "invalid causal event {id} in `{}`: {refusal}",
                 path.display(),
             ))),
         }
+    }
+
+    fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
+        self.accepted_metadata.get(&event_id).cloned()
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
@@ -1340,7 +1412,12 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
             ))
         })?;
         match parsed {
-            EventLogLine::Accepted { event } => {
+            EventLogLine::Accepted {
+                event,
+                report_digest,
+                expansion_identity,
+                succeeded_outcome,
+            } => {
                 if replayed.causal_log.contains_accepted(event.id)
                     || replayed.causal_log.contains_rejected(event.id)
                 {
@@ -1368,6 +1445,14 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
                         restored.depth(),
                         event.depth
                     )));
+                }
+                let metadata = AcceptedReportMetadata {
+                    report_digest: report_digest.map(WorkerReportDigest::from),
+                    expansion_identity,
+                    succeeded_outcome,
+                };
+                if !metadata.is_empty() {
+                    drop(replayed.accepted_metadata.insert(event.id, metadata));
                 }
             }
             EventLogLine::Rejected { id, reason } => {
@@ -3045,6 +3130,80 @@ mod tests {
     mod file_event_log_store {
         use super::*;
 
+        mod event_log_store {
+            use symbiote_atlas::{PatternId, PatternVersion};
+            use symbiote_petri::GuardTag;
+
+            use super::*;
+            use crate::{AcceptedReportMetadata, ExpansionProposalIdentity, WorkerReportDigest};
+
+            mod persist_accepted_with_metadata {
+                use super::*;
+
+                #[test]
+                fn persists_report_identity_atomically_across_reopen() {
+                    let checked = (|| -> Option<()> {
+                        let dir = TempSessionDir::new("event-metadata-roundtrip").ok()?;
+                        let (ev1, ev2) = sample_two_accepted()?;
+                        let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                        let meta = AcceptedReportMetadata {
+                            report_digest: Some(WorkerReportDigest::from_parts(11, 22)),
+                            expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                id: pid,
+                                version: Some(PatternVersion::const_new::<3>()),
+                            }),
+                            succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                        };
+                        {
+                            let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                            assert_eq!(store.persist_accepted(&ev1), Ok(()));
+                            assert_eq!(store.persist_accepted_with_metadata(&ev2, &meta), Ok(()));
+                            assert_eq!(store.accepted_report_metadata(ev1.id()), None);
+                            assert_eq!(
+                                store.accepted_report_metadata(ev2.id()),
+                                Some(meta.clone())
+                            );
+                        }
+                        let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                        assert_eq!(reopened.accepted_report_metadata(ev1.id()), None);
+                        assert_eq!(reopened.accepted_report_metadata(ev2.id()), Some(meta));
+                        Some(())
+                    })();
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod accepted_report_metadata {
+                use super::*;
+
+                #[test]
+                fn returns_none_for_missing_and_exact_persisted_metadata_after_reopen() {
+                    let checked = (|| -> Option<()> {
+                        let dir = TempSessionDir::new("event-metadata-lookup").ok()?;
+                        let (ev1, _) = sample_two_accepted()?;
+                        let meta = AcceptedReportMetadata {
+                            report_digest: Some(WorkerReportDigest::from_u128(0xdead_beef)),
+                            expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            succeeded_outcome: Some(GuardTag::const_new::<2>()),
+                        };
+                        {
+                            let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                            assert_eq!(store.accepted_report_metadata(ev1.id()), None);
+                            assert_eq!(store.persist_accepted_with_metadata(&ev1, &meta), Ok(()));
+                        }
+                        let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                        assert_eq!(reopened.accepted_report_metadata(ev1.id()), Some(meta));
+                        assert_eq!(
+                            reopened.accepted_report_metadata(EventId::try_new(9, 9).ok()?),
+                            None
+                        );
+                        Some(())
+                    })();
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
+
         mod open {
             use std::io::Write as _;
 
@@ -3667,12 +3826,22 @@ mod tests {
 
                 // Duplicate accepted ID, duplicate rejected ID, accepted-vs-rejected conflict.
                 let ev1_line = encode_jsonl_line(
-                    &super::super::EventLogLineRef::Accepted { event: &ev1 },
+                    &super::super::EventLogLineRef::Accepted {
+                        event: &ev1,
+                        report_digest: None,
+                        expansion_identity: None,
+                        succeeded_outcome: None,
+                    },
                     1024 * 1024,
                 )
                 .ok()?;
                 let ev2_line = encode_jsonl_line(
-                    &super::super::EventLogLineRef::Accepted { event: &ev2 },
+                    &super::super::EventLogLineRef::Accepted {
+                        event: &ev2,
+                        report_digest: None,
+                        expansion_identity: None,
+                        succeeded_outcome: None,
+                    },
                     1024 * 1024,
                 )
                 .ok()?;
@@ -6645,6 +6814,134 @@ mod proptests {
 
     mod file_event_log_store {
         use super::*;
+
+        mod event_log_store {
+            use symbiote_atlas::{PatternId, PatternVersion, sequence};
+            use symbiote_event_log::Proposal;
+            use symbiote_kernel::{CapabilityId, Command, ExecutionState, SessionId};
+            use symbiote_petri::GuardTag;
+
+            use super::*;
+            use crate::{AcceptedReportMetadata, ExpansionProposalIdentity, WorkerReportDigest};
+
+            mod persist_accepted_with_metadata {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(12))]
+
+                    #[test]
+                    fn round_trips_any_report_metadata_across_close_and_reopen(
+                        high in any::<u64>(),
+                        low in any::<u64>(),
+                        suffix in "[a-z0-9]{1,8}",
+                        ver_raw in prop::option::of(1u16..=32),
+                        outcome_raw in 1u16..=16,
+                    ) {
+                        if let (Ok(dir), Ok(wf), Ok(pid), Ok(ev_id), Ok(outcome)) = (
+                            PropTempDir::new(),
+                            sequence(vec![CapabilityId::const_new::<1>()]),
+                            PatternId::try_new(format!("pat/{suffix}")),
+                            EventId::try_new(1, 1),
+                            GuardTag::try_new(outcome_raw),
+                        ) {
+                            let mut state = ExecutionState::new();
+                            let Ok(ev) = state.apply(Proposal::new(
+                                ev_id,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
+                                },
+                            )) else {
+                                return Err(TestCaseError::fail("StartSession apply failed"));
+                            };
+                            let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
+                            let meta = AcceptedReportMetadata {
+                                report_digest: Some(WorkerReportDigest::from_parts(high, low)),
+                                expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                    id: pid,
+                                    version,
+                                }),
+                                succeeded_outcome: Some(outcome),
+                            };
+                            {
+                                let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
+                                    return Err(TestCaseError::fail("open failed"));
+                                };
+                                prop_assert_eq!(
+                                    store.persist_accepted_with_metadata(&ev, &meta),
+                                    Ok(())
+                                );
+                                prop_assert_eq!(
+                                    store.accepted_report_metadata(ev.id()),
+                                    Some(meta.clone())
+                                );
+                            }
+                            let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
+                                return Err(TestCaseError::fail("reopen failed"));
+                            };
+                            prop_assert_eq!(reopened.accepted_report_metadata(ev.id()), Some(meta));
+                        }
+                    }
+                }
+            }
+
+            mod accepted_report_metadata {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(12))]
+
+                    #[test]
+                    fn returns_none_for_unrecorded_ids_and_exact_metadata_when_recorded(
+                        raw_digest in any::<u128>(),
+                    ) {
+                        if let (Ok(dir), Ok(wf), Ok(ev_id), Ok(other_id)) = (
+                            PropTempDir::new(),
+                            sequence(vec![CapabilityId::const_new::<1>()]),
+                            EventId::try_new(1, 1),
+                            EventId::try_new(2, 99),
+                        ) {
+                            let mut state = ExecutionState::new();
+                            let Ok(ev) = state.apply(Proposal::new(
+                                ev_id,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
+                                },
+                            )) else {
+                                return Err(TestCaseError::fail("StartSession apply failed"));
+                            };
+                            let meta = AcceptedReportMetadata {
+                                report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
+                                expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                                succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                            };
+                            let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
+                                return Err(TestCaseError::fail("open failed"));
+                            };
+                            prop_assert_eq!(store.accepted_report_metadata(ev_id), None);
+                            prop_assert_eq!(
+                                store.persist_accepted_with_metadata(&ev, &meta),
+                                Ok(())
+                            );
+                            drop(store);
+                            let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
+                                return Err(TestCaseError::fail("reopen failed"));
+                            };
+                            prop_assert_eq!(reopened.accepted_report_metadata(ev_id), Some(meta));
+                            prop_assert_eq!(reopened.accepted_report_metadata(other_id), None);
+                        }
+                    }
+                }
+            }
+        }
 
         #[test]
         fn prop_temp_dir_preserves_preexisting_marker_on_collision_and_early_error() {

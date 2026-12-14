@@ -3,13 +3,16 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventId, EventLog, Proposal,
 };
 use symbiote_kernel::Fact;
+use symbiote_petri::GuardTag;
 
 use crate::domain::WorkerReportDigest;
+use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
 pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
@@ -143,6 +146,64 @@ impl fmt::Display for StoreError {
 
 impl core::error::Error for StoreError {}
 
+/// Exact expansion provenance of a [`crate::WorkerReport::Succeeded`].
+///
+/// Preserves whether an expansion came from an inline `WorkflowNet` or a
+/// specific [`PatternId`] and optional [`PatternVersion`] without duplicating
+/// the resolved `WorkflowNet` already stored in `Fact::JobSucceeded`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields))]
+pub enum ExpansionProposalIdentity {
+    /// Report proposed no dynamic `Splice` expansion.
+    None,
+    /// Report proposed an inline `WorkflowNet`.
+    Inline,
+    /// Report referenced a named catalog pattern and optional pinned version.
+    PatternRef {
+        /// Catalog [`PatternId`].
+        id: PatternId,
+        /// Exact [`PatternVersion`], or `None` for latest-version resolution.
+        version: Option<PatternVersion>,
+    },
+}
+
+impl ExpansionProposalIdentity {
+    /// Extract exact expansion provenance from an optional [`ExpansionProposal`].
+    #[must_use]
+    pub fn from_proposal(proposal: Option<&ExpansionProposal>) -> Self {
+        match proposal {
+            None => Self::None,
+            Some(ExpansionProposal::Inline(_)) => Self::Inline,
+            Some(ExpansionProposal::PatternRef { id, version }) => {
+                Self::PatternRef { id: id.clone(), version: *version }
+            }
+        }
+    }
+}
+
+/// Durable worker-report provenance persisted atomically alongside an accepted `Fact`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AcceptedReportMetadata {
+    /// Content-addressed digest of the original [`crate::WorkerReport`].
+    pub report_digest: Option<WorkerReportDigest>,
+    /// Exact expansion provenance for [`crate::WorkerReport::Succeeded`] reports.
+    pub expansion_identity: Option<ExpansionProposalIdentity>,
+    /// Exact output `GuardTag` for [`crate::WorkerReport::Succeeded`] reports.
+    pub succeeded_outcome: Option<GuardTag>,
+}
+
+impl AcceptedReportMetadata {
+    /// Return `true` when every optional metadata field is `None`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.report_digest.is_none()
+            && self.expansion_identity.is_none()
+            && self.succeeded_outcome.is_none()
+    }
+}
+
 /// Injectable persistence boundary for accepted [`Fact`]s and rejected [`EventId`]s.
 pub trait EventLogStore {
     /// Load the full durable [`EventLogSnapshot`] for replay recovery.
@@ -159,25 +220,36 @@ pub trait EventLogStore {
     /// Returns [`StoreError`] when persistence fails or the [`EventId`] conflicts.
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError>;
 
+    /// Durably append one sealed [`Accepted`] [`Fact`] atomically with any
+    /// originating [`AcceptedReportMetadata`].
+    ///
+    /// Defaults to delegating to [`Self::persist_accepted`] for lightweight mocks;
+    /// durable stores override this to persist `event` and `metadata` atomically
+    /// in a single write with zero crash window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when persistence fails or the [`EventId`] conflicts.
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &Accepted<Fact>,
+        _metadata: &AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
+        self.persist_accepted(event)
+    }
+
+    /// Return any [`AcceptedReportMetadata`] durably recorded alongside `event_id`.
+    #[must_use]
+    fn accepted_report_metadata(&self, _event_id: EventId) -> Option<AcceptedReportMetadata> {
+        None
+    }
+
     /// Durably record one permanently rejected [`EventId`] and its refusal reason.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when persistence fails or the [`EventId`] is already accepted.
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError>;
-
-    /// Optionally record the [`WorkerReportDigest`] of the original worker report
-    /// that produced an accepted `Fact` at `event_id`.
-    ///
-    /// Used during crash-before-ack recovery to distinguish proposals whose
-    /// persisted `Fact` omits original report metadata.
-    fn record_report_digest(&mut self, _event_id: EventId, _digest: WorkerReportDigest) {}
-
-    /// Return any [`WorkerReportDigest`] recorded for `event_id`.
-    #[must_use]
-    fn report_digest(&self, _event_id: EventId) -> Option<WorkerReportDigest> {
-        None
-    }
 }
 
 /// Injectable durable sink invoked whenever a new [`Context`] is interned,
@@ -236,7 +308,7 @@ pub struct InMemoryEventLogStore {
     rejected_reason_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
-    report_digests: BTreeMap<EventId, WorkerReportDigest>,
+    accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
 }
 
 impl Default for InMemoryEventLogStore {
@@ -268,7 +340,7 @@ impl InMemoryEventLogStore {
             rejected_reason_bytes: 0,
             max_rejected_events,
             max_rejected_reason_bytes,
-            report_digests: BTreeMap::new(),
+            accepted_metadata: BTreeMap::new(),
         }
     }
 
@@ -303,6 +375,14 @@ impl EventLogStore for InMemoryEventLogStore {
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(event, &AcceptedReportMetadata::default())
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &Accepted<Fact>,
+        metadata: &AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         let id = event.id();
         if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
             return Err(StoreError::DuplicateEvent(id));
@@ -326,11 +406,20 @@ impl EventLogStore for InMemoryEventLogStore {
                 ))),
             },
         )? {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if !metadata.is_empty() {
+                    drop(self.accepted_metadata.insert(id, metadata.clone()));
+                }
+                Ok(())
+            }
             Err(refusal) => Err(StoreError::Backend(format!(
                 "invalid causal event {id} in in-memory event log store: {refusal}",
             ))),
         }
+    }
+
+    fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
+        self.accepted_metadata.get(&event_id).cloned()
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
@@ -353,14 +442,6 @@ impl EventLogStore for InMemoryEventLogStore {
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
     }
-
-    fn record_report_digest(&mut self, event_id: EventId, digest: WorkerReportDigest) {
-        let _ = self.report_digests.insert(event_id, digest);
-    }
-
-    fn report_digest(&self, event_id: EventId) -> Option<WorkerReportDigest> {
-        self.report_digests.get(&event_id).copied()
-    }
 }
 
 #[cfg(test)]
@@ -372,7 +453,12 @@ mod tests {
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
 
-    use super::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+    use super::{
+        AcceptedReportMetadata, EventLogSnapshot, EventLogStore, ExpansionProposalIdentity,
+        InMemoryEventLogStore, StoreError,
+    };
+    use crate::domain::WorkerReportDigest;
+    use crate::worker::ExpansionProposal;
 
     fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
         let p1 = PlaceId::const_new::<1>();
@@ -446,8 +532,160 @@ mod tests {
         }
     }
 
+    mod expansion_proposal_identity {
+        use symbiote_atlas::{PatternId, PatternVersion, sequence};
+
+        use super::*;
+
+        mod from_proposal {
+            use super::*;
+
+            #[test]
+            fn preserves_none_inline_and_pattern_ref_provenance() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                    let ver = PatternVersion::const_new::<2>();
+                    assert_eq!(
+                        ExpansionProposalIdentity::from_proposal(None),
+                        ExpansionProposalIdentity::None
+                    );
+                    assert_eq!(
+                        ExpansionProposalIdentity::from_proposal(Some(&ExpansionProposal::Inline(
+                            wf
+                        ))),
+                        ExpansionProposalIdentity::Inline
+                    );
+                    assert_eq!(
+                        ExpansionProposalIdentity::from_proposal(Some(
+                            &ExpansionProposal::PatternRef { id: pid.clone(), version: Some(ver) }
+                        )),
+                        ExpansionProposalIdentity::PatternRef { id: pid, version: Some(ver) }
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod accepted_report_metadata {
+        use super::*;
+
+        mod is_empty {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_when_every_field_is_none() {
+                let empty = AcceptedReportMetadata::default();
+                assert!(empty.is_empty());
+                assert!(
+                    !AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        ..AcceptedReportMetadata::default()
+                    }
+                    .is_empty()
+                );
+                assert!(
+                    !AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    }
+                    .is_empty()
+                );
+                assert!(
+                    !AcceptedReportMetadata {
+                        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                        ..AcceptedReportMetadata::default()
+                    }
+                    .is_empty()
+                );
+            }
+        }
+    }
+
     mod in_memory_event_log_store {
         use super::*;
+
+        mod event_log_store {
+            use symbiote_atlas::{PatternId, PatternVersion};
+
+            use super::*;
+
+            mod persist_accepted {
+                use super::*;
+
+                #[test]
+                fn persists_valid_causal_events_and_rejects_duplicates_or_missing_causes() {
+                    let checked = sample_accepted(1).map(|ev| {
+                        let mut store = InMemoryEventLogStore::new();
+                        assert_eq!(store.persist_accepted(&ev), Ok(()));
+                        assert_eq!(store.accepted_report_metadata(ev.id()), None);
+                        assert_eq!(
+                            store.persist_accepted(&ev),
+                            Err(StoreError::DuplicateEvent(ev.id()))
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod persist_accepted_with_metadata {
+                use super::*;
+
+                #[test]
+                fn stores_metadata_atomically_on_success_and_rejects_duplicates() {
+                    let checked = (|| -> Option<()> {
+                        let ev = sample_accepted(1)?;
+                        let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                        let meta = AcceptedReportMetadata {
+                            report_digest: Some(WorkerReportDigest::from_parts(7, 9)),
+                            expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                id: pid,
+                                version: Some(PatternVersion::const_new::<1>()),
+                            }),
+                            succeeded_outcome: Some(GuardTag::const_new::<2>()),
+                        };
+                        let mut store = InMemoryEventLogStore::new();
+                        assert_eq!(store.persist_accepted_with_metadata(&ev, &meta), Ok(()));
+                        assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta.clone()));
+                        assert_eq!(
+                            store.persist_accepted_with_metadata(&ev, &meta),
+                            Err(StoreError::DuplicateEvent(ev.id()))
+                        );
+                        Some(())
+                    })();
+                    assert_eq!(checked, Some(()));
+                }
+            }
+
+            mod accepted_report_metadata {
+                use super::*;
+
+                #[test]
+                fn returns_none_for_unknown_or_empty_metadata_and_some_when_recorded() {
+                    let checked = (|| -> Option<()> {
+                        let ev1 = sample_accepted(1)?;
+                        let ev2 = sample_accepted(2)?;
+                        let mut store = InMemoryEventLogStore::new();
+                        assert_eq!(store.accepted_report_metadata(ev1.id()), None);
+                        assert_eq!(store.persist_accepted(&ev1), Ok(()));
+                        assert_eq!(store.accepted_report_metadata(ev1.id()), None);
+
+                        let mut store2 = InMemoryEventLogStore::new();
+                        let meta = AcceptedReportMetadata {
+                            report_digest: Some(WorkerReportDigest::from_u128(42)),
+                            expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                        };
+                        assert_eq!(store2.persist_accepted_with_metadata(&ev2, &meta), Ok(()));
+                        assert_eq!(store2.accepted_report_metadata(ev2.id()), Some(meta));
+                        Some(())
+                    })();
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
 
         #[test]
         fn persists_accepted_and_rejected_and_detects_conflicts() {
@@ -600,12 +838,187 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
-    use symbiote_event_log::EventId;
+    use symbiote_atlas::{PatternId, PatternVersion, sequence};
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{Accepted, EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, SessionId};
+    use symbiote_petri::GuardTag;
 
-    use super::{EventLogStore, InMemoryEventLogStore};
+    use super::{
+        AcceptedReportMetadata, EventLogStore, ExpansionProposalIdentity, InMemoryEventLogStore,
+        StoreError,
+    };
+    use crate::domain::WorkerReportDigest;
+    use crate::worker::ExpansionProposal;
+
+    fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let id = EventId::try_new(1, seq).ok()?;
+        let mut state = ExecutionState::new();
+        state
+            .apply(Proposal::new(
+                id,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                },
+            ))
+            .ok()
+    }
+
+    mod expansion_proposal_identity {
+        use super::*;
+
+        mod from_proposal {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn classifies_none_inline_and_any_pattern_ref_distinctly(
+                    suffix in "[a-z0-9]{1,8}",
+                    ver_raw in prop::option::of(1u16..=64),
+                ) {
+                    if let (Ok(wf), Ok(pid)) = (
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                        PatternId::try_new(format!("pat/{suffix}")),
+                    ) {
+                        let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
+                        prop_assert_eq!(
+                            ExpansionProposalIdentity::from_proposal(None),
+                            ExpansionProposalIdentity::None
+                        );
+                        prop_assert_eq!(
+                            ExpansionProposalIdentity::from_proposal(Some(
+                                &ExpansionProposal::Inline(wf)
+                            )),
+                            ExpansionProposalIdentity::Inline
+                        );
+                        prop_assert_eq!(
+                            ExpansionProposalIdentity::from_proposal(Some(
+                                &ExpansionProposal::PatternRef { id: pid.clone(), version }
+                            )),
+                            ExpansionProposalIdentity::PatternRef { id: pid, version }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod accepted_report_metadata {
+        use super::*;
+
+        mod is_empty {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_all_fields_none(
+                    has_digest in any::<bool>(),
+                    has_exp in any::<bool>(),
+                    has_outcome in any::<bool>(),
+                ) {
+                    let meta = AcceptedReportMetadata {
+                        report_digest: has_digest.then(|| WorkerReportDigest::from_u128(1)),
+                        expansion_identity: has_exp.then_some(ExpansionProposalIdentity::None),
+                        succeeded_outcome: has_outcome.then_some(GuardTag::const_new::<1>()),
+                    };
+                    prop_assert_eq!(meta.is_empty(), !has_digest && !has_exp && !has_outcome);
+                }
+            }
+        }
+    }
 
     mod in_memory_event_log_store {
         use super::*;
+
+        mod event_log_store {
+            use super::*;
+
+            mod persist_accepted {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn persists_accepted_once_and_rejects_duplicate_event_id(seq in 1u64..=1_000) {
+                        if let Some(ev) = sample_accepted(seq) {
+                            let mut store = InMemoryEventLogStore::new();
+                            prop_assert_eq!(store.persist_accepted(&ev), Ok(()));
+                            prop_assert_eq!(store.accepted(), core::slice::from_ref(&ev));
+                            prop_assert_eq!(
+                                store.persist_accepted(&ev),
+                                Err(StoreError::DuplicateEvent(ev.id()))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod persist_accepted_with_metadata {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn round_trips_any_non_empty_metadata_atomically(
+                        seq in 1u64..=1_000,
+                        high in any::<u64>(),
+                        low in any::<u64>(),
+                        outcome_raw in 1u16..=16,
+                    ) {
+                        if let (Some(ev), Ok(outcome)) =
+                            (sample_accepted(seq), GuardTag::try_new(outcome_raw))
+                        {
+                            let meta = AcceptedReportMetadata {
+                                report_digest: Some(WorkerReportDigest::from_parts(high, low)),
+                                expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                                succeeded_outcome: Some(outcome),
+                            };
+                            let mut store = InMemoryEventLogStore::new();
+                            prop_assert_eq!(store.persist_accepted_with_metadata(&ev, &meta), Ok(()));
+                            prop_assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta.clone()));
+                            prop_assert_eq!(
+                                store.persist_accepted_with_metadata(&ev, &meta),
+                                Err(StoreError::DuplicateEvent(ev.id()))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod accepted_report_metadata {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn returns_only_metadata_for_persisted_events(
+                        seq_a in 1u64..=500,
+                        seq_b in 501u64..=1_000,
+                        raw_digest in any::<u128>(),
+                    ) {
+                        if let (Some(ev_a), Ok(id_b)) =
+                            (sample_accepted(seq_a), EventId::try_new(1, seq_b))
+                        {
+                            let meta = AcceptedReportMetadata {
+                                report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
+                                expansion_identity: Some(ExpansionProposalIdentity::None),
+                                succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                            };
+                            let mut store = InMemoryEventLogStore::new();
+                            prop_assert_eq!(store.accepted_report_metadata(ev_a.id()), None);
+                            prop_assert_eq!(
+                                store.persist_accepted_with_metadata(&ev_a, &meta),
+                                Ok(())
+                            );
+                            prop_assert_eq!(store.accepted_report_metadata(ev_a.id()), Some(meta));
+                            prop_assert_eq!(store.accepted_report_metadata(id_b), None);
+                        }
+                    }
+                }
+            }
+        }
 
         proptest! {
             #[test]
