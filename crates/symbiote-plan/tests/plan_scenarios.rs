@@ -8,15 +8,17 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
+use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
     ColoredToken, GuardTag, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind,
-    TransitionBody,
+    TransitionBody, TransitionId,
 };
 use symbiote_plan::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledBudget, CompiledBudgetError, CompiledPlan,
-    FIRST_TASK_CAPABILITY_ID, PlanFilter, PlanParseError, PlanStepKind, PlanTask, PlanYaml,
-    TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus,
-    TaskTitle, TaskWorktreePath, parse_plan_yaml,
+    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledBudget, CompiledBudgetError,
+    CompiledPlan, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PLAN_FIRST_TASK_CAP,
+    PLAN_LAST_TASK_CAP, PlanFilter, PlanParseError, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
+    TaskBinding, TaskBindingError, TaskBranch, TaskDescription, TaskGraph, TaskGraphError, TaskId,
+    TaskStatus, TaskTitle, TaskWorktreePath, parse_plan_yaml, task_capability_raw,
 };
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -707,5 +709,63 @@ tasks:
     }
 
     fire_topologically(&compiled)?;
+    Ok(())
+}
+
+/// Bound to `spec/features/plan.feature` (`@PLAN-11`).
+#[test]
+fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_1256() -> TestResult {
+    assert_eq!(FIRST_TASK_CAPABILITY_ID, 1001);
+    assert_eq!(LAST_TASK_CAPABILITY_ID, 1256);
+    assert_eq!(PLAN_FIRST_TASK_CAP, FIRST_TASK_CAPABILITY_ID);
+    assert_eq!(PLAN_LAST_TASK_CAP, LAST_TASK_CAPABILITY_ID);
+
+    assert_eq!(task_capability_raw(0), Some(1001));
+    assert_eq!(task_capability_raw(255), Some(1256));
+    assert_eq!(task_capability_raw(256), None);
+
+    let task = PlanTask::new(
+        TaskId::from_str("T-BOUND")?,
+        TaskTitle::from_str("Capability boundary task")?,
+        TaskStatus::Pending,
+    );
+
+    let below = CapabilityId::const_new::<1000>();
+    let first = CapabilityId::const_new::<1001>();
+    let last = CapabilityId::const_new::<1256>();
+    let above = CapabilityId::const_new::<1257>();
+
+    assert_eq!(
+        BoundTask::try_from_plan_task(below, &task),
+        Err(TaskBindingError::ReservedTaskCapability(below))
+    );
+    assert_eq!(
+        BoundTask::try_from_plan_task(above, &task),
+        Err(TaskBindingError::TaskCapabilityOutOfRange(above))
+    );
+
+    let bound_first = BoundTask::try_from_plan_task(first, &task)?;
+    let bound_last = BoundTask::try_from_plan_task(last, &task)?;
+    assert_eq!(bound_first.capability_id(), first);
+    assert_eq!(bound_last.capability_id(), last);
+
+    let binding_first = TaskBinding::for_task(TransitionId::const_new::<1>(), bound_first);
+    let binding_last = TaskBinding::for_task(TransitionId::const_new::<2>(), bound_last);
+    assert_eq!(binding_first.capability_id(), first);
+    assert_eq!(binding_last.capability_id(), last);
+
+    #[cfg(feature = "serde")]
+    {
+        let first_json = serde_json::to_string(&binding_first)?;
+        let last_json = serde_json::to_string(&binding_last)?;
+        assert_eq!(serde_json::from_str::<TaskBinding>(&first_json)?, binding_first);
+        assert_eq!(serde_json::from_str::<TaskBinding>(&last_json)?, binding_last);
+
+        let below_json = first_json.replace("\"capability_id\":1001", "\"capability_id\":1000");
+        let above_json = last_json.replace("\"capability_id\":1256", "\"capability_id\":1257");
+        assert!(serde_json::from_str::<TaskBinding>(&below_json).is_err());
+        assert!(serde_json::from_str::<TaskBinding>(&above_json).is_err());
+    }
+
     Ok(())
 }
