@@ -424,7 +424,9 @@ mod tests {
 
     use symbiote_atlas::InMemoryPatternCatalog;
     use symbiote_context::Context;
-    use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, SessionId};
+    #[cfg(unix)]
+    use symbiote_kernel::ROOT_SCOPE_ID;
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, SessionId};
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
