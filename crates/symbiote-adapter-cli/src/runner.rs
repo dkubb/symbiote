@@ -1781,6 +1781,10 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         };
 
         self.lifecycle = None;
+        if self.clock.now().has_reached(self.deadline) {
+            self.streams.clear();
+            return Err(ProcessError::TimedOut { timeout: self.timeout });
+        }
         if !stream_status.all_ready() && matches!(stream_status.stdin, StdinPoll::Pending) {
             self.streams.clear();
             return Err(ProcessError::IoFailed(
@@ -4242,6 +4246,43 @@ mod tests {
                 assert_eq!(draining.try_wait(), Err(ProcessError::TimedOut { timeout }));
                 assert!(!draining.is_active());
                 assert_eq!(reaps2.load(Ordering::Acquire), 1);
+
+                // Case 3: poll starts 1ms before deadline, bounded reap sleeps across deadline
+                // (1,999 ms -> 2,004 ms) -> classifies as TimedOut while preserving reaped state.
+                let clock3 = Arc::new(ManualClock::new());
+                let reaps3 = Arc::new(AtomicUsize::new(0));
+                let child3 = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![
+                        Ok(None),
+                        Ok(None),
+                        Ok(None),
+                        Ok(None),
+                        Ok(None),
+                        Ok(Some(ProcessExit::SUCCESS)),
+                    ],
+                    vec![Ok(())],
+                    Arc::clone(&reaps3),
+                );
+                let mut crossing = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child3)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(OutputStreamSlot::ready_ok(b"crossed-deadline".to_vec())),
+                        stderr: None,
+                    },
+                    clock: Arc::clone(&clock3),
+                    deadline: clock3.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(clock3.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+                assert_eq!(crossing.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert_eq!(clock3.now(), MonotonicInstant::from_millis(2_004));
+                assert!(!crossing.is_active());
+                assert_eq!(reaps3.load(Ordering::Acquire), 1);
             }
 
             #[test]
