@@ -5833,14 +5833,15 @@ fn build_continuation_exit_join_workflow() -> TestResult<WorkflowNet<CapabilityI
     let p5 = PlaceId::const_new::<5>();
     let p6 = PlaceId::const_new::<6>();
     let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
     let inner_comp = single_atomic_workflow(CapabilityId::const_new::<400>(), None)?;
     let net = PetriNet::try_new(
-        vec![p1, p2, p3, p4, p5, p6, p7],
+        vec![p1, p2, p3, p4, p5, p6, p7, p8],
         vec![
             Transition::try_atomic(
                 TransitionId::const_new::<1>(),
                 vec![InputPort::dependency(p1, None)],
-                vec![p2, p3, p6],
+                vec![p2, p3, p8],
                 CapabilityId::const_new::<1>(),
             )?,
             Transition::try_atomic(
@@ -5860,6 +5861,12 @@ fn build_continuation_exit_join_workflow() -> TestResult<WorkflowNet<CapabilityI
                 vec![InputPort::dependency(p4, None)],
                 vec![p5],
                 CapabilityId::const_new::<4>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<6>(),
+                vec![InputPort::dependency(p8, None)],
+                vec![p6],
+                CapabilityId::const_new::<6>(),
             )?,
             Transition::try_composite(
                 TransitionId::const_new::<5>(),
@@ -5914,21 +5921,23 @@ fn run_checked_atomic(
     )
 }
 
+fn intern_ctx(store: &mut ContextStore<String>, items: &[&str]) -> TestResult<ContextId> {
+    let vec_items: Vec<String> = items.iter().map(|&s| s.to_owned()).collect();
+    Ok(store.intern(Context::try_new(vec_items)?)?)
+}
+
 fn seed_checked_context_continuation_join()
--> TestResult<(ExecutionState, u64, ContextStore<String>, ContextId)> {
+-> TestResult<(ExecutionState, u64, ContextStore<String>, ContextId, ContextId)> {
     let g1 = GuardTag::const_new::<1>();
     let mut contexts: ContextStore<String> = ContextStore::new();
-    let intern = |store: &mut ContextStore<String>, items: &[&str]| -> TestResult<ContextId> {
-        let vec_items: Vec<String> = items.iter().map(|&s| s.to_owned()).collect();
-        Ok(store.intern(Context::try_new(vec_items)?)?)
-    };
-    let ctx_root = intern(&mut contexts, &["seed"])?;
-    let ctx_t1 = intern(&mut contexts, &["seed", "t1"])?;
-    let ctx_t2 = intern(&mut contexts, &["seed", "t1", "t2"])?;
-    let ctx_t3 = intern(&mut contexts, &["seed", "t1", "t3"])?;
-    let ctx_a = intern(&mut contexts, &["seed", "t1", "t2", "a"])?;
-    let ctx_b = intern(&mut contexts, &["seed", "t1", "t3", "b"])?;
-    let ctx_cont_b = intern(&mut contexts, &["seed", "t1", "t3", "b", "cont_b"])?;
+    let ctx_root = intern_ctx(&mut contexts, &["seed"])?;
+    let ctx_t1 = intern_ctx(&mut contexts, &["seed", "t1"])?;
+    let ctx_t2 = intern_ctx(&mut contexts, &["seed", "t1", "t2"])?;
+    let ctx_t3 = intern_ctx(&mut contexts, &["seed", "t1", "t3"])?;
+    let ctx_branch_six = intern_ctx(&mut contexts, &["seed", "t1", "t3", "branch6"])?;
+    let ctx_a = intern_ctx(&mut contexts, &["seed", "t1", "t2", "a"])?;
+    let ctx_b = intern_ctx(&mut contexts, &["seed", "t1", "t3", "b"])?;
+    let ctx_cont_b = intern_ctx(&mut contexts, &["seed", "t1", "t3", "b", "cont_b"])?;
 
     let mut state = ExecutionState::new();
     let mut seq = 1u64;
@@ -5948,6 +5957,7 @@ fn seed_checked_context_continuation_join()
         (JobId::const_new::<1>(), TransitionId::const_new::<1>(), ctx_t1),
         (JobId::const_new::<2>(), TransitionId::const_new::<2>(), ctx_t2),
         (JobId::const_new::<3>(), TransitionId::const_new::<3>(), ctx_t3),
+        (JobId::const_new::<8>(), TransitionId::const_new::<6>(), ctx_branch_six),
     ] {
         run_checked_atomic(&mut state, &mut seq, &contexts, ROOT_SCOPE_ID, job, tr, out_ctx)?;
     }
@@ -6016,11 +6026,49 @@ fn seed_checked_context_continuation_join()
             },
         )?;
     }
-    Ok((state, seq, contexts, ctx_cont_b))
+    Ok((state, seq, contexts, ctx_cont_b, ctx_branch_six))
+}
+
+fn assert_forged_join_rejected(
+    state: &ExecutionState,
+    seq: u64,
+    contexts: &ContextStore<String>,
+    ready_join: &symbiote_kernel::ReadyTransition,
+    child_scope: ScopeInstanceId,
+    expected_joined_ctx_id: ContextId,
+    forged_ctx_id: ContextId,
+) -> TestResult {
+    let forged_cmd = Command::EnterComposite {
+        parent_scope: ready_join.scope,
+        child_scope,
+        transition: ready_join.transition,
+        selected_indices: ready_join.selected_indices.clone(),
+        entry_context_id: forged_ctx_id,
+    };
+    let forged_event_id = EventId::try_new(1, seq)?;
+    let expected_err = KernelError::CompositeEntryContextMismatch {
+        expected: Some(expected_joined_ctx_id),
+        supplied: forged_ctx_id,
+    };
+    assert_eq!(
+        state
+            .clone()
+            .apply_with_contexts(Proposal::new(forged_event_id, forged_cmd.clone()), contexts),
+        Err(Refusal::DomainRejected(expected_err.clone()))
+    );
+
+    let mut forged_state = state.clone();
+    forged_state.apply(Proposal::new(forged_event_id, forged_cmd))?;
+    assert_eq!(
+        ExecutionState::replay_with_contexts(forged_state.event_log().accepted(), contexts),
+        Err(expected_err)
+    );
+    Ok(())
 }
 
 fn assert_checked_context_replay_across_continuation_exit_join() -> TestResult {
-    let (mut state, mut seq, mut contexts, ctx_cont_b) = seed_checked_context_continuation_join()?;
+    let (mut state, mut seq, mut contexts, ctx_cont_b, ctx_branch_six) =
+        seed_checked_context_continuation_join()?;
 
     let cont_b_tr = state
         .view()
@@ -6045,9 +6093,30 @@ fn assert_checked_context_replay_across_continuation_exit_join() -> TestResult {
         .into_iter()
         .next()
         .ok_or("missing continuation-exit join composite")?;
+    let expected_joined_items: Vec<String> = ["seed", "t1", "t3", "b", "cont_b", "t3", "branch6"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let expected_joined_ctx = Context::try_new(expected_joined_items.clone())?;
+    let expected_joined_ctx_id = contexts.intern(expected_joined_ctx.clone())?;
     let derived = state.view().derive_composite_entry_input(&ready_join, &contexts)?;
-    let joined_ctx_id = contexts.intern(derived.context)?;
+    assert_eq!(derived.context, expected_joined_ctx);
+
+    let forged_common_prefix_id =
+        intern_ctx(&mut contexts, &["seed", "t1", "t3", "b", "cont_b", "branch6"])?;
     let child_scope = ScopeInstanceId::const_new::<2>();
+    for forged_ctx_id in [ctx_cont_b, ctx_branch_six, forged_common_prefix_id] {
+        assert_forged_join_rejected(
+            &state,
+            seq,
+            &contexts,
+            &ready_join,
+            child_scope,
+            expected_joined_ctx_id,
+            forged_ctx_id,
+        )?;
+    }
+
     apply_checked_ctx(
         &mut state,
         &mut seq,
@@ -6057,11 +6126,10 @@ fn assert_checked_context_replay_across_continuation_exit_join() -> TestResult {
             child_scope,
             transition: ready_join.transition,
             selected_indices: ready_join.selected_indices,
-            entry_context_id: joined_ctx_id,
+            entry_context_id: expected_joined_ctx_id,
         },
     )?;
-    let mut joined_items =
-        contexts.get(joined_ctx_id).ok_or("missing joined ctx")?.items().to_vec();
+    let mut joined_items = expected_joined_items;
     joined_items.push("joined_done".to_owned());
     let joined_done_id = contexts.intern(Context::try_new(joined_items)?)?;
     run_checked_atomic(
