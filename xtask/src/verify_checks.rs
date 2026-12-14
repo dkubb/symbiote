@@ -254,7 +254,7 @@ fn find_personal_path_in_line(line: &str) -> Option<&'static str> {
     FORBIDDEN_PERSONAL_PATH_PREFIXES.iter().copied().find(|prefix| line.contains(prefix))
 }
 
-/// Enforce `gates.md` §3: whenever a Rust file or module defines both `mod tests`
+/// Enforce `gates.md` §4: whenever a Rust file or module defines both `mod tests`
 /// and `mod proptests` at the same lexical nesting level, `mod tests` must appear
 /// before `mod proptests`.
 pub(crate) fn check_tests_before_proptests(repo_root: &Path) -> Result<(), String> {
