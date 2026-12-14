@@ -786,12 +786,13 @@ tasks:
 - id: T-BUG-SPLICE-WORKFLOW-VALIDITY
   title: Preserve WorkflowNet structural invariants and serde round-trip on isolated dynamic splices
   description: 'Codex Pass 31 P1 on T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE: WorkflowNet::splice_isolated leaves fresh child entries structurally unreachable from the parent entry (rejected by WorkflowNet::try_new and serde Deserialize) and can give a Terminal place a second writer (violating exact in-degree == 1). Redesign isolated per-firing dynamic splice execution (e.g. launching dynamic expansions in isolated child ScopeInstances or preserving a structurally valid WorkflowNet with full WorkflowNet::try_new + serde round-trip + Terminal in-degree == 1 invariants) while preserving complete same-transition sibling splice isolation (@KERNEL-20), Verus proofs, and replay confluence.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
   git_branch: dkubb/fix/splice-workflow-validity
-  git_base_revision: 2cfbe236e89e59cae59c97c04aa39827e24507b1
+  git_base_revision: 0220c8a04e5d09d6d32de34bb0a46ed3f89573d6
+  git_head_revision: 28b9e03f182825d86c75d4206ef88e80e899762e
 - id: T-BUG-STORAGE-OWNERSHIP-AND-SIZE
   title: Separate permanent StoreError::RecordTooLarge, validate destination history on append, and make direct_cause_max iterative
   description: 'Astra Deep Audit High #4 + Durable Boundaries + Wide Fan-in + Verin-Comparison Ledger: (1) distinguish permanent StoreError::RecordTooLarge from transient I/O so oversized resolved PatternRef expansions fail cleanly without wedging ticks forever; (2) validate destination causal index/depth/clocks on FileEventLogStore::persist_accepted and reject fresh start_session on non-empty durable logs; (3) enforce value-equality bijection in DurableContextStore/FileContextLog and checked uniqueness/disjointness on EventLogIdSnapshot serde decode; (4) replace recursive direct_cause_max in symbiote-event-log/log.rs with an iterative fold so 61k-cause fan-in never overflows debug stacks; (5) reject duplicate place keys during RawMarking JSON deserialization (symbiote-petri/src/marking.rs:95) while preserving token multiplicity; (6) ensure accepted Atlas Pattern JSON round-trips within MAX_PATTERN_JSON_BYTES (ATLAS-04) by omitting absent guards and using bounded export.'
