@@ -105,7 +105,7 @@ jobs:
         run: cargo xtask deny
 
   coverage:
-    name: Coverage Gate (4-axis nightly llvm-cov)
+    name: Coverage Report (4-axis nightly llvm-cov)
     runs-on: ubuntu-24.04
     env:
       NEXTEST_PROFILE: ci
@@ -135,7 +135,7 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.152
-      # Enforces non-vacuous 4-axis (regions, functions, lines, branches) coverage on CI;
+      # Reports 4-axis (regions, functions, lines, branches) coverage on CI;
       # switch to strict `cargo xtask coverage` once baseline 4-axis gaps close.
       - name: Run cargo xtask coverage (--report-only)
         run: cargo xtask coverage --report-only
