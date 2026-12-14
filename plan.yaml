@@ -958,10 +958,12 @@ tasks:
 - id: T-BUG-ADAPTER-PASS48
   title: Fix adapter atomic unconfirmed-stop return, hidepid reaping, nonblocking join, and wrapper forwarding
   description: 'Follow-up from Codex Pass 48 on T-BUG-ADAPTER-PASS41 (5 P1, 7 P2): (1) P1: return unconfirmed stop handle atomically inside the execution error (or dedicated result tuple) across the mutex boundary instead of separate take_unconfirmed_stop() FIFO queues so concurrent jobs on shared runners/transports can never swap stop handles; (2) P1: keep threaded CLI and HTTP handles in unconfirmed-stop state (never marking completed=true or reporting ConfirmedStopped) when an explicit UnconfirmedTermination arrives without a retained stop handle, and preserve unconfirmed errors across pre-delivery cancellation; (3) P1: handle Linux hidepid=2 restricted /proc cleanly without permanently blocking reaping of a descendant-free exited child (or fail closed at startup/verify with safe strategy); (4) P1: avoid blocking the coordinator thread inside JoinHandle::join on thread-local destructors (observe true join completion asynchronously via a lightweight reaper or nonblocking completion handoff); (5) P1: replace impl SpawnedProcess for Box<dyn SpawnedProcess> and impl SpawnedHttpRequest for Box<dyn SpawnedHttpRequest> with concrete newtype wrappers so RTI selector indexing succeeds; (6) P2: forward cleanup ownership, lock-free timeout ceilings (stored outside execution mutex rather than try_lock), and exact millisecond budgets through DynProcessRunner and PinnedWorktreeSpawner, anchor one absolute deadline on timeout-only paths before setup/mutex wait, resolve mountinfo parent-ID hierarchy for stacked /proc mounts, tighten RTI paths and test assertions (ordered clock transcript, waiter barrier, Ok-required determinism checks in adapter_chaos/concurrent_adapter_chaos).'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-PASS41
+  git_branch: dkubb/fix/adapter-pass48
+  git_base_revision: b04151053035c95d4217b3e689f062d9956dc539
 - id: T-BUG-LINUX-CLIPPY-RUNNER
   title: Fix Linux-only clippy lints in symbiote-adapter-cli runner
   description: 'Fix two Linux-only clippy pedantic/all errors surfaced by GitHub Actions CI run 49202732412 in crates/symbiote-adapter-cli/src/runner.rs: rename member_pgid to group_id (clippy::similar_names) and remove needless return in probe_leader_is_zombie.'
@@ -1017,10 +1019,11 @@ tasks:
 - id: T-VERIFY-PORT-PARITY
   title: Add port-parity and composition-root isolation checks to cargo xtask verify
   description: 'Maturity: publishable. Tier: fast dev loop (cargo xtask verify). Add a fast syn-based port-parity and composition-root ratchet in xtask/src/verify_checks.rs: (1) maintain a canonical closed manifest classifying every pub trait in runtime, scheduler, and adapter crates as either an injectable Port (RuntimeEnv, ClockPort, WorkerPort, ProcessRunner, ProcessSpawner, SpawnedProcess, HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, EventLogStore, ContextStoreSink, ArtifactStore, Ranker, plus any future ports) or a non-port DomainTrait (PatternCatalog, ContextItemBytes, CausalRecord, GuardedToken), failing if any new pub trait is unclassified; (2) fail if any listed Port trait lacks an impl inside crates/symbiote-sim/; (3) fail if non-composition-root library or app code directly constructs concrete real-world port implementations (SystemClock, StdProcessRunner, CurlHttpTransport, FileEventLogStore, FileContextLog, etc.) outside an explicit composition-root allowlist, refactoring any non-root site (such as apps/symbiote/src/lib.rs or plan_runner.rs) to accept injected ports. Acceptance: unit tests in xtask prove all three failure classes reject regressions, and cargo xtask ci + cargo xtask verify pass.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/verify-port-parity
-  git_base_revision: 63e364f7662f6cef655baa8ed3ba66a1de88f42e
+  git_base_revision: 3de7358f2df40cdec40926de136e50ad7abc5a22
+  git_head_revision: b04151053035c95d4217b3e689f062d9956dc539
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
