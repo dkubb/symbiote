@@ -7,6 +7,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::hash::{Hash, Hasher};
@@ -650,18 +651,67 @@ impl HashBucketTable {
     }
 }
 
+const MAX_STORE_LINEAGE_DEPTH: usize = 16;
+
+#[derive(Debug)]
+struct StoreLineageNode {
+    parent: Option<(Arc<Self>, usize)>,
+    depth: usize,
+}
+
+impl StoreLineageNode {
+    fn root() -> Arc<Self> {
+        Arc::new(Self { parent: None, depth: 0 })
+    }
+
+    fn fork(parent: &Arc<Self>, parent_len: usize) -> Arc<Self> {
+        if parent.depth < MAX_STORE_LINEAGE_DEPTH {
+            Arc::new(Self {
+                parent: Some((Arc::clone(parent), parent_len)),
+                depth: parent.depth + 1,
+            })
+        } else {
+            Self::root()
+        }
+    }
+}
+
+/// Opaque append-only provenance witness for a [`ContextStore`] snapshot.
+///
+/// A store satisfies [`ContextStore::is_monotonic_extension_of`] for a witness
+/// only when every `(ContextId, Context)` pair present when the witness was
+/// captured remains present with the exact same value.
+#[derive(Debug, Clone)]
+pub struct ContextStoreWitness {
+    node: Arc<StoreLineageNode>,
+    len: usize,
+}
+
 /// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
 ///
 /// Identifiers allocate deterministically in ascending order, identical
 /// [`Context`] values reuse their first assigned [`ContextId`] via an expected
 /// `O(1)` hash-bucket reverse index, and distinct entries are bounded by
 /// [`MAX_CONTEXT_STORE_ENTRIES`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ContextStore<Item> {
     entries: BTreeMap<ContextId, usize>,
     storage: Vec<StoredContext<Item>>,
     by_hash: HashBucketTable,
     next_id: Option<ContextId>,
+    lineage: Arc<StoreLineageNode>,
+}
+
+impl<Item: Clone> Clone for ContextStore<Item> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            storage: self.storage.clone(),
+            by_hash: self.by_hash.clone(),
+            next_id: self.next_id,
+            lineage: StoreLineageNode::fork(&self.lineage, self.entries.len()),
+        }
+    }
 }
 
 impl<Item: PartialEq> PartialEq for ContextStore<Item> {
@@ -694,6 +744,32 @@ impl<Item> ContextStore<Item> {
             storage: Vec::new(),
             by_hash: HashBucketTable::new(),
             next_id: Some(start_id),
+            lineage: StoreLineageNode::root(),
+        }
+    }
+
+    /// Captures an append-only provenance witness for the current stored bindings.
+    #[inline]
+    #[must_use]
+    pub fn provenance_witness(&self) -> ContextStoreWitness {
+        ContextStoreWitness { node: Arc::clone(&self.lineage), len: self.entries.len() }
+    }
+
+    /// Returns `true` when this store is proven by construction to be a monotonic
+    /// append-only extension of the store snapshot that produced `witness`.
+    #[must_use]
+    pub fn is_monotonic_extension_of(&self, witness: &ContextStoreWitness) -> bool {
+        let mut cursor = &self.lineage;
+        let mut available_len = self.entries.len();
+        loop {
+            if Arc::ptr_eq(cursor, &witness.node) {
+                return available_len >= witness.len;
+            }
+            let Some((parent, parent_len)) = cursor.parent.as_ref() else {
+                return false;
+            };
+            available_len = available_len.min(*parent_len);
+            cursor = parent;
         }
     }
 
@@ -870,7 +946,7 @@ impl<Item> ContextStore<Item> {
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
                 ContextId::try_new(max_id.into_inner() + 1).ok()
             });
-        Ok(Self { entries: map, storage, by_hash, next_id })
+        Ok(Self { entries: map, storage, by_hash, next_id, lineage: StoreLineageNode::root() })
     }
 
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs
@@ -903,7 +979,7 @@ impl<Item> ContextStore<Item> {
         {
             return Err(ContextStoreError::NextIdNotPastMax { max_id, next_id: candidate });
         }
-        Ok(Self { entries: map, storage, by_hash, next_id })
+        Ok(Self { entries: map, storage, by_hash, next_id, lineage: StoreLineageNode::root() })
     }
 }
 
@@ -1785,6 +1861,86 @@ mod tests {
             .map(|tree| tree.current().context().len() <= MAX_CONTEXT_ITEMS);
         assert_eq!(sampled_key, Ok(true));
     }
+
+    mod context_store {
+        use super::*;
+
+        mod provenance_witness {
+            use super::*;
+
+            #[test]
+            fn tracks_append_only_growth_and_forked_clones_precisely() {
+                let checked = (|| -> Option<()> {
+                    let mut s0: ContextStore<u32> = ContextStore::new();
+                    let w0_empty = s0.provenance_witness();
+                    assert!(s0.is_monotonic_extension_of(&w0_empty));
+
+                    let _ = s0.intern(Context::try_new(vec![1]).ok()?).ok()?;
+                    let w0_one = s0.provenance_witness();
+                    assert!(s0.is_monotonic_extension_of(&w0_empty));
+                    assert!(s0.is_monotonic_extension_of(&w0_one));
+
+                    let mut s1 = s0.clone();
+                    assert!(s1.is_monotonic_extension_of(&w0_one));
+
+                    // Diverging intern on s0 invalidates w0_two for s1, and w1_two for s0.
+                    let _ = s0.intern(Context::try_new(vec![2]).ok()?).ok()?;
+                    let w0_two = s0.provenance_witness();
+                    let _ = s1.intern(Context::try_new(vec![3]).ok()?).ok()?;
+                    let w1_two = s1.provenance_witness();
+
+                    assert!(s0.is_monotonic_extension_of(&w0_two));
+                    assert!(!s1.is_monotonic_extension_of(&w0_two));
+                    assert!(s1.is_monotonic_extension_of(&w0_one));
+                    assert!(s1.is_monotonic_extension_of(&w1_two));
+                    assert!(!s0.is_monotonic_extension_of(&w1_two));
+
+                    // Independent store built from_entries never matches another store's witness.
+                    let independent = ContextStore::from_entries(s0.entries()).ok()?;
+                    assert!(!independent.is_monotonic_extension_of(&w0_one));
+                    assert!(!independent.is_monotonic_extension_of(&w0_two));
+
+                    // Deep clone chain past MAX_STORE_LINEAGE_DEPTH resets cleanly and fails closed.
+                    let mut deep = s0.clone();
+                    for _ in 0..=crate::MAX_STORE_LINEAGE_DEPTH {
+                        deep = deep.clone();
+                    }
+                    assert!(!deep.is_monotonic_extension_of(&w0_one));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod is_monotonic_extension_of {
+            use super::*;
+
+            #[test]
+            fn handles_two_hop_clones_and_rejects_unrelated_or_pre_growth_witnesses() {
+                let checked = (|| -> Option<()> {
+                    let mut base: ContextStore<u32> = ContextStore::new();
+                    let _ = base.intern(Context::try_new(vec![10]).ok()?).ok()?;
+                    let w_base_1 = base.provenance_witness();
+
+                    let mut mid = base.clone();
+                    let _ = mid.intern(Context::try_new(vec![20]).ok()?).ok()?;
+                    let w_mid_2 = mid.provenance_witness();
+
+                    let mut leaf = mid.clone();
+                    let _ = leaf.intern(Context::try_new(vec![30]).ok()?).ok()?;
+
+                    assert!(leaf.is_monotonic_extension_of(&w_base_1));
+                    assert!(leaf.is_monotonic_extension_of(&w_mid_2));
+                    assert!(!mid.is_monotonic_extension_of(&leaf.provenance_witness()));
+
+                    let _ = base.intern(Context::try_new(vec![99]).ok()?).ok()?;
+                    assert!(!leaf.is_monotonic_extension_of(&base.provenance_witness()));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1902,6 +2058,80 @@ mod proptests {
                                 prop_assert_eq!(store.find_id(&ctx), None);
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        mod provenance_witness {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn remains_valid_under_append_and_clones_and_rejects_divergent_forks(
+                    prefix in prop::collection::vec(0_u8..32, 0..=8),
+                    left_extra in prop::collection::vec(32_u8..64, 1..=6),
+                    right_extra in prop::collection::vec(64_u8..96, 1..=6),
+                    clone_hops in 0usize..=20,
+                ) {
+                    let mut store = ContextStore::new();
+                    for v in prefix {
+                        if let Ok(ctx) = Context::try_new(vec![v]) {
+                            let _ = store.intern(ctx);
+                        }
+                    }
+                    let w_prefix = store.provenance_witness();
+                    prop_assert!(store.is_monotonic_extension_of(&w_prefix));
+
+                    let mut fork = store.clone();
+                    for v in left_extra {
+                        if let Ok(ctx) = Context::try_new(vec![v]) {
+                            let _ = store.intern(ctx);
+                        }
+                    }
+                    let w_left = store.provenance_witness();
+                    for v in right_extra {
+                        if let Ok(ctx) = Context::try_new(vec![v]) {
+                            let _ = fork.intern(ctx);
+                        }
+                    }
+                    let w_right = fork.provenance_witness();
+
+                    prop_assert!(store.is_monotonic_extension_of(&w_prefix));
+                    prop_assert!(fork.is_monotonic_extension_of(&w_prefix));
+                    prop_assert!(!fork.is_monotonic_extension_of(&w_left));
+                    prop_assert!(!store.is_monotonic_extension_of(&w_right));
+
+                    let mut chained = store.clone();
+                    for _ in 0..clone_hops {
+                        chained = chained.clone();
+                    }
+                    let expected = clone_hops < crate::MAX_STORE_LINEAGE_DEPTH;
+                    prop_assert_eq!(chained.is_monotonic_extension_of(&w_left), expected);
+                }
+            }
+        }
+
+        mod is_monotonic_extension_of {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn rejects_independent_rebuilt_stores_and_pre_intern_forks(
+                    items in prop::collection::vec(0_u8..64, 1..=8),
+                ) {
+                    let mut orig = ContextStore::new();
+                    let pre_clone = orig.clone();
+                    for v in items {
+                        if let Ok(ctx) = Context::try_new(vec![v]) {
+                            let _ = orig.intern(ctx);
+                        }
+                    }
+                    let w = orig.provenance_witness();
+                    prop_assert!(orig.is_monotonic_extension_of(&w));
+                    prop_assert!(!pre_clone.is_monotonic_extension_of(&w));
+                    if let Ok(rebuilt) = ContextStore::from_entries(orig.entries()) {
+                        prop_assert!(!rebuilt.is_monotonic_extension_of(&w));
                     }
                 }
             }
