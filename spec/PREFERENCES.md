@@ -24,9 +24,11 @@ Verus gates over time.
     arguments and returns). Once data passes a boundary and is parsed as valid,
     wrap it in a constrained domain type with a smart constructor (and matching
     `#[verifier::type_invariant]`) and carry that typed witness inward without
-    unwrapping until egress. Enforce mechanically via
+    unwrapping until egress. Audit today via `cargo xtask primitive-audit`
+    (report mode); blocking enforcement via
     `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
-    explicit boundary modules.
+    explicit boundary modules is planned
+    (`T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP`).
 - **Verus constraint completeness (`state-space-minimization`):** Apply
     `state-space-minimization` and `state-space-minimization-formal` to every
     data model and function signature. Always specify `requires` when a
@@ -66,7 +68,8 @@ Verus gates over time.
     raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
     normalization that masks arrival-order divergence, and must cover every
     arrival-order-invariant `ExecutionView` accessor.
-- **Exhaustive enum matching in `symbiote-sim`:** Enforce
+- **Exhaustive enum matching in `symbiote-sim` — planned
+    (`T-VERIFY-SIM-EXHAUSTIVE-MATCH`):** Enforce
     `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
     generators, oracles, scenario runners, and fault injectors so adding any
     variant to a product `#[verin::closed_set]` or product enum fails simulator
@@ -74,13 +77,13 @@ Verus gates over time.
     updated. Permit explicit Rust 2024
     `#[expect(clippy::wildcard_enum_match_arm, reason = "...")]` strictly for
     genuinely non-exhaustive external enums (such as `std::io::ErrorKind`).
-- **Mechanical `@DST` contract tags:** Tag observable contract scenarios
-    governed by DST oracles (exit codes, refusal semantics, status or
-    disposition classification, caps and limits, and recovery outcomes) with
-    `@DST` alongside their scenario `@TAG` ID in `spec/features/*.feature`. Any
-    change to a `@DST`-tagged scenario requires updating and verifying the bound
-    `crates/symbiote-sim` oracle in the same task, enforced mechanically by
-    `cargo xtask verify`.
+- **Mechanical `@DST` contract tags — planned (`T-VERIFY-DST-FEATURE-TAGS`):**
+    Tag observable contract scenarios governed by DST oracles (exit codes,
+    refusal semantics, status or disposition classification, caps and limits,
+    and recovery outcomes) with `@DST` alongside their scenario `@TAG` ID in
+    `spec/features/*.feature`. Once active, any change to a `@DST`-tagged
+    scenario requires updating and verifying the bound `crates/symbiote-sim`
+    oracle in the same task, enforced mechanically by `cargo xtask verify`.
 - **Shared constructive and bimodal generators:** Place constructive and
     bimodal `proptest` generators behind each owning crate's `proptest` feature
     surface so crate proptests, RTI, and DST share and continuously strengthen
@@ -131,9 +134,10 @@ Verus gates over time.
     with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
     in production code or tests to bypass `clippy::unwrap_used` or mask invalid
     state. Propagate errors with `?` or fail loudly.
-- **Typed errors with `thiserror` (no `anyhow`):** Model errors as explicit,
-    exhaustive enums using `thiserror` across library and application crates;
-    never introduce `anyhow` (enforce via `.cargo/deny.toml`).
+- **Typed errors with `thiserror` (no `anyhow`) — planned
+    (`T-REFACTOR-THISERROR`):** Model errors as explicit, exhaustive enums using
+    `thiserror` across library and application crates; never introduce `anyhow`
+    (enforcement via `.cargo/deny.toml` is planned (`T-REFACTOR-THISERROR`)).
 - **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
     and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
     `verin` typed value parsers instead of hand-rolled argument loops.
