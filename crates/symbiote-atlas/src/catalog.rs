@@ -480,7 +480,7 @@ mod proptests {
     use alloc::borrow::ToOwned;
     use alloc::collections::BTreeMap;
     use alloc::collections::btree_map::Entry;
-    use alloc::string::{String, ToString};
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -501,6 +501,8 @@ mod proptests {
                 use super::*;
 
                 mod fmt {
+                    use alloc::string::ToString;
+
                     use super::*;
 
                     proptest! {
