@@ -15,8 +15,8 @@ use std::path::Path;
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
-    ExecutionState, ExecutionView, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId,
-    SessionId,
+    ExecutionState, ExecutionView, Fact, JobId, JobPhase, KernelError, MAX_RETRY_EVIDENCE_PER_JOB,
+    RetrySafetyEvidence, RetryWitnessId, SessionId,
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, FileContextLog, RuntimeError, SessionBinding,
@@ -224,16 +224,76 @@ fn derive_retry_witness_id(
     RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
 }
 
-fn find_recorded_evidence_event(view: ExecutionView<'_>, job_id: JobId) -> Option<EventId> {
-    view.event_log().accepted().iter().find_map(|event| {
-        if let Fact::RetryEvidenceRecorded { job, .. } = event.payload()
+fn find_matching_evidence_for_current_in_doubt(
+    view: ExecutionView<'_>,
+    job_id: JobId,
+    expected_safety: RetrySafetyEvidence,
+) -> Option<EventId> {
+    if view.job(job_id)?.phase != JobPhase::InDoubt {
+        return None;
+    }
+    let accepted = view.event_log().accepted();
+    let (in_doubt_idx, in_doubt_id) =
+        accepted.iter().enumerate().rev().find_map(|(idx, event)| {
+            if let Fact::JobInDoubt { job, .. } = event.payload()
+                && *job == job_id
+            {
+                Some((idx, event.id()))
+            } else {
+                None
+            }
+        })?;
+    accepted.get(in_doubt_idx + 1..)?.iter().rev().find_map(|event| {
+        if let Fact::RetryEvidenceRecorded { job, evidence, causes } = event.payload()
             && *job == job_id
+            && *evidence == expected_safety
+            && causes.contains(&in_doubt_id)
+            && view.retry_evidence(job_id, event.id()) == Some(&expected_safety)
         {
             Some(event.id())
         } else {
             None
         }
     })
+}
+
+fn count_recorded_retry_evidence(view: ExecutionView<'_>, job_id: JobId) -> usize {
+    view.event_log()
+        .accepted()
+        .iter()
+        .filter(|event| {
+            matches!(event.payload(), Fact::RetryEvidenceRecorded { job, .. } if *job == job_id)
+        })
+        .count()
+}
+
+fn validate_retry_evidence_headroom(
+    view: ExecutionView<'_>,
+    session_id: SessionId,
+    targets: &[JobId],
+    evidence: &ReconcileEvidence,
+) -> Result<(), AppError> {
+    for &job_id in targets {
+        let Some(record) = view.job(job_id) else {
+            continue;
+        };
+        if record.cancel_requested {
+            continue;
+        }
+        let witness = derive_retry_witness_id(session_id, job_id, evidence);
+        let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
+        if find_matching_evidence_for_current_in_doubt(view, job_id, expected_safety).is_none()
+            && count_recorded_retry_evidence(view, job_id) >= MAX_RETRY_EVIDENCE_PER_JOB
+        {
+            return Err(AppError::Runtime(RuntimeError::Kernel(
+                KernelError::RetryEvidenceLimitExceeded {
+                    job: job_id,
+                    max: MAX_RETRY_EVIDENCE_PER_JOB,
+                },
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppError> {
@@ -273,18 +333,19 @@ fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppErro
             return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
         }
     }
-    if state.view().session_id().is_none() {
+    let Some(session_id) = state.view().session_id() else {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
             detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
         });
-    }
+    };
     let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
     drop(
         ExecutionState::replay_with_contexts(&snapshot.accepted, &contexts)
             .map_err(RuntimeError::Kernel)?,
     );
-    drop(select_target_jobs(state.view(), options.target)?);
+    let targets = select_target_jobs(state.view(), options.target)?;
+    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     Ok(())
 }
 
@@ -324,6 +385,7 @@ pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSum
         });
     };
     let targets = select_target_jobs(coord.view(), options.target)?;
+    validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
@@ -334,14 +396,15 @@ pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSum
         {
             drop(coord.mark_in_doubt(job_id)?);
         }
-        let evidence_event =
-            if let Some(existing_id) = find_recorded_evidence_event(coord.view(), job_id) {
-                existing_id
-            } else {
-                let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
-                let safety = RetrySafetyEvidence::explicit_policy(witness);
-                coord.record_retry_evidence(job_id, safety)?.id()
-            };
+        let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
+        let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
+        let evidence_event = if let Some(existing_id) =
+            find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)
+        {
+            existing_id
+        } else {
+            coord.record_retry_evidence(job_id, expected_safety)?.id()
+        };
         let retried = coord.retry_job(job_id, evidence_event)?;
         let replacement_job = match retried.payload() {
             Fact::JobRetried { replacement, .. } => *replacement,
@@ -649,6 +712,150 @@ mod tests {
             assert!(ReconciledJobList::try_new(Vec::new()).is_ok());
             let mut rw = ReconcileWorker::default();
             assert!(rw.poll_report().is_none());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_requires_matching_witness_kind_and_current_in_doubt_transition() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("evidence-matching").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let session_id = SessionId::const_new::<1>();
+
+            let ev_a = ReconcileEvidence::from_str("operator evidence A").ok()?;
+            let ev_b = ReconcileEvidence::from_str("operator evidence B").ok()?;
+            let witness_a = derive_retry_witness_id(session_id, j2, &ev_a);
+            let witness_b = derive_retry_witness_id(session_id, j2, &ev_b);
+            let witness_j3 = derive_retry_witness_id(session_id, j3, &ev_b);
+
+            // Seed stale explicit-policy evidence A and wrong-kind typed-semantics evidence B on j2,
+            // plus an earlier-transition evidence B on j3 that later reconciles back to Running.
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let store = persistence.open_event_log().ok()?;
+            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+            let mut coord = Coordinator::recover_with_context_sink(
+                store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            )
+            .ok()?;
+            let stale_a_id = coord
+                .record_retry_evidence(
+                    j2,
+                    symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_a),
+                )
+                .ok()?
+                .id();
+            let wrong_kind_id = coord
+                .record_retry_evidence(
+                    j2,
+                    symbiote_kernel::RetrySafetyEvidence::typed_semantics(witness_b),
+                )
+                .ok()?
+                .id();
+            let old_j3_ev_id = coord
+                .record_retry_evidence(
+                    j3,
+                    symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_j3),
+                )
+                .ok()?
+                .id();
+            coord
+                .worker_mut()
+                .reports
+                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
+            drop(coord.tick().ok()?);
+            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+            drop(coord);
+
+            // Reconciling j2 with evidence B must record fresh explicit_policy(witness_b),
+            // ignoring stale_a_id and wrong_kind_id!
+            let rec_j2 = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j2),
+                evidence: ev_b.clone(),
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(rec_j2.reconciled_jobs.len(), 1);
+            let used_j2_ev = rec_j2.reconciled_jobs[0].evidence_event;
+            assert_ne!(used_j2_ev, stale_a_id);
+            assert_ne!(used_j2_ev, wrong_kind_id);
+
+            // Reconciling j3 (which returned to Running after old_j3_ev_id) must record fresh
+            // evidence linked to the NEW JobInDoubt transition instead of reusing old_j3_ev_id!
+            let rec_j3 = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j3),
+                evidence: ev_b,
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(rec_j3.reconciled_jobs.len(), 1);
+            assert_ne!(rec_j3.reconciled_jobs[0].evidence_event, old_j3_ev_id);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_rejects_exhausted_retry_evidence_cap_without_mutating_state_dir() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("evidence-cap").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let store = persistence.open_event_log().ok()?;
+            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+            let mut coord = Coordinator::recover_with_context_sink(
+                store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            )
+            .ok()?;
+            for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
+                let w = symbiote_kernel::RetryWitnessId::try_new(idx).ok()?;
+                drop(
+                    coord
+                        .record_retry_evidence(
+                            j2,
+                            symbiote_kernel::RetrySafetyEvidence::typed_semantics(w),
+                        )
+                        .ok()?,
+                );
+            }
+            drop(coord);
+
+            let before = snapshot_dir(&tmp.path)?;
+            let ev = ReconcileEvidence::from_str("fresh non-matching evidence").ok()?;
+            let res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(
+                res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::RetryEvidenceLimitExceeded { job, .. }
+                ))) if job == j2
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
             Some(())
         })();
         assert_eq!(checked, Some(()));
