@@ -1908,13 +1908,10 @@ fn is_succeeded_report_already_persisted<
             proposed_expansion,
             ..
         } => {
-            if *persisted_job != job {
+            if *persisted_job != job || *persisted_outcome != outcome {
                 return false;
             }
-            if let Some(recorded) = recorded_digest(ev.id()) {
-                return recorded == report_digest;
-            }
-            if *persisted_outcome != outcome {
+            if recorded_digest(ev.id()).is_some_and(|recorded| recorded != report_digest) {
                 return false;
             }
             let expansion_matches = match (expansion, proposed_expansion) {
@@ -7900,6 +7897,157 @@ mod tests {
         mod try_recover_with_context_sink {
             use super::*;
 
+            #[derive(Debug, Clone, PartialEq, Eq)]
+            struct CollidingItem(u32);
+
+            impl core::hash::Hash for CollidingItem {
+                fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                    state.write_u8(0);
+                }
+            }
+
+            impl symbiote_context::ContextItemBytes for CollidingItem {
+                fn context_item_bytes(&self) -> usize {
+                    4
+                }
+            }
+
+            #[derive(Default, Clone)]
+            struct CollidingDurableWorker {
+                reports: VecDeque<WorkerReport<CollidingItem>>,
+                unacked: Option<WorkerReport<CollidingItem>>,
+                session: crate::domain::WorkerSessionSlot,
+            }
+
+            impl WorkerPort<CollidingItem> for CollidingDurableWorker {
+                fn dispatch(
+                    &mut self,
+                    _job: DispatchedJob<CollidingItem>,
+                ) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn poll_report(&mut self) -> Option<WorkerReport<CollidingItem>> {
+                    if let Some(rep) = self.unacked.take() {
+                        return Some(rep);
+                    }
+                    self.reports.pop_front()
+                }
+
+                fn poll_durable_report(&mut self) -> Option<WorkerReport<CollidingItem>> {
+                    if let Some(rep) = self.unacked.as_ref() {
+                        return Some(rep.clone());
+                    }
+                    let next = self.reports.pop_front()?;
+                    self.unacked = Some(next.clone());
+                    Some(next)
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                        self.unacked = None;
+                    }
+                }
+
+                fn unacknowledged_report(&self) -> Option<WorkerReport<CollidingItem>> {
+                    self.unacked.clone()
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.session.binding()
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), crate::domain::WorkerSessionError> {
+                    self.session
+                        .bind_or_verify(binding)
+                        .map_err(crate::domain::WorkerSessionError::AlreadyBound)
+                }
+            }
+
+            #[test]
+            fn rejects_hash_colliding_context_delta_even_when_report_digest_matches() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let rep_one = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec![CollidingItem(1)],
+                        expansion: None,
+                    };
+                    let rep_two = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec![CollidingItem(2)],
+                        expansion: None,
+                    };
+                    // Confirm exact hash collision on the 128-bit digest.
+                    assert_eq!(
+                        super::super::super::compute_worker_report_digest(&rep_one),
+                        super::super::super::compute_worker_report_digest(&rep_two)
+                    );
+
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        CollidingDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<CollidingItem>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<145>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(rep_one.clone());
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // Distinct hash-colliding payload [CollidingItem(2)] MUST NOT be auto-acknowledged.
+                    let mut w_colliding = coord.worker().clone();
+                    w_colliding.unacked = Some(rep_two);
+                    let mut rec_colliding = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w_colliding,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert!(rec_colliding.worker().unacknowledged_report().is_some());
+                    assert_eq!(rec_colliding.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                    // Exact equal payload [CollidingItem(1)] IS acknowledged cleanly on recovery.
+                    let mut w_exact = coord.worker().clone();
+                    w_exact.unacked = Some(rep_one);
+                    let rec_exact = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        w_exact,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert_eq!(rec_exact.worker().unacknowledged_report(), None);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
             #[test]
             fn fences_superseded_retried_job_on_recovery() {
                 let checked = (|| -> Option<()> {
@@ -11883,6 +12031,76 @@ mod proptests {
         mod try_recover_with_context_sink {
             use super::*;
 
+            #[derive(Debug, Clone, PartialEq, Eq)]
+            struct PropCollidingItem(u32);
+
+            impl core::hash::Hash for PropCollidingItem {
+                fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                    state.write_u8(0);
+                }
+            }
+
+            impl symbiote_context::ContextItemBytes for PropCollidingItem {
+                fn context_item_bytes(&self) -> usize {
+                    4
+                }
+            }
+
+            #[derive(Default, Clone)]
+            struct PropCollidingWorker {
+                reports: VecDeque<WorkerReport<PropCollidingItem>>,
+                unacked: Option<WorkerReport<PropCollidingItem>>,
+                session: WorkerSessionSlot,
+            }
+
+            impl WorkerPort<PropCollidingItem> for PropCollidingWorker {
+                fn dispatch(
+                    &mut self,
+                    _job: DispatchedJob<PropCollidingItem>,
+                ) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn poll_report(&mut self) -> Option<WorkerReport<PropCollidingItem>> {
+                    if let Some(rep) = self.unacked.take() {
+                        return Some(rep);
+                    }
+                    self.reports.pop_front()
+                }
+
+                fn poll_durable_report(&mut self) -> Option<WorkerReport<PropCollidingItem>> {
+                    if let Some(rep) = self.unacked.as_ref() {
+                        return Some(rep.clone());
+                    }
+                    let next = self.reports.pop_front()?;
+                    self.unacked = Some(next.clone());
+                    Some(next)
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                        self.unacked = None;
+                    }
+                }
+
+                fn unacknowledged_report(&self) -> Option<WorkerReport<PropCollidingItem>> {
+                    self.unacked.clone()
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.session.binding()
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
+                }
+            }
+
             #[derive(Default)]
             struct PropTokenCancelSpy {
                 tokens: Vec<(JobId, EventId)>,
@@ -12188,6 +12406,95 @@ mod proptests {
                         };
                         prop_assert_eq!(reattached.worker().bare_cancels.as_slice(), &[j1]);
                         prop_assert!(reattached.worker().tokens.is_empty());
+                    }
+                }
+
+                #[test]
+                fn rejects_any_distinct_hash_colliding_context_delta_on_recovery(
+                    val_a in any::<u32>(),
+                    val_b in any::<u32>(),
+                ) {
+                    prop_assume!(val_a != val_b);
+                    if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let rep_a = WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec![PropCollidingItem(val_a)],
+                            expansion: None,
+                        };
+                        let rep_b = WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec![PropCollidingItem(val_b)],
+                            expansion: None,
+                        };
+                        prop_assert_eq!(
+                            super::super::super::compute_worker_report_digest(&rep_a),
+                            super::super::super::compute_worker_report_digest(&rep_b)
+                        );
+
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropCollidingWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<PropCollidingItem>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(
+                                    SessionId::const_new::<1>(),
+                                    wf,
+                                    Context::empty(),
+                                    tag
+                                )
+                                .is_ok()
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        coord.worker_mut().reports.push_back(rep_a.clone());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                        let mut w_other = coord.worker().clone();
+                        w_other.unacked = Some(rep_b);
+                        let Ok(mut rec_other) = Coordinator::try_recover_with_context_sink(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            w_other,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert!(rec_other.worker().unacknowledged_report().is_some());
+                        prop_assert_eq!(
+                            rec_other.tick().map(|o| o.kind()),
+                            Ok(TickKind::ReportRefused)
+                        );
+
+                        let mut w_same = coord.worker().clone();
+                        w_same.unacked = Some(rep_a);
+                        let Ok(rec_same) = Coordinator::try_recover_with_context_sink(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            w_same,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(rec_same.worker().unacknowledged_report(), None);
                     }
                 }
             }
