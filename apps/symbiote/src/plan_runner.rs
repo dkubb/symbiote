@@ -1749,11 +1749,11 @@ fn reject_parent_traversal_through_missing_dir(
         if matches!(component, std::path::Component::ParentDir) {
             let parent_check =
                 if prefix.as_os_str().is_empty() { Path::new(".") } else { prefix.as_path() };
-            if !parent_check.exists() {
+            if !parent_check.is_dir() {
                 return Err(AppError::InvalidConfig {
                     field: "state_dir",
                     detail: format!(
-                        "state directory `{}` traverses parent `..` through missing path `{}`",
+                        "state directory `{}` traverses parent `..` through non-directory path `{}`",
                         state_dir.as_str(),
                         parent_check.display()
                     ),
@@ -4529,6 +4529,23 @@ tasks:
                 assert_eq!(fs::read(&sentinel_path).ok().as_deref(), Some(&sentinel[..]));
                 assert_eq!(snapshot_dir_contents(&existing_dir)?, before_existing);
                 assert!(!existing_dir.join("missing").exists());
+
+                // 1b. Fresh run with `--state-dir D/existing_file/..` also fails closed cleanly.
+                let file_traversal_str = sentinel_path.join("..").to_str()?.to_owned();
+                let file_traversal_state = StateDirPath::try_new(file_traversal_str).ok()?;
+                let mut file_traversal_opts = base_options(plan_path.clone());
+                file_traversal_opts.state_dir = Some(file_traversal_state);
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &file_traversal_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("traverses parent")
+                ));
+                assert_eq!(snapshot_dir_contents(&existing_dir)?, before_existing);
 
                 // 2. Even after `create_dir_all` resolves `D/missing/..` (or another process
                 //    populates `D` after prevalidation), the fresh-start guard inside
