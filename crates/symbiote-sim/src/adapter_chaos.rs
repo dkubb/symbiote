@@ -108,6 +108,8 @@ pub struct AdapterChaosReport {
     pub transport_invocations: usize,
     /// Count of randomized causal linearizations verified by [`verify_replay_confluence`].
     pub confluence_trials_passed: usize,
+    /// Persisted `Fact::JobSubmitted.deadline_epoch_ms` values in admission order.
+    pub submitted_deadlines: Vec<Option<symbiote_kernel::EpochMillis>>,
     /// Final `Context` items carried by the root `exit` `Token`.
     pub final_context_items: Vec<String>,
 }
@@ -527,6 +529,13 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
     Ok(report)
 }
 
+fn seeded_sim_clock(seed: u64) -> symbiote_runtime::ManualClock {
+    let origin = symbiote_kernel::EpochMillis::from_millis(
+        1_700_000_000_000u64.saturating_add(seed % 1_000_000),
+    );
+    symbiote_runtime::ManualClock::at_epoch(symbiote_runtime::MonotonicInstant::ZERO, origin)
+}
+
 /// Fuzz [`CliWorkerPort<FakeProcessRunner>`] (`agy` and `codex`) inside a live
 /// [`Coordinator::tick`] and [`Coordinator::recover`] loop under seeded chaos.
 ///
@@ -553,9 +562,10 @@ pub fn run_cli_adapter_chaos(
                     config.extra_args = extra;
                 }
             }
-            let shared = SharedWorker::new(CliWorkerPort::new(
+            let shared = SharedWorker::new(CliWorkerPort::with_clock(
                 config,
                 FakeProcessRunner::new(),
+                seeded_sim_clock(seed),
                 catalog_ids,
             ));
             let shared_stage = shared.clone();
@@ -607,9 +617,10 @@ pub fn run_llm_adapter_chaos(
             {
                 cfg = cfg.with_instructions(instructions);
             }
-            let shared = SharedWorker::new(OpenResponsesWorkerPort::new(
+            let shared = SharedWorker::new(OpenResponsesWorkerPort::with_clock(
                 cfg,
                 FakeHttpTransport::new(),
+                seeded_sim_clock(seed),
                 catalog_ids,
             ));
             let shared_stage = shared.clone();
@@ -831,8 +842,12 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
             let mut capability_failures = 0usize;
             let mut timeout_failures = 0usize;
             let mut cancelled_jobs = 0usize;
+            let mut submitted_deadlines = Vec::new();
             for accepted in &snapshot.accepted {
                 match accepted.payload() {
+                    Fact::JobSubmitted { deadline_epoch_ms, .. } => {
+                        submitted_deadlines.push(*deadline_epoch_ms);
+                    }
                     Fact::SpliceAdmitted { .. } => splices_admitted += 1,
                     Fact::JobCancelled { .. } => cancelled_jobs += 1,
                     Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
@@ -865,6 +880,7 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
                 cancelled_jobs,
                 transport_invocations,
                 confluence_trials_passed: conf.trials_passed,
+                submitted_deadlines,
                 final_context_items,
             }
         })
@@ -1034,7 +1050,7 @@ fn build_provider_grammar_fault_stdout(provider: CliProviderKind, rng: &mut SimR
 }
 
 fn stage_cli_response(
-    shared: &SharedWorker<CliWorkerPort<FakeProcessRunner>>,
+    shared: &SharedWorker<CliWorkerPort<FakeProcessRunner, symbiote_runtime::ManualClock>>,
     job: JobId,
     cap: CapabilityId,
     provider: CliProviderKind,
@@ -1119,7 +1135,9 @@ fn completed_llm_envelope(output_text: &str) -> String {
 }
 
 fn stage_llm_response(
-    shared: &SharedWorker<OpenResponsesWorkerPort<FakeHttpTransport>>,
+    shared: &SharedWorker<
+        OpenResponsesWorkerPort<FakeHttpTransport, symbiote_runtime::ManualClock>,
+    >,
     job: JobId,
     cap: CapabilityId,
     rng: &mut SimRng,
@@ -1708,6 +1726,26 @@ mod tests {
                 delayed.next_job_deadline(target),
                 Some(advanced.saturating_add_millis(7_000))
             );
+        }
+
+        #[test]
+        fn seeded_cli_and_llm_chaos_persist_identical_job_submitted_deadlines_across_wall_time() {
+            let cli_a = run_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
+            let llm_a = run_llm_adapter_chaos(42, FaultProfile::chaos());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let cli_b = run_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
+            let llm_b = run_llm_adapter_chaos(42, FaultProfile::chaos());
+
+            assert_eq!(cli_a, cli_b);
+            assert_eq!(llm_a, llm_b);
+            if let Ok(rep) = cli_a {
+                assert_ne!(rep.submitted_deadlines.len(), 0);
+                assert!(rep.submitted_deadlines.iter().all(Option::is_some));
+            }
+            if let Ok(rep) = llm_a {
+                assert_ne!(rep.submitted_deadlines.len(), 0);
+                assert!(rep.submitted_deadlines.iter().all(Option::is_some));
+            }
         }
     }
 }
