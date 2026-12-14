@@ -45,14 +45,6 @@ const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
 /// using `#[verin::...]` macros) fails until its stale entry is removed here.
 const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote", "crates/symbiote-adapter-llm"];
 
-/// Inherited-debt allow-list of Gherkin `@TAG` scenarios in `spec/features/`
-/// not yet referenced in `crates/` or `apps/` Rust tests.
-///
-/// This list is a shrinking ratchet: any new unbound `@TAG` fails
-/// `cargo xtask verify`, and any allow-listed `@TAG` that becomes bound (or is
-/// removed) fails until its stale entry is deleted here.
-const UNBOUND_GHERKIN_TAG_ALLOWLIST: &[&str] = &[];
-
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
@@ -4345,24 +4337,14 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
     if path_only.is_empty() { None } else { Some(path_only.to_owned()) }
 }
 
-/// Enforce bidirectional `@TAG` parity between `spec/features/*.feature` and
-/// Rust test/source references under `crates/` and `apps/`:
+/// Enforce strict bidirectional `@TAG` parity between `spec/features/*.feature`
+/// and Rust test/source references under `crates/` and `apps/`:
 ///
 /// - No duplicate `@TAG` declarations across `spec/features/*.feature`.
-/// - Every declared `@TAG` must be referenced in `crates/` or `apps/` unless
-///   listed in `UNBOUND_GHERKIN_TAG_ALLOWLIST`.
+/// - Every declared `@TAG` must be referenced in `crates/` or `apps/`.
 /// - Every `@TAG` referenced in `crates/` or `apps/` must exist in
 ///   `spec/features/*.feature`.
-/// - Every allow-listed `@TAG` must still be unbound so improvements tighten
-///   the ratchet automatically.
 pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), String> {
-    check_gherkin_scenario_tag_parity_with_allowlist(repo_root, UNBOUND_GHERKIN_TAG_ALLOWLIST)
-}
-
-fn check_gherkin_scenario_tag_parity_with_allowlist(
-    repo_root: &Path,
-    allowlist: &[&str],
-) -> Result<(), String> {
     let features_dir = repo_root.join("spec/features");
     let mut feature_files = Vec::new();
     collect_files(&features_dir, &mut feature_files)?;
@@ -4418,24 +4400,10 @@ fn check_gherkin_scenario_tag_parity_with_allowlist(
         }
     }
 
-    let allowlist_set: BTreeSet<&str> = allowlist.iter().copied().collect();
-    let mut observed_unbound: BTreeSet<String> = BTreeSet::new();
     for (tag, decl_loc) in &declared {
         if !referenced.contains_key(tag) {
-            if allowlist_set.contains(tag.as_str()) {
-                observed_unbound.insert(tag.clone());
-            } else {
-                return Err(format!(
-                    "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no matching test reference in `crates/` or `apps/`"
-                ));
-            }
-        }
-    }
-
-    for &allowed in allowlist {
-        if !observed_unbound.contains(allowed) {
             return Err(format!(
-                "stale UNBOUND_GHERKIN_TAG_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks.rs` to tighten the ratchet"
+                "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no matching test reference in `crates/` or `apps/`"
             ));
         }
     }
@@ -5213,7 +5181,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, check_gherkin_scenario_tag_parity_with_allowlist,
+        CONTEXT_SENSITIVE_SYNONYMS, check_gherkin_scenario_tag_parity,
         check_glossary_forbidden_synonyms, check_no_load_snapshot_unwrap_or_default,
         check_no_oracle_fingerprint_sort, check_no_oracle_fingerprint_sort_in_source,
         check_no_personal_paths, check_skills_artifacts, check_tests_before_proptests,
@@ -7339,8 +7307,7 @@ jobs:
     }
 
     #[test]
-    fn gherkin_scenario_tag_parity_enforces_bidirectional_binding_and_ratchet() -> Result<(), String>
-    {
+    fn gherkin_scenario_tag_parity_enforces_strict_bidirectional_binding() -> Result<(), String> {
         let dir = TempDir::new("gherkin-tag-parity")?;
         dir.write(
             "spec/features/demo.feature",
@@ -7350,35 +7317,28 @@ jobs:
             "crates/symbiote-demo/tests/demo_scenarios.rs",
             "/// Scenario `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
         )?;
-        assert_eq!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]), Ok(()));
+        assert_eq!(check_gherkin_scenario_tag_parity(&dir.path), Ok(()));
 
-        // Unbound declared tag fails unless allowlisted.
+        // Unbound declared tag fails strictly with no allowlist escape hatch.
         dir.write(
             "spec/features/demo.feature",
             "Feature: Demo\n  @DEMO-01\n  Scenario: First\n  @DEMO-02\n  Scenario: Second\n",
         )?;
-        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
-        assert_eq!(
-            check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &["@DEMO-02"]),
-            Ok(())
-        );
+        assert!(check_gherkin_scenario_tag_parity(&dir.path).is_err());
 
-        // Once bound in tests, stale allowlist entry must fail to tighten the ratchet.
+        // Binding the tag in tests restores strict parity.
         dir.write(
             "crates/symbiote-demo/tests/demo_scenarios.rs",
             "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n#[test]\nfn demo() {}\n",
         )?;
-        assert!(
-            check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &["@DEMO-02"]).is_err()
-        );
-        assert_eq!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]), Ok(()));
+        assert_eq!(check_gherkin_scenario_tag_parity(&dir.path), Ok(()));
 
         // Orphaned test tag missing from `spec/features/` must fail.
         dir.write(
             "crates/symbiote-demo/tests/demo_scenarios.rs",
             "/// Scenarios `@DEMO-01`, `@DEMO-02`, and `@DEMO-99`.\n",
         )?;
-        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
+        assert!(check_gherkin_scenario_tag_parity(&dir.path).is_err());
 
         // Duplicate tag declaration across feature files must fail.
         dir.write(
@@ -7386,7 +7346,7 @@ jobs:
             "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n",
         )?;
         dir.write("spec/features/dup.feature", "Feature: Dup\n  @DEMO-01\n  Scenario: Copy\n")?;
-        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
+        assert!(check_gherkin_scenario_tag_parity(&dir.path).is_err());
 
         Ok(())
     }
