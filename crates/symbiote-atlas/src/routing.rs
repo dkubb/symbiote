@@ -113,11 +113,6 @@ verin::verus! {
     /// Deterministic execution target produced by resolving a [`WorkflowAction`]
     /// against a [`RoutingPolicy`].
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    #[cfg_attr(
-        feature = "schemars",
-        derive(schemars::JsonSchema),
-        schemars(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
-    )]
     pub enum ActionExecutionPlan {
         /// Zero-token deterministic mechanical execution requiring no LLM call.
         Native {
@@ -712,6 +707,26 @@ impl RoutingPolicy {
             };
         }
         Ok(summary)
+    }
+}
+
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(dead_code, reason = "variants exist to derive JsonSchema outside verin::verus!")]
+enum ActionExecutionPlanSchema {
+    Native { operation: NativeOperation },
+    Llm { capability: CapabilityClass, route: ModelRoute },
+}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for ActionExecutionPlan {
+    fn schema_name() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed("ActionExecutionPlan")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <ActionExecutionPlanSchema as schemars::JsonSchema>::json_schema(generator)
     }
 }
 

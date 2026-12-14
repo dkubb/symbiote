@@ -147,11 +147,6 @@ verin::verus! {
     /// Closed union classifying an atomic `WorkflowNet` `Transition` payload as
     /// either a zero-token [`NativeTransition`] or a routed [`LlmTransition`].
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    #[cfg_attr(
-        feature = "schemars",
-        derive(schemars::JsonSchema),
-        schemars(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
-    )]
     pub enum WorkflowAction {
         /// Deterministic zero-token mechanical `Transition`.
         Native(NativeTransition),
@@ -276,6 +271,26 @@ verin::verus! {
                 Self::Llm(tr) => Some(tr),
             }
         }
+    }
+}
+
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(dead_code, reason = "variants exist to derive JsonSchema outside verin::verus!")]
+enum WorkflowActionSchema {
+    Native(NativeTransition),
+    Llm(LlmTransition),
+}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for WorkflowAction {
+    fn schema_name() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed("WorkflowAction")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <WorkflowActionSchema as schemars::JsonSchema>::json_schema(generator)
     }
 }
 
