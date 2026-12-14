@@ -956,6 +956,16 @@ fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
     budget_ms.saturating_sub(elapsed_ms)
 }
 
+fn shortest_http_budget_ms(
+    request_timeout: TimeoutSecs,
+    ceiling: Option<TimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> u64 {
+    let effective_timeout = ceiling.map_or(request_timeout, |cap| request_timeout.min(cap));
+    let timeout_ms = u64::from(effective_timeout.into_inner()).saturating_mul(1_000);
+    budget_ms.map_or(timeout_ms, |ms| timeout_ms.min(ms))
+}
+
 /// Cloneable, mutex-serialized [`HttpTransport`] wrapper that stores the
 /// configured timeout ceiling outside the execution mutex so deadline queries
 /// remain lock-free and identical under contention.
@@ -1039,12 +1049,27 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
     }
 }
 
+fn post_locked_response<T: HttpTransport>(
+    mutex: &Mutex<T>,
+    request: &HttpRequest,
+    budget_ms: Option<u64>,
+) -> Result<HttpResponse, TransportError> {
+    let started_at = std::time::Instant::now();
+    let mut guard = mutex
+        .lock()
+        .map_err(|_| TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned()))?;
+    let limit_ms =
+        shortest_http_budget_ms(request.timeout_secs, guard.max_timeout_secs(), budget_ms);
+    let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+    if remaining_ms == 0 {
+        return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
+    }
+    guard.post_json_with_budget(request, remaining_ms)
+}
+
 impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let mut guard = self.lock().map_err(|_| {
-            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
-        })?;
-        guard.post_json(request)
+        post_locked_response(self, request, None)
     }
 
     fn post_json_with_budget(
@@ -1052,15 +1077,7 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         request: &HttpRequest,
         budget_ms: u64,
     ) -> Result<HttpResponse, TransportError> {
-        let started_at = std::time::Instant::now();
-        let mut guard = self.lock().map_err(|_| {
-            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
-        })?;
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
-        if remaining_ms == 0 {
-            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-        }
-        guard.post_json_with_budget(request, remaining_ms)
+        post_locked_response(self, request, Some(budget_ms))
     }
 
     fn post_json_cancellable(
@@ -1068,16 +1085,8 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         request: &HttpRequest,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let mut guard = self.lock().map_err(|_| {
-            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
-        })?;
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        guard.post_json_cancellable(request, cancelled)
+        self.post_json_with_stop_handle(request, None, Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1086,21 +1095,8 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         budget_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let started_at = std::time::Instant::now();
-        let mut guard = self.lock().map_err(|_| {
-            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
-        })?;
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
-        if remaining_ms == 0 {
-            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
-        }
-        guard.post_json_cancellable_with_budget(request, remaining_ms, cancelled)
+        self.post_json_with_stop_handle(request, Some(budget_ms), Some(cancelled))
+            .map_err(|failure| failure.error)
     }
 
     fn post_json_with_stop_handle(
@@ -1121,18 +1117,15 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        let adjusted_budget = if let Some(ms) = budget_ms {
-            let remaining_ms = remaining_budget_ms(started_at, ms);
-            if remaining_ms == 0 {
-                return Err(TransportFailure::from_error(TransportError::TimedOut(
-                    "request deadline budget exhausted".to_owned(),
-                )));
-            }
-            Some(remaining_ms)
-        } else {
-            None
-        };
-        guard.post_json_with_stop_handle(request, adjusted_budget, cancelled)
+        let limit_ms =
+            shortest_http_budget_ms(request.timeout_secs, guard.max_timeout_secs(), budget_ms);
+        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+        if remaining_ms == 0 {
+            return Err(TransportFailure::from_error(TransportError::TimedOut(
+                "request deadline budget exhausted".to_owned(),
+            )));
+        }
+        guard.post_json_with_stop_handle(request, Some(remaining_ms), cancelled)
     }
 }
 
@@ -1296,11 +1289,8 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     }
 
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let output =
-            self.runner.run_with_timeout(&spec, timeout).map_err(|err| map_process_error(&err))?;
-        interpret_curl_output(&output)
+        self.post_json_with_budget(request, timeout.as_millis())
     }
 
     fn post_json_with_budget(
@@ -1314,7 +1304,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         }
         let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
+        let remaining_ms = remaining_budget_ms(started_at, budget_ms.min(timeout.as_millis()));
         let output = self
             .runner
             .run_with_budget(&spec, timeout, remaining_ms)
@@ -1343,19 +1333,8 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         request: &HttpRequest,
         cancelled: &AtomicBool,
     ) -> Result<Option<HttpResponse>, TransportError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let Some(output) = self
-            .runner
-            .run_cancellable_with_timeout(&spec, timeout, cancelled)
-            .map_err(|err| map_process_error(&err))?
-        else {
-            return Ok(None);
-        };
-        interpret_curl_output(&output).map(Some)
+        self.post_json_cancellable_with_budget(request, timeout.as_millis(), cancelled)
     }
 
     fn post_json_cancellable_with_budget(
@@ -1373,7 +1352,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         }
         let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
+        let remaining_ms = remaining_budget_ms(started_at, budget_ms.min(timeout.as_millis()));
         let Some(output) = self
             .runner
             .run_cancellable_with_budget(&spec, timeout, remaining_ms, cancelled)
@@ -1402,10 +1381,12 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         let spec = build_curl_command_spec(&self.program, request)
             .map_err(TransportFailure::from_error)?;
         let timeout = curl_process_timeout(request);
-        let remaining_budget = budget_ms.map(|limit| remaining_budget_ms(started_at, limit));
+        let limit_ms =
+            budget_ms.map_or_else(|| timeout.as_millis(), |ms| ms.min(timeout.as_millis()));
+        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
         let Some(output) = self
             .runner
-            .run_with_stop_handle(&spec, Some(timeout), remaining_budget, cancelled)
+            .run_with_stop_handle(&spec, Some(timeout), Some(remaining_ms), cancelled)
             .map_err(map_process_failure)?
         else {
             return Ok(None);
@@ -1451,13 +1432,8 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
     }
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
-        let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let handle = self
-            .runner
-            .spawn_with_timeout(&spec, timeout)
-            .map_err(|err| map_process_error(&err))?;
-        Ok(CurlSpawnedRequest { handle })
+        self.spawn_post_json_with_budget(request, timeout.as_millis())
     }
 
     fn spawn_post_json_with_budget(
@@ -1471,7 +1447,7 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         }
         let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
-        let remaining_ms = remaining_budget_ms(started_at, budget_ms);
+        let remaining_ms = remaining_budget_ms(started_at, budget_ms.min(timeout.as_millis()));
         let handle = self
             .runner
             .spawn_with_budget(&spec, timeout, remaining_ms)
@@ -1493,10 +1469,12 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         let spec = build_curl_command_spec(&self.program, request)
             .map_err(TransportFailure::from_error)?;
         let timeout = curl_process_timeout(request);
-        let remaining_budget = budget_ms.map(|limit| remaining_budget_ms(started_at, limit));
+        let limit_ms =
+            budget_ms.map_or_else(|| timeout.as_millis(), |ms| ms.min(timeout.as_millis()));
+        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
         let handle = self
             .runner
-            .spawn_with_stop_handle(&spec, Some(timeout), remaining_budget)
+            .spawn_with_stop_handle(&spec, Some(timeout), Some(remaining_ms))
             .map_err(map_process_failure)?;
         Ok(CurlSpawnedRequest { handle })
     }
@@ -1752,6 +1730,11 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         budget_ms: Option<u64>,
     ) -> Result<ThreadedHttpHandle, TransportError> {
         let started_at = std::time::Instant::now();
+        let limit_ms = shortest_http_budget_ms(
+            request.timeout_secs,
+            self.transport.max_timeout_secs(),
+            budget_ms,
+        );
         let mut transport = self.transport.prepare_threaded(request);
         let owned_request = request.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1769,26 +1752,17 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                let call_result = match budget_ms {
-                    Some(limit_ms) => {
-                        let remaining_ms = remaining_budget_ms(started_at, limit_ms);
-                        if remaining_ms == 0 {
-                            Err(TransportFailure::from_error(TransportError::TimedOut(
-                                "request deadline budget exhausted".to_owned(),
-                            )))
-                        } else {
-                            transport.post_json_with_stop_handle(
-                                &owned_request,
-                                Some(remaining_ms),
-                                Some(&cancelled_worker),
-                            )
-                        }
-                    }
-                    None => transport.post_json_with_stop_handle(
+                let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+                let call_result = if remaining_ms == 0 {
+                    Err(TransportFailure::from_error(TransportError::TimedOut(
+                        "request deadline budget exhausted".to_owned(),
+                    )))
+                } else {
+                    transport.post_json_with_stop_handle(
                         &owned_request,
-                        None,
+                        Some(remaining_ms),
                         Some(&cancelled_worker),
-                    ),
+                    )
                 };
                 let (outcome, unconfirmed_stop) = match call_result {
                     Ok(Some(response)) => (Ok(response), None),
@@ -3286,6 +3260,158 @@ mod tests {
                 assert!(waiter.post_json_with_budget(&req, 200).is_ok());
                 assert!(waiter.post_json_cancellable_with_budget(&req, 200, &cancel).is_ok());
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Clone)]
+        struct CeilingHttpBudgetSpyTransport {
+            ceiling: Option<TimeoutSecs>,
+            observed_budget_ms: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl HttpTransport for CeilingHttpBudgetSpyTransport {
+            fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                self.ceiling
+            }
+
+            fn post_json(
+                &mut self,
+                _request: &HttpRequest,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::NoScriptedResponse)
+            }
+
+            fn post_json_with_budget(
+                &mut self,
+                _request: &HttpRequest,
+                budget_ms: u64,
+            ) -> Result<HttpResponse, TransportError> {
+                self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
+                Ok(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: r#"{"ok":true}"#.to_owned(),
+                })
+            }
+
+            fn post_json_cancellable_with_budget(
+                &mut self,
+                request: &HttpRequest,
+                budget_ms: u64,
+                _cancelled: &AtomicBool,
+            ) -> Result<Option<HttpResponse>, TransportError> {
+                self.post_json_with_budget(request, budget_ms).map(Some)
+            }
+        }
+
+        #[test]
+        fn shortest_http_budget_ms_and_timeout_only_threaded_spawn_deduct_setup() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let t1 = TimeoutSecs::const_new::<1>();
+            let t2 = TimeoutSecs::const_new::<2>();
+            let t5 = TimeoutSecs::const_new::<5>();
+            assert_eq!(super::super::shortest_http_budget_ms(t5, None, None), 5_000);
+            assert_eq!(super::super::shortest_http_budget_ms(t5, Some(t2), None), 2_000);
+            assert_eq!(super::super::shortest_http_budget_ms(t2, Some(t5), None), 2_000);
+            assert_eq!(super::super::shortest_http_budget_ms(t2, None, Some(10_000)), 2_000);
+            assert_eq!(super::super::shortest_http_budget_ms(t2, None, Some(500)), 500);
+
+            let checked =
+                sample_request(Vec::new(), r#"{"req":"timeout-anchor"}"#).map(|mut req| {
+                    req.timeout_secs = t1;
+                    let seen_timeout_only = Arc::new(AtomicU64::new(u64::MAX));
+                    let mut spawner = ThreadedHttpTransportSpawner::new(HttpBudgetSpyTransport {
+                        prepare_delay_ms: 40,
+                        observed_budget_ms: Arc::clone(&seen_timeout_only),
+                    });
+                    let h1 = spawner.spawn_post_json(&req);
+                    assert!(h1.is_ok());
+                    if let Ok(mut h) = h1 {
+                        assert!(poll_http_until_done(&mut h, Duration::from_secs(5)).is_ok());
+                    }
+                    let got1 = seen_timeout_only.load(Ordering::Acquire);
+                    assert!(
+                        got1 > 0 && got1 <= 975,
+                        "expected deducted HTTP timeout-only budget, got {got1}"
+                    );
+
+                    let seen_clamped = Arc::new(AtomicU64::new(u64::MAX));
+                    let mut spawner2 = ThreadedHttpTransportSpawner::new(HttpBudgetSpyTransport {
+                        prepare_delay_ms: 40,
+                        observed_budget_ms: Arc::clone(&seen_clamped),
+                    });
+                    let h2 = spawner2.spawn_post_json_with_budget(&req, 10_000);
+                    assert!(h2.is_ok());
+                    if let Ok(mut h) = h2 {
+                        assert!(poll_http_until_done(&mut h, Duration::from_secs(5)).is_ok());
+                    }
+                    let got2 = seen_clamped.load(Ordering::Acquire);
+                    assert!(got2 > 0 && got2 <= 975, "expected clamped HTTP budget, got {got2}");
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn timeout_only_http_mutex_wait_deducts_and_expires_budget() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let t1 = TimeoutSecs::const_new::<1>();
+            let t2 = TimeoutSecs::const_new::<2>();
+            let checked =
+                sample_request(Vec::new(), r#"{"req":"mutex-timeout-anchor"}"#).map(|mut req| {
+                    req.timeout_secs = t2;
+                    let seen_mutex = Arc::new(AtomicU64::new(u64::MAX));
+                    let mut shared =
+                        super::super::SharedHttpTransport::new(CeilingHttpBudgetSpyTransport {
+                            ceiling: Some(t1),
+                            observed_budget_ms: Arc::clone(&seen_mutex),
+                        });
+                    let hold_for = |transport: super::super::SharedHttpTransport<
+                        CeilingHttpBudgetSpyTransport,
+                    >,
+                                    hold_ms: u64| {
+                        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                        let handle = thread::spawn(move || {
+                            let guard = transport.lock();
+                            let _ = locked_tx.send(());
+                            let _ = start_rx.recv();
+                            thread::sleep(Duration::from_millis(hold_ms));
+                            drop(guard);
+                        });
+                        assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        (start_tx, handle)
+                    };
+
+                    let (start_tx, holder) = hold_for(shared.clone(), 45);
+                    let _ = start_tx.send(());
+                    assert!(shared.post_json(&req).is_ok());
+                    drop(holder.join());
+                    let got_ceiling = seen_mutex.load(Ordering::Acquire);
+                    assert!(
+                        got_ceiling > 0 && got_ceiling <= 970,
+                        "expected deducted HTTP ceiling budget, got {got_ceiling}"
+                    );
+
+                    seen_mutex.store(u64::MAX, Ordering::Release);
+                    let (start_tx2, holder2) = hold_for(shared.clone(), 45);
+                    let cancel = AtomicBool::new(false);
+                    let _ = start_tx2.send(());
+                    assert!(shared.post_json_cancellable(&req, &cancel).is_ok());
+                    drop(holder2.join());
+                    let got_cancel = seen_mutex.load(Ordering::Acquire);
+                    assert!(
+                        got_cancel > 0 && got_cancel <= 970,
+                        "expected deducted HTTP cancellable budget, got {got_cancel}"
+                    );
+
+                    seen_mutex.store(u64::MAX, Ordering::Release);
+                    let (start_tx3, holder3) = hold_for(shared.clone(), 1_040);
+                    let _ = start_tx3.send(());
+                    assert!(matches!(shared.post_json(&req), Err(TransportError::TimedOut(_))));
+                    drop(holder3.join());
+                    assert_eq!(seen_mutex.load(Ordering::Acquire), u64::MAX);
+                });
             assert_eq!(checked, Some(()));
         }
 
