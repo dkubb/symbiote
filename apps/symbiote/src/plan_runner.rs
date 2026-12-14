@@ -532,8 +532,95 @@ fn validated_working_dir(field: &'static str, raw: &str) -> Result<WorkingDir, A
     Ok(dir)
 }
 
+enum PinnedBudgetAnchor {
+    Instant(std::time::Instant),
+    #[cfg(test)]
+    Manual {
+        clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+        started_at: symbiote_runtime::MonotonicInstant,
+    },
+}
+
+impl PinnedBudgetAnchor {
+    fn remaining_ms(&self, budget_ms: u64) -> u64 {
+        let elapsed_ms = match self {
+            Self::Instant(started_at) => {
+                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }
+            #[cfg(test)]
+            Self::Manual { clock, started_at } => symbiote_runtime::ClockPort::now(clock.as_ref())
+                .saturating_duration_since(*started_at),
+        };
+        budget_ms.saturating_sub(elapsed_ms)
+    }
+}
+
+fn shortest_pinned_limit(
+    timeout: Option<CliTimeoutSecs>,
+    ceiling: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> Option<(CliTimeoutSecs, u64)> {
+    let effective_timeout = match (timeout, ceiling) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let effective_budget_ms = match (effective_timeout.map(CliTimeoutSecs::as_millis), budget_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    effective_budget_ms.map(|ms| (effective_timeout.unwrap_or(CliTimeoutSecs::DEFAULT), ms))
+}
+
 struct PinnedWorktreeSpawner<S> {
     inner: S,
+    #[cfg(test)]
+    test_clock: Option<std::sync::Arc<symbiote_runtime::ManualClock>>,
+    #[cfg(test)]
+    validation_delay_ms: u64,
+}
+
+impl<S> PinnedWorktreeSpawner<S> {
+    const fn new(inner: S) -> Self {
+        Self {
+            inner,
+            #[cfg(test)]
+            test_clock: None,
+            #[cfg(test)]
+            validation_delay_ms: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_clock(
+        mut self,
+        clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+        validation_delay_ms: u64,
+    ) -> Self {
+        self.test_clock = Some(clock);
+        self.validation_delay_ms = validation_delay_ms;
+        self
+    }
+
+    #[cfg(test)]
+    fn start_anchor(&self) -> PinnedBudgetAnchor {
+        if let Some(clock) = self.test_clock.as_ref() {
+            return PinnedBudgetAnchor::Manual {
+                clock: std::sync::Arc::clone(clock),
+                started_at: symbiote_runtime::ClockPort::now(clock.as_ref()),
+            };
+        }
+        PinnedBudgetAnchor::Instant(std::time::Instant::now())
+    }
+
+    #[cfg(not(test))]
+    fn start_anchor(&self) -> PinnedBudgetAnchor {
+        let _ = &self.inner;
+        PinnedBudgetAnchor::Instant(std::time::Instant::now())
+    }
 }
 
 fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
@@ -569,6 +656,38 @@ fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
     Ok(())
 }
 
+impl<S: ProcessSpawner> PinnedWorktreeSpawner<S> {
+    fn verify_and_deduct_budget(
+        &self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
+        let anchor = self.start_anchor();
+        let limit = shortest_pinned_limit(timeout, self.inner.max_timeout(), budget_ms);
+        if let Some((limit_secs, 0)) = limit {
+            return Err(ProcessError::TimedOut { timeout: limit_secs });
+        }
+        verify_pinned_working_dir(spec)?;
+        #[cfg(test)]
+        if self.validation_delay_ms > 0
+            && let Some(clock) = self.test_clock.as_ref()
+        {
+            let _ = clock.advance_millis(self.validation_delay_ms);
+        }
+        match limit {
+            Some((limit_secs, limit_ms)) => {
+                let remaining_ms = anchor.remaining_ms(limit_ms);
+                if remaining_ms == 0 {
+                    return Err(ProcessError::TimedOut { timeout: limit_secs });
+                }
+                Ok(Some((limit_secs, remaining_ms)))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
 impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
     type Handle = S::Handle;
 
@@ -577,8 +696,10 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        verify_pinned_working_dir(spec)?;
-        self.inner.spawn(spec)
+        match self.verify_and_deduct_budget(spec, None, None)? {
+            Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
+            None => self.inner.spawn(spec),
+        }
     }
 
     fn spawn_with_timeout(
@@ -586,8 +707,10 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        verify_pinned_working_dir(spec)?;
-        self.inner.spawn_with_timeout(spec, timeout)
+        match self.verify_and_deduct_budget(spec, Some(timeout), None)? {
+            Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
+            None => self.inner.spawn_with_timeout(spec, timeout),
+        }
     }
 
     fn spawn_with_budget(
@@ -596,8 +719,10 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        verify_pinned_working_dir(spec)?;
-        self.inner.spawn_with_budget(spec, timeout, budget_ms)
+        match self.verify_and_deduct_budget(spec, Some(timeout), Some(budget_ms))? {
+            Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
+            None => self.inner.spawn_with_budget(spec, timeout, budget_ms),
+        }
     }
 
     fn spawn_with_stop_handle(
@@ -606,9 +731,15 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        verify_pinned_working_dir(spec)
+        let deducted = self
+            .verify_and_deduct_budget(spec, timeout, budget_ms)
             .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?;
-        self.inner.spawn_with_stop_handle(spec, timeout, budget_ms)
+        match deducted {
+            Some((limit, remaining_ms)) => {
+                self.inner.spawn_with_stop_handle(spec, Some(limit), Some(remaining_ms))
+            }
+            None => self.inner.spawn_with_stop_handle(spec, None, None),
+        }
     }
 }
 
@@ -2630,7 +2761,7 @@ where
     }
     let worker = ConcurrentCliWorkerPort::new(
         provider_config,
-        PinnedWorktreeSpawner { inner: spawner },
+        PinnedWorktreeSpawner::new(spawner),
         catalog_ids_for_mode(options.catalog),
     )
     .with_task_router(router);
@@ -4659,9 +4790,9 @@ tasks:
                 fs::create_dir(&pinned_dir).ok()?;
                 fs::create_dir(&other_dir).ok()?;
                 let canon_pinned = fs::canonicalize(&pinned_dir).ok()?;
-                let mut spawner = super::super::PinnedWorktreeSpawner {
-                    inner: ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                };
+                let mut spawner = super::super::PinnedWorktreeSpawner::new(
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                );
                 let spec = CommandSpec {
                     program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
                     args: symbiote_adapter_cli::CommandArgs::empty(),
@@ -4783,9 +4914,9 @@ tasks:
                 fs::create_dir(&missing_dir).ok()?;
                 let canon_missing = fs::canonicalize(&missing_dir).ok()?;
                 fs::remove_dir(&missing_dir).ok()?;
-                let mut pinned = super::super::PinnedWorktreeSpawner {
-                    inner: ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                };
+                let mut pinned = super::super::PinnedWorktreeSpawner::new(
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                );
                 let bad_spec = CommandSpec {
                     program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
                     args: symbiote_adapter_cli::CommandArgs::empty(),
@@ -4809,6 +4940,7 @@ tasks:
             assert_eq!(checked, Some(()));
         }
 
+        #[derive(Debug, PartialEq, Eq)]
         struct StubPinnedProc;
 
         impl symbiote_adapter_cli::SpawnedProcess for StubPinnedProc {
@@ -4828,6 +4960,7 @@ tasks:
         struct ForwardingPinnedSpySpawner {
             ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
             last_budget_ms: Option<u64>,
+            dispatch_calls: usize,
             fail_with_stop_handle: bool,
         }
 
@@ -4839,6 +4972,7 @@ tasks:
             }
 
             fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.dispatch_calls += 1;
                 Ok(StubPinnedProc)
             }
 
@@ -4848,6 +4982,7 @@ tasks:
                 _timeout: symbiote_adapter_cli::CliTimeoutSecs,
                 budget_ms: u64,
             ) -> Result<Self::Handle, ProcessError> {
+                self.dispatch_calls += 1;
                 self.last_budget_ms = Some(budget_ms);
                 Ok(StubPinnedProc)
             }
@@ -4858,6 +4993,7 @@ tasks:
                 _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
                 budget_ms: Option<u64>,
             ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+                self.dispatch_calls += 1;
                 self.last_budget_ms = budget_ms;
                 if self.fail_with_stop_handle {
                     Err(symbiote_adapter_cli::ProcessFailure::with_unconfirmed_stop(
@@ -4887,17 +5023,45 @@ tasks:
                     ),
                 };
 
-                let mut pinned = super::super::PinnedWorktreeSpawner {
-                    inner: ForwardingPinnedSpySpawner {
+                // Validation delay of 56ms is deducted from remaining budget before dispatch.
+                let clock = Arc::new(symbiote_runtime::ManualClock::new());
+                let mut pinned =
+                    super::super::PinnedWorktreeSpawner::new(ForwardingPinnedSpySpawner {
                         ceiling: Some(ceiling),
                         ..Default::default()
-                    },
-                };
+                    })
+                    .with_test_clock(Arc::clone(&clock), 56);
                 assert_eq!(pinned.max_timeout(), Some(ceiling));
                 assert!(pinned.spawn_with_budget(&valid_spec, limit, 456).is_ok());
-                assert_eq!(pinned.inner.last_budget_ms, Some(456));
+                assert_eq!(pinned.inner.last_budget_ms, Some(400));
                 assert!(pinned.spawn_with_stop_handle(&valid_spec, Some(limit), Some(789)).is_ok());
-                assert_eq!(pinned.inner.last_budget_ms, Some(789));
+                assert_eq!(pinned.inner.last_budget_ms, Some(733));
+                assert_eq!(pinned.inner.dispatch_calls, 2);
+
+                // Validation taking 30ms when only 10ms remain rejects pre-dispatch with TimedOut.
+                let mut exhausted =
+                    super::super::PinnedWorktreeSpawner::new(ForwardingPinnedSpySpawner {
+                        ceiling: Some(ceiling),
+                        ..Default::default()
+                    })
+                    .with_test_clock(Arc::clone(&clock), 30);
+                assert_eq!(
+                    exhausted.spawn_with_budget(&valid_spec, limit, 10),
+                    Err(ProcessError::TimedOut { timeout: limit })
+                );
+                assert!(matches!(
+                    exhausted.spawn_with_stop_handle(&valid_spec, Some(limit), Some(10)),
+                    Err(symbiote_adapter_cli::ProcessFailure::Terminal(
+                        ProcessError::TimedOut { timeout }
+                    )) if timeout == limit
+                ));
+                assert_eq!(exhausted.inner.dispatch_calls, 0);
+
+                // Zero initial budget rejects immediately before validation or dispatch.
+                assert_eq!(
+                    pinned.spawn_with_budget(&valid_spec, limit, 0),
+                    Err(ProcessError::TimedOut { timeout: limit })
+                );
 
                 pinned.inner.fail_with_stop_handle = true;
                 assert!(matches!(
@@ -4907,6 +5071,7 @@ tasks:
                         stop_handle: Some(_)
                     })
                 ));
+                assert_eq!(pinned.inner.last_budget_ms, Some(265));
 
                 // Missing directory fails before reaching inner spawner for both budget & stop paths.
                 let missing = tmp.path.join("gone");
@@ -6995,6 +7160,80 @@ tasks:
                     prop_assert!(!state_path.join("event_log.jsonl").exists());
                     prop_assert!(!state_path.join("contexts.jsonl").exists());
                     prop_assert!(!state_path.join("plan_bindings.json").exists());
+                }
+            }
+
+            #[test]
+            fn pinned_worktree_spawner_deducts_validation_delay_and_rejects_exhaustion(
+                budget_ms in 0u64..=2_000,
+                delay_ms in 0u64..=2_000,
+            ) {
+                use symbiote_adapter_cli::{
+                    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessError,
+                    ProcessExit, ProcessOutput, ProcessSpawner, ProgramName, SpawnedProcess,
+                };
+
+                struct PropPinnedProc;
+
+                impl SpawnedProcess for PropPinnedProc {
+                    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                        Ok(Some(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        }))
+                    }
+
+                    fn kill(&mut self) -> Result<(), ProcessError> {
+                        Ok(())
+                    }
+                }
+
+                #[derive(Default)]
+                struct PropPinnedSpy {
+                    observed_budget_ms: Option<u64>,
+                }
+
+                impl ProcessSpawner for PropPinnedSpy {
+                    type Handle = PropPinnedProc;
+
+                    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                        Ok(PropPinnedProc)
+                    }
+
+                    fn spawn_with_budget(
+                        &mut self,
+                        _spec: &CommandSpec,
+                        _timeout: CliTimeoutSecs,
+                        budget_ms: u64,
+                    ) -> Result<Self::Handle, ProcessError> {
+                        self.observed_budget_ms = Some(budget_ms);
+                        Ok(PropPinnedProc)
+                    }
+                }
+
+                if let Ok(program) = ProgramName::try_new("agy".to_owned()) {
+                    let spec = CommandSpec {
+                        program,
+                        args: CommandArgs::empty(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
+                    let mut pinned =
+                        super::super::PinnedWorktreeSpawner::new(PropPinnedSpy::default())
+                            .with_test_clock(clock, delay_ms);
+                    let limit = CliTimeoutSecs::const_new::<5>();
+                    let res = pinned.spawn_with_budget(&spec, limit, budget_ms);
+                    let remaining = budget_ms.saturating_sub(delay_ms);
+                    if remaining == 0 {
+                        let is_timeout = matches!(res, Err(ProcessError::TimedOut { .. }));
+                        prop_assert!(is_timeout);
+                        prop_assert_eq!(pinned.inner.observed_budget_ms, None);
+                    } else {
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(pinned.inner.observed_budget_ms, Some(remaining));
+                    }
                 }
             }
         }
