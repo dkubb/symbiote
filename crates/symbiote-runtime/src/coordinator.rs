@@ -2102,31 +2102,26 @@ fn check_worker_binding_compatible<Item, W: WorkerPort<Item>>(
     worker: &W,
     expected: Option<SessionBinding>,
 ) -> Result<(), RuntimeError> {
-    match (expected, worker.session_binding()) {
-        (None, Some(actual)) => Err(RuntimeError::WorkerSessionMismatch { expected: None, actual }),
-        (None, None) => {
-            if worker.retention_state().has_retained_work() {
-                Err(RuntimeError::DirtyUnboundWorker { expected: None })
-            } else {
-                Ok(())
+    match expected {
+        None => match worker.session_binding() {
+            Some(actual) => Err(RuntimeError::WorkerSessionMismatch { expected: None, actual }),
+            None => {
+                if worker.retention_state().has_retained_work() {
+                    Err(RuntimeError::DirtyUnboundWorker { expected: None })
+                } else {
+                    Ok(())
+                }
             }
-        }
-        (Some(expected_binding), Some(actual)) => {
-            if actual == expected_binding {
-                Ok(())
-            } else {
-                Err(RuntimeError::WorkerSessionMismatch {
-                    expected: Some(expected_binding),
-                    actual,
-                })
-            }
-        }
-        (Some(expected_binding), None) => {
-            if worker.retention_state().has_retained_work() {
-                Err(RuntimeError::DirtyUnboundWorker { expected: Some(expected_binding) })
-            } else {
-                Ok(())
-            }
+        },
+        Some(expected_binding) => {
+            worker.verify_session_binding(expected_binding).map_err(|err| match err {
+                WorkerSessionError::AlreadyBound(actual) => {
+                    RuntimeError::WorkerSessionMismatch { expected: Some(expected_binding), actual }
+                }
+                WorkerSessionError::DirtyUnbound => {
+                    RuntimeError::DirtyUnboundWorker { expected: Some(expected_binding) }
+                }
+            })
         }
     }
 }

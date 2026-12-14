@@ -13,7 +13,7 @@ use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
 use crate::domain::{
     JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
-    WorkerSessionError, check_report_seq,
+    WorkerSessionError, WorkerSessionSlot, check_report_seq,
 };
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
@@ -303,6 +303,28 @@ pub trait WorkerPort<Item> {
         }
     }
 
+    /// Verify without mutating state whether this worker is compatible with `expected`.
+    ///
+    /// Defaults to checking [`Self::session_binding`] and [`Self::retention_state`];
+    /// composite decorators such as [`OrderedWorkerPort`] override this to verify
+    /// both their own retained session identity and their wrapped inner worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when bound to a different
+    /// [`SessionBinding`].
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        match self.session_binding() {
+            Some(actual) if actual == expected => Ok(()),
+            Some(actual) => Err(WorkerSessionError::AlreadyBound(actual)),
+            None if self.retention_state().has_retained_work() => {
+                Err(WorkerSessionError::DirtyUnbound)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Bind this worker port to `binding` on first clean attachment, or verify
     /// that it already matches `binding`.
     ///
@@ -554,13 +576,14 @@ impl<Item> PerJobReportOrderer<Item> {
 pub struct OrderedWorkerPort<W, Item> {
     inner: W,
     orderer: PerJobReportOrderer<Item>,
+    session: WorkerSessionSlot,
 }
 
 impl<W, Item> OrderedWorkerPort<W, Item> {
     /// Wrap `inner` with an empty [`PerJobReportOrderer`].
     #[must_use]
     pub const fn new(inner: W) -> Self {
-        Self { inner, orderer: PerJobReportOrderer::new() }
+        Self { inner, orderer: PerJobReportOrderer::new(), session: WorkerSessionSlot::new() }
     }
 
     /// Borrow the wrapped [`WorkerPort`].
@@ -661,7 +684,24 @@ where
     }
 
     fn session_binding(&self) -> Option<SessionBinding> {
+        if let Some(binding) = self.session.binding() {
+            return Some(binding);
+        }
+        if self.orderer.has_any_pending() {
+            return None;
+        }
         self.inner.session_binding()
+    }
+
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        if let Some(own) = self.session.binding() {
+            if own != expected {
+                return Err(WorkerSessionError::AlreadyBound(own));
+            }
+        } else if self.orderer.has_any_pending() {
+            return Err(WorkerSessionError::DirtyUnbound);
+        }
+        self.inner.verify_session_binding(expected)
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
@@ -673,7 +713,15 @@ where
     }
 
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-        self.inner.bind_session(binding)
+        if let Some(own) = self.session.binding() {
+            if own != binding {
+                return Err(WorkerSessionError::AlreadyBound(own));
+            }
+        } else if self.orderer.has_any_pending() {
+            return Err(WorkerSessionError::DirtyUnbound);
+        }
+        self.inner.bind_session(binding)?;
+        self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
     }
 }
 

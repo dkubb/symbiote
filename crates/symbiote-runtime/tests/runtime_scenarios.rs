@@ -4940,3 +4940,107 @@ fn ordered_worker_port_holds_out_of_order_succeeded_across_recovery_until_starte
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn ordered_worker_port_rejects_cross_session_inner_worker_swap_despite_distinct_salts() {
+    use symbiote_runtime::{
+        JobReportSeq, OrderedWorkerPort, SequencedWorkerReport, SessionRunSalt,
+    };
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let sid = SessionId::const_new::<422>();
+
+        let mut a = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        )
+        .with_run_salt(SessionRunSalt::const_new::<11>())
+        .ok()?;
+        a.start_session(sid, wf.clone(), Context::empty(), tag).ok()?;
+        assert_eq!(a.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(a.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        let mut b = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        )
+        .with_run_salt(SessionRunSalt::const_new::<22>())
+        .ok()?;
+        b.start_session(sid, wf, Context::empty(), tag).ok()?;
+        assert_eq!(b.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(b.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        a.worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j1 },
+            })
+            .ok()?;
+        a.worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["from-session-A".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+
+        // Exchange inner workers via inner_mut(): wrapper A holds A's reports + B's inner.
+        let mut wrapper_a_with_b_inner = a.worker().clone();
+        *wrapper_a_with_b_inner.inner_mut() = b.worker().inner().clone();
+
+        let binding_a = a.session_binding()?;
+        let binding_b = b.session_binding()?;
+        assert_ne!(binding_a, binding_b);
+
+        // Recovering B with wrapper_a_with_b_inner MUST fail closed with WorkerSessionMismatch.
+        let rec_b = Coordinator::recover(
+            b.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            wrapper_a_with_b_inner.clone(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            b.contexts().clone(),
+        );
+        assert_eq!(
+            rec_b.err(),
+            Some(RuntimeError::WorkerSessionMismatch {
+                expected: Some(binding_b),
+                actual: binding_a,
+            })
+        );
+
+        // Recovering A with wrapper_a_with_b_inner ALSO fails closed due to B's inner worker.
+        let rec_a = Coordinator::recover(
+            a.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            wrapper_a_with_b_inner,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            a.contexts().clone(),
+        );
+        assert_eq!(
+            rec_a.err(),
+            Some(RuntimeError::WorkerSessionMismatch {
+                expected: Some(binding_a),
+                actual: binding_b,
+            })
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
