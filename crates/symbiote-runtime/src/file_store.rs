@@ -4345,10 +4345,10 @@ mod tests {
                         bundle.open_session_logs::<String>(),
                         Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
                     ));
-                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
-                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
                     drop(ctx_holder.unlock());
                     drop(ctx_holder);
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
 
                     // 2. Hold an exclusive lock on event_log.jsonl -> open_session_logs MUST NOT truncate contexts.jsonl!
                     let ev_holder = fs::OpenOptions::new()
@@ -4361,17 +4361,17 @@ mod tests {
                         bundle.open_session_logs::<String>(),
                         Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
                     ));
-                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
-                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
                     drop(ev_holder.unlock());
                     drop(ev_holder);
+                    assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                    assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
 
                     // 3. Once unlocked, both torn tails are truncated cleanly!
-                    let (reopened_ev, _reopened_ctx_log, reopened_ctxs) =
+                    let (reopened_ev, reopened_ctx_log, reopened_ctxs) =
                         bundle.open_session_logs::<String>().ok()?;
                     assert_eq!(reopened_ev.accepted(), &[ev1]);
                     assert_eq!(reopened_ctxs.len(), 1);
-                    drop(reopened_ev);
+                    drop((reopened_ev, reopened_ctx_log));
                     assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
                     assert!(
                         fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len()
@@ -4497,7 +4497,7 @@ mod tests {
                     assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
                     assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
 
-                    let (reopened_ev, _reopened_ctx_log, reopened_ctxs) = bundle
+                    let (reopened_ev, reopened_ctx_log, reopened_ctxs) = bundle
                         .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
                             assert_eq!(snap.accepted, core::slice::from_ref(&ev1));
                             assert_eq!(ctx.len(), 1);
@@ -4506,7 +4506,7 @@ mod tests {
                         .ok()?;
                     assert_eq!(reopened_ev.accepted(), &[ev1]);
                     assert_eq!(reopened_ctxs.len(), 1);
-                    drop(reopened_ev);
+                    drop((reopened_ev, reopened_ctx_log));
                     assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
                     assert!(
                         fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len()
@@ -6324,7 +6324,14 @@ mod tests {
                 assert_eq!(event_store.persist_rejected(rej_id, "late"), Ok(()));
                 assert_eq!(event_store.persist_accepted(&ev2), Ok(()));
 
-                // Live read-only inspection succeeds without lock contention.
+                // On Windows, LockFileEx rejects second-handle reads while exclusively locked.
+                #[cfg(not(unix))]
+                {
+                    drop(event_store);
+                    drop(context_log);
+                }
+
+                // Live read-only inspection succeeds without lock contention on Unix.
                 let ro = SessionPersistence::open_readonly(dir.path()).ok()?;
                 let snap = ro.load_readonly_event_log_snapshot().ok()?;
                 assert_eq!(snap.accepted, vec![ev1.clone(), ev2.clone()]);
@@ -6336,8 +6343,11 @@ mod tests {
                 // Simulate mid-flush partial trailing line without '\n' on both logs.
                 let ev_clean_len = fs::metadata(ro.event_log_path()).ok()?.len();
                 let ctx_clean_len = fs::metadata(ro.context_log_path()).ok()?.len();
-                drop(event_store);
-                drop(context_log);
+                #[cfg(unix)]
+                {
+                    drop(event_store);
+                    drop(context_log);
+                }
                 let mut ev_append =
                     fs::OpenOptions::new().append(true).open(ro.event_log_path()).ok()?;
                 ev_append.write_all(br#"{"kind":"rejected","id":"partial"#).ok()?;
