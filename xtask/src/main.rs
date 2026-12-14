@@ -68,6 +68,10 @@ enum TaskCommand {
     Ci,
 }
 
+pub(crate) fn is_valid_xtask_command(raw: &str) -> bool {
+    TaskCommand::parse(raw).is_ok()
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(raw_cmd) = args.next() else {
