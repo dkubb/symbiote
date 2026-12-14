@@ -2,68 +2,70 @@
 
 This document defines the canonical domain nouns and verbs for `symbiote`. Use
 only approved terms across specs, Gherkin scenarios, Verus proofs, and Rust
-docstrings. Never introduce silent synonyms.
+docstrings within each entry's declared `Scope` (`core`, `runtime`,
+`adapter-cli`, `plan`, or `atlas`). Never introduce silent synonyms within
+scope.
 
-| Term | Role | Definition (Strict STE) | Forbidden Synonyms |
-| --- | --- | --- | --- |
-| `PetriNet` | Noun | A validated, immutable, constrained Colored Petri Net whose conflicting input arcs carry distinct finite guards. | `graph`, `dag`, `net_def` |
-| `WorkflowNet` | Noun | A validated `PetriNet` with one unwritten `entry` place, one unread `exit` place, and every node on a path to `exit` or a `Terminal`. | `flow`, `pipeline`, `subdag` |
-| `Place` | Noun | A named multiset container that holds colored `Token`s inside one `PetriNet` scope. | `bucket`, `slot`, `channel` |
-| `Transition` | Noun | An executable or composite step that consumes guarded input `Token`s and emits output `Token`s when it fires. | `step`, `stage`, `vertex` |
-| `PortKind` | Noun | A closed classification of an input arc as `Dependency` (supplies `Context` and guard) or `Control` (supplies synchronization and guard only). | `edge_type`, `arc_mode` |
-| `Token` | Noun | An immutable colored mark carrying provenance reference `(EventId, ContextId, OutcomeTag)`, never raw payload bytes. | `message`, `item`, `envelope` |
-| `Marking` | Noun | The current mapping from each `Place` to its ordered list of unconsumed `Token`s in a `ScopeInstance`. | `state_map`, `token_bag` |
-| `Terminal` | Noun | A non-returning endpoint `Place` with one direct predecessor that ends a side-branch without gating `exit`. | `dead_end`, `drop_sink` |
-| `Splice` | Verb / Noun | An immutable rewrite that installs a validated child `WorkflowNet` into a target `Transition`'s outgoing continuation with fresh identifiers. | `patch`, `mutate_graph` |
-| `ExpansionState` | Noun | A closed classification (`Pending`, `Admitted`, or `Rejected`) tracking the at-most-once resolution lifecycle of a proposed `Splice` expansion. | `splice_status` |
-| `SpliceAdmissibility` | Noun | A closed classification (`Admissible` or `Inadmissible`) stating whether a pending `Splice` satisfies structural bounds against the active `WorkflowNet`. | `can_splice_flag` |
-| `SpliceRejectionReason` | Noun | A closed domain classification naming the structural bound violated when `Fact::SpliceRejected` declines an inadmissible pending `Splice`. | `splice_error_text` |
-| `CompositeEntryRejectionReason` | Noun | A closed domain classification naming the entry bound violated when `Fact::CompositeEntryRejected` consumes overflowing composite input `Token`s without opening a child `ScopeInstance`. | `composite_error_text` |
-| `EventId` | Noun | A unique `(ProducerId, LocalSeq)` event identifier with no cross-producer total order. | `log_id`, `record_id` |
-| `EventLog` | Noun | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s up to `max_rejected`, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
-| `Proposal` | Noun | An untrusted input claim submitted for admission with a fresh `EventId` and optional diagnostic metadata. | `request`, `envelope` |
-| `Accepted` | Noun | A sealed fact wrapper minted only by `EventLog::admit` after causal and domain checks pass. | `committed`, `stored` |
-| `Refusal` | Noun | A typed rejection returned when admission fails; fresh refusals permanently consume their `EventId` up to `max_rejected`, and overflow refusals after rejected capacity is exhausted are neither recorded nor persisted. | `denial`, `nack` |
-| `Context` | Noun | An immutable, bounded sequence of context items referenced by a `ContextId`. | `prompt`, `memory`, `bag` |
-| `ContextId` | Noun | An immutable identifier referencing a `Context` value. | `ctx_ref`, `context_key` |
-| `EffectiveInput` | Noun | The content-addressed `(CapabilityId, Context)` pair derived from `Dependency` input tokens, excluding `JobId` and timing. | `job_payload`, `input_blob` |
-| `Session` | Noun | A top-level execution instance rooted at an initial `WorkflowNet` and `EventLog`. | `run`, `conversation` |
-| `Revision` | Noun | An immutable numbered version of a `Session`'s active `WorkflowNet` created by initialization or `Splice`. | `version`, `epoch` |
-| `ScopeInstance` | Noun | An isolated runtime instantiation of a `WorkflowNet` scope so concurrent invocations of a composite `Transition` do not collide. | `frame`, `call_stack` |
-| `ScopeOutputState` | Noun | A closed classification (`Pending` or `Returned`) recording whether a `ScopeInstance` has returned at least one `exit` output, without retiring remaining work or additional `exit` `Token`s in that scope. | `scope_closed` |
-| `ScopeDrainState` | Noun | A closed classification (`Active` or `Drained`) recording whether a `ScopeInstance` or any descendant scope still holds open `Job`s, ready transitions or exits, pending `Splice`s, or unmatched `Token`s. | `scope_retired` |
-| `Job` | Noun | A materialized execution attempt of an atomic `Transition` progressing through `Created`, `Submitted`, `Running`, and terminal outcomes. | `task_run`, `work_item` |
-| `Command` | Noun | An untrusted runtime or executor action submitted to the kernel for validation into a `WitnessedTransition`. | `action`, `intent` |
-| `WitnessedTransition` | Noun | A sealed, invariant-checked transition step produced only by kernel validation before firing the lowered `PetriNet`. | `checked_cmd`, `verified_op` |
-| `Fact` | Noun | A minimal domain event recorded in the `EventLog` after a `WitnessedTransition` fires. | `entry`, `record` |
-| `RetrySafetyEvidence` | Noun | A typed retry-authorization attestation recorded in the causal `EventLog` before retrying an `InDoubt` `Job`. | `retry_flag`, `safe_hint` |
-| `Scheduler` | Noun | A pure read-only policy component that computes `SessionDisposition` and ranks `Created` `Job`s by `(rank, causal_depth, job_id)`. | `planner`, `dispatcher` |
-| `SessionDisposition` | Noun | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
-| `Pattern` | Noun | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |
-| `NativeOperation` | Noun | A closed set of deterministic zero-token mechanical operations executed without an LLM call. | `shell_cmd`, `native_hook` |
-| `CapabilityClass` | Noun | A closed set of LLM task capability classes (`Plan`, `Implement`, `Review`, `Fixup`, `Summarize`) used for deterministic model routing. | `role_tier`, `model_slot` |
-| `ProviderFamily` | Noun | A closed set of supported LLM or CLI execution provider families (`OpenAi`, `Gemini`, `Anthropic`, `CodexCli`, `AntigravityCli`). | `vendor_tag`, `backend_name` |
-| `ModelRoute` | Noun | A validated triple pairing a `ProviderFamily`, a bounded `ModelName`, and a strictly positive `TokenBudget`. | `model_cfg`, `route_row` |
-| `RoutingPolicy` | Noun | A total deterministic mapping from every `CapabilityClass` variant to a validated `ModelRoute`. | `model_map`, `routing_table` |
-| `WorkflowAction` | Noun | A closed union classifying an atomic `WorkflowNet` `Transition` payload as either a zero-token `NativeTransition` or a routed `LlmTransition`. | `node_action`, `step_kind` |
-| `WorkflowCostSummary` | Noun | A verified static accounting summary of `NativeTransition`, `LlmTransition`, total declared atomic `Transition` counts, and static per-transition LLM token budget sum across a `WorkflowNet` (not a dynamic upper bound for cyclic feedback loops). | `cost_report`, `budget_stats` |
-| `Runtime` | Noun | The thin steppable `Coordinator` and its injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`, `ClockPort`, plus standalone `ArtifactStore`) consuming `PatternCatalog`. | `engine`, `executor_loop` |
-| `TickMode` | Noun | A closed two-state `Coordinator` stepping mode (`Normal` or `DrainOnly`) controlling whether a tick may submit new `Created` `Job`s. | `drain_flag`, `submit_mode` |
-| `WorkerJobOwnership` | Noun | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
-| `PlanTask` | Noun | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
-| `TaskGraph` | Noun | A validated, acyclic, topologically ordered collection of `PlanTask` definitions parsed fail-closed from a `dag-chart` YAML plan. | `task_dag_raw`, `plan_tree` |
-| `PlanFilter` | Noun | A closed classification (`All`, `Runnable`, or `PendingOnly`) selecting which `PlanTask` subset compiles into a `WorkflowNet`. | `task_filter_mode` |
-| `PlanStepKind` | Noun | A closed classification (`PlanFork`, `Task`, or `PlanJoin`) distinguishing synthetic structural fan-out/fan-in transitions from real `PlanTask` transitions. | `node_kind`, `step_type` |
-| `TaskBinding` | Noun | The deterministic association between a `CapabilityId`, its `TransitionId`, its `PlanStepKind`, and any bound `PlanTask` metadata. | `cap_entry`, `task_map_row` |
-| `CompiledPlan` | Noun | A validated `WorkflowNet` compiled from a filtered `TaskGraph` paired with its complete deterministic `CapabilityId`-to-`TaskBinding` catalog. | `compiled_dag`, `plan_bundle` |
-| `EnvVarName` | Noun | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |
-| `OperationalEnvProfile` | Noun | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |
-| `OperationalEnvVarName` | Noun | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
-| `SecretEnvVarName` | Noun | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
-| `ChildEnvPolicy` | Noun | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
-| `StdinDeliveryState` | Noun | A closed classification (`NotProvided`, `Delivered`, or `ChildExitedEarly`) recording how child process standard input bytes completed. | `stdin_broken_pipe_flag`, `epipe_bool` |
-| `ConfirmedTermination` | Noun | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |
-| `ProcessControlPort` | Noun | An injectable seam under `StdProcessRunner` abstracting child spawning, stream setup, signaling, and process-group inspection. | `os_proc_hook`, `raw_child_ops` |
-| `ManagedChildPort` | Noun | An injectable handle to one spawned child process exposing leader polling, reaping, group signaling, and process-group probes. | `child_mock`, `proc_handle_raw` |
-| `ContainmentTier` | Noun | A closed classification (`FullContainment` or `ProcessGroupOnly`) stating whether child termination guarantees full process-tree containment across `setsid()` or only POSIX process-group isolation. | `containment_mode`, `sandbox_tier` |
-| `SessionEscapeStatus` | Noun | A closed classification (`Contained`, `UnverifiedProcessGroupOnly`, or `EscapeDetected`) recording whether a child's `setsid()` descendants were contained, unverified under process-group isolation, or observed escaping. | `escape_flag`, `setsid_escaped` |
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `PetriNet` | Noun | `core` | A validated, immutable, constrained Colored Petri Net whose conflicting input arcs carry distinct finite guards. | `graph`, `dag`, `net_def` |
+| `WorkflowNet` | Noun | `core` | A validated `PetriNet` with one unwritten `entry` place, one unread `exit` place, and every node on a path to `exit` or a `Terminal`. | `flow`, `pipeline`, `subdag` |
+| `Place` | Noun | `core` | A named multiset container that holds colored `Token`s inside one `PetriNet` scope. | `bucket`, `slot`, `channel` |
+| `Transition` | Noun | `core` | An executable or composite step that consumes guarded input `Token`s and emits output `Token`s when it fires. | `step`, `stage`, `vertex` |
+| `PortKind` | Noun | `core` | A closed classification of an input arc as `Dependency` (supplies `Context` and guard) or `Control` (supplies synchronization and guard only). | `edge_type`, `arc_mode` |
+| `Token` | Noun | `core` | An immutable colored mark carrying provenance reference `(EventId, ContextId, OutcomeTag)`, never raw payload bytes. | `message`, `item`, `envelope` |
+| `Marking` | Noun | `core` | The current mapping from each `Place` to its ordered list of unconsumed `Token`s in a `ScopeInstance`. | `state_map`, `token_bag` |
+| `Terminal` | Noun | `core` | A non-returning endpoint `Place` with one direct predecessor that ends a side-branch without gating `exit`. | `dead_end`, `drop_sink` |
+| `Splice` | Verb / Noun | `core` | An immutable rewrite that installs a validated child `WorkflowNet` into a target `Transition`'s outgoing continuation with fresh identifiers. | `patch`, `mutate_graph` |
+| `ExpansionState` | Noun | `core` | A closed classification (`Pending`, `Admitted`, or `Rejected`) tracking the at-most-once resolution lifecycle of a proposed `Splice` expansion. | `splice_status` |
+| `SpliceAdmissibility` | Noun | `core` | A closed classification (`Admissible` or `Inadmissible`) stating whether a pending `Splice` satisfies structural bounds against the active `WorkflowNet`. | `can_splice_flag` |
+| `SpliceRejectionReason` | Noun | `core` | A closed domain classification naming the structural bound violated when `Fact::SpliceRejected` declines an inadmissible pending `Splice`. | `splice_error_text` |
+| `CompositeEntryRejectionReason` | Noun | `core` | A closed domain classification naming the entry bound violated when `Fact::CompositeEntryRejected` consumes overflowing composite input `Token`s without opening a child `ScopeInstance`. | `composite_error_text` |
+| `EventId` | Noun | `core` | A unique `(ProducerId, LocalSeq)` event identifier with no cross-producer total order. | `log_id`, `record_id` |
+| `EventLog` | Noun | `core` | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s up to `max_rejected`, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
+| `Proposal` | Noun | `core` | An untrusted input claim submitted for admission with a fresh `EventId` and optional diagnostic metadata. | `request`, `envelope` |
+| `Accepted` | Noun | `core` | A sealed fact wrapper minted only by `EventLog::admit` after causal and domain checks pass. | `committed`, `stored` |
+| `Refusal` | Noun | `core` | A typed rejection returned when admission fails; fresh refusals permanently consume their `EventId` up to `max_rejected`, and overflow refusals after rejected capacity is exhausted are neither recorded nor persisted. | `denial`, `nack` |
+| `Context` | Noun | `core` | An immutable, bounded sequence of context items referenced by a `ContextId`. | `prompt`, `memory`, `bag` |
+| `ContextId` | Noun | `core` | An immutable identifier referencing a `Context` value. | `ctx_ref`, `context_key` |
+| `EffectiveInput` | Noun | `core` | The content-addressed `(CapabilityId, Context)` pair derived from `Dependency` input tokens, excluding `JobId` and timing. | `job_payload`, `input_blob` |
+| `Session` | Noun | `core` | A top-level execution instance rooted at an initial `WorkflowNet` and `EventLog`. | `run`, `conversation` |
+| `Revision` | Noun | `core` | An immutable numbered version of a `Session`'s active `WorkflowNet` created by initialization or `Splice`. | `version`, `epoch` |
+| `ScopeInstance` | Noun | `core` | An isolated runtime instantiation of a `WorkflowNet` scope so concurrent invocations of a composite `Transition` do not collide. | `frame`, `call_stack` |
+| `ScopeOutputState` | Noun | `core` | A closed classification (`Pending` or `Returned`) recording whether a `ScopeInstance` has returned at least one `exit` output, without retiring remaining work or additional `exit` `Token`s in that scope. | `scope_closed` |
+| `ScopeDrainState` | Noun | `core` | A closed classification (`Active` or `Drained`) recording whether a `ScopeInstance` or any descendant scope still holds open `Job`s, ready transitions or exits, pending `Splice`s, or unmatched `Token`s. | `scope_retired` |
+| `Job` | Noun | `core` | A materialized execution attempt of an atomic `Transition` progressing through `Created`, `Submitted`, `Running`, and terminal outcomes. | `task_run`, `work_item` |
+| `Command` | Noun | `core` | An untrusted runtime or executor action submitted to the kernel for validation into a `WitnessedTransition`. | `action`, `intent` |
+| `WitnessedTransition` | Noun | `core` | A sealed, invariant-checked transition step produced only by kernel validation before firing the lowered `PetriNet`. | `checked_cmd`, `verified_op` |
+| `Fact` | Noun | `core` | A minimal domain event recorded in the `EventLog` after a `WitnessedTransition` fires. | `entry`, `record` |
+| `RetrySafetyEvidence` | Noun | `core` | A typed retry-authorization attestation recorded in the causal `EventLog` before retrying an `InDoubt` `Job`. | `retry_flag`, `safe_hint` |
+| `Scheduler` | Noun | `core` | A pure read-only policy component that computes `SessionDisposition` and ranks `Created` `Job`s by `(rank, causal_depth, job_id)`. | `planner`, `dispatcher` |
+| `SessionDisposition` | Noun | `core` | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
+| `Pattern` | Noun | `atlas` | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |
+| `NativeOperation` | Noun | `atlas` | A closed set of deterministic zero-token mechanical operations executed without an LLM call. | `shell_cmd`, `native_hook` |
+| `CapabilityClass` | Noun | `atlas` | A closed set of LLM task capability classes (`Plan`, `Implement`, `Review`, `Fixup`, `Summarize`) used for deterministic model routing. | `role_tier`, `model_slot` |
+| `ProviderFamily` | Noun | `atlas` | A closed set of supported LLM or CLI execution provider families (`OpenAi`, `Gemini`, `Anthropic`, `CodexCli`, `AntigravityCli`). | `vendor_tag`, `backend_name` |
+| `ModelRoute` | Noun | `atlas` | A validated triple pairing a `ProviderFamily`, a bounded `ModelName`, and a strictly positive `TokenBudget`. | `model_cfg`, `route_row` |
+| `RoutingPolicy` | Noun | `atlas` | A total deterministic mapping from every `CapabilityClass` variant to a validated `ModelRoute`. | `model_map`, `routing_table` |
+| `WorkflowAction` | Noun | `atlas` | A closed union classifying an atomic `WorkflowNet` `Transition` payload as either a zero-token `NativeTransition` or a routed `LlmTransition`. | `node_action`, `step_kind` |
+| `WorkflowCostSummary` | Noun | `atlas` | A verified static accounting summary of `NativeTransition`, `LlmTransition`, total declared atomic `Transition` counts, and static per-transition LLM token budget sum across a `WorkflowNet` (not a dynamic upper bound for cyclic feedback loops). | `cost_report`, `budget_stats` |
+| `Runtime` | Noun | `runtime` | The thin steppable `Coordinator` and its injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`, `ClockPort`, plus standalone `ArtifactStore`) consuming `PatternCatalog`. | `engine`, `executor_loop` |
+| `TickMode` | Noun | `runtime` | A closed two-state `Coordinator` stepping mode (`Normal` or `DrainOnly`) controlling whether a tick may submit new `Created` `Job`s. | `drain_flag`, `submit_mode` |
+| `WorkerJobOwnership` | Noun | `runtime` | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
+| `PlanTask` | Noun | `plan` | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
+| `TaskGraph` | Noun | `plan` | A validated, acyclic, topologically ordered collection of `PlanTask` definitions parsed fail-closed from a `dag-chart` YAML plan. | `task_dag_raw`, `plan_tree` |
+| `PlanFilter` | Noun | `plan` | A closed classification (`All`, `Runnable`, or `PendingOnly`) selecting which `PlanTask` subset compiles into a `WorkflowNet`. | `task_filter_mode` |
+| `PlanStepKind` | Noun | `plan` | A closed classification (`PlanFork`, `Task`, or `PlanJoin`) distinguishing synthetic structural fan-out/fan-in transitions from real `PlanTask` transitions. | `node_kind`, `step_type` |
+| `TaskBinding` | Noun | `plan` | The deterministic association between a `CapabilityId`, its `TransitionId`, its `PlanStepKind`, and any bound `PlanTask` metadata. | `cap_entry`, `task_map_row` |
+| `CompiledPlan` | Noun | `plan` | A validated `WorkflowNet` compiled from a filtered `TaskGraph` paired with its complete deterministic `CapabilityId`-to-`TaskBinding` catalog. | `compiled_dag`, `plan_bundle` |
+| `EnvVarName` | Noun | `adapter-cli` | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |
+| `OperationalEnvProfile` | Noun | `adapter-cli` | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |
+| `OperationalEnvVarName` | Noun | `adapter-cli` | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
+| `SecretEnvVarName` | Noun | `adapter-cli` | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
+| `ChildEnvPolicy` | Noun | `adapter-cli` | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
+| `StdinDeliveryState` | Noun | `adapter-cli` | A closed classification (`NotProvided`, `Delivered`, or `ChildExitedEarly`) recording how child process standard input bytes completed. | `stdin_broken_pipe_flag`, `epipe_bool` |
+| `ConfirmedTermination` | Noun | `adapter-cli` | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |
+| `ProcessControlPort` | Noun | `adapter-cli` | An injectable seam under `StdProcessRunner` abstracting child spawning, stream setup, signaling, and process-group inspection. | `os_proc_hook`, `raw_child_ops` |
+| `ManagedChildPort` | Noun | `adapter-cli` | An injectable handle to one spawned child process exposing leader polling, reaping, group signaling, and process-group probes. | `child_mock`, `proc_handle_raw` |
+| `ContainmentTier` | Noun | `adapter-cli` | A closed classification (`FullContainment` or `ProcessGroupOnly`) stating whether child termination guarantees full process-tree containment across `setsid()` or only POSIX process-group isolation. | `containment_mode`, `sandbox_tier` |
+| `SessionEscapeStatus` | Noun | `adapter-cli` | A closed classification (`Contained`, `UnverifiedProcessGroupOnly`, or `EscapeDetected`) recording whether a child's `setsid()` descendants were contained, unverified under process-group isolation, or observed escaping. | `escape_flag`, `setsid_escaped` |

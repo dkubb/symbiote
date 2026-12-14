@@ -16,26 +16,45 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::collect_files;
 
-/// Polysemous English or external-protocol terms that appear in `spec/GLOSSARY.md`
-/// `Forbidden Synonyms` but legitimately occur in canonical glossary definitions,
-/// English verbs, or external HTTP/CLI boundaries without replacing a domain term.
-const CONTEXT_SENSITIVE_SYNONYMS: &[&str] = &[
-    "action",
-    "committed",
-    "dag",
-    "entry",
-    "item",
-    "message",
-    "prompt",
-    "record",
-    "request",
-    "run",
-    "slot",
-    "status",
-    "step",
-    "stored",
-    "version",
-];
+/// Polysemous English verbs or canonical core nouns that appear in `spec/GLOSSARY.md`
+/// `Forbidden Synonyms` but still legitimately occur within their own glossary scope
+/// (for example `entry` place, `Context` `item`, `ScopeAction` `action`, token `slot`,
+/// and verbs `record`/`run`/`stored`).
+///
+/// Motivating task: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC` (shrunk from 15 to 9 entries
+/// by enforcing `spec/GLOSSARY.md`'s `Scope` column, removing `committed`, `dag`,
+/// `message`, `prompt`, `request`, and `version`).
+/// Revisit when: a sentence-level or POS-aware doc checker replaces token matching,
+/// or when core prose eliminates the remaining polysemous terms.
+const CONTEXT_SENSITIVE_SYNONYMS: &[&str] =
+    &["action", "entry", "item", "record", "run", "slot", "status", "step", "stored"];
+
+/// Architectural layer scope declared in `spec/GLOSSARY.md`'s `Scope` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GlossaryScope {
+    Core,
+    Runtime,
+    AdapterCli,
+    Plan,
+    Atlas,
+}
+
+impl GlossaryScope {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim_matches('`').trim() {
+            "core" => Ok(Self::Core),
+            "runtime" => Ok(Self::Runtime),
+            "adapter-cli" => Ok(Self::AdapterCli),
+            "plan" => Ok(Self::Plan),
+            "atlas" => Ok(Self::Atlas),
+            other => Err(format!(
+                "invalid glossary `Scope` `{other}` (expected one of `core`, `runtime`, `adapter-cli`, `plan`, `atlas`)"
+            )),
+        }
+    }
+}
+
+type ScopedGlossarySynonyms = BTreeMap<GlossaryScope, BTreeMap<String, Vec<String>>>;
 
 /// Forbidden personal filesystem prefixes constructed via `concat!` so this
 /// detector file itself stays free of literal personal-path substrings.
@@ -71,14 +90,16 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Enforce the `Forbidden Synonyms` column from `spec/GLOSSARY.md` across
-/// `spec/features/*.feature` and Rust doc comments (`///`, `//!`) in `crates/` and `apps/`.
+/// Enforce the `Scope` and `Forbidden Synonyms` columns from `spec/GLOSSARY.md`
+/// across matching `spec/features/*.feature` files and Rust doc comments
+/// (`///`, `//!`) in `crates/` and `apps/`.
 pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), String> {
     let glossary_path = repo_root.join("spec/GLOSSARY.md");
     let glossary_md = fs::read_to_string(&glossary_path)
         .map_err(|err| format!("failed to read `{}`: {err}", glossary_path.display()))?;
-    let synonyms = parse_glossary_forbidden_synonyms(&glossary_md);
-    if synonyms.is_empty() {
+    let scoped_synonyms = parse_glossary_forbidden_synonyms(&glossary_md)
+        .map_err(|err| format!("invalid glossary `{}`: {err}", glossary_path.display()))?;
+    if scoped_synonyms.values().all(BTreeMap::is_empty) {
         return Err(format!("no forbidden synonyms parsed from `{}`", glossary_path.display()));
     }
 
@@ -89,10 +110,14 @@ pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), 
         if file.extension().and_then(|e| e.to_str()) != Some("feature") {
             continue;
         }
+        let rel = file.strip_prefix(repo_root).unwrap_or(&file);
+        let active_scopes = scopes_for_feature_path(rel);
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         for (line_idx, line) in content.lines().enumerate() {
-            if let Some((synonym, canonical)) = find_glossary_synonym_in_line(line, &synonyms) {
+            if let Some((synonym, canonical)) =
+                find_scoped_glossary_synonym_in_line(line, active_scopes, &scoped_synonyms)
+            {
                 return Err(format!(
                     "glossary forbidden synonym `{synonym}` (use `{canonical}`) found in `{}:{}`",
                     file.display(),
@@ -110,6 +135,8 @@ pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), 
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
+            let rel = file.strip_prefix(repo_root).unwrap_or(&file);
+            let active_scopes = scopes_for_source_path(rel);
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
             for (line_idx, line) in content.lines().enumerate() {
@@ -117,7 +144,7 @@ pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), 
                     continue;
                 };
                 if let Some((synonym, canonical)) =
-                    find_glossary_synonym_in_line(doc_line, &synonyms)
+                    find_scoped_glossary_synonym_in_line(doc_line, active_scopes, &scoped_synonyms)
                 {
                     return Err(format!(
                         "glossary forbidden synonym `{synonym}` (use `{canonical}`) found in doc comment `{}:{}`",
@@ -132,40 +159,118 @@ pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), 
     Ok(())
 }
 
-/// Parse `(synonym -> canonical_terms)` directly from the `Forbidden Synonyms` column
-/// of `spec/GLOSSARY.md`.
-fn parse_glossary_forbidden_synonyms(glossary_md: &str) -> BTreeMap<String, Vec<String>> {
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in glossary_md.lines() {
+fn scopes_for_feature_path(rel_path: &Path) -> &'static [GlossaryScope] {
+    match rel_path.file_stem().and_then(|s| s.to_str()) {
+        Some("atlas") => &[GlossaryScope::Atlas],
+        Some("plan") => &[GlossaryScope::Plan],
+        Some("runtime" | "sim" | "adapter-llm") => &[GlossaryScope::Runtime],
+        Some("adapter-cli") => &[GlossaryScope::AdapterCli, GlossaryScope::Runtime],
+        Some("app") => &[GlossaryScope::Runtime, GlossaryScope::Plan],
+        _ => &[GlossaryScope::Core],
+    }
+}
+
+fn scopes_for_source_path(rel_path: &Path) -> &'static [GlossaryScope] {
+    let mut comps = rel_path.components().filter_map(|c| c.as_os_str().to_str());
+    match (comps.next(), comps.next()) {
+        (Some("crates"), Some("symbiote-atlas")) => &[GlossaryScope::Atlas],
+        (Some("crates"), Some("symbiote-plan")) => &[GlossaryScope::Plan],
+        (Some("crates"), Some("symbiote-runtime" | "symbiote-sim" | "symbiote-adapter-llm")) => {
+            &[GlossaryScope::Runtime]
+        }
+        (Some("crates"), Some("symbiote-adapter-cli")) => {
+            &[GlossaryScope::AdapterCli, GlossaryScope::Runtime]
+        }
+        (Some("apps"), Some("symbiote")) => &[GlossaryScope::Runtime, GlossaryScope::Plan],
+        _ => &[GlossaryScope::Core],
+    }
+}
+
+fn find_scoped_glossary_synonym_in_line(
+    line: &str,
+    active_scopes: &[GlossaryScope],
+    scoped_synonyms: &ScopedGlossarySynonyms,
+) -> Option<(String, String)> {
+    for scope in active_scopes {
+        if let Some(synonyms) = scoped_synonyms.get(scope)
+            && let Some(found) = find_glossary_synonym_in_line(line, synonyms)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Parse `Scope -> (synonym -> canonical_terms)` directly from `spec/GLOSSARY.md`.
+///
+/// Fails closed if the `Scope` column header is missing, any row declares an
+/// unknown `Scope`, or any canonical `Term` is duplicated.
+fn parse_glossary_forbidden_synonyms(glossary_md: &str) -> Result<ScopedGlossarySynonyms, String> {
+    let mut map: ScopedGlossarySynonyms = BTreeMap::new();
+    let mut seen_terms: BTreeSet<String> = BTreeSet::new();
+    let mut header_seen = false;
+    for (line_idx, line) in glossary_md.lines().enumerate() {
         let trimmed = line.trim();
         if !trimmed.starts_with('|') {
             continue;
         }
         let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(str::trim).collect();
-        if cells.len() < 4 {
+        if cells.first().is_some_and(|c| c.eq_ignore_ascii_case("Term")) {
+            if cells.len() < 5 || !cells[2].eq_ignore_ascii_case("Scope") {
+                return Err(format!(
+                    "glossary table header on line {} must declare `| Term | Role | Scope | Definition | Forbidden Synonyms |`",
+                    line_idx + 1,
+                ));
+            }
+            header_seen = true;
             continue;
         }
-        if cells[0].eq_ignore_ascii_case("Term")
-            || cells[0].chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
-        {
+        if cells.first().is_some_and(|c| {
+            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
+        }) {
             continue;
+        }
+        if !header_seen {
+            return Err(format!(
+                "glossary table row on line {} appeared before a valid header with a `Scope` column",
+                line_idx + 1,
+            ));
+        }
+        if cells.len() < 5 {
+            return Err(format!(
+                "glossary table row on line {} has {} columns (expected 5)",
+                line_idx + 1,
+                cells.len(),
+            ));
         }
         let canonical = cells[0].trim_matches('`').trim();
         if canonical.is_empty() {
-            continue;
+            return Err(format!("glossary table row on line {} has an empty `Term`", line_idx + 1));
         }
-        for synonym in extract_backtick_tokens(cells[3]) {
+        if !seen_terms.insert(canonical.to_owned()) {
+            return Err(format!(
+                "duplicate canonical glossary term `{canonical}` on line {}",
+                line_idx + 1,
+            ));
+        }
+        let scope = GlossaryScope::parse(cells[2])
+            .map_err(|err| format!("line {} (`{canonical}`): {err}", line_idx + 1))?;
+        let scope_map = map.entry(scope).or_default();
+        for synonym in extract_backtick_tokens(cells[4]) {
             let lowered = synonym.to_ascii_lowercase();
             if lowered.is_empty() {
                 continue;
             }
-            let entry = map.entry(lowered).or_default();
+            let entry = scope_map.entry(lowered).or_default();
             if !entry.iter().any(|existing| existing == canonical) {
                 entry.push(canonical.to_owned());
             }
         }
     }
-    map
+    if !header_seen {
+        return Err("missing glossary table header with `Scope` column".to_owned());
+    }
+    Ok(map)
 }
 
 fn extract_backtick_tokens(cell: &str) -> Vec<&str> {
@@ -10885,7 +10990,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, check_gherkin_scenario_tag_parity,
+        CONTEXT_SENSITIVE_SYNONYMS, GlossaryScope, check_gherkin_scenario_tag_parity,
         check_glossary_forbidden_synonyms, check_no_load_snapshot_unwrap_or_default,
         check_no_oracle_fingerprint_sort, check_no_oracle_fingerprint_sort_in_source,
         check_no_personal_paths, check_skills_artifacts, check_tests_before_proptests,
@@ -10961,76 +11066,118 @@ mod tests {
     }
 
     #[test]
-    fn parses_forbidden_synonyms_from_glossary_markdown() {
+    fn parses_forbidden_synonyms_from_glossary_markdown() -> Result<(), String> {
         let md = "\
-| Term | Role | Definition (Strict STE) | Forbidden Synonyms |
-| --- | --- | --- | --- |
-| `EventLog` | Noun | Append-only history. | `ledger`, `journal`, `audit_trail` |
-| `Token` | Noun | Colored mark. | `message`, `envelope` |
-| `Proposal` | Noun | Input claim. | `request`, `envelope` |
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `EventLog` | Noun | `core` | Append-only history. | `ledger`, `journal`, `audit_trail` |
+| `Token` | Noun | `core` | Colored mark. | `message`, `envelope` |
+| `Proposal` | Noun | `core` | Input claim. | `request`, `envelope` |
+| `ChildEnvPolicy` | Noun | `adapter-cli` | Env policy. | `env_whitelist` |
 ";
-        let map = parse_glossary_forbidden_synonyms(md);
-        assert_eq!(map.get("ledger").map(Vec::as_slice), Some(&["EventLog".to_owned()][..]));
-        assert_eq!(map.get("audit_trail").map(Vec::as_slice), Some(&["EventLog".to_owned()][..]));
+        let scoped = parse_glossary_forbidden_synonyms(md)?;
+        let core = scoped.get(&GlossaryScope::Core).ok_or("missing core scope")?;
+        assert_eq!(core.get("ledger").map(Vec::as_slice), Some(&["EventLog".to_owned()][..]));
+        assert_eq!(core.get("audit_trail").map(Vec::as_slice), Some(&["EventLog".to_owned()][..]));
         assert_eq!(
-            map.get("envelope").map(Vec::as_slice),
+            core.get("envelope").map(Vec::as_slice),
             Some(&["Token".to_owned(), "Proposal".to_owned()][..])
         );
+        let adapter_cli =
+            scoped.get(&GlossaryScope::AdapterCli).ok_or("missing adapter-cli scope")?;
+        assert_eq!(
+            adapter_cli.get("env_whitelist").map(Vec::as_slice),
+            Some(&["ChildEnvPolicy".to_owned()][..])
+        );
+        Ok(())
     }
 
     #[test]
-    fn glossary_synonym_matching_catches_unambiguous_leaks_and_skips_valid_identifiers() {
-        let md = "\
+    fn parse_glossary_rejects_missing_scope_unknown_scope_and_duplicate_terms() {
+        let missing_scope = "\
 | Term | Role | Definition | Forbidden Synonyms |
 | --- | --- | --- | --- |
-| `EventLog` | Noun | History. | `ledger`, `journal`, `audit_trail` |
-| `Terminal` | Noun | Endpoint. | `dead_end`, `drop_sink` |
-| `Context` | Noun | Items. | `memory`, `bag` |
-| `SessionDisposition` | Noun | Output. | `sched_result`, `status` |
-| `Fact` | Noun | Event. | `entry`, `record` |
-| `PetriNet` | Noun | Net. | `graph`, `dag` |
+| `EventLog` | Noun | History. | `ledger` |
 ";
-        let synonyms = parse_glossary_forbidden_synonyms(md);
+        assert!(parse_glossary_forbidden_synonyms(missing_scope).is_err());
+
+        let bad_scope = "\
+| Term | Role | Scope | Definition | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `EventLog` | Noun | `unknown` | History. | `ledger` |
+";
+        assert!(parse_glossary_forbidden_synonyms(bad_scope).is_err());
+
+        let dup_term = "\
+| Term | Role | Scope | Definition | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `EventLog` | Noun | `core` | History. | `ledger` |
+| `EventLog` | Noun | `runtime` | Duplicate. | `journal` |
+";
+        assert!(parse_glossary_forbidden_synonyms(dup_term).is_err());
+    }
+
+    #[test]
+    fn glossary_synonym_matching_catches_unambiguous_leaks_and_skips_valid_identifiers()
+    -> Result<(), String> {
+        let md = "\
+| Term | Role | Scope | Definition | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `EventLog` | Noun | `core` | History. | `ledger`, `journal`, `audit_trail` |
+| `Terminal` | Noun | `core` | Endpoint. | `dead_end`, `drop_sink` |
+| `Context` | Noun | `core` | Items. | `prompt`, `memory`, `bag` |
+| `SessionDisposition` | Noun | `core` | Output. | `sched_result`, `status` |
+| `Fact` | Noun | `core` | Event. | `entry`, `record` |
+| `PetriNet` | Noun | `core` | Net. | `graph`, `dag` |
+";
+        let scoped = parse_glossary_forbidden_synonyms(md)?;
+        let synonyms = scoped.get(&GlossaryScope::Core).ok_or("missing core scope")?;
 
         assert_eq!(
-            find_glossary_synonym_in_line("Append facts to the ledger.", &synonyms),
+            find_glossary_synonym_in_line("Append facts to the ledger.", synonyms),
             Some(("ledger".to_owned(), "EventLog".to_owned()))
         );
         assert_eq!(
-            find_glossary_synonym_in_line("Record in `audit_trail` store.", &synonyms),
+            find_glossary_synonym_in_line("Record in `audit_trail` store.", synonyms),
             Some(("audit_trail".to_owned(), "EventLog".to_owned()))
         );
         assert_eq!(
-            find_glossary_synonym_in_line("Route to a dead_end place.", &synonyms),
+            find_glossary_synonym_in_line("Route to a dead_end place.", synonyms),
             Some(("dead_end".to_owned(), "Terminal".to_owned()))
         );
         assert_eq!(
-            find_glossary_synonym_in_line("Keep Context in memory.", &synonyms),
+            find_glossary_synonym_in_line("Keep Context in memory.", synonyms),
             Some(("memory".to_owned(), "Context".to_owned()))
         );
         assert_eq!(
-            find_glossary_synonym_in_line("Return sched_result value.", &synonyms),
+            find_glossary_synonym_in_line("Render the prompt text.", synonyms),
+            Some(("prompt".to_owned(), "Context".to_owned()))
+        );
+        assert_eq!(
+            find_glossary_synonym_in_line("Build an acyclic DAG.", synonyms),
+            Some(("dag".to_owned(), "PetriNet".to_owned()))
+        );
+        assert_eq!(
+            find_glossary_synonym_in_line("Return sched_result value.", synonyms),
             Some(("sched_result".to_owned(), "SessionDisposition".to_owned()))
         );
         assert_eq!(
-            find_glossary_synonym_in_line("Write to the LEDGER store.", &synonyms),
+            find_glossary_synonym_in_line("Write to the LEDGER store.", synonyms),
             Some(("ledger".to_owned(), "EventLog".to_owned()))
         );
 
         // Zero false positives on valid Rust identifiers, hyphenated compounds, and qualified paths.
         assert_eq!(
-            find_glossary_synonym_in_line("Check ArtifactStatus and CausalRecord.", &synonyms),
+            find_glossary_synonym_in_line("Check ArtifactStatus and CausalRecord.", synonyms),
             None
         );
+        assert_eq!(find_glossary_synonym_in_line("Pure in-memory PatternCatalog.", synonyms), None);
         assert_eq!(
-            find_glossary_synonym_in_line("Pure in-memory PatternCatalog.", &synonyms),
+            find_glossary_synonym_in_line("Use dag-chart and WorkflowGraph.", synonyms),
             None
         );
-        assert_eq!(
-            find_glossary_synonym_in_line("Use dag-chart and WorkflowGraph.", &synonyms),
-            None
-        );
-        assert_eq!(find_glossary_synonym_in_line("See crate::ledger::Helper.", &synonyms), None);
+        assert_eq!(find_glossary_synonym_in_line("See crate::ledger::Helper.", synonyms), None);
+        Ok(())
     }
 
     #[test]
@@ -11047,23 +11194,112 @@ mod tests {
         let dir = TempDir::new("glossary")?;
         dir.write(
             "spec/GLOSSARY.md",
-            "| Term | Role | Def | Forbidden Synonyms |\n| --- | --- | --- | --- |\n| `EventLog` | Noun | History. | `ledger` |\n",
+            "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
         )?;
-        dir.write("spec/features/clean.feature", "Feature: EventLog\n  Scenario: Admit\n")?;
-        dir.write("crates/demo/src/lib.rs", "/// Clean EventLog doc.\npub struct Demo;\n")?;
+        dir.write("spec/features/event-log.feature", "Feature: EventLog\n  Scenario: Admit\n")?;
+        dir.write(
+            "crates/symbiote-event-log/src/lib.rs",
+            "/// Clean EventLog doc.\npub struct Demo;\n",
+        )?;
         assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
 
-        dir.write("crates/demo/src/lib.rs", "/// Writes to the ledger.\npub struct Demo;\n")?;
+        dir.write(
+            "crates/symbiote-event-log/src/lib.rs",
+            "/// Writes to the ledger.\npub struct Demo;\n",
+        )?;
         assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
 
-        dir.write("crates/demo/src/lib.rs", "//! Module ledger docs.\npub struct Demo;\n")?;
+        dir.write(
+            "crates/symbiote-event-log/src/lib.rs",
+            "//! Module ledger docs.\npub struct Demo;\n",
+        )?;
         assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
 
-        dir.write("crates/demo/src/lib.rs", "/// Clean EventLog doc.\npub struct Demo;\n")?;
-        dir.write("spec/features/leak.feature", "Feature: Bad\n  Given a ledger\n")?;
+        dir.write(
+            "crates/symbiote-event-log/src/lib.rs",
+            "/// Clean EventLog doc.\npub struct Demo;\n",
+        )?;
+        dir.write("spec/features/event-log.feature", "Feature: Bad\n  Given a ledger\n")?;
         assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
 
         dir.write("spec/GLOSSARY.md", "# Empty glossary\n")?;
+        assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn glossary_scope_rejects_dag_in_petri_and_accepts_dag_in_plan() -> Result<(), String> {
+        let dir = TempDir::new("glossary-scoped")?;
+        dir.write(
+            "spec/GLOSSARY.md",
+            "\
+| Term | Role | Scope | Def | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `PetriNet` | Noun | `core` | Net. | `dag` |
+| `Context` | Noun | `core` | Context. | `prompt` |
+| `Pattern` | Noun | `atlas` | Pattern. | `template` |
+| `PlanTask` | Noun | `plan` | Task. | `plan_item` |
+| `ChildEnvPolicy` | Noun | `adapter-cli` | Env policy. | `env_whitelist` |
+| `Runtime` | Noun | `runtime` | Runtime. | `engine` |
+",
+        )?;
+        // `dag` is allowed in `symbiote-plan` and `plan.feature`; `prompt` is allowed in `adapter-cli`.
+        dir.write("spec/features/plan.feature", "Feature: TaskGraph\n  Rule: Acyclic DAG\n")?;
+        dir.write(
+            "crates/symbiote-plan/src/lib.rs",
+            "/// Validates an acyclic DAG.\npub struct G;\n",
+        )?;
+        dir.write(
+            "crates/symbiote-adapter-cli/src/lib.rs",
+            "/// Builds a CLI prompt.\npub struct P;\n",
+        )?;
+        dir.write("crates/symbiote-petri/src/lib.rs", "/// Clean PetriNet doc.\npub struct N;\n")?;
+        assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+
+        // `dag` in `crates/symbiote-petri` doc comments must be rejected.
+        dir.write("crates/symbiote-petri/src/lib.rs", "/// Builds a Petri DAG.\npub struct N;\n")?;
+        let petri_err = check_glossary_forbidden_synonyms(&dir.path)
+            .err()
+            .ok_or("expected `dag` rejection in `crates/symbiote-petri`")?;
+        assert!(petri_err.contains("`dag`"), "unexpected error: {petri_err}");
+
+        // Restore petri; crate-local `adapter-cli` synonym rejected in adapter-cli, allowed in petri.
+        dir.write(
+            "crates/symbiote-petri/src/lib.rs",
+            "/// Uses env_whitelist note.\npub struct N;\n",
+        )?;
+        assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+        dir.write(
+            "crates/symbiote-adapter-cli/src/lib.rs",
+            "/// Uses env_whitelist.\npub struct P;\n",
+        )?;
+        assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
+
+        // Restore adapter-cli; `plan` synonym rejected in `symbiote-plan` and `apps/symbiote`, allowed in `symbiote-atlas`.
+        dir.write(
+            "crates/symbiote-adapter-cli/src/lib.rs",
+            "/// Builds a CLI prompt.\npub struct P;\n",
+        )?;
+        dir.write(
+            "crates/symbiote-atlas/src/lib.rs",
+            "/// Mentions plan_item safely.\npub struct A;\n",
+        )?;
+        assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+        dir.write("apps/symbiote/src/lib.rs", "/// Uses plan_item.\npub struct App;\n")?;
+        assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
+
+        // Restore app; `atlas` synonym rejected in `symbiote-atlas`, allowed in `symbiote-plan`.
+        dir.write("apps/symbiote/src/lib.rs", "/// Clean app doc.\npub struct App;\n")?;
+        dir.write(
+            "crates/symbiote-plan/src/lib.rs",
+            "/// Renders a YAML template DAG.\npub struct G;\n",
+        )?;
+        assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+        dir.write(
+            "crates/symbiote-atlas/src/lib.rs",
+            "/// Renders a workflow template.\npub struct A;\n",
+        )?;
         assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
 
         Ok(())
