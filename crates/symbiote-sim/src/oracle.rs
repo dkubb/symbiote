@@ -8,8 +8,8 @@ use symbiote_context::{ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
     CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId, JobRecord,
-    KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, ScopeInstanceId, ScopeRollup,
-    SessionId, SpliceAdmissibility, UnmatchedDataToken,
+    KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId, ScopeInstanceId,
+    ScopeRollup, SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
@@ -78,6 +78,12 @@ impl fmt::Display for OracleError {
 
 impl core::error::Error for OracleError {}
 
+/// Raw `(RevisionId, WorkflowNet)` entries captured from [`ExecutionView::scope_continuations`].
+pub type ScopeContinuationWorkflows = Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)>;
+
+/// Raw `(RevisionId, Marking)` entries captured from [`ExecutionView::scope_continuation_marking`].
+pub type ScopeContinuationMarkings = Vec<(RevisionId, Marking<KernelToken>)>;
+
 /// Exhaustive arrival-order-invariant projection derived from an [`ExecutionView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateFingerprint {
@@ -107,6 +113,12 @@ pub struct StateFingerprint {
     pub scope_markings: BTreeMap<ScopeInstanceId, Marking<KernelToken>>,
     /// Current active [`WorkflowNet`] per materialized `ScopeInstanceId`.
     pub scope_workflows: BTreeMap<ScopeInstanceId, WorkflowNet<CapabilityId, GuardTag>>,
+    /// Active isolated sibling-splice continuation `WorkflowNet`s per materialized
+    /// `ScopeInstanceId`, preserving raw [`ExecutionView::scope_continuations`] order.
+    pub scope_continuations: BTreeMap<ScopeInstanceId, ScopeContinuationWorkflows>,
+    /// Current canonical [`Marking`] per active isolated continuation per materialized
+    /// `ScopeInstanceId`, preserving raw [`ExecutionView::scope_continuations`] order.
+    pub scope_continuation_markings: BTreeMap<ScopeInstanceId, ScopeContinuationMarkings>,
     /// Derived [`JobRecord`] per materialized `JobId`.
     pub jobs: BTreeMap<JobId, JobRecord>,
     /// Recorded late-notification `EventId`s per `JobId` as exposed by [`ExecutionView::late_notifications`].
@@ -123,12 +135,28 @@ impl StateFingerprint {
         let scope_rollup = view.scope_rollup();
         let mut scope_markings = BTreeMap::new();
         let mut scope_workflows = BTreeMap::new();
+        let mut scope_continuations = BTreeMap::new();
+        let mut scope_continuation_markings = BTreeMap::new();
         for rollup in &scope_rollup {
             if let Some(marking) = view.scope_marking(rollup.scope_id) {
                 drop(scope_markings.insert(rollup.scope_id, marking.clone()));
             }
             if let Some(workflow) = view.scope_workflow(rollup.scope_id) {
                 drop(scope_workflows.insert(rollup.scope_id, workflow.clone()));
+            }
+            let raw_conts = view.scope_continuations(rollup.scope_id);
+            if !raw_conts.is_empty() {
+                let cont_workflows: Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)> =
+                    raw_conts.iter().map(|&(rev, wf)| (rev, wf.clone())).collect();
+                let cont_markings: Vec<(RevisionId, Marking<KernelToken>)> = raw_conts
+                    .into_iter()
+                    .filter_map(|(rev, _)| {
+                        view.scope_continuation_marking(rollup.scope_id, rev)
+                            .map(|marking| (rev, marking.clone()))
+                    })
+                    .collect();
+                drop(scope_continuations.insert(rollup.scope_id, cont_workflows));
+                drop(scope_continuation_markings.insert(rollup.scope_id, cont_markings));
             }
         }
         let pending_expansions = view
@@ -175,6 +203,8 @@ impl StateFingerprint {
             unmatched_guarded_tokens: view.unmatched_guarded_tokens(),
             scope_markings,
             scope_workflows,
+            scope_continuations,
+            scope_continuation_markings,
             jobs,
             late_notifications,
             retry_evidence_events,
@@ -370,6 +400,12 @@ pub fn check_fingerprint_match(
     }
     if expected.scope_workflows != actual.scope_workflows {
         return Err(OracleError::StateMismatch { field: "scope_workflows" });
+    }
+    if expected.scope_continuations != actual.scope_continuations {
+        return Err(OracleError::StateMismatch { field: "scope_continuations" });
+    }
+    if expected.scope_continuation_markings != actual.scope_continuation_markings {
+        return Err(OracleError::StateMismatch { field: "scope_continuation_markings" });
     }
     if expected.jobs != actual.jobs {
         return Err(OracleError::StateMismatch { field: "jobs" });
@@ -593,7 +629,7 @@ pub fn verify_replay_confluence(
 /// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
 /// using Kahn's topological sort with [`SimRng`] tie-breaking and verify that every
 /// linearization passes [`ExecutionState::replay_with_contexts`] against `contexts`
-/// and converges to an identical 15-field [`StateFingerprint`].
+/// and converges to an identical [`StateFingerprint`].
 ///
 /// # Errors
 ///
@@ -1252,6 +1288,8 @@ mod tests {
                 unmatched_guarded_tokens: Vec::new(),
                 scope_markings: BTreeMap::new(),
                 scope_workflows: BTreeMap::new(),
+                scope_continuations: BTreeMap::new(),
+                scope_continuation_markings: BTreeMap::new(),
                 jobs: BTreeMap::new(),
                 late_notifications: BTreeMap::new(),
                 retry_evidence_events: BTreeMap::new(),
@@ -1359,6 +1397,37 @@ mod tests {
                     });
                     assert_field_mismatch(&base, "late_notifications", |fp| {
                         drop(fp.late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
+                    });
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn detects_mismatch_on_continuation_fields() {
+            let checked = EventId::try_new(1, 1)
+                .ok()
+                .zip(sequence(vec![CapabilityId::const_new::<1>()]).ok())
+                .map(|(eid, wf)| {
+                    let base = sample_base_fingerprint();
+                    let tok = KernelToken::new(
+                        eid,
+                        ContextId::const_new::<1>(),
+                        GuardTag::const_new::<1>(),
+                    );
+                    assert_field_mismatch(&base, "scope_continuations", |fp| {
+                        drop(
+                            fp.scope_continuations
+                                .insert(ROOT_SCOPE_ID, vec![(RevisionId::const_new::<3>(), wf)]),
+                        );
+                    });
+                    assert_field_mismatch(&base, "scope_continuation_markings", |fp| {
+                        drop(fp.scope_continuation_markings.insert(
+                            ROOT_SCOPE_ID,
+                            vec![(
+                                RevisionId::const_new::<3>(),
+                                Marking::with_token(PlaceId::const_new::<1>(), tok),
+                            )],
+                        ));
                     });
                 });
             assert_eq!(checked, Some(()));
@@ -2954,6 +3023,156 @@ mod tests {
             ));
         }
     }
+
+    mod state_fingerprint {
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+
+        use super::*;
+
+        fn build_isolated_continuation_state(
+            cap_b: CapabilityId,
+            ctx_b: ContextId,
+        ) -> Option<ExecutionState> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let root_wf = PetriNet::try_new(
+                vec![p1, p2, p3, p4, p5],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<3>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p5],
+                        CapabilityId::const_new::<4>(),
+                    )
+                    .ok()?,
+                ],
+            )
+            .ok()
+            .and_then(|net| WorkflowNet::try_new(net, p1, p5, Vec::new()).ok())?;
+            let child_a = sequence(vec![CapabilityId::const_new::<101>()]).ok()?;
+            let child_b = sequence(vec![cap_b]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let ctx1 = ContextId::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let ja = JobId::const_new::<4>();
+            let jb = JobId::const_new::<5>();
+            let res_a = EventId::try_new(2, 4).ok()?;
+            let res_b = EventId::try_new(2, 5).ok()?;
+
+            apply_seq(vec![
+                (
+                    1,
+                    1,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: root_wf,
+                        initial_context_id: ctx1,
+                        entry_outcome: tag,
+                        run_salt: None,
+                    },
+                ),
+                (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
+                (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
+                (2, 1, Command::MarkRunning { job: j1 }),
+                (2, 2, succeed_cmd(j1, ctx1, tag, None)),
+                (1, 4, create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0])),
+                (1, 5, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                (1, 6, create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0])),
+                (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
+                (2, 3, Command::MarkRunning { job: j2 }),
+                (1, 8, succeed_cmd(j2, ContextId::const_new::<2>(), tag, None)),
+                (1, 9, Command::MarkRunning { job: j3 }),
+                (1, 10, succeed_cmd(j3, ContextId::const_new::<3>(), tag, None)),
+                (1, 11, create_cmd(ROOT_SCOPE_ID, ja, TransitionId::const_new::<4>(), vec![0])),
+                (1, 12, Command::SubmitJob { job: ja, deadline_epoch_ms: None }),
+                (1, 13, Command::MarkRunning { job: ja }),
+                (1, 14, create_cmd(ROOT_SCOPE_ID, jb, TransitionId::const_new::<4>(), vec![0])),
+                (1, 15, Command::SubmitJob { job: jb, deadline_epoch_ms: None }),
+                (1, 16, Command::MarkRunning { job: jb }),
+                (2, 4, succeed_cmd(ja, ContextId::const_new::<10>(), tag, Some(child_a))),
+                (2, 5, succeed_cmd(jb, ctx_b, tag, Some(child_b))),
+                (1, 17, splice_cmd(ROOT_SCOPE_ID, res_a, RevisionId::const_new::<2>())),
+                (1, 18, splice_cmd(ROOT_SCOPE_ID, res_b, RevisionId::const_new::<3>())),
+            ])
+        }
+
+        mod from_view {
+            use super::*;
+
+            #[test]
+            fn detects_isolated_continuation_capability_and_marking_changes() {
+                let base = build_isolated_continuation_state(
+                    CapabilityId::const_new::<102>(),
+                    ContextId::const_new::<20>(),
+                );
+                let alt_cap = build_isolated_continuation_state(
+                    CapabilityId::const_new::<103>(),
+                    ContextId::const_new::<20>(),
+                );
+                let alt_ctx = build_isolated_continuation_state(
+                    CapabilityId::const_new::<102>(),
+                    ContextId::const_new::<21>(),
+                );
+                let checked = base.zip(alt_cap).zip(alt_ctx).map(|((base, alt_cap), alt_ctx)| {
+                    let fp_base = StateFingerprint::from_view(&base.view());
+                    let fp_alt_cap = StateFingerprint::from_view(&alt_cap.view());
+                    let fp_alt_ctx = StateFingerprint::from_view(&alt_ctx.view());
+
+                    assert_eq!(
+                        fp_base.scope_continuations.get(&ROOT_SCOPE_ID).map(Vec::len),
+                        Some(1)
+                    );
+                    assert_eq!(
+                        fp_base.scope_continuation_markings.get(&ROOT_SCOPE_ID).map(Vec::len),
+                        Some(1)
+                    );
+                    assert_eq!(fp_base.scope_workflows, fp_alt_cap.scope_workflows);
+                    assert_eq!(fp_base.scope_markings, fp_alt_cap.scope_markings);
+                    assert_ne!(fp_base, fp_alt_cap);
+                    assert_eq!(
+                        check_fingerprint_match(&fp_base, &fp_alt_cap),
+                        Err(OracleError::StateMismatch { field: "scope_continuations" })
+                    );
+
+                    assert_eq!(fp_base.scope_workflows, fp_alt_ctx.scope_workflows);
+                    assert_eq!(fp_base.scope_markings, fp_alt_ctx.scope_markings);
+                    assert_eq!(fp_base.scope_continuations, fp_alt_ctx.scope_continuations);
+                    assert_ne!(fp_base, fp_alt_ctx);
+                    assert_eq!(
+                        check_fingerprint_match(&fp_base, &fp_alt_ctx),
+                        Err(OracleError::StateMismatch { field: "scope_continuation_markings" })
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2971,6 +3190,158 @@ mod proptests {
         StateFingerprint, check_disjoint_event_ids, check_fingerprint_match, check_step_invariants,
         verify_replay_confluence,
     };
+
+    mod state_fingerprint {
+        use symbiote_atlas::sequence;
+        use symbiote_kernel::RevisionId;
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+
+        use super::*;
+
+        mod from_view {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn distinguishes_distinct_isolated_continuation_capabilities_and_contexts(
+                    cap_a_raw in 100u16..=200,
+                    cap_b_raw in 100u16..=200,
+                    ctx_a_raw in 20u64..=80,
+                    ctx_b_raw in 20u64..=80,
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let p3 = PlaceId::const_new::<3>();
+                    let p4 = PlaceId::const_new::<4>();
+                    let p5 = PlaceId::const_new::<5>();
+                    let build = |cap_raw: u16, ctx_raw: u64| -> Option<ExecutionState> {
+                        let root_wf = PetriNet::try_new(
+                            vec![p1, p2, p3, p4, p5],
+                            vec![
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<1>(),
+                                    vec![InputPort::dependency(p1, None)],
+                                    vec![p2, p3],
+                                    CapabilityId::const_new::<1>(),
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<2>(),
+                                    vec![InputPort::dependency(p2, None)],
+                                    vec![p4],
+                                    CapabilityId::const_new::<2>(),
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<3>(),
+                                    vec![InputPort::dependency(p3, None)],
+                                    vec![p4],
+                                    CapabilityId::const_new::<3>(),
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<4>(),
+                                    vec![InputPort::dependency(p4, None)],
+                                    vec![p5],
+                                    CapabilityId::const_new::<4>(),
+                                )
+                                .ok()?,
+                            ],
+                        )
+                        .ok()
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p5, Vec::new()).ok())?;
+                        let child_a = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
+                        let child_b = sequence(vec![CapabilityId::try_new(cap_raw).ok()?]).ok()?;
+                        let ctx_b = ContextId::try_new(ctx_raw).ok()?;
+                        let tag = GuardTag::const_new::<1>();
+                        let ctx1 = ContextId::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let j2 = JobId::const_new::<2>();
+                        let j3 = JobId::const_new::<3>();
+                        let ja = JobId::const_new::<4>();
+                        let jb = JobId::const_new::<5>();
+                        let mut st = ExecutionState::new();
+                        let mut seq = 1u64;
+                        let mut apply_one = |cmd: Command| -> Option<EventId> {
+                            let eid = EventId::try_new(1, seq).ok()?;
+                            seq += 1;
+                            st.apply(Proposal::new(eid, cmd)).ok().map(|a| a.id())
+                        };
+                        let _ = apply_one(Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: root_wf,
+                            initial_context_id: ctx1,
+                            entry_outcome: tag,
+                            run_salt: None,
+                        })?;
+                        for (job, tr, ctx) in [
+                            (j1, TransitionId::const_new::<1>(), ctx1),
+                            (j2, TransitionId::const_new::<2>(), ContextId::const_new::<2>()),
+                            (j3, TransitionId::const_new::<3>(), ContextId::const_new::<3>()),
+                        ] {
+                            let _ = apply_one(Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: tr,
+                                selected_indices: vec![0],
+                            })?;
+                            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                            let _ = apply_one(Command::MarkRunning { job })?;
+                            let _ = apply_one(Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: ctx,
+                                proposed_expansion: None,
+                            })?;
+                        }
+                        for job in [ja, jb] {
+                            let _ = apply_one(Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<4>(),
+                                selected_indices: vec![0],
+                            })?;
+                            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                            let _ = apply_one(Command::MarkRunning { job })?;
+                        }
+                        let res_a = apply_one(Command::ReportSuccess {
+                            job: ja,
+                            outcome: tag,
+                            output_context_id: ContextId::const_new::<10>(),
+                            proposed_expansion: Some(child_a),
+                        })?;
+                        let res_b = apply_one(Command::ReportSuccess {
+                            job: jb,
+                            outcome: tag,
+                            output_context_id: ctx_b,
+                            proposed_expansion: Some(child_b),
+                        })?;
+                        let _ = apply_one(Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: res_a,
+                            new_revision: RevisionId::const_new::<2>(),
+                        })?;
+                        let _ = apply_one(Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: res_b,
+                            new_revision: RevisionId::const_new::<3>(),
+                        })?;
+                        Some(st)
+                    };
+                    if let (Some(st_a), Some(st_b)) =
+                        (build(cap_a_raw, ctx_a_raw), build(cap_b_raw, ctx_b_raw))
+                    {
+                        let fp_a = StateFingerprint::from_view(&st_a.view());
+                        let fp_b = StateFingerprint::from_view(&st_b.view());
+                        prop_assert_eq!(
+                            check_fingerprint_match(&fp_a, &fp_b).is_ok(),
+                            cap_a_raw == cap_b_raw && ctx_a_raw == ctx_b_raw
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     mod check_disjoint_event_ids {
         use super::*;
@@ -3030,6 +3401,8 @@ mod proptests {
                     unmatched_guarded_tokens: Vec::new(),
                     scope_markings: BTreeMap::new(),
                     scope_workflows: BTreeMap::new(),
+                    scope_continuations: BTreeMap::new(),
+                    scope_continuation_markings: BTreeMap::new(),
                     jobs: BTreeMap::new(),
                     late_notifications: lhs_late,
                     retry_evidence_events: BTreeMap::new(),
@@ -3048,6 +3421,8 @@ mod proptests {
                     unmatched_guarded_tokens: Vec::new(),
                     scope_markings: BTreeMap::new(),
                     scope_workflows: BTreeMap::new(),
+                    scope_continuations: BTreeMap::new(),
+                    scope_continuation_markings: BTreeMap::new(),
                     jobs: BTreeMap::new(),
                     late_notifications: rhs_late,
                     retry_evidence_events: BTreeMap::new(),
