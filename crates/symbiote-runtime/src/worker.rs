@@ -1067,145 +1067,149 @@ mod tests {
         use super::*;
         use crate::domain::JobReportSeq;
 
-        #[test]
-        fn holds_out_of_order_succeeded_until_started_arrives_and_enforces_bounds() {
-            let job = JobId::const_new::<1>();
-            let mut orderer = PerJobReportOrderer::<u8>::new();
-            assert_eq!(orderer.next_expected_seq(job), None);
-            assert!(!orderer.is_job_tracked(job));
-            assert!(!orderer.has_tracked_jobs());
-            assert_eq!(
-                orderer.enqueue(SequencedWorkerReport {
-                    seq: JobReportSeq::INITIAL,
-                    report: WorkerReport::Started { job },
-                }),
-                Err(ReportOrderError::UndispatchedJob { job })
-            );
-            orderer.register_job(job);
-            assert!(orderer.is_job_tracked(job));
-            assert!(orderer.has_tracked_jobs());
-            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
-            assert!(!orderer.has_pending_for_job(job));
-            assert!(!orderer.has_any_pending());
+        mod enqueue {
+            use super::*;
 
-            let succeeded = WorkerReport::Succeeded {
-                job,
-                outcome: GuardTag::const_new::<1>(),
-                context_delta: vec![7],
-                expansion: None,
-            };
-            // Succeeded(seq=2) arrives before Started(seq=1): held durably, not released yet.
-            assert_eq!(
-                orderer.enqueue(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<2>(),
-                    report: succeeded.clone(),
-                }),
-                Ok(())
-            );
-            assert_eq!(orderer.buffered_out_of_order_len(job), 1);
-            assert!(orderer.has_pending_for_job(job));
-            assert!(orderer.has_any_pending());
-            assert_eq!(orderer.poll_durable(), None);
-
-            // Duplicate future seq=2 is rejected cleanly.
-            assert_eq!(
-                orderer.enqueue(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<2>(),
-                    report: succeeded.clone(),
-                }),
-                Err(ReportOrderError::DuplicateBufferedSeq {
-                    job,
-                    seq: JobReportSeq::const_new::<2>(),
-                })
-            );
-
-            // Started(seq=1) arrives: releases Started then Succeeded in strict order!
-            assert_eq!(
-                orderer.enqueue(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<1>(),
-                    report: WorkerReport::Started { job },
-                }),
-                Ok(())
-            );
-            assert_eq!(orderer.buffered_out_of_order_len(job), 0);
-            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<3>()));
-
-            // Stale seq=1 or seq=2 is rejected.
-            assert_eq!(
-                orderer.enqueue(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<1>(),
-                    report: WorkerReport::Started { job },
-                }),
-                Err(ReportOrderError::StaleReportSeq {
-                    job,
-                    expected: JobReportSeq::const_new::<3>(),
-                    received: JobReportSeq::const_new::<1>(),
-                })
-            );
-
-            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
-            // Re-polling before acknowledge returns the same unacknowledged report.
-            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
-            orderer.acknowledge(job);
-            assert_eq!(orderer.poll_durable(), Some(succeeded));
-            orderer.acknowledge(job);
-            assert_eq!(orderer.poll_durable(), None);
-            assert!(!orderer.has_pending_for_job(job));
-        }
-
-        #[test]
-        fn enforces_per_job_buffer_cap_and_displays_all_errors() {
-            let checked = (|| -> Option<()> {
+            #[test]
+            fn holds_out_of_order_succeeded_until_started_arrives_and_enforces_bounds() {
                 let job = JobId::const_new::<1>();
-                let job2 = JobId::const_new::<2>();
                 let mut orderer = PerJobReportOrderer::<u8>::new();
-                orderer.register_job(job2);
-                for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
-                    let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
-                    assert_eq!(
-                        orderer.enqueue(SequencedWorkerReport {
-                            seq,
-                            report: WorkerReport::Started { job: job2 },
-                        }),
-                        Ok(())
-                    );
-                }
-                let overflow_seq = JobReportSeq::try_new(
-                    u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB + 2).ok()?,
-                )
-                .ok()?;
+                assert_eq!(orderer.next_expected_seq(job), None);
+                assert!(!orderer.is_job_tracked(job));
+                assert!(!orderer.has_tracked_jobs());
                 assert_eq!(
                     orderer.enqueue(SequencedWorkerReport {
-                        seq: overflow_seq,
-                        report: WorkerReport::Started { job: job2 },
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
                     }),
-                    Err(ReportOrderError::BufferLimitExceeded {
-                        job: job2,
-                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
-                    })
+                    Err(ReportOrderError::UndispatchedJob { job })
                 );
-                for err in [
-                    ReportOrderError::UndispatchedJob { job },
-                    ReportOrderError::StaleReportSeq {
-                        job,
-                        expected: JobReportSeq::const_new::<2>(),
-                        received: JobReportSeq::const_new::<1>(),
-                    },
-                    ReportOrderError::DuplicateBufferedSeq {
+                orderer.register_job(job);
+                assert!(orderer.is_job_tracked(job));
+                assert!(orderer.has_tracked_jobs());
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+                assert!(!orderer.has_pending_for_job(job));
+                assert!(!orderer.has_any_pending());
+
+                let succeeded = WorkerReport::Succeeded {
+                    job,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![7],
+                    expansion: None,
+                };
+                // Succeeded(seq=2) arrives before Started(seq=1): held durably, not released yet.
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: succeeded.clone(),
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.buffered_out_of_order_len(job), 1);
+                assert!(orderer.has_pending_for_job(job));
+                assert!(orderer.has_any_pending());
+                assert_eq!(orderer.poll_durable(), None);
+
+                // Duplicate future seq=2 is rejected cleanly.
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: succeeded.clone(),
+                    }),
+                    Err(ReportOrderError::DuplicateBufferedSeq {
                         job,
                         seq: JobReportSeq::const_new::<2>(),
-                    },
-                    ReportOrderError::BufferLimitExceeded {
+                    })
+                );
+
+                // Started(seq=1) arrives: releases Started then Succeeded in strict order!
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.buffered_out_of_order_len(job), 0);
+                assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<3>()));
+
+                // Stale seq=1 or seq=2 is rejected.
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job },
+                    }),
+                    Err(ReportOrderError::StaleReportSeq {
                         job,
-                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
-                    },
-                    ReportOrderError::SequenceExhausted { job },
-                ] {
-                    assert_ne!(err.to_string(), "");
-                }
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
+                        expected: JobReportSeq::const_new::<3>(),
+                        received: JobReportSeq::const_new::<1>(),
+                    })
+                );
+
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+                // Re-polling before acknowledge returns the same unacknowledged report.
+                assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+                orderer.acknowledge(job);
+                assert_eq!(orderer.poll_durable(), Some(succeeded));
+                orderer.acknowledge(job);
+                assert_eq!(orderer.poll_durable(), None);
+                assert!(!orderer.has_pending_for_job(job));
+            }
+
+            #[test]
+            fn enforces_per_job_buffer_cap_and_displays_all_errors() {
+                let checked = (|| -> Option<()> {
+                    let job = JobId::const_new::<1>();
+                    let job2 = JobId::const_new::<2>();
+                    let mut orderer = PerJobReportOrderer::<u8>::new();
+                    orderer.register_job(job2);
+                    for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
+                        let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
+                        assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport {
+                                seq,
+                                report: WorkerReport::Started { job: job2 },
+                            }),
+                            Ok(())
+                        );
+                    }
+                    let overflow_seq = JobReportSeq::try_new(
+                        u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB + 2).ok()?,
+                    )
+                    .ok()?;
+                    assert_eq!(
+                        orderer.enqueue(SequencedWorkerReport {
+                            seq: overflow_seq,
+                            report: WorkerReport::Started { job: job2 },
+                        }),
+                        Err(ReportOrderError::BufferLimitExceeded {
+                            job: job2,
+                            max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                        })
+                    );
+                    for err in [
+                        ReportOrderError::UndispatchedJob { job },
+                        ReportOrderError::StaleReportSeq {
+                            job,
+                            expected: JobReportSeq::const_new::<2>(),
+                            received: JobReportSeq::const_new::<1>(),
+                        },
+                        ReportOrderError::DuplicateBufferedSeq {
+                            job,
+                            seq: JobReportSeq::const_new::<2>(),
+                        },
+                        ReportOrderError::BufferLimitExceeded {
+                            job,
+                            max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                        },
+                        ReportOrderError::SequenceExhausted { job },
+                    ] {
+                        assert_ne!(err.to_string(), "");
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 
@@ -1244,56 +1248,60 @@ mod tests {
             }
         }
 
-        #[test]
-        fn preserves_ownership_and_retention_while_future_reports_wait() {
-            let job = JobId::const_new::<3>();
-            let mut port = OrderedWorkerPort::new(StubWorker::default());
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+        mod enqueue_sequenced_report {
+            use super::*;
 
-            let dispatched = DispatchedJob {
-                job_id: job,
-                scope: ROOT_SCOPE_ID,
-                transition: TransitionId::const_new::<1>(),
-                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
-                deadline_epoch_ms: None,
-            };
-            assert_eq!(port.dispatch(dispatched), Ok(()));
+            #[test]
+            fn preserves_ownership_and_retention_while_future_reports_wait() {
+                let job = JobId::const_new::<3>();
+                let mut port = OrderedWorkerPort::new(StubWorker::default());
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
 
-            let succeeded = WorkerReport::Succeeded {
-                job,
-                outcome: GuardTag::const_new::<1>(),
-                context_delta: vec![9],
-                expansion: None,
-            };
-            assert_eq!(
-                port.enqueue_sequenced_report(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<2>(),
-                    report: succeeded.clone(),
-                }),
-                Ok(())
-            );
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
-            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-            assert_eq!(port.poll_durable_report(), None);
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
+                };
+                assert_eq!(port.dispatch(dispatched), Ok(()));
 
-            assert_eq!(
-                port.enqueue_sequenced_report(SequencedWorkerReport {
-                    seq: JobReportSeq::const_new::<1>(),
-                    report: WorkerReport::Started { job },
-                }),
-                Ok(())
-            );
-            assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
-            assert_eq!(port.unacknowledged_report(), Some(WorkerReport::Started { job }));
-            port.acknowledge_report(job);
-            assert_eq!(port.poll_durable_report(), Some(succeeded));
-            port.acknowledge_report(job);
-            assert_eq!(port.poll_durable_report(), None);
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-            assert_eq!(port.inner().cancels.len(), 0);
-            assert_eq!(port.into_inner().reports.len(), 0);
+                let succeeded = WorkerReport::Succeeded {
+                    job,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![9],
+                    expansion: None,
+                };
+                assert_eq!(
+                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<2>(),
+                        report: succeeded.clone(),
+                    }),
+                    Ok(())
+                );
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                assert_eq!(port.poll_durable_report(), None);
+
+                assert_eq!(
+                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+                assert_eq!(port.unacknowledged_report(), Some(WorkerReport::Started { job }));
+                port.acknowledge_report(job);
+                assert_eq!(port.poll_durable_report(), Some(succeeded));
+                port.acknowledge_report(job);
+                assert_eq!(port.poll_durable_report(), None);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                assert_eq!(port.inner().cancels.len(), 0);
+                assert_eq!(port.into_inner().reports.len(), 0);
+            }
         }
     }
 }
@@ -1465,36 +1473,40 @@ mod proptests {
         use super::*;
         use crate::domain::JobReportSeq;
 
-        proptest! {
-            #[test]
-            fn arbitrary_permutation_delivers_strict_ascending_order_per_job(
-                perm in Just((1u64..=8).collect::<Vec<u64>>()).prop_shuffle(),
-            ) {
-                let job = JobId::const_new::<1>();
-                let mut orderer = PerJobReportOrderer::<u8>::new();
-                orderer.register_job(job);
-                for seq_raw in perm {
-                    if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
-                        let report = WorkerReport::LateNotification {
-                            job,
-                            detail: seq_raw.to_string(),
-                        };
-                        prop_assert_eq!(
-                            orderer.enqueue(SequencedWorkerReport { seq, report }),
-                            Ok(())
-                        );
+        mod enqueue {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn arbitrary_permutation_delivers_strict_ascending_order_per_job(
+                    perm in Just((1u64..=8).collect::<Vec<u64>>()).prop_shuffle(),
+                ) {
+                    let job = JobId::const_new::<1>();
+                    let mut orderer = PerJobReportOrderer::<u8>::new();
+                    orderer.register_job(job);
+                    for seq_raw in perm {
+                        if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
+                            let report = WorkerReport::LateNotification {
+                                job,
+                                detail: seq_raw.to_string(),
+                            };
+                            prop_assert_eq!(
+                                orderer.enqueue(SequencedWorkerReport { seq, report }),
+                                Ok(())
+                            );
+                        }
                     }
-                }
-                let mut delivered = Vec::new();
-                while let Some(report) = orderer.poll_durable() {
-                    if let WorkerReport::LateNotification { detail, .. } = report {
-                        delivered.push(detail);
+                    let mut delivered = Vec::new();
+                    while let Some(report) = orderer.poll_durable() {
+                        if let WorkerReport::LateNotification { detail, .. } = report {
+                            delivered.push(detail);
+                        }
+                        orderer.acknowledge(job);
                     }
-                    orderer.acknowledge(job);
+                    let expected: Vec<String> = (1u64..=8).map(|n| n.to_string()).collect();
+                    prop_assert_eq!(delivered, expected);
+                    prop_assert!(!orderer.has_any_pending());
                 }
-                let expected: Vec<String> = (1u64..=8).map(|n| n.to_string()).collect();
-                prop_assert_eq!(delivered, expected);
-                prop_assert!(!orderer.has_any_pending());
             }
         }
     }
