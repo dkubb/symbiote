@@ -2420,11 +2420,11 @@ fn extract_mod_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     None
 }
 
-fn module_search_dirs(file: &Path, is_path_attr_mod: bool) -> (PathBuf, PathBuf) {
+fn module_search_dirs(file: &Path, is_root_or_path_attr: bool) -> (PathBuf, PathBuf) {
     let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
     let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    if is_path_attr_mod
+    if is_root_or_path_attr
         || matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
         || matches!(parent_name, "tests" | "benches" | "examples" | "bin")
     {
@@ -6098,7 +6098,7 @@ fn collect_crate_pub_traits(
         collect_pub_traits_in_file(
             pkg_dir,
             &entry,
-            false,
+            true,
             &[],
             &mut safe_macro_rules,
             &mut active_stack,
@@ -6116,7 +6116,7 @@ fn collect_crate_pub_traits(
 fn collect_pub_traits_in_file(
     pkg_dir: &Path,
     file: &Path,
-    is_path_attr_mod: bool,
+    is_root_or_path_attr: bool,
     mod_path: &[String],
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
@@ -6139,7 +6139,7 @@ fn collect_pub_traits_in_file(
             reexports.record_from_root_items(&parsed.items);
         }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         collect_pub_traits_in_items(
             pkg_dir,
             file,
@@ -6579,7 +6579,7 @@ fn collect_sim_implemented_ports(
         collect_sim_impls_in_file(
             sim_dir,
             &entry,
-            false,
+            true,
             None,
             false,
             expected_port_paths,
@@ -6597,7 +6597,7 @@ fn collect_sim_implemented_ports(
 fn collect_sim_impls_in_file(
     sim_dir: &Path,
     file: &Path,
-    is_path_attr_mod: bool,
+    is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
@@ -6617,7 +6617,7 @@ fn collect_sim_impls_in_file(
             return Ok(());
         }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         let scope = ImportScope::from_items(
             "symbiote_sim",
             parent_scope,
@@ -6973,7 +6973,7 @@ fn check_composition_root_isolation_with(
                     &crate_ident,
                     &entry,
                     &rel_file,
-                    false,
+                    true,
                     None,
                     false,
                     &port_by_key,
@@ -7196,7 +7196,7 @@ fn scan_file_for_concrete_ports(
     crate_ident: &str,
     file: &Path,
     rel_file: &str,
-    is_path_attr_mod: bool,
+    is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherit_all_from_parent: bool,
     port_by_key: &BTreeMap<(String, String), ConcretePortInfo>,
@@ -7217,7 +7217,7 @@ fn scan_file_for_concrete_ports(
             return Ok(());
         }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
-        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+        let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         let mut scope = ImportScope::from_items(
             crate_ident,
             parent_scope,
@@ -11341,6 +11341,108 @@ runs:
                 "case `{label}` expected runner.rs and SystemClock, got: {err}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn custom_cargo_roots_resolve_child_modules_relative_to_root_parent() -> Result<(), String> {
+        // Port parity: `[lib] path = "src/entry.rs"` resolves `mod child;` to `src/child.rs`,
+        // NOT `src/entry/child.rs`, in both trait discovery and simulator impl discovery.
+        let dir = TempDir::new("custom-cargo-root-parity")?;
+        dir.write(
+            "crates/demo-rt/Cargo.toml",
+            "[package]\nname = \"demo-rt\"\n\n[lib]\npath = \"src/entry.rs\"\n",
+        )?;
+        dir.write("crates/demo-rt/src/entry.rs", "pub mod child;\npub use child::ClockPort;\n")?;
+        dir.write("crates/demo-rt/src/child.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/demo-rt/src/entry/child.rs", "pub trait OrphanNestedTrait {}\n")?;
+
+        dir.write(
+            "crates/symbiote-sim/Cargo.toml",
+            "[package]\nname = \"symbiote-sim\"\n\n[lib]\npath = \"src/entry.rs\"\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/entry.rs", "mod child;\n")?;
+        // Only `src/entry/child.rs` exists initially: must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/entry/child.rs",
+            "struct FakeClock;\nimpl demo_rt::ClockPort for FakeClock {}\n",
+        )?;
+
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected disconnected src/entry/child.rs impl to fail parity".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Real sibling `src/child.rs` satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/child.rs",
+            "struct SimClock;\nimpl demo_rt::ClockPort for SimClock {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Composition-root isolation: custom `[lib] path` and `[[bin]] path` resolve `mod child;`
+        // to `src/child.rs`.
+        let comp = setup_composition_root_fixture("custom-cargo-root-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        comp.write(
+            "crates/demo-core/Cargo.toml",
+            "[package]\nname = \"demo-core\"\n\n[lib]\npath = \"src/entry.rs\"\n",
+        )?;
+        comp.write("crates/demo-core/src/entry.rs", "mod child;\n")?;
+        comp.write(
+            "crates/demo-core/src/child.rs",
+            "pub fn bad() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        let lib_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected custom lib root child violation to fail".to_owned())?;
+        assert!(
+            lib_err.contains("crates/demo-core/src/child.rs")
+                && lib_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {lib_err}"
+        );
+
+        comp.write(
+            "crates/demo-core/Cargo.toml",
+            "[package]\nname = \"demo-core\"\nautolib = false\nautobins = false\n\n[[bin]]\nname = \"tool\"\npath = \"src/custom_bin.rs\"\n",
+        )?;
+        comp.write("crates/demo-core/src/custom_bin.rs", "mod bin_child;\n")?;
+        comp.write(
+            "crates/demo-core/src/bin_child.rs",
+            "pub fn bad() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        let bin_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected custom bin root child violation to fail".to_owned())?;
+        assert!(
+            bin_err.contains("crates/demo-core/src/bin_child.rs")
+                && bin_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {bin_err}"
+        );
 
         Ok(())
     }
