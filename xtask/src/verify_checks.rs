@@ -8111,6 +8111,56 @@ struct ConcretePortInfo {
     non_constructors: BTreeSet<String>,
 }
 
+fn is_std_constructor_trait_path(path: &[String]) -> bool {
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["core" | "std", "default", "Default"]
+            | ["core" | "std", "convert", "From" | "TryFrom"]
+            | ["core" | "std", "str", "FromStr"]
+            | ["core" | "std", "prelude", .., "Default" | "From" | "TryFrom"]
+    )
+}
+
+fn is_verified_std_non_constructor_trait_method(path: &[String], item_name: &str) -> bool {
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["core" | "std", "cmp", "PartialEq"] | ["core" | "std", "prelude", .., "PartialEq"] => {
+            matches!(item_name, "eq" | "ne")
+        }
+        ["core" | "std", "cmp", "PartialOrd"] | ["core" | "std", "prelude", .., "PartialOrd"] => {
+            matches!(item_name, "partial_cmp" | "lt" | "le" | "gt" | "ge")
+        }
+        ["core" | "std", "cmp", "Ord"] | ["core" | "std", "prelude", .., "Ord"] => {
+            matches!(item_name, "cmp" | "max" | "min" | "clamp")
+        }
+        ["core" | "std", "hash", "Hash"] => matches!(item_name, "hash" | "hash_slice"),
+        ["core" | "std" | "alloc", "fmt", "Debug" | "Display"] => item_name == "fmt",
+        ["core" | "std", "clone", "Clone"] | ["core" | "std", "prelude", .., "Clone"] => {
+            matches!(item_name, "clone" | "clone_from")
+        }
+        ["core" | "std", "ops", "Drop"] | ["core" | "std", "prelude", .., "Drop"] => {
+            item_name == "drop"
+        }
+        _ => false,
+    }
+}
+
+fn is_prelude_constructor_trait_name(name: &str) -> bool {
+    matches!(name, "Default" | "From" | "TryFrom")
+}
+
+fn is_verified_prelude_non_constructor_trait_method(name: &str, item_name: &str) -> bool {
+    match name {
+        "PartialEq" => matches!(item_name, "eq" | "ne"),
+        "PartialOrd" => matches!(item_name, "partial_cmp" | "lt" | "le" | "gt" | "ge"),
+        "Ord" => matches!(item_name, "cmp" | "max" | "min" | "clamp"),
+        "Clone" => matches!(item_name, "clone" | "clone_from"),
+        "Drop" => item_name == "drop",
+        _ => false,
+    }
+}
+
 impl ConcretePortInfo {
     fn classify_assoc(&self, assoc_name: &str) -> AssocCallKind {
         if self.constructors.contains(assoc_name) {
@@ -8124,27 +8174,27 @@ impl ConcretePortInfo {
 
     fn classify_qualified_trait_item(
         &self,
-        trait_last_seg: Option<&str>,
+        raw_trait_segs: &[String],
+        resolved_traits: &[Vec<String>],
         item_name: &str,
     ) -> AssocCallKind {
-        if matches!(trait_last_seg, Some("Default" | "From" | "TryFrom" | "FromStr")) {
-            return AssocCallKind::KnownConstructor;
-        }
-        if matches!(
-            trait_last_seg,
-            Some(
-                "PartialEq"
-                    | "Eq"
-                    | "PartialOrd"
-                    | "Ord"
-                    | "Hash"
-                    | "Debug"
-                    | "Display"
-                    | "Clone"
-                    | "Drop"
-            )
-        ) {
-            return AssocCallKind::KnownNonConstructor;
+        if !resolved_traits.is_empty() {
+            if resolved_traits.iter().any(|path| is_std_constructor_trait_path(path)) {
+                return AssocCallKind::KnownConstructor;
+            }
+            if resolved_traits
+                .iter()
+                .all(|path| is_verified_std_non_constructor_trait_method(path, item_name))
+            {
+                return AssocCallKind::KnownNonConstructor;
+            }
+        } else if let [single] = raw_trait_segs {
+            if is_prelude_constructor_trait_name(single) {
+                return AssocCallKind::KnownConstructor;
+            }
+            if is_verified_prelude_non_constructor_trait_method(single, item_name) {
+                return AssocCallKind::KnownNonConstructor;
+            }
         }
         self.classify_assoc(item_name)
     }
@@ -8155,11 +8205,12 @@ impl ConcretePortInfo {
 
     fn is_constructing_qualified_trait_item(
         &self,
-        trait_last_seg: Option<&str>,
+        raw_trait_segs: &[String],
+        resolved_traits: &[Vec<String>],
         item_name: &str,
     ) -> bool {
         !matches!(
-            self.classify_qualified_trait_item(trait_last_seg, item_name),
+            self.classify_qualified_trait_item(raw_trait_segs, resolved_traits, item_name),
             AssocCallKind::KnownNonConstructor
         )
     }
@@ -9589,14 +9640,29 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
                                 .info_for_port(port)
                                 .is_none_or(|info| info.is_constructing_assoc(item_name))
                         } else {
-                            let trait_last = qself
-                                .position
-                                .checked_sub(1)
-                                .and_then(|idx| expr_path.path.segments.iter().nth(idx))
-                                .map(|s| unraw_ident(&s.ident));
+                            let trait_segs: Vec<String> = expr_path
+                                .path
+                                .segments
+                                .iter()
+                                .take(qself.position)
+                                .map(|s| unraw_ident(&s.ident))
+                                .collect();
+                            let resolved_traits = if expr_path.path.leading_colon.is_some() {
+                                vec![trait_segs.clone()]
+                            } else {
+                                match self.scope.resolve_segments(&trait_segs, &self.inherited_cfg)
+                                {
+                                    Ok(cands) => cands.into_iter().map(|(p, _)| p).collect(),
+                                    Err(err) => {
+                                        self.err = Some(err);
+                                        return;
+                                    }
+                                }
+                            };
                             self.ctx.info_for_port(port).is_none_or(|info| {
                                 info.is_constructing_qualified_trait_item(
-                                    trait_last.as_deref(),
+                                    &trait_segs,
+                                    &resolved_traits,
                                     item_name,
                                 )
                             })
@@ -15236,6 +15302,84 @@ runs:
                 "case `{label}` got unexpected error: {err}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(), String> {
+        let comp = setup_composition_root_fixture("trait-alias-qualified-ctor")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        // Aliasing `core::default::Default as Debug` MUST NOT suppress `<SystemClock as Debug>::default()`.
+        for (label, snippet) in [
+            (
+                "Default aliased as Debug",
+                concat!(
+                    "use core::default::Default as Debug;\n",
+                    "use demo_rt::SystemClock;\n",
+                    "pub fn bad() { let _ = <SystemClock as Debug>::default(); }\n",
+                ),
+            ),
+            (
+                "custom factory trait aliased as PartialEq",
+                concat!(
+                    "use demo_rt::SystemClock;\n",
+                    "trait Factory { fn make() -> SystemClock; }\n",
+                    "use self::Factory as PartialEq;\n",
+                    "pub fn bad() { let _ = <SystemClock as PartialEq>::make(); }\n",
+                ),
+            ),
+            (
+                "local shadowed Debug trait with unknown constructor method",
+                concat!(
+                    "use demo_rt::SystemClock;\n",
+                    "trait Debug { fn make() -> SystemClock; }\n",
+                    "pub fn bad() { let _ = <SystemClock as Debug>::make(); }\n",
+                ),
+            ),
+        ] {
+            comp.write("crates/demo-core/src/lib.rs", snippet)?;
+            let err =
+                super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+            assert!(
+                err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
+
+        // Legitimate aliased `core::fmt::Debug as Dbg` calling verified `fmt` stays allowed.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use core::fmt::{self, Debug as Dbg};\n",
+                "use demo_rt::SystemClock;\n",
+                "pub fn ok(clock: &SystemClock, f: &mut fmt::Formatter<'_>) {\n",
+                "    let _ = <SystemClock as Dbg>::fmt(clock, f);\n",
+                "}\n",
+            ),
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
+        );
 
         Ok(())
     }
