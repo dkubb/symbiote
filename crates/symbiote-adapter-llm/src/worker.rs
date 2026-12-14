@@ -13,7 +13,7 @@ use symbiote_runtime::{
     WorkerSessionError, WorkerSessionSlot,
 };
 
-use crate::config::OpenResponsesConfig;
+use crate::config::{OpenResponsesConfig, TimeoutSecs};
 use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
@@ -94,6 +94,27 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
     }
 }
 
+fn effective_http_timeout(
+    config_timeout: TimeoutSecs,
+    transport_cap: Option<TimeoutSecs>,
+) -> TimeoutSecs {
+    match transport_cap {
+        Some(cap) if cap < config_timeout => cap,
+        _ => config_timeout,
+    }
+}
+
+fn http_timeout_ms(timeout: TimeoutSecs) -> u64 {
+    u64::from(timeout.into_inner()) * 1_000
+}
+
+fn http_timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: TimeoutSecs) -> TimeoutSecs {
+    let ceiling_secs = ceiling.into_inner();
+    let ceil_secs_u64 = remaining_ms.saturating_add(999) / 1_000;
+    let clamped = u16::try_from(ceil_secs_u64).unwrap_or(ceiling_secs).clamp(1, ceiling_secs);
+    TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
+}
+
 #[derive(Debug)]
 struct PendingHttpJob {
     job: DispatchedJob<String>,
@@ -106,9 +127,10 @@ struct PendingHttpJob {
 /// `Started` report so pre-execution [`WorkerPort::send_cancel`] calls emit
 /// `CancelAcknowledged` and `Failed(Cancelled)` without sending any HTTP request.
 #[derive(Debug)]
-pub struct OpenResponsesWorkerPort<T> {
+pub struct OpenResponsesWorkerPort<T, C = SystemClock> {
     config: OpenResponsesConfig,
     transport: T,
+    clock: C,
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
     pending: VecDeque<PendingHttpJob>,
@@ -116,7 +138,7 @@ pub struct OpenResponsesWorkerPort<T> {
     unacked_report: Option<WorkerReport<String>>,
 }
 
-impl<T> OpenResponsesWorkerPort<T> {
+impl<T> OpenResponsesWorkerPort<T, SystemClock> {
     /// Construct an [`OpenResponsesWorkerPort`] with validated config, transport, and catalog IDs.
     #[must_use]
     pub const fn new(
@@ -124,15 +146,37 @@ impl<T> OpenResponsesWorkerPort<T> {
         transport: T,
         catalog_ids: Vec<PatternId>,
     ) -> Self {
+        Self::with_clock(config, transport, SystemClock::new(), catalog_ids)
+    }
+}
+
+impl<T, C> OpenResponsesWorkerPort<T, C> {
+    /// Construct an [`OpenResponsesWorkerPort`] with an explicit [`ClockPort`]
+    /// driving durable and per-job execution deadlines.
+    #[must_use]
+    pub const fn with_clock(
+        config: OpenResponsesConfig,
+        transport: T,
+        clock: C,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             transport,
+            clock,
             catalog_ids,
             session: WorkerSessionSlot::new(),
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             unacked_report: None,
         }
+    }
+
+    /// Borrow the active [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Borrow the active [`OpenResponsesConfig`].
@@ -176,26 +220,58 @@ impl<T> OpenResponsesWorkerPort<T> {
     }
 }
 
-impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
+impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let request = match build_open_responses_http_request(&self.config, &self.catalog_ids, job)
-        {
-            Ok(req) => req,
-            Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
+        let mut request =
+            match build_open_responses_http_request(&self.config, &self.catalog_ids, job) {
+                Ok(req) => req,
+                Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
+            };
+
+        let effective_timeout =
+            effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
+        let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms {
+            let now_epoch = self.clock.now_epoch_millis();
+            if now_epoch.has_reached(deadline_epoch) {
+                return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+            }
+            let remaining_ms = deadline_epoch
+                .as_millis()
+                .saturating_sub(now_epoch.as_millis())
+                .min(http_timeout_ms(effective_timeout));
+            request.timeout_secs =
+                http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+            let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+            (Some(remaining_ms), live_deadline)
+        } else {
+            request.timeout_secs = effective_timeout;
+            (None, self.clock.now().saturating_add_millis(http_timeout_ms(effective_timeout)))
         };
 
-        let response = match self.transport.post_json(&request) {
+        let response = match budget_ms {
+            Some(remaining_ms) => self.transport.post_json_with_budget(&request, remaining_ms),
+            None => self.transport.post_json(&request),
+        };
+        let response = match response {
             Ok(resp) => resp,
             Err(err) => {
                 return WorkerReport::Failed { job: job.job_id, reason: map_transport_error(&err) };
             }
         };
 
+        let expired_after_call = self.clock.now().has_reached(live_deadline)
+            || job
+                .deadline_epoch_ms
+                .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
+        if expired_after_call {
+            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
+        }
+
         translate_http_response(job.job_id, &response)
     }
 }
 
-impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
+impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerPort<T, C> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         self.pending.push_back(PendingHttpJob { job, cancelled: false });
@@ -278,15 +354,13 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
-        Some(
-            SystemClock::new()
-                .now_epoch_millis()
-                .saturating_add_millis(u64::from(self.config.timeout_secs.into_inner()) * 1_000),
-        )
+        let effective =
+            effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
+        Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
-        Some(SystemClock::new().now_epoch_millis())
+        Some(self.clock.now_epoch_millis())
     }
 }
 
@@ -1122,6 +1196,102 @@ mod tests {
                     assert_eq!(port.poll_report(), Some(succeeded));
                     assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
                     assert_eq!(port.poll_durable_report(), None);
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn enforces_propagated_deadline_budget_and_transport_timeout_clamp() {
+                use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+                struct BudgetRecordingTransport {
+                    cap: TimeoutSecs,
+                    clock: Arc<ManualClock>,
+                    advance_on_call_ms: u64,
+                    observed: Vec<(TimeoutSecs, u64)>,
+                    invocations: usize,
+                }
+
+                impl HttpTransport for BudgetRecordingTransport {
+                    fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                        Some(self.cap)
+                    }
+
+                    fn post_json(
+                        &mut self,
+                        _request: &HttpRequest,
+                    ) -> Result<HttpResponse, TransportError> {
+                        self.invocations += 1;
+                        let _ = self.clock.advance_millis(self.advance_on_call_ms);
+                        Ok(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
+                        })
+                    }
+
+                    fn post_json_with_budget(
+                        &mut self,
+                        request: &HttpRequest,
+                        budget_ms: u64,
+                    ) -> Result<HttpResponse, TransportError> {
+                        self.observed.push((request.timeout_secs, budget_ms));
+                        self.post_json(request)
+                    }
+                }
+
+                let checked = sample_config(false).map(|mut cfg| {
+                    let origin = EpochMillis::from_millis(1_700_000_000_000);
+                    let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+                    cfg.timeout_secs = TimeoutSecs::const_new::<10>();
+                    let cap = TimeoutSecs::const_new::<1>();
+                    let transport = BudgetRecordingTransport {
+                        cap,
+                        clock: Arc::clone(&clock),
+                        advance_on_call_ms: 300,
+                        observed: Vec::new(),
+                        invocations: 0,
+                    };
+                    let mut port = OpenResponsesWorkerPort::with_clock(
+                        cfg,
+                        transport,
+                        Arc::clone(&clock),
+                        Vec::new(),
+                    );
+                    let target = JobDeadlineTarget {
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        capability: CapabilityId::const_new::<1>(),
+                    };
+                    let durable_deadline = port.next_job_deadline(target);
+                    assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+                    assert_eq!(port.current_epoch_millis(), Some(origin));
+
+                    // 800 ms elapse before execution starts -> transport gets 200 ms budget;
+                    // +300 ms call time reaches 1_100 ms -> TimedOut.
+                    let j1 = JobId::const_new::<1>();
+                    let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+                    job1.deadline_epoch_ms = durable_deadline;
+                    assert_eq!(port.dispatch(job1), Ok(()));
+                    assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                    let _ = clock.advance_millis(800);
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port.transport().observed, vec![(cap, 200)]);
+                    assert_eq!(port.transport().invocations, 1);
+
+                    // Pre-expired job fails TimedOut without invoking transport.
+                    let j2 = JobId::const_new::<2>();
+                    let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+                    job2.deadline_epoch_ms = durable_deadline;
+                    assert_eq!(port.dispatch(job2), Ok(()));
+                    assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port.transport().invocations, 1);
                 });
                 assert_eq!(checked, Some(()));
             }

@@ -563,6 +563,17 @@ impl core::error::Error for TransportError {}
 
 /// Injectable seam for sending HTTP POST JSON requests synchronously.
 pub trait HttpTransport {
+    /// Return the transport's upper timeout ceiling, if it clamps per-request
+    /// timeouts.
+    ///
+    /// [`CurlHttpTransport`] returns the underlying runner's timeout cap
+    /// clamped into [`TimeoutSecs`] so durable submission deadlines match the
+    /// transport's actual execution ceiling.
+    #[must_use]
+    fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+        None
+    }
+
     /// Execute an HTTP POST request carrying a JSON body and return its [`HttpResponse`].
     ///
     /// # Errors
@@ -570,6 +581,26 @@ pub trait HttpTransport {
     /// Returns [`TransportError`] if the request times out, transport I/O
     /// fails, or the response framing cannot be parsed.
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Execute an HTTP POST JSON request tightened to `budget_ms` milliseconds
+    /// when `budget_ms` is shorter than `request.timeout_secs`.
+    ///
+    /// Defaults to delegating to [`HttpTransport::post_json`].
+    /// [`CurlHttpTransport`] overrides this to propagate exact sub-second
+    /// remaining budgets into [`ProcessRunner::run_with_budget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if the request times out, transport I/O
+    /// fails, or the response framing cannot be parsed.
+    fn post_json_with_budget(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: u64,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = budget_ms;
+        self.post_json(request)
+    }
 
     /// Prepare a worker-thread [`HttpTransport`] instance for one concurrent
     /// dispatch of `request`.
@@ -763,11 +794,26 @@ impl HttpTransport for FakeHttpTransport {
 }
 
 impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
+    fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+        self.lock().ok().and_then(|guard| guard.max_timeout_secs())
+    }
+
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let mut guard = self.lock().map_err(|_| {
             TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
         })?;
         guard.post_json(request)
+    }
+
+    fn post_json_with_budget(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: u64,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut guard = self.lock().map_err(|_| {
+            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
+        })?;
+        guard.post_json_with_budget(request, budget_ms)
     }
 
     fn post_json_cancellable(
@@ -923,12 +969,38 @@ fn map_process_error(err: &ProcessError) -> TransportError {
     }
 }
 
+fn clamp_cli_timeout_to_http(runner_cap: Option<CliTimeoutSecs>) -> Option<TimeoutSecs> {
+    let raw = runner_cap?.as_u16().min(600);
+    TimeoutSecs::try_new(raw).ok()
+}
+
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
+    fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+        clamp_cli_timeout_to_http(self.runner.max_timeout())
+    }
+
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let spec = build_curl_command_spec(&self.program, request)?;
         let timeout = curl_process_timeout(request);
         let output =
             self.runner.run_with_timeout(&spec, timeout).map_err(|err| map_process_error(&err))?;
+        interpret_curl_output(&output)
+    }
+
+    fn post_json_with_budget(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: u64,
+    ) -> Result<HttpResponse, TransportError> {
+        if budget_ms == 0 {
+            return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
+        }
+        let spec = build_curl_command_spec(&self.program, request)?;
+        let timeout = curl_process_timeout(request);
+        let output = self
+            .runner
+            .run_with_budget(&spec, timeout, budget_ms)
+            .map_err(|err| map_process_error(&err))?;
         interpret_curl_output(&output)
     }
 
