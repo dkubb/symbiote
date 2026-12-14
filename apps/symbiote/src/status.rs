@@ -277,6 +277,14 @@ fn classify_status_disposition(
     }
 }
 
+pub(crate) fn classify_offline_status_disposition(
+    view: ExecutionView<'_>,
+) -> Result<(JobStatusList, StatusDisposition), AppError> {
+    let jobs = collect_job_summaries(view.event_log().accepted(), view)?;
+    let disposition = classify_status_disposition(view, jobs.as_slice(), WriterLockState::Inactive);
+    Ok((jobs, disposition))
+}
+
 fn collect_job_summaries(
     accepted: &[symbiote_event_log::Accepted<Fact>],
     view: ExecutionView<'_>,
