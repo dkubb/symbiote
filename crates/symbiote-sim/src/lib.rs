@@ -22,6 +22,8 @@ mod nested_terminal_chaos;
 mod oracle;
 mod plan_chaos;
 mod ports;
+#[cfg(feature = "adapters")]
+mod process_control_chaos;
 mod rng;
 mod scenario;
 mod scheduler_stress;
@@ -112,6 +114,13 @@ pub use crate::ports::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, 
 pub use crate::ports::{
     SimChildScript, SimHttpTransport, SimManagedChild, SimOutputPlan, SimProcessControlPort,
     SimProcessRunner, SimStdinPlan,
+};
+#[cfg(feature = "adapters")]
+pub use crate::process_control_chaos::{
+    CAP_PCTRL_FORK, CAP_PCTRL_JOIN, CAP_PCTRL_MAIN_A, CAP_PCTRL_MAIN_B, CAP_PCTRL_SIDE_INIT,
+    CAP_PCTRL_SIDE_KILL, CAP_PCTRL_SIDE_PROBE, CAP_PCTRL_SIDE_TIMEOUT,
+    EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, build_process_control_workflow,
+    run_process_control_chaos,
 };
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{

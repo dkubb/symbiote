@@ -16,14 +16,15 @@ use symbiote_sim::{
     BranchSelection, CAP_PLAN, CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4,
     CAP_SCHED_JOIN, CAP_SCHED_START, CancelRaceMode, CapabilityBehavior, DemoScenario,
     EXPECTED_ADAPTER_CONTEXT, EXPECTED_CONCURRENT_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT,
-    EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile,
-    GuardedOutcome, InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY,
-    TAG_PATH_UNMATCHED, run_artifact_store_chaos, run_cli_adapter_chaos,
-    run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
+    EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, EXPECTED_PROCESS_CONTROL_CONTEXT,
+    EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome, InvariantOracle, Percent, SimSeed,
+    SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED, run_artifact_store_chaos,
+    run_cli_adapter_chaos, run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
     run_concurrent_splice_overflow_chaos, run_continuous_sweep, run_deep_hierarchy_scenario,
     run_file_store_chaos, run_generated_workflow_chaos, run_guarded_branching_scenario,
     run_hierarchical_splice_demo, run_llm_adapter_chaos, run_plan_to_petri_chaos,
-    run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
+    run_process_control_chaos, run_scheduler_stress_scenario, run_seed_sweep,
+    verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -1024,5 +1025,30 @@ fn same_transition_sibling_splices_stay_isolated_in_all_and_first_only_modes() {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-20`).
+#[test]
+fn sim_20_process_control_fault_injection_preserves_coordinator_safety_and_confluence() {
+    let expected: Vec<String> =
+        EXPECTED_PROCESS_CONTROL_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for seed in 1u64..=8 {
+        let rep = run_process_control_chaos(seed, FaultProfile::chaos());
+        assert!(rep.is_ok(), "process-control chaos seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert_eq!(r.final_context_items, expected);
+            assert_eq!(r.spawn_count, 8);
+            assert!(r.group_kill_calls >= 10);
+            assert!(r.direct_kill_calls >= 5);
+            assert!(r.zombie_probe_calls >= 2);
+            assert!(r.group_probe_calls >= 50);
+            assert!(r.reaped_absent_probe_calls >= 2);
+            assert_eq!(r.cancelled_jobs, 2);
+            assert_eq!(r.failed_jobs, 2);
+            assert!(r.abort_exhaustion_verified);
+            assert!(r.init_cleanup_verified);
+            assert_eq!(r.confluence_trials_passed, 8);
+        }
     }
 }

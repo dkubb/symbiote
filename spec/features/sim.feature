@@ -188,3 +188,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When run_concurrent_cli_adapter_chaos and run_concurrent_llm_adapter_chaos inject transient kill and cancel errors, spawn failures, mid-flight Coordinator::recover, and threaded spawner runs
       Then multiple Jobs execute concurrently in flight while CancelPending retries terminate cleanly on subsequent ticks
       And every Session completes with the exact canonical Context and passes replay_with_contexts confluence
+
+  Rule: ProcessControlPort fault injection preserves Coordinator safety and replay confluence
+
+    @SIM-20
+    Scenario: SimProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults through Coordinator
+      Given a WorkflowNet combining delivered and broken-pipe stdin main branches with four isolated Terminal side-branches running through StdProcessRunner, SimProcessControlPort, ConcurrentCliWorkerPort, SimClock, and Coordinator
+      When run_process_control_chaos injects transient and permanent kill errors, PermissionDenied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window errors, confirm_managed_abort retry exhaustion, and stream init-cleanup failures under FaultProfile chaos
+      Then every Coordinator tick preserves step invariants while unconfirmed stops retain scheduler capacity until confirmed termination witnesses arrive
+      And every Session completes with the canonical Context and passes replay_with_contexts confluence

@@ -8105,6 +8105,11 @@ const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRootAllowance] = &[
         rel_file: "crates/symbiote-sim/src/file_store_chaos.rs",
         allowed_ports: &["FileContextLog", "FileEventLogStore", "SessionPersistence"],
     },
+    // Dedicated `ProcessControlPort` fault-injection harness driving `StdProcessRunner` with `SimProcessControlPort`.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-sim/src/process_control_chaos.rs",
+        allowed_ports: &["StdProcessRunner"],
+    },
 ];
 
 /// Enforce composition-root isolation for concrete real-world port
