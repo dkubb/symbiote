@@ -1052,3 +1052,69 @@ fn sim_20_process_control_fault_injection_preserves_coordinator_safety_and_confl
         }
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-21`).
+#[test]
+fn sim_21_setsid_containment_chaos_verifies_full_and_process_group_only_boundaries() {
+    use symbiote_adapter_cli::{
+        CgroupProcsState, ContainmentTier, SessionEscapeStatus, TerminationProofBasis,
+    };
+    use symbiote_sim::run_setsid_containment_chaos;
+
+    let expected: Vec<String> =
+        EXPECTED_PROCESS_CONTROL_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for seed in 1u64..=8 {
+        let full = run_setsid_containment_chaos(
+            seed,
+            ContainmentTier::FullContainment,
+            FaultProfile::chaos(),
+        );
+        assert!(full.is_ok(), "full-containment setsid chaos seed {seed} failed: {full:?}");
+        if let Ok(r) = full {
+            assert_eq!(r.final_context_items, expected);
+            assert_eq!(r.spawn_count, 8);
+            assert_eq!(r.full_containment_kills, 4);
+            assert_eq!(r.surviving_escaped_descendants, 0);
+            assert_eq!(r.cancelled_jobs, 2);
+            assert_eq!(r.failed_jobs, 2);
+            assert_eq!(r.escapee_witness_basis, TerminationProofBasis::CgroupV2Empty);
+            assert_eq!(r.escapee_witness_tier, ContainmentTier::FullContainment);
+            assert_eq!(r.escapee_witness_status, SessionEscapeStatus::Contained);
+            assert_eq!(r.same_group_witness_status, SessionEscapeStatus::Contained);
+            assert_eq!(r.completed_output_tier, ContainmentTier::FullContainment);
+            assert_eq!(r.cgroup_kill_writes, 1);
+            assert_eq!(r.cgroup_procs_after_kill, Some(CgroupProcsState::Empty));
+            assert_eq!(r.cgroup_live_pids_after_kill, 0);
+            assert_eq!(r.cgroup_leaf_count_after_cleanup, 0);
+            assert_eq!(r.confluence_trials_passed, 8);
+        }
+
+        let pg = run_setsid_containment_chaos(
+            seed,
+            ContainmentTier::ProcessGroupOnly,
+            FaultProfile::chaos(),
+        );
+        assert!(pg.is_ok(), "process-group-only setsid chaos seed {seed} failed: {pg:?}");
+        if let Ok(r) = pg {
+            assert_eq!(r.final_context_items, expected);
+            assert_eq!(r.spawn_count, 8);
+            assert_eq!(r.full_containment_kills, 0);
+            assert_eq!(r.surviving_escaped_descendants, 4);
+            assert_eq!(r.cancelled_jobs, 2);
+            assert_eq!(r.failed_jobs, 2);
+            assert_eq!(r.escapee_witness_basis, TerminationProofBasis::LeaderAndGroupReaped);
+            assert_eq!(r.escapee_witness_tier, ContainmentTier::ProcessGroupOnly);
+            assert_eq!(r.escapee_witness_status, SessionEscapeStatus::EscapeDetected);
+            assert_eq!(
+                r.same_group_witness_status,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly
+            );
+            assert_eq!(r.completed_output_tier, ContainmentTier::ProcessGroupOnly);
+            assert_eq!(r.cgroup_kill_writes, 0);
+            assert_eq!(r.cgroup_procs_after_kill, None);
+            assert_eq!(r.cgroup_live_pids_after_kill, 0);
+            assert_eq!(r.cgroup_leaf_count_after_cleanup, 0);
+            assert_eq!(r.confluence_trials_passed, 8);
+        }
+    }
+}

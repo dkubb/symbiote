@@ -197,3 +197,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When run_process_control_chaos injects transient and permanent kill errors, PermissionDenied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window errors, confirm_managed_abort retry exhaustion, and stream init-cleanup failures under FaultProfile chaos
       Then every Coordinator tick preserves step invariants while unconfirmed stops retain scheduler capacity until confirmed termination witnesses arrive
       And every Session completes with the canonical Context and passes replay_with_contexts confluence
+
+  Rule: ProcessControlPort DST verifies setsid containment across tiers
+
+    @SIM-21 @DST
+    Scenario: SimProcessControlPort verifies both ContainmentTiers with setsid
+      Given a WorkflowNet with main branches and setsid Terminal side-branches
+      When run_setsid_containment_chaos executes both ContainmentTiers
+      Then FullContainment stops every setsid escapee with Contained witnesses
+      And ProcessGroupOnly reports EscapeDetected or UnverifiedProcessGroupOnly
+      And every Session completes with canonical Context and replay confluence

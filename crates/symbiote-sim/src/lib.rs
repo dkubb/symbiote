@@ -119,8 +119,8 @@ pub use crate::ports::{
 pub use crate::process_control_chaos::{
     CAP_PCTRL_FORK, CAP_PCTRL_JOIN, CAP_PCTRL_MAIN_A, CAP_PCTRL_MAIN_B, CAP_PCTRL_SIDE_INIT,
     CAP_PCTRL_SIDE_KILL, CAP_PCTRL_SIDE_PROBE, CAP_PCTRL_SIDE_TIMEOUT,
-    EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, build_process_control_workflow,
-    run_process_control_chaos,
+    EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, SetsidContainmentReport,
+    build_process_control_workflow, run_process_control_chaos, run_setsid_containment_chaos,
 };
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{

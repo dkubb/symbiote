@@ -9,6 +9,7 @@
 //! store faults and replay confluence verification.
 
 use core::cell::RefCell;
+use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -16,10 +17,11 @@ use std::sync::Arc;
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
-    ConcurrentCliWorkerPort, ConfirmedTermination, GroupKillOutcome, GroupProbeStatus,
-    LeaderPollStatus, ProcessError, ProcessExit, ProcessFailure, ProcessRunner, ProcessStopStatus,
-    ProgramName, SpawnedProcess, StdProcessRunner, TerminationProofBasis,
+    CgroupLeafName, CgroupProcsState, CgroupV2Leaf, CgroupV2Root, CliProviderConfig,
+    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort,
+    ConfirmedTermination, ContainmentTier, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
+    ProcessError, ProcessExit, ProcessFailure, ProcessRunner, ProcessSpawner, ProcessStopStatus,
+    ProgramName, SessionEscapeStatus, SpawnedProcess, StdProcessRunner, TerminationProofBasis,
 };
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextStore};
@@ -37,7 +39,9 @@ use crate::fault::FaultProfile;
 use crate::oracle::{
     check_step_invariants_with_contexts, check_store_parity, verify_replay_confluence_with_contexts,
 };
-use crate::ports::{SimChildScript, SimClock, SimOutputPlan, SimProcessControlPort, SimStdinPlan};
+use crate::ports::{
+    SimCgroupV2Fs, SimChildScript, SimClock, SimOutputPlan, SimProcessControlPort, SimStdinPlan,
+};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
@@ -96,6 +100,49 @@ pub struct ProcessControlChaosReport {
     pub abort_exhaustion_verified: bool,
     /// Whether confirmed stream init-cleanup (`IoFailed`) verification passed.
     pub init_cleanup_verified: bool,
+    /// Randomized causal linearizations verified via `verify_replay_confluence_with_contexts`.
+    pub confluence_trials_passed: usize,
+    /// Final `Context` items carried by the root `exit` `Token`.
+    pub final_context_items: Vec<String>,
+}
+
+/// Verification summary returned by [`run_setsid_containment_chaos`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetsidContainmentReport {
+    /// Seed controlling poll counts, store faults, and replay linearizations.
+    pub seed: SimSeed,
+    /// Enforced [`ContainmentTier`] evaluated in this simulation run.
+    pub containment_tier: ContainmentTier,
+    /// Total `Coordinator::tick` calls executed.
+    pub ticks: usize,
+    /// Total `ProcessControlPort::spawn_child` invocations recorded.
+    pub spawn_count: usize,
+    /// Count of `setsid()`-escaping descendants terminated by full containment.
+    pub full_containment_kills: usize,
+    /// Count of `setsid()`-escaping descendants still surviving after termination.
+    pub surviving_escaped_descendants: usize,
+    /// Count of `Fact::JobCancelled` admissions.
+    pub cancelled_jobs: usize,
+    /// Count of `Fact::JobFailed` admissions.
+    pub failed_jobs: usize,
+    /// Mechanical proof basis minted for a killed `setsid()`-escaping child.
+    pub escapee_witness_basis: TerminationProofBasis,
+    /// Containment tier carried by the `setsid()`-escaping child's witness.
+    pub escapee_witness_tier: ContainmentTier,
+    /// Escape status carried by the `setsid()`-escaping child's witness.
+    pub escapee_witness_status: SessionEscapeStatus,
+    /// Escape status carried by a same-group child's witness under `containment_tier`.
+    pub same_group_witness_status: SessionEscapeStatus,
+    /// Containment tier surfaced on completed [`symbiote_adapter_cli::ProcessOutput`].
+    pub completed_output_tier: ContainmentTier,
+    /// Atomic `cgroup.kill` writes exercised on the simulated Linux cgroup v2 leaf.
+    pub cgroup_kill_writes: usize,
+    /// Observed `cgroup.procs` state after atomic `cgroup.kill` under full containment.
+    pub cgroup_procs_after_kill: Option<CgroupProcsState>,
+    /// Live PIDs remaining in the simulated cgroup v2 leaf after `cgroup.kill`.
+    pub cgroup_live_pids_after_kill: usize,
+    /// Active leaf directories remaining after delegated cgroup v2 cleanup.
+    pub cgroup_leaf_count_after_cleanup: usize,
     /// Randomized causal linearizations verified via `verify_replay_confluence_with_contexts`.
     pub confluence_trials_passed: usize,
     /// Final `Context` items carried by the root `exit` `Token`.
@@ -296,20 +343,28 @@ fn script_timeout_reap_window_child() -> SimChildScript {
 type SimStdWorker =
     ConcurrentCliWorkerPort<StdProcessRunner<Arc<SimClock>, SimProcessControlPort>, Arc<SimClock>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingMode {
+    StandardFaults,
+    SetsidContainment(ContainmentTier),
+}
+
 struct ProcessControlStagingState {
     worker: SimStdWorker,
     rng: SimRng,
     cancel_on_running: BTreeSet<JobId>,
+    mode: StagingMode,
 }
 
 struct ProcessControlStagingPort(Rc<RefCell<ProcessControlStagingState>>);
 
 impl ProcessControlStagingPort {
-    fn new(worker: SimStdWorker, rng: SimRng) -> Self {
+    fn new(worker: SimStdWorker, rng: SimRng, mode: StagingMode) -> Self {
         Self(Rc::new(RefCell::new(ProcessControlStagingState {
             worker,
             rng,
             cancel_on_running: BTreeSet::new(),
+            mode,
         })))
     }
 }
@@ -318,24 +373,50 @@ impl WorkerPort<String> for ProcessControlStagingPort {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         let mut guard = self.0.borrow_mut();
         let polls = 1 + guard.rng.next_usize_below(2);
-        let script = if job.transition == TransitionId::const_new::<1>() {
-            script_main_branch("fork", 1, SimStdinPlan::FromSpec)
-        } else if job.transition == TransitionId::const_new::<2>() {
-            script_main_branch("main-a", polls, SimStdinPlan::FromSpec)
-        } else if job.transition == TransitionId::const_new::<3>() {
-            script_main_branch("main-b", polls, SimStdinPlan::BrokenPipe)
-        } else if job.transition == TransitionId::const_new::<4>() {
-            script_main_branch("join", 1, SimStdinPlan::FromSpec)
-        } else if job.transition == TransitionId::const_new::<5>() {
-            let _ = guard.cancel_on_running.insert(job.job_id);
-            script_kill_and_permission_fault_child()
-        } else if job.transition == TransitionId::const_new::<6>() {
-            let _ = guard.cancel_on_running.insert(job.job_id);
-            script_probe_and_reap_fault_child()
-        } else if job.transition == TransitionId::const_new::<7>() {
-            script_unconfirmed_init_cleanup_child()
-        } else {
-            script_timeout_reap_window_child()
+        let script = match guard.mode {
+            StagingMode::StandardFaults => {
+                if job.transition == TransitionId::const_new::<1>() {
+                    script_main_branch("fork", 1, SimStdinPlan::FromSpec)
+                } else if job.transition == TransitionId::const_new::<2>() {
+                    script_main_branch("main-a", polls, SimStdinPlan::FromSpec)
+                } else if job.transition == TransitionId::const_new::<3>() {
+                    script_main_branch("main-b", polls, SimStdinPlan::BrokenPipe)
+                } else if job.transition == TransitionId::const_new::<4>() {
+                    script_main_branch("join", 1, SimStdinPlan::FromSpec)
+                } else if job.transition == TransitionId::const_new::<5>() {
+                    let _ = guard.cancel_on_running.insert(job.job_id);
+                    script_kill_and_permission_fault_child()
+                } else if job.transition == TransitionId::const_new::<6>() {
+                    let _ = guard.cancel_on_running.insert(job.job_id);
+                    script_probe_and_reap_fault_child()
+                } else if job.transition == TransitionId::const_new::<7>() {
+                    script_unconfirmed_init_cleanup_child()
+                } else {
+                    script_timeout_reap_window_child()
+                }
+            }
+            StagingMode::SetsidContainment(tier) => {
+                if job.transition == TransitionId::const_new::<1>() {
+                    script_main_branch("fork", 1, SimStdinPlan::FromSpec)
+                        .with_containment_tier(tier)
+                } else if job.transition == TransitionId::const_new::<2>() {
+                    script_main_branch("main-a", polls, SimStdinPlan::FromSpec)
+                        .with_containment_tier(tier)
+                } else if job.transition == TransitionId::const_new::<3>() {
+                    script_main_branch("main-b", polls, SimStdinPlan::BrokenPipe)
+                        .with_containment_tier(tier)
+                } else if job.transition == TransitionId::const_new::<4>() {
+                    script_main_branch("join", 1, SimStdinPlan::FromSpec)
+                        .with_containment_tier(tier)
+                } else if job.transition == TransitionId::const_new::<5>()
+                    || job.transition == TransitionId::const_new::<6>()
+                {
+                    let _ = guard.cancel_on_running.insert(job.job_id);
+                    SimChildScript::running().with_containment_tier(tier).with_setsid_escapee()
+                } else {
+                    SimChildScript::running().with_containment_tier(tier).with_setsid_escapee()
+                }
+            }
         };
         guard.worker.spawner_mut().control_mut().push_child(script);
         guard.worker.dispatch(job)
@@ -545,6 +626,54 @@ fn finalize_process_control_run(
     })
 }
 
+fn drive_process_control_session(
+    coord: &mut ProcessControlCoordinator,
+    clock: &Arc<SimClock>,
+    state_ref: &Rc<RefCell<ProcessControlStagingState>>,
+    capacity: Capacity,
+    store_faults_recovered: &mut usize,
+) -> Result<(usize, Vec<symbiote_kernel::KernelToken>), SimError> {
+    let mut ticks = 0usize;
+    while ticks < MAX_PCTRL_TICKS {
+        let Some(outcome) =
+            step_tick_with_store_parity(coord, capacity, &mut ticks, store_faults_recovered)?
+        else {
+            continue;
+        };
+
+        match outcome {
+            TickOutcome::Completed(exit_tokens) => return Ok((ticks, exit_tokens)),
+            TickOutcome::Progressed(accepted) => {
+                if let Fact::JobRunning { job, .. } = accepted.payload().clone()
+                    && state_ref.borrow_mut().cancel_on_running.remove(&job)
+                {
+                    drop(retry_store_write(
+                        coord,
+                        |c| c.request_cancel(job),
+                        |c| {
+                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
+                            check_store_parity(&c.view(), c.store())
+                        },
+                        store_faults_recovered,
+                    )?);
+                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                        .map_err(SimError::Oracle)?;
+                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                }
+            }
+            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Blocked { .. } => {
+                let _ = clock.advance(Duration::from_millis(250));
+            }
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return Err(SimError::SessionDidNotComplete(outcome.kind()));
+            }
+        }
+    }
+
+    Err(SimError::TickBudgetExceeded { limit: MAX_PCTRL_TICKS })
+}
+
 /// Run the deterministic `ProcessControlPort` fault-injection chaos scenario
 /// through real [`StdProcessRunner`], [`SimProcessControlPort`],
 /// [`ConcurrentCliWorkerPort`], [`SimClock`], and [`Coordinator`].
@@ -571,7 +700,11 @@ pub fn run_process_control_chaos(
         Arc::clone(&clock),
         Vec::new(),
     );
-    let staging = ProcessControlStagingPort::new(worker, SimRng::from_u64(seed ^ 0x5043_5452_4C01));
+    let staging = ProcessControlStagingPort::new(
+        worker,
+        SimRng::from_u64(seed ^ 0x5043_5452_4C01),
+        StagingMode::StandardFaults,
+    );
     let state_ref = Rc::clone(&staging.0);
 
     let store = FaultyEventLogStore::new(SimSeed(seed ^ 0x5043_5452_4C02), profile.store_fault_pct);
@@ -597,65 +730,238 @@ pub fn run_process_control_chaos(
         &mut store_faults_recovered,
     )?;
 
-    let mut ticks = 0usize;
-    while ticks < MAX_PCTRL_TICKS {
-        let Some(outcome) = step_tick_with_store_parity(
-            &mut coord,
-            capacity,
-            &mut ticks,
-            &mut store_faults_recovered,
-        )?
-        else {
-            continue;
-        };
+    let (ticks, exit_tokens) = drive_process_control_session(
+        &mut coord,
+        &clock,
+        &state_ref,
+        capacity,
+        &mut store_faults_recovered,
+    )?;
+    finalize_process_control_run(SimSeed(seed), ticks, &coord, &exit_tokens, &state_ref)
+}
 
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_process_control_run(
-                    SimSeed(seed),
-                    ticks,
-                    &coord,
-                    &exit_tokens,
-                    &state_ref,
-                );
-            }
-            TickOutcome::Progressed(accepted) => {
-                if let Fact::JobRunning { job, .. } = accepted.payload().clone()
-                    && state_ref.borrow_mut().cancel_on_running.remove(&job)
-                {
-                    drop(retry_store_write(
-                        &mut coord,
-                        |c| c.request_cancel(job),
-                        |c| {
-                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
-                        &mut store_faults_recovered,
-                    )?);
-                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                        .map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                }
-            }
-            TickOutcome::ReportRefused { .. } => {}
-            TickOutcome::Blocked { .. } => {
-                let _ = clock.advance(Duration::from_millis(250));
-            }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-            }
+#[derive(Default)]
+struct SimCgroupLeafStats {
+    kill_writes: usize,
+    procs_after_kill: Option<CgroupProcsState>,
+    live_pids_after_kill: usize,
+    leaf_count_after_cleanup: usize,
+}
+
+struct SetsidWitnessProbe {
+    escapee_basis: TerminationProofBasis,
+    escapee_tier: ContainmentTier,
+    escapee_status: SessionEscapeStatus,
+    same_group_status: SessionEscapeStatus,
+    completed_output_tier: ContainmentTier,
+    cgroup_stats: SimCgroupLeafStats,
+}
+
+fn verify_sim_cgroup_v2_leaf(seed: SimSeed) -> Option<SimCgroupLeafStats> {
+    let root = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote").ok()?;
+    let leader_pid = NonZeroU32::new(10_000)?;
+    let escapee_pid = NonZeroU32::new(10_001)?;
+    let leaf_name = CgroupLeafName::for_spawn(leader_pid, seed.as_u64());
+    let fs = SimCgroupV2Fs::new();
+    let mut leaf = CgroupV2Leaf::prepare(&root, &leaf_name, fs.clone()).ok()?;
+    leaf.attach_pid(leader_pid).ok()?;
+    let _added = fs.add_descendant_pid(leaf.leaf_dir(), escapee_pid);
+    leaf.kill_cgroup().ok()?;
+    let procs_after_kill = Some(leaf.probe_empty().ok()?);
+    let live_pids_after_kill = fs.total_live_pids();
+    let kill_writes = fs.kill_writes();
+    leaf.cleanup_leaf().ok()?;
+    Some(SimCgroupLeafStats {
+        kill_writes,
+        procs_after_kill,
+        live_pids_after_kill,
+        leaf_count_after_cleanup: fs.leaf_count(),
+    })
+}
+
+fn probe_setsid_witnesses(seed: SimSeed, tier: ContainmentTier) -> Option<SetsidWitnessProbe> {
+    let cgroup_stats = match tier {
+        ContainmentTier::FullContainment => verify_sim_cgroup_v2_leaf(seed)?,
+        ContainmentTier::ProcessGroupOnly => SimCgroupLeafStats::default(),
+    };
+    let spec = CommandSpec {
+        program: ProgramName::CODEX,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    let mut control = SimProcessControlPort::new().with_containment_tier(tier);
+    control.push_child(SimChildScript::running().with_containment_tier(tier).with_setsid_escapee());
+    control.push_child(SimChildScript::running().with_containment_tier(tier));
+    control.push_child(
+        SimChildScript::completed(ProcessExit::SUCCESS, b"ok".to_vec(), Vec::new())
+            .with_containment_tier(tier),
+    );
+    let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::new(SimClock::new()),
+        control,
+        CliTimeoutSecs::const_new::<1>(),
+    );
+
+    let mut h_esc = runner.spawn(&spec).ok()?;
+    h_esc.kill().ok()?;
+    let w_esc = h_esc.poll_stop_status().termination()?;
+
+    let mut h_same = runner.spawn(&spec).ok()?;
+    h_same.kill().ok()?;
+    let w_same = h_same.poll_stop_status().termination()?;
+
+    let completed = runner.run(&spec).ok()?;
+    Some(SetsidWitnessProbe {
+        escapee_basis: w_esc.basis(),
+        escapee_tier: w_esc.containment_tier(),
+        escapee_status: w_esc.escape_status(),
+        same_group_status: w_same.escape_status(),
+        completed_output_tier: completed.containment_tier,
+        cgroup_stats,
+    })
+}
+
+fn finalize_setsid_containment_run(
+    seed: SimSeed,
+    tier: ContainmentTier,
+    ticks: usize,
+    coord: &ProcessControlCoordinator,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    state_ref: &Rc<RefCell<ProcessControlStagingState>>,
+) -> Result<SetsidContainmentReport, SimError> {
+    let snapshot =
+        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let confluence = verify_replay_confluence_with_contexts(
+        &snapshot,
+        coord.contexts(),
+        seed.as_u64() ^ 0x5345_5453_4944,
+        8,
+    )
+    .map_err(SimError::Oracle)?;
+
+    let mut cancelled_jobs = 0usize;
+    let mut failed_jobs = 0usize;
+    for ev in &snapshot.accepted {
+        if matches!(ev.payload(), Fact::JobCancelled { .. }) {
+            cancelled_jobs += 1;
+        } else if matches!(ev.payload(), Fact::JobFailed { .. }) {
+            failed_jobs += 1;
         }
     }
+    let final_context_items = exit_tokens
+        .first()
+        .and_then(|tok| coord.contexts().get(*tok.data()))
+        .map_or_default(|ctx| ctx.items().to_vec());
+    let (spawn_count, full_containment_kills, surviving_escaped_descendants) = {
+        let guard = state_ref.borrow();
+        let ctrl = guard.worker.spawner().control();
+        (ctrl.spawn_count(), ctrl.full_containment_kills(), ctrl.surviving_escaped_descendants())
+    };
+    let probe = probe_setsid_witnesses(seed, tier)
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_PCTRL_TICKS })
+    Ok(SetsidContainmentReport {
+        seed,
+        containment_tier: tier,
+        ticks,
+        spawn_count,
+        full_containment_kills,
+        surviving_escaped_descendants,
+        cancelled_jobs,
+        failed_jobs,
+        escapee_witness_basis: probe.escapee_basis,
+        escapee_witness_tier: probe.escapee_tier,
+        escapee_witness_status: probe.escapee_status,
+        same_group_witness_status: probe.same_group_status,
+        completed_output_tier: probe.completed_output_tier,
+        cgroup_kill_writes: probe.cgroup_stats.kill_writes,
+        cgroup_procs_after_kill: probe.cgroup_stats.procs_after_kill,
+        cgroup_live_pids_after_kill: probe.cgroup_stats.live_pids_after_kill,
+        cgroup_leaf_count_after_cleanup: probe.cgroup_stats.leaf_count_after_cleanup,
+        confluence_trials_passed: confluence.trials_passed,
+        final_context_items,
+    })
+}
+
+/// Run the deterministic `setsid()` containment boundary scenario across
+/// [`StdProcessRunner`], [`SimProcessControlPort`], [`ConcurrentCliWorkerPort`],
+/// [`SimClock`], and [`Coordinator`] for the given [`ContainmentTier`].
+///
+/// # Errors
+///
+/// Returns [`SimError`] if any coordinator step, invariant check, store parity
+/// check, or context-verified replay confluence trial fails.
+pub fn run_setsid_containment_chaos(
+    seed: u64,
+    tier: ContainmentTier,
+    profile: FaultProfile,
+) -> Result<SetsidContainmentReport, SimError> {
+    let wf =
+        build_process_control_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let clock = Arc::new(SimClock::new());
+    let runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        SimProcessControlPort::new().with_containment_tier(tier),
+        CliTimeoutSecs::const_new::<1>(),
+    );
+    let worker = ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::codex(),
+        runner,
+        Arc::clone(&clock),
+        Vec::new(),
+    );
+    let staging = ProcessControlStagingPort::new(
+        worker,
+        SimRng::from_u64(seed ^ 0x5345_5453_0001),
+        StagingMode::SetsidContainment(tier),
+    );
+    let state_ref = Rc::clone(&staging.0);
+
+    let store = FaultyEventLogStore::new(SimSeed(seed ^ 0x5345_5453_0002), profile.store_fault_pct);
+    let capacity = Capacity::const_new::<8>();
+    let mut coord = Coordinator::new(
+        store,
+        InMemoryPatternCatalog::new(),
+        staging,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(capacity, CausalFifoRanker),
+        ContextStore::new(),
+    );
+
+    let mut store_faults_recovered = 0usize;
+    let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    start_session_with_retries(
+        &mut coord,
+        SessionId::const_new::<601>(),
+        wf,
+        init,
+        GuardTag::const_new::<1>(),
+        capacity,
+        &mut store_faults_recovered,
+    )?;
+
+    let (ticks, exit_tokens) = drive_process_control_session(
+        &mut coord,
+        &clock,
+        &state_ref,
+        capacity,
+        &mut store_faults_recovered,
+    )?;
+    finalize_setsid_containment_run(SimSeed(seed), tier, ticks, &coord, &exit_tokens, &state_ref)
 }
 
 #[cfg(test)]
 mod tests {
+    use symbiote_adapter_cli::{
+        CgroupProcsState, ContainmentTier, SessionEscapeStatus, TerminationProofBasis,
+    };
+
     use crate::fault::FaultProfile;
 
     use super::{
-        EXPECTED_PROCESS_CONTROL_CONTEXT, build_process_control_workflow, run_process_control_chaos,
+        EXPECTED_PROCESS_CONTROL_CONTEXT, build_process_control_workflow,
+        run_process_control_chaos, run_setsid_containment_chaos,
     };
 
     mod build_process_control_workflow {
@@ -699,16 +1005,83 @@ mod tests {
             }
         }
     }
+
+    mod run_setsid_containment_chaos {
+        use super::*;
+
+        #[test]
+        fn verifies_full_containment_and_process_group_only_setsid_boundaries() {
+            let expected: Vec<String> =
+                EXPECTED_PROCESS_CONTROL_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+
+            let full = run_setsid_containment_chaos(
+                1,
+                ContainmentTier::FullContainment,
+                FaultProfile::clean(),
+            );
+            assert!(full.is_ok(), "unexpected full-containment error: {full:?}");
+            if let Ok(rep) = full {
+                assert_eq!(rep.containment_tier, ContainmentTier::FullContainment);
+                assert_eq!(rep.final_context_items, expected);
+                assert_eq!(rep.spawn_count, 8);
+                assert_eq!(rep.full_containment_kills, 4);
+                assert_eq!(rep.surviving_escaped_descendants, 0);
+                assert_eq!(rep.cancelled_jobs, 2);
+                assert_eq!(rep.failed_jobs, 2);
+                assert_eq!(rep.escapee_witness_basis, TerminationProofBasis::CgroupV2Empty);
+                assert_eq!(rep.escapee_witness_tier, ContainmentTier::FullContainment);
+                assert_eq!(rep.escapee_witness_status, SessionEscapeStatus::Contained);
+                assert_eq!(rep.same_group_witness_status, SessionEscapeStatus::Contained);
+                assert_eq!(rep.completed_output_tier, ContainmentTier::FullContainment);
+                assert_eq!(rep.cgroup_kill_writes, 1);
+                assert_eq!(rep.cgroup_procs_after_kill, Some(CgroupProcsState::Empty));
+                assert_eq!(rep.cgroup_live_pids_after_kill, 0);
+                assert_eq!(rep.cgroup_leaf_count_after_cleanup, 0);
+                assert_eq!(rep.confluence_trials_passed, 8);
+            }
+
+            let pg = run_setsid_containment_chaos(
+                1,
+                ContainmentTier::ProcessGroupOnly,
+                FaultProfile::clean(),
+            );
+            assert!(pg.is_ok(), "unexpected process-group-only error: {pg:?}");
+            if let Ok(rep) = pg {
+                assert_eq!(rep.containment_tier, ContainmentTier::ProcessGroupOnly);
+                assert_eq!(rep.final_context_items, expected);
+                assert_eq!(rep.spawn_count, 8);
+                assert_eq!(rep.full_containment_kills, 0);
+                assert_eq!(rep.surviving_escaped_descendants, 4);
+                assert_eq!(rep.cancelled_jobs, 2);
+                assert_eq!(rep.failed_jobs, 2);
+                assert_eq!(rep.escapee_witness_basis, TerminationProofBasis::LeaderAndGroupReaped);
+                assert_eq!(rep.escapee_witness_tier, ContainmentTier::ProcessGroupOnly);
+                assert_eq!(rep.escapee_witness_status, SessionEscapeStatus::EscapeDetected);
+                assert_eq!(
+                    rep.same_group_witness_status,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly
+                );
+                assert_eq!(rep.completed_output_tier, ContainmentTier::ProcessGroupOnly);
+                assert_eq!(rep.cgroup_kill_writes, 0);
+                assert_eq!(rep.cgroup_procs_after_kill, None);
+                assert_eq!(rep.cgroup_live_pids_after_kill, 0);
+                assert_eq!(rep.cgroup_leaf_count_after_cleanup, 0);
+                assert_eq!(rep.confluence_trials_passed, 8);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use symbiote_adapter_cli::{ContainmentTier, SessionEscapeStatus};
 
     use crate::fault::FaultProfile;
 
     use super::{
-        EXPECTED_PROCESS_CONTROL_CONTEXT, build_process_control_workflow, run_process_control_chaos,
+        EXPECTED_PROCESS_CONTROL_CONTEXT, build_process_control_workflow,
+        run_process_control_chaos, run_setsid_containment_chaos,
     };
 
     mod build_process_control_workflow {
@@ -742,6 +1115,50 @@ mod proptests {
                     prop_assert!(rep.abort_exhaustion_verified);
                     prop_assert!(rep.init_cleanup_verified);
                     prop_assert_eq!(rep.confluence_trials_passed, 8);
+                }
+            }
+        }
+    }
+
+    mod run_setsid_containment_chaos {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn honors_containment_tier_invariants_across_random_seeds(
+                seed in 1u64..1000,
+                full in any::<bool>(),
+            ) {
+                let tier = if full {
+                    ContainmentTier::FullContainment
+                } else {
+                    ContainmentTier::ProcessGroupOnly
+                };
+                let expected: Vec<String> =
+                    EXPECTED_PROCESS_CONTROL_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+                let rep = run_setsid_containment_chaos(seed, tier, FaultProfile::chaos());
+                prop_assert!(rep.is_ok());
+                if let Ok(rep) = rep {
+                    prop_assert_eq!(rep.final_context_items, expected);
+                    prop_assert_eq!(rep.completed_output_tier, tier);
+                    prop_assert_eq!(rep.confluence_trials_passed, 8);
+                    if full {
+                        prop_assert_eq!(rep.surviving_escaped_descendants, 0);
+                        prop_assert_eq!(rep.escapee_witness_status, SessionEscapeStatus::Contained);
+                    } else {
+                        prop_assert_eq!(rep.full_containment_kills, 0);
+                        prop_assert!(rep.surviving_escaped_descendants > 0);
+                        prop_assert_eq!(
+                            rep.escapee_witness_status,
+                            SessionEscapeStatus::EscapeDetected
+                        );
+                        prop_assert_eq!(
+                            rep.same_group_witness_status,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly
+                        );
+                    }
                 }
             }
         }
