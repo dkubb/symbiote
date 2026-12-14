@@ -1223,16 +1223,23 @@ mod tests {
                     evidence: ev,
                     format: OutputFormat::Json,
                 });
+                #[cfg(unix)]
                 assert!(matches!(
                     res,
                     Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
                         symbiote_runtime::StoreError::Backend(ref msg)
                     ))) if msg.contains("exclusive lock")
                 ));
-                assert_eq!(snapshot_dir(&tmp.path)?, before);
-
+                #[cfg(not(unix))]
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(_)
+                    )))
+                ));
                 drop(ctx_lock.unlock());
                 drop(ctx_lock);
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
