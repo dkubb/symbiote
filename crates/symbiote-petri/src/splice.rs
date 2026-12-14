@@ -1661,6 +1661,90 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn enforces_budgets_ancestor_terminals_non_unit_fanout_and_terminals() {
+                let t1 = TransitionId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let checked = simple_wf(1, 2, 1, 1)
+                    .zip(simple_wf(1, 2, 1, 2))
+                    .zip(two_writer_child_wf())
+                    .zip(child_with_mid_and_terminal())
+                    .zip(multi_exit_child_wf(2))
+                    .map(|((((parent, child), bad_child), mid_child), double_child)| {
+                        let place_res =
+                            SpliceReservation::empty().with_extra_logical_places(MAX_PLACES - 2);
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(t1, &child, &[p2], &place_res),
+                            Err(SpliceError::PlaceLimitExceeded {
+                                total: MAX_PLACES + 1,
+                                max: MAX_PLACES,
+                            })
+                        );
+                        let tr_res =
+                            SpliceReservation::empty().with_extra_transitions(MAX_TRANSITIONS - 1);
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(t1, &child, &[p2], &tr_res),
+                            Err(SpliceError::TransitionLimitExceeded {
+                                total: MAX_TRANSITIONS + 1,
+                                max: MAX_TRANSITIONS,
+                            })
+                        );
+                        let ancestor = [PlaceId::const_new::<77>()];
+                        let anc_res =
+                            SpliceReservation::empty().with_extra_terminal_targets(&ancestor);
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                t1,
+                                &bad_child,
+                                &[p2],
+                                &anc_res
+                            ),
+                            Err(SpliceError::TerminalInDegreeExceeded {
+                                place: PlaceId::const_new::<77>(),
+                                in_degree: 2,
+                            })
+                        );
+                        let ok_fanout = SpliceReservation::empty()
+                            .with_exit_output_fanout(ExitOutputFanout::const_new::<32>());
+                        assert!(
+                            parent
+                                .splice_isolated_with_reservation(
+                                    t1,
+                                    &double_child,
+                                    &[p2],
+                                    &ok_fanout,
+                                )
+                                .is_ok()
+                        );
+                        let over_fanout = SpliceReservation::empty()
+                            .with_exit_output_fanout(ExitOutputFanout::const_new::<33>());
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                t1,
+                                &double_child,
+                                &[p2],
+                                &over_fanout,
+                            ),
+                            Err(SpliceError::OutputPortLimitExceeded {
+                                transition: t1,
+                                count: 66,
+                                max: MAX_OUTPUT_PLACES,
+                            })
+                        );
+                        let mid_ok = parent.splice_isolated_with_reservation(
+                            t1,
+                            &mid_child,
+                            &[p2],
+                            &SpliceReservation::empty(),
+                        );
+                        assert!(mid_ok.is_ok());
+                        if let Ok(iso) = mid_ok {
+                            assert_eq!(iso.workflow().terminals().len(), 1);
+                        }
+                    });
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 }
@@ -1676,7 +1760,8 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::tests::{
-        child_with_mid_and_terminal, g, p, simple_wf, t, terminal_parent_wf, two_writer_child_wf,
+        child_with_mid_and_terminal, g, multi_exit_child_wf, p, simple_wf, t, terminal_parent_wf,
+        two_writer_child_wf,
     };
     use super::{PlaceMap, SpliceError, SpliceReservation, rewrite_child_outputs};
     use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
@@ -2568,9 +2653,13 @@ mod proptests {
                     include_entry in any::<bool>(),
                     include_unknown in any::<bool>(),
                 ) {
-                    if let (Some(parent), Some(child), Some(t2), Some(p1), Some(p3), Some(p99)) =
-                        (terminal_parent_wf(), simple_wf(1, 2, 1, 9), t(2), p(1), p(3), p(99))
-                    {
+                    let fixtures = terminal_parent_wf().zip(simple_wf(1, 2, 1, 9));
+                    prop_assert!(fixtures.is_some());
+                    if let Some((parent, child)) = fixtures {
+                        let t2 = TransitionId::const_new::<2>();
+                        let p1 = PlaceId::const_new::<1>();
+                        let p3 = PlaceId::const_new::<3>();
+                        let p99 = PlaceId::const_new::<99>();
                         let mut outs = vec![p3; term_reps];
                         if include_entry {
                             outs.push(p1);
@@ -2586,6 +2675,142 @@ mod proptests {
                         );
                         let expected_ok = term_reps == 1 && !include_entry && !include_unknown;
                         prop_assert_eq!(res.is_ok(), expected_ok);
+                    }
+                }
+
+                #[test]
+                fn enforces_unknown_target_exhaustion_budgets_and_fanout(
+                    scenario in 0u8..=6u8,
+                    extra in 0usize..=3usize,
+                    use_bad_child in any::<bool>(),
+                    fanout_raw in 1u8..=64u8,
+                    child_exit_reps in 1usize..=8usize,
+                ) {
+                    let fixtures = simple_wf(1, 2, 1, 1)
+                        .zip(simple_wf(1, 2, 1, 2))
+                        .zip(two_writer_child_wf())
+                        .zip(child_with_mid_and_terminal())
+                        .zip(multi_exit_child_wf(child_exit_reps));
+                    prop_assert!(fixtures.is_some());
+                    if let Some(((((parent, child), bad_child), mid_child), multi_child)) = fixtures
+                    {
+                        let t1 = TransitionId::const_new::<1>();
+                        let p2 = PlaceId::const_new::<2>();
+                        match scenario {
+                            0 => {
+                                let missing = TransitionId::const_new::<99>();
+                                prop_assert_eq!(
+                                    parent.splice_isolated_with_reservation(
+                                        missing,
+                                        &child,
+                                        &[p2],
+                                        &SpliceReservation::empty(),
+                                    ),
+                                    Err(SpliceError::UnknownTargetTransition(missing))
+                                );
+                            }
+                            1 => {
+                                let extra_places = (MAX_PLACES - 4) + extra;
+                                let total = 2 + extra_places + 1;
+                                let res = parent.splice_isolated_with_reservation(
+                                    t1,
+                                    &child,
+                                    &[p2],
+                                    &SpliceReservation::empty()
+                                        .with_extra_logical_places(extra_places),
+                                );
+                                prop_assert_eq!(res.is_ok(), total <= MAX_PLACES);
+                            }
+                            2 => {
+                                let extra_trs = (MAX_TRANSITIONS - 3) + extra;
+                                let total = 1 + extra_trs + 1;
+                                let res = parent.splice_isolated_with_reservation(
+                                    t1,
+                                    &child,
+                                    &[p2],
+                                    &SpliceReservation::empty().with_extra_transitions(extra_trs),
+                                );
+                                prop_assert_eq!(res.is_ok(), total <= MAX_TRANSITIONS);
+                            }
+                            3 => {
+                                let ancestor = [PlaceId::const_new::<77>()];
+                                let chosen = if use_bad_child { &bad_child } else { &mid_child };
+                                let res = parent.splice_isolated_with_reservation(
+                                    t1,
+                                    chosen,
+                                    &[p2],
+                                    &SpliceReservation::empty()
+                                        .with_extra_terminal_targets(&ancestor),
+                                );
+                                prop_assert_eq!(res.is_ok(), !use_bad_child);
+                            }
+                            4 => {
+                                let all_p: Vec<PlaceId> = (1u16..=4096).filter_map(p).collect();
+                                prop_assert_eq!(
+                                    parent.splice_isolated_with_reservation(
+                                        t1,
+                                        &child,
+                                        &[p2],
+                                        &SpliceReservation::empty().with_reserved_places(&all_p),
+                                    ),
+                                    Err(SpliceError::PlaceLimitExceeded {
+                                        total: 4098,
+                                        max: MAX_PLACES,
+                                    })
+                                );
+                            }
+                            5 => {
+                                let all_t: Vec<TransitionId> =
+                                    (1u16..=4096).filter_map(t).collect();
+                                prop_assert_eq!(
+                                    parent.splice_isolated_with_reservation(
+                                        t1,
+                                        &child,
+                                        &[p2],
+                                        &SpliceReservation::empty()
+                                            .with_reserved_transitions(&all_t),
+                                    ),
+                                    Err(SpliceError::TransitionLimitExceeded {
+                                        total: 4097,
+                                        max: MAX_TRANSITIONS,
+                                    })
+                                );
+                            }
+                            _ => {
+                                let res_p = [PlaceId::const_new::<3>()];
+                                let res_t = [TransitionId::const_new::<2>()];
+                                let fanout = NonZeroU8::new(fanout_raw)
+                                    .and_then(|nz| ExitOutputFanout::try_new(nz).ok());
+                                prop_assert!(fanout.is_some());
+                                if let Some(fanout) = fanout {
+                                    let reservation = SpliceReservation::empty()
+                                        .with_reserved_places(&res_p)
+                                        .with_reserved_transitions(&res_t)
+                                        .with_exit_output_fanout(fanout);
+                                    let product = usize::from(fanout_raw) * child_exit_reps;
+                                    let res = parent.splice_isolated_with_reservation(
+                                        t1,
+                                        &multi_child,
+                                        &[p2],
+                                        &reservation,
+                                    );
+                                    prop_assert_eq!(res.is_ok(), product <= MAX_OUTPUT_PLACES);
+                                    if let Ok(iso) = res {
+                                        prop_assert!(
+                                            !iso.workflow()
+                                                .net()
+                                                .has_place(PlaceId::const_new::<3>())
+                                        );
+                                        prop_assert!(
+                                            iso.workflow()
+                                                .net()
+                                                .transition(TransitionId::const_new::<2>())
+                                                .is_none()
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
