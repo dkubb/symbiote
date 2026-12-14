@@ -3372,6 +3372,36 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        #[test]
+        fn concurrent_open_responses_worker_retains_capacity_on_threaded_unconfirmed_without_handle()
+         {
+            use symbiote_runtime::WorkerRetentionState;
+
+            let checked = sample_config(false).map(|cfg| {
+                let mut fake = FakeHttpTransport::new();
+                fake.push_error(TransportError::UnconfirmedTermination(
+                    "no stop handle".to_owned(),
+                ));
+                let mut port =
+                    ConcurrentOpenResponsesWorkerPort::from_transport(cfg, fake, Vec::new());
+                let job = JobId::const_new::<7>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                for _ in 0..32 {
+                    assert_eq!(port.poll_report(), None);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                assert_eq!(port.in_flight_count(), 1);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
         struct ScriptedHttpClock {
             mono: Mutex<VecDeque<u64>>,
             epoch: Mutex<VecDeque<u64>>,

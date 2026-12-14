@@ -1438,6 +1438,13 @@ fn reap_joined_http_worker(
     }
 }
 
+enum ThreadedHttpStopState {
+    Running,
+    ConfirmedStopped,
+    UnconfirmedWithHandle(BoxedSpawnedHttpRequest),
+    UnconfirmedPermanent,
+}
+
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a background thread executing an [`HttpTransport`].
 ///
 /// [`SpawnedHttpRequest::cancel`] marks the handle cancelled so work that has
@@ -1449,18 +1456,24 @@ fn reap_joined_http_worker(
 /// (`HttpTransportSpawner`) when real OS process termination is required.
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<ThreadedHttpOutcome>>,
-    unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
+    state: ThreadedHttpStopState,
     exited_rx: Option<mpsc::Receiver<()>>,
     cancelled: Arc<AtomicBool>,
-    completed: bool,
 }
 
 impl fmt::Debug for ThreadedHttpHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadedHttpHandle")
             .field("cancelled", &self.is_cancelled())
-            .field("completed", &self.completed)
-            .field("has_unconfirmed_stop", &self.unconfirmed_stop.is_some())
+            .field("completed", &matches!(self.state, ThreadedHttpStopState::ConfirmedStopped))
+            .field(
+                "has_unconfirmed_stop",
+                &matches!(
+                    self.state,
+                    ThreadedHttpStopState::UnconfirmedWithHandle(_)
+                        | ThreadedHttpStopState::UnconfirmedPermanent
+                ),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1485,82 +1498,104 @@ impl ThreadedHttpHandle {
         }
     }
 
-    fn absorb_unconfirmed_stop_from_receiver(&mut self) {
-        if let Some(outcome) = self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            self.unconfirmed_stop = self.unconfirmed_stop.take().or(outcome.unconfirmed_stop);
+    fn absorb_outcome_from_receiver(&mut self) -> Option<Result<HttpResponse, TransportError>> {
+        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
+            Some(ThreadedHttpOutcome { result, unconfirmed_stop: Some(stop) }) => {
+                self.state = ThreadedHttpStopState::UnconfirmedWithHandle(stop);
+                Some(result)
+            }
+            Some(ThreadedHttpOutcome {
+                result: err @ Err(TransportError::UnconfirmedTermination(_)),
+                unconfirmed_stop: None,
+            }) => {
+                self.state = ThreadedHttpStopState::UnconfirmedPermanent;
+                Some(err)
+            }
+            Some(ThreadedHttpOutcome { result, unconfirmed_stop: None }) => {
+                self.state = ThreadedHttpStopState::ConfirmedStopped;
+                Some(result)
+            }
+            None => {
+                self.state = ThreadedHttpStopState::ConfirmedStopped;
+                None
+            }
         }
     }
 }
 
 impl SpawnedHttpRequest for ThreadedHttpHandle {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-        if self.completed {
-            return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
-        }
-        if self.unconfirmed_stop.is_some() {
-            return Err(TransportError::UnconfirmedTermination(
-                "HTTP exchange termination remains unconfirmed".to_owned(),
-            ));
+        match self.state {
+            ThreadedHttpStopState::ConfirmedStopped => {
+                return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
+            }
+            ThreadedHttpStopState::UnconfirmedWithHandle(_)
+            | ThreadedHttpStopState::UnconfirmedPermanent => {
+                return Err(TransportError::UnconfirmedTermination(
+                    "HTTP exchange termination remains unconfirmed".to_owned(),
+                ));
+            }
+            ThreadedHttpStopState::Running => {}
         }
         if !self.check_thread_exited() {
             return Ok(None);
         }
-        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedHttpOutcome { result, unconfirmed_stop: Some(stop) }) => {
-                self.unconfirmed_stop = Some(stop);
-                result.map(Some)
-            }
-            Some(ThreadedHttpOutcome { result, unconfirmed_stop: None }) => {
-                self.completed = true;
-                result.map(Some)
-            }
-            None => {
-                self.completed = true;
-                Err(TransportError::IoFailed(
-                    "HTTP worker thread exited without response".to_owned(),
-                ))
-            }
+        match self.absorb_outcome_from_receiver() {
+            Some(result) => result.map(Some),
+            None => Err(TransportError::IoFailed(
+                "HTTP worker thread exited without response".to_owned(),
+            )),
         }
     }
 
     fn cancel(&mut self) -> Result<(), TransportError> {
         self.cancelled.store(true, AtomicOrdering::Release);
-        if !self.check_thread_exited() {
-            return Err(TransportError::IoFailed(
-                "cooperative cancellation requested while HTTP worker thread is still executing"
-                    .to_owned(),
-            ));
+        if matches!(self.state, ThreadedHttpStopState::Running) {
+            if !self.check_thread_exited() {
+                return Err(TransportError::IoFailed(
+                    "cooperative cancellation requested while HTTP worker thread is still executing"
+                        .to_owned(),
+                ));
+            }
+            drop(self.absorb_outcome_from_receiver());
         }
-        self.absorb_unconfirmed_stop_from_receiver();
-        if let Some(stop) = self.unconfirmed_stop.as_mut() {
-            stop.cancel()?;
-            self.unconfirmed_stop = None;
+        match &mut self.state {
+            ThreadedHttpStopState::ConfirmedStopped => Ok(()),
+            ThreadedHttpStopState::UnconfirmedWithHandle(stop) => {
+                stop.cancel()?;
+                self.state = ThreadedHttpStopState::ConfirmedStopped;
+                Ok(())
+            }
+            ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {
+                Err(TransportError::UnconfirmedTermination(
+                    "HTTP exchange termination remains unconfirmed without a stop handle"
+                        .to_owned(),
+                ))
+            }
         }
-        self.completed = true;
-        Ok(())
     }
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
-        if self.completed {
-            return HttpStopStatus::ConfirmedStopped;
+        if matches!(self.state, ThreadedHttpStopState::Running) {
+            if !self.check_thread_exited() {
+                return HttpStopStatus::StillRunning;
+            }
+            drop(self.absorb_outcome_from_receiver());
         }
-        if !self.check_thread_exited() {
-            return HttpStopStatus::StillRunning;
-        }
-        self.absorb_unconfirmed_stop_from_receiver();
-        if let Some(stop) = self.unconfirmed_stop.as_mut() {
-            return match stop.poll_stop_status() {
+        match &mut self.state {
+            ThreadedHttpStopState::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
+            ThreadedHttpStopState::UnconfirmedWithHandle(stop) => match stop.poll_stop_status() {
                 HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
-                    self.unconfirmed_stop = None;
-                    self.completed = true;
+                    self.state = ThreadedHttpStopState::ConfirmedStopped;
                     HttpStopStatus::ConfirmedStopped
                 }
                 HttpStopStatus::StillRunning => HttpStopStatus::StillRunning,
                 HttpStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
-            };
+            },
+            ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {
+                HttpStopStatus::Inconclusive
+            }
         }
-        self.completed = true;
-        HttpStopStatus::ConfirmedStopped
     }
 }
 
@@ -1688,7 +1723,9 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                         (Err(error), unconfirmed_stop)
                     }
                 };
-                if unconfirmed_stop.is_some() || !cancelled_worker.load(AtomicOrdering::Acquire) {
+                let must_deliver = unconfirmed_stop.is_some()
+                    || matches!(outcome, Err(TransportError::UnconfirmedTermination(_)));
+                if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(ThreadedHttpOutcome { result: outcome, unconfirmed_stop }));
                 }
             })
@@ -1697,10 +1734,9 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
 
         Ok(ThreadedHttpHandle {
             receiver: Some(rx),
-            unconfirmed_stop: None,
+            state: ThreadedHttpStopState::Running,
             exited_rx: Some(exited_rx),
             cancelled,
-            completed: false,
         })
     }
 }
@@ -3546,6 +3582,99 @@ mod tests {
                             b.poll_stop_status(),
                             super::super::HttpStopStatus::ConfirmedStopped
                         );
+                    }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_http_handle_retains_unconfirmed_termination_without_stop_handle() {
+            use std::sync::mpsc;
+
+            struct GatedNoHandleHttpUnconfirmed {
+                entered_tx: Option<mpsc::SyncSender<()>>,
+                release_rx: Option<mpsc::Receiver<()>>,
+            }
+
+            impl HttpTransport for GatedNoHandleHttpUnconfirmed {
+                fn post_json(
+                    &mut self,
+                    _request: &HttpRequest,
+                ) -> Result<HttpResponse, TransportError> {
+                    if let Some(tx) = self.entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.take() {
+                        let _ = rx.recv();
+                    }
+                    Err(TransportError::UnconfirmedTermination("cancelled race".to_owned()))
+                }
+            }
+
+            let checked =
+                sample_request(Vec::new(), r#"{"req":"unconfirmed-no-handle"}"#).map(|req| {
+                    // Case 1: FakeHttpTransport returns UnconfirmedTermination with no handle.
+                    let mut fake = FakeHttpTransport::new();
+                    fake.push_error(TransportError::UnconfirmedTermination("no handle".to_owned()));
+                    let mut spawner = ThreadedHttpTransportSpawner::new(fake);
+                    let handle = spawner.spawn_post_json(&req);
+                    assert!(handle.is_ok());
+                    if let Ok(mut h) = handle {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let err = loop {
+                            match h.try_poll() {
+                                Ok(None) => {
+                                    assert!(Instant::now() < deadline);
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                other => break other,
+                            }
+                        };
+                        assert_eq!(
+                            err,
+                            Err(TransportError::UnconfirmedTermination("no handle".to_owned()))
+                        );
+                        assert!(matches!(
+                            h.try_poll(),
+                            Err(TransportError::UnconfirmedTermination(_))
+                        ));
+                        assert!(matches!(
+                            h.cancel(),
+                            Err(TransportError::UnconfirmedTermination(_))
+                        ));
+                        assert_eq!(
+                            h.poll_stop_status(),
+                            super::super::HttpStopStatus::Inconclusive
+                        );
+                    }
+
+                    // Case 2: Cancel arrives before outcome delivery; error is NOT suppressed.
+                    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                    let shared = Arc::new(Mutex::new(GatedNoHandleHttpUnconfirmed {
+                        entered_tx: Some(entered_tx),
+                        release_rx: Some(release_rx),
+                    }));
+                    let mut cancel_spawner = ThreadedHttpTransportSpawner::new(shared);
+                    let handle2 = cancel_spawner.spawn_post_json(&req);
+                    assert!(handle2.is_ok());
+                    if let Ok(mut h2) = handle2 {
+                        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        assert!(h2.cancel().is_err());
+                        let _ = release_tx.send(());
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while h2.poll_stop_status() == super::super::HttpStopStatus::StillRunning {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(
+                            h2.poll_stop_status(),
+                            super::super::HttpStopStatus::Inconclusive
+                        );
+                        assert!(matches!(
+                            h2.cancel(),
+                            Err(TransportError::UnconfirmedTermination(_))
+                        ));
                     }
                 });
             assert_eq!(checked, Some(()));
