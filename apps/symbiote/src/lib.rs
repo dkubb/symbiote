@@ -536,8 +536,6 @@ mod tests {
 
         #[test]
         fn forwards_worker_mode_workspace_write_to_agy_and_codex_run_commands() {
-            use std::sync::{Arc, Mutex};
-
             let mut agy_fake = FakeProcessRunner::new();
             for note in ["p1", "v1"] {
                 agy_fake.push_stdout(
@@ -548,7 +546,7 @@ mod tests {
                     .to_string(),
                 );
             }
-            let agy_shared = Arc::new(Mutex::new(agy_fake));
+            let agy_shared = symbiote_adapter_cli::SharedProcessRunner::new(agy_fake);
             let agy_cmd = parse_cli_args([
                 "run",
                 "--provider",
@@ -560,8 +558,8 @@ mod tests {
             ]);
             assert!(agy_cmd.is_ok());
             if let Ok(cmd) = agy_cmd {
-                assert!(execute_command_with(&cmd, Arc::clone(&agy_shared), |_| None).is_ok());
-                let recorded = agy_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert!(execute_command_with(&cmd, agy_shared.clone(), |_| None).is_ok());
+                let recorded = agy_shared.inspect(|r| r.recorded().to_vec()).unwrap_or_default();
                 assert_eq!(recorded.len(), 2);
                 for spec in recorded {
                     assert_eq!(
@@ -584,7 +582,7 @@ mod tests {
                     .to_string(),
                 );
             }
-            let codex_shared = Arc::new(Mutex::new(codex_fake));
+            let codex_shared = symbiote_adapter_cli::SharedProcessRunner::new(codex_fake);
             let codex_cmd = parse_cli_args([
                 "run",
                 "--provider",
@@ -596,8 +594,8 @@ mod tests {
             ]);
             assert!(codex_cmd.is_ok());
             if let Ok(cmd) = codex_cmd {
-                assert!(execute_command_with(&cmd, Arc::clone(&codex_shared), |_| None).is_ok());
-                let recorded = codex_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert!(execute_command_with(&cmd, codex_shared.clone(), |_| None).is_ok());
+                let recorded = codex_shared.inspect(|r| r.recorded().to_vec()).unwrap_or_default();
                 assert_eq!(recorded.len(), 2);
                 for spec in recorded {
                     assert_eq!(
@@ -650,11 +648,10 @@ mod tests {
 
     mod dyn_process_runner {
         use std::sync::atomic::AtomicBool;
-        use std::sync::{Arc, Mutex};
 
         use symbiote_adapter_cli::{
             CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner, ProcessExit, ProcessOutput,
-            ProcessRunner, ProgramName,
+            ProcessRunner, ProgramName, SharedProcessRunner,
         };
 
         use super::super::DynProcessRunner;
@@ -663,8 +660,8 @@ mod tests {
         fn forwards_run_cancellable_to_inner_runner() {
             let mut fake = FakeProcessRunner::new();
             fake.push_stdout("ok");
-            let shared = Arc::new(Mutex::new(fake));
-            let mut inner = Arc::clone(&shared);
+            let shared = SharedProcessRunner::new(fake);
+            let mut inner = shared.clone();
             let spec = CommandSpec {
                 program: ProgramName::AGY,
                 args: CommandArgs::empty(),
@@ -672,12 +669,14 @@ mod tests {
                 working_dir: None,
             };
 
-            {
-                let _held = shared.lock();
-                let mut wrapper = DynProcessRunner(&mut inner);
-                let cancelled = AtomicBool::new(true);
-                assert_eq!(wrapper.run_cancellable(&spec, &cancelled), Ok(None));
-            }
+            assert_eq!(
+                shared.inspect(|_| {
+                    let mut wrapper = DynProcessRunner(&mut inner);
+                    let cancelled = AtomicBool::new(true);
+                    wrapper.run_cancellable(&spec, &cancelled)
+                }),
+                Ok(Ok(None))
+            );
 
             let mut wrapper = DynProcessRunner(&mut inner);
             let active = AtomicBool::new(false);

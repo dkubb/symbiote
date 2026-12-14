@@ -1624,12 +1624,12 @@ tasks:
 
         let mut part1_fake = FakeProcessRunner::new();
         part1_fake.push_stdout(agy_success_stdout("edit-1"));
-        let part1_shared = Arc::new(Mutex::new(part1_fake));
+        let part1_shared = symbiote_adapter_cli::SharedProcessRunner::new(part1_fake);
         let part1_opts = make_workspace_write_plan_opts(plan_path, state_dir);
         assert_eq!(
             execute_plan_with_spawner(
                 &part1_opts,
-                ThreadedProcessSpawner::new(Arc::clone(&part1_shared)),
+                ThreadedProcessSpawner::new(part1_shared.clone()),
                 std::thread::sleep,
                 |_| {},
             ),
@@ -1638,7 +1638,7 @@ tasks:
                 resumability: symbiote::BudgetStopResumability::Resumable,
             })
         );
-        let recorded = part1_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+        let recorded = part1_shared.inspect(|r| r.recorded().to_vec()).ok()?;
         assert_eq!(recorded.len(), 1);
         assert_eq!(
             &recorded[0].args.as_slice()[..5],
@@ -2024,10 +2024,10 @@ fn assert_durable_starter_catalog_resume(
     let mut part2_runner = FakeProcessRunner::new();
     part2_runner.push_stdout(post_resume_splice_stdout);
     part2_runner.push_stdout(agy_success_stdout("post-resume-remediated"));
-    let part2_shared = Arc::new(Mutex::new(part2_runner));
+    let part2_shared = symbiote_adapter_cli::SharedProcessRunner::new(part2_runner);
     let PlanExecutionOutput::Executed(resumed_summary) = execute_plan_with_spawner(
         &matched_resume,
-        ThreadedProcessSpawner::new(Arc::clone(&part2_shared)),
+        ThreadedProcessSpawner::new(part2_shared.clone()),
         std::thread::sleep,
         |_| {},
     )
@@ -2039,7 +2039,7 @@ fn assert_durable_starter_catalog_resume(
     assert!(resumed_summary.final_context.items().iter().any(|s| s == "diagnosed"));
     assert!(resumed_summary.final_context.items().iter().any(|s| s == "post-resume-diagnosed"));
     assert!(resumed_summary.final_context.items().iter().any(|s| s == "post-resume-remediated"));
-    let resumed_spec = part2_shared.lock().ok()?.recorded().first()?.clone();
+    let resumed_spec = part2_shared.inspect(|r| r.recorded().first().cloned()).ok()??;
     let resumed_prompt =
         format!("{}\n{}", resumed_spec.args.as_slice().join(" "), resumed_spec.stdin.as_str());
     assert!(resumed_prompt.contains("remediation"));
@@ -2092,10 +2092,10 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
         let mut mem_runner = FakeProcessRunner::new();
         mem_runner.push_stdout(splice_proposal_stdout.clone());
         mem_runner.push_stdout(agy_success_stdout("remediated"));
-        let mem_shared = Arc::new(Mutex::new(mem_runner));
+        let mem_shared = symbiote_adapter_cli::SharedProcessRunner::new(mem_runner);
         let PlanExecutionOutput::Executed(mem_summary) = execute_plan_with_spawner(
             &starter_opts,
-            ThreadedProcessSpawner::new(Arc::clone(&mem_shared)),
+            ThreadedProcessSpawner::new(mem_shared.clone()),
             std::thread::sleep,
             |_| {},
         )
@@ -2106,7 +2106,7 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
         assert_eq!(mem_summary.splices_admitted.into_inner(), 1);
         assert!(mem_summary.final_context.items().iter().any(|s| s == "diagnosed"));
         assert!(mem_summary.final_context.items().iter().any(|s| s == "remediated"));
-        let first_spec = mem_shared.lock().ok()?.recorded().first()?.clone();
+        let first_spec = mem_shared.inspect(|r| r.recorded().first().cloned()).ok()??;
         let first_prompt =
             format!("{}\n{}", first_spec.args.as_slice().join(" "), first_spec.stdin.as_str());
         assert!(first_prompt.contains("remediation"));

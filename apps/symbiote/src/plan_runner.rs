@@ -3999,14 +3999,14 @@ tasks:
                 let state_dir = tmp.state_dir("state-agy")?;
                 let mut agy_fake = FakeProcessRunner::new();
                 agy_fake.push_stdout(agy_ok("a-done"));
-                let agy_shared = Arc::new(Mutex::new(agy_fake));
+                let agy_shared = symbiote_adapter_cli::SharedProcessRunner::new(agy_fake);
                 let mut part1 = base_options(plan_path.clone());
                 part1.state_dir = Some(state_dir.clone());
                 part1.worker_mode = CliExecutionMode::WorkspaceWrite;
                 part1.max_ticks = MaxTicks::const_new::<4>();
                 let interrupted = execute_plan_with_spawner(
                     &part1,
-                    ThreadedProcessSpawner::new(Arc::clone(&agy_shared)),
+                    ThreadedProcessSpawner::new(agy_shared.clone()),
                     std::thread::sleep,
                     |_| {},
                 );
@@ -4017,7 +4017,7 @@ tasks:
                         resumability: BudgetStopResumability::Resumable,
                     })
                 );
-                let agy_recorded = agy_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                let agy_recorded = agy_shared.inspect(|r| r.recorded().to_vec()).ok()?;
                 assert_eq!(agy_recorded.len(), 1);
                 assert_eq!(
                     &agy_recorded[0].args.as_slice()[..5],
@@ -4047,13 +4047,13 @@ tasks:
                 // Resuming with matching workspace-write completes T-B.
                 let mut resume_fake = FakeProcessRunner::new();
                 resume_fake.push_stdout(agy_ok("b-done"));
-                let resume_shared = Arc::new(Mutex::new(resume_fake));
+                let resume_shared = symbiote_adapter_cli::SharedProcessRunner::new(resume_fake);
                 let mut matched_resume = part1;
                 matched_resume.resume = ResumeMode::Resume;
                 matched_resume.max_ticks = MaxTicks::const_new::<32>();
                 let resumed = execute_plan_with_spawner(
                     &matched_resume,
-                    ThreadedProcessSpawner::new(Arc::clone(&resume_shared)),
+                    ThreadedProcessSpawner::new(resume_shared.clone()),
                     std::thread::sleep,
                     |_| {},
                 )
@@ -4063,8 +4063,7 @@ tasks:
                     PlanExecutionOutput::Executed(summary)
                         if summary.worker_mode == CliExecutionMode::WorkspaceWrite
                 ));
-                let resume_recorded =
-                    resume_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                let resume_recorded = resume_shared.inspect(|r| r.recorded().to_vec()).ok()?;
                 assert_eq!(resume_recorded.len(), 1);
                 assert_eq!(
                     &resume_recorded[0].args.as_slice()[..5],
@@ -4096,13 +4095,13 @@ tasks:
                         .to_string(),
                     );
                 }
-                let codex_shared = Arc::new(Mutex::new(codex_fake));
+                let codex_shared = symbiote_adapter_cli::SharedProcessRunner::new(codex_fake);
                 let mut codex_opts = base_options(plan_path);
                 codex_opts.provider = CliProviderChoice::Codex;
                 codex_opts.worker_mode = CliExecutionMode::WorkspaceWrite;
                 let codex_out = execute_plan_with_spawner(
                     &codex_opts,
-                    ThreadedProcessSpawner::new(Arc::clone(&codex_shared)),
+                    ThreadedProcessSpawner::new(codex_shared.clone()),
                     std::thread::sleep,
                     |_| {},
                 )
@@ -4112,8 +4111,7 @@ tasks:
                     PlanExecutionOutput::Executed(summary)
                         if summary.worker_mode == CliExecutionMode::WorkspaceWrite
                 ));
-                let codex_recorded =
-                    codex_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                let codex_recorded = codex_shared.inspect(|r| r.recorded().to_vec()).ok()?;
                 assert_eq!(codex_recorded.len(), 2);
                 for spec in codex_recorded {
                     assert_eq!(

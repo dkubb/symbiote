@@ -4129,33 +4129,35 @@ mod tests {
                 // CurlHttpTransport forwards cancellation through its inner ProcessRunner.
                 let mut fake_runner = FakeProcessRunner::new();
                 fake_runner.push_stdout("{\"id\":\"ok\"}\n200");
-                let shared_runner = Arc::new(Mutex::new(fake_runner));
-                let mut curl = CurlHttpTransport::new(Arc::clone(&shared_runner));
+                let shared_runner = symbiote_adapter_cli::SharedProcessRunner::new(fake_runner);
+                let mut curl = CurlHttpTransport::new(shared_runner.clone());
                 assert_eq!(curl.post_json_cancellable(&req, &already_cancelled), Ok(None));
 
                 let curl_cancelled = Arc::new(AtomicBool::new(false));
                 let curl_barrier = Arc::new(Barrier::new(2));
-                let mut worker_curl = CurlHttpTransport::new(Arc::clone(&shared_runner));
+                let mut worker_curl = CurlHttpTransport::new(shared_runner.clone());
                 let worker_curl_cancelled = Arc::clone(&curl_cancelled);
                 let worker_curl_barrier = Arc::clone(&curl_barrier);
                 let worker_curl_req = req.clone();
 
-                let runner_guard = shared_runner.lock();
-                assert!(runner_guard.is_ok());
-                let curl_join = thread::spawn(move || {
-                    let _ = worker_curl_barrier.wait();
-                    worker_curl.post_json_cancellable(&worker_curl_req, &worker_curl_cancelled)
+                let curl_join_res = shared_runner.inspect(|_| {
+                    let curl_join = thread::spawn(move || {
+                        let _ = worker_curl_barrier.wait();
+                        worker_curl.post_json_cancellable(&worker_curl_req, &worker_curl_cancelled)
+                    });
+                    let _ = curl_barrier.wait();
+                    thread::sleep(Duration::from_millis(20));
+                    curl_cancelled.store(true, AtomicOrdering::Release);
+                    curl_join
                 });
-                let _ = curl_barrier.wait();
-                thread::sleep(Duration::from_millis(20));
-                curl_cancelled.store(true, AtomicOrdering::Release);
-                drop(runner_guard);
-
-                assert_eq!(curl_join.join().ok(), Some(Ok(None)));
-                if let Ok(locked) = shared_runner.lock() {
-                    assert_eq!(locked.recorded(), &[]);
-                    assert_eq!(locked.remaining(), 1);
+                assert!(curl_join_res.is_ok());
+                if let Ok(curl_join) = curl_join_res {
+                    assert_eq!(curl_join.join().ok(), Some(Ok(None)));
                 }
+                assert_eq!(
+                    shared_runner.inspect(|locked| (locked.recorded().len(), locked.remaining())),
+                    Ok((0, 1))
+                );
 
                 // Non-cancelled CurlHttpTransport::post_json_cancellable executes normally.
                 let live_flag = AtomicBool::new(false);
