@@ -98,6 +98,8 @@ pub struct ConcurrentAdapterChaosReport {
     pub threaded_spawner_verified: bool,
     /// Randomized causal linearizations verified via `verify_replay_confluence_with_contexts`.
     pub confluence_trials_passed: usize,
+    /// Persisted `Fact::JobSubmitted.deadline_epoch_ms` values in admission order.
+    pub submitted_deadlines: Vec<Option<symbiote_kernel::EpochMillis>>,
     /// Final `Context` items carried by the root `exit` `Token`.
     pub final_context_items: Vec<String>,
 }
@@ -440,7 +442,7 @@ fn format_llm_ok_body(delta: &str) -> String {
 }
 
 fn stage_concurrent_cli_job(
-    port: &mut ConcurrentCliWorkerPort<ChaosProcessSpawner>,
+    port: &mut ConcurrentCliWorkerPort<ChaosProcessSpawner, symbiote_runtime::ManualClock>,
     job: JobId,
     cap: CapabilityId,
     provider: CliProviderKind,
@@ -522,7 +524,7 @@ fn stage_concurrent_cli_job(
 }
 
 fn stage_concurrent_llm_job(
-    port: &mut ConcurrentOpenResponsesWorkerPort<ChaosHttpSpawner>,
+    port: &mut ConcurrentOpenResponsesWorkerPort<ChaosHttpSpawner, symbiote_runtime::ManualClock>,
     job: JobId,
     cap: CapabilityId,
     rng: &mut SimRng,
@@ -1028,8 +1030,12 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
     .map_err(SimError::Oracle)?;
     let mut cancelled_jobs = 0usize;
     let mut failed_jobs = 0usize;
+    let mut submitted_deadlines = Vec::new();
     for ev in &snapshot.accepted {
         match ev.payload() {
+            Fact::JobSubmitted { deadline_epoch_ms, .. } => {
+                submitted_deadlines.push(*deadline_epoch_ms);
+            }
             Fact::JobCancelled { .. } => cancelled_jobs += 1,
             Fact::JobFailed { .. } => failed_jobs += 1,
             _ => {}
@@ -1051,6 +1057,7 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
         failed_jobs,
         threaded_spawner_verified,
         confluence_trials_passed: conf.trials_passed,
+        submitted_deadlines,
         final_context_items,
     })
 }
@@ -1190,6 +1197,13 @@ where
     Err(SimError::TickBudgetExceeded { limit: MAX_CONC_TICKS })
 }
 
+fn seeded_concurrent_sim_clock(seed: u64) -> symbiote_runtime::ManualClock {
+    let origin = symbiote_kernel::EpochMillis::from_millis(
+        1_700_000_000_000u64.saturating_add(seed % 1_000_000),
+    );
+    symbiote_runtime::ManualClock::at_epoch(symbiote_runtime::MonotonicInstant::ZERO, origin)
+}
+
 /// Fuzz [`ConcurrentCliWorkerPort`] with [`CapabilityTaskRouter`] (both synthetic
 /// and per-task routed CLI invocations), multi-job concurrent in-flight polling,
 /// transient `kill()` errors (`CancelPending` retries), mid-flight crashes,
@@ -1213,9 +1227,10 @@ pub fn run_concurrent_cli_adapter_chaos(
     } else {
         CliExecutionMode::ReadOnly
     };
-    let port = ConcurrentCliWorkerPort::new(
+    let port = ConcurrentCliWorkerPort::with_clock(
         CliProviderConfig::new(provider).with_execution_mode(exec_mode),
         ChaosProcessSpawner::default(),
+        seeded_concurrent_sim_clock(seed),
         catalog_ids,
     )
     .with_task_router(build_cli_task_router());
@@ -1285,8 +1300,12 @@ pub fn run_concurrent_llm_adapter_chaos(
     let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
         return Err(SimError::SessionDidNotComplete(TickKind::Idle));
     };
-    let port =
-        ConcurrentOpenResponsesWorkerPort::new(cfg, ChaosHttpSpawner::default(), catalog_ids);
+    let port = ConcurrentOpenResponsesWorkerPort::with_clock(
+        cfg,
+        ChaosHttpSpawner::default(),
+        seeded_concurrent_sim_clock(seed),
+        catalog_ids,
+    );
     let shared = SharedPort::new(port);
     let shared_stage = shared.clone();
     let shared_count = shared.clone();
@@ -1471,6 +1490,30 @@ mod tests {
             let advanced = origin.saturating_add_millis(2_000);
             assert_eq!(port.current_epoch_millis(), Some(advanced));
             assert_eq!(port.next_job_deadline(target), Some(advanced.saturating_add_millis(9_000)));
+        }
+
+        #[test]
+        fn seeded_concurrent_cli_and_llm_chaos_persist_identical_deadlines_across_wall_time() {
+            let cli_a =
+                run_concurrent_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
+            let llm_a = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let cli_b =
+                run_concurrent_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
+            let llm_b = run_concurrent_llm_adapter_chaos(42, FaultProfile::chaos());
+
+            assert_eq!(cli_a, cli_b);
+            assert_eq!(llm_a, llm_b);
+            if let Ok(rep) = cli_a {
+                assert_ne!(rep.submitted_deadlines.len(), 0);
+                // Concurrent CLI workflow has both synthetic (None) and CLI (Some) jobs.
+                assert!(rep.submitted_deadlines.iter().any(Option::is_some));
+                assert!(rep.submitted_deadlines.iter().any(Option::is_none));
+            }
+            if let Ok(rep) = llm_a {
+                assert_ne!(rep.submitted_deadlines.len(), 0);
+                assert!(rep.submitted_deadlines.iter().all(Option::is_some));
+            }
         }
     }
 }
