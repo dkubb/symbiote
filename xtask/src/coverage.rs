@@ -115,6 +115,7 @@ fn build_command_specs_with(
         program: cargo_program.to_os_string(),
         args: vec![
             OsString::from("llvm-cov"),
+            OsString::from("nextest"),
             OsString::from("--workspace"),
             OsString::from("--all-targets"),
             OsString::from("--branch"),
@@ -766,6 +767,7 @@ mod tests {
             test_run.args,
             vec![
                 OsString::from("llvm-cov"),
+                OsString::from("nextest"),
                 OsString::from("--workspace"),
                 OsString::from("--all-targets"),
                 OsString::from("--branch"),
@@ -1017,12 +1019,16 @@ case \"$2\" in
     cat \"$FAKE_CARGO_JSON_FILE\"
     exit 0
     ;;
-  *)
+  nextest)
     if [ \"$FAKE_CARGO_MODE\" = \"fail-test\" ]; then
       printf 'simulated test failure\\n' >&2
       exit 8
     fi
     exit 0
+    ;;
+  *)
+    printf 'unexpected llvm-cov subcommand: %s\\n' \"$2\" >&2
+    exit 99
     ;;
 esac
 ";
@@ -1071,7 +1077,7 @@ esac
                 lines,
                 vec![
                     "nightly-2026-12-10|llvm-cov clean --workspace",
-                    "nightly-2026-12-10|llvm-cov --workspace --all-targets --branch --no-report",
+                    "nightly-2026-12-10|llvm-cov nextest --workspace --all-targets --branch --no-report",
                     "nightly-2026-12-10|llvm-cov report --json --summary-only",
                 ]
             );
