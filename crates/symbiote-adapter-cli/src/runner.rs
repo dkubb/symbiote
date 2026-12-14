@@ -1098,7 +1098,7 @@ fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
     Ok(parse_ps_group_has_only_zombies(&stdout, leader_pid).unwrap_or(false))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_ps_leader_is_zombie(stdout: &str) -> Option<bool> {
     let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
     let stat = lines.next()?;
@@ -1109,35 +1109,76 @@ fn parse_ps_leader_is_zombie(stdout: &str) -> Option<bool> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat_is_zombie(stat: &str) -> Option<bool> {
-    let after_comm = stat.rsplit_once(')')?.1;
-    let state = after_comm.split_whitespace().next()?;
-    Some(state == "Z" || state == "X")
+fn parse_proc_status_is_waitable_zombie(status: &str) -> Option<bool> {
+    let mut state_char: Option<char> = None;
+    let mut thread_count: Option<u32> = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            state_char = rest.trim().chars().next();
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            thread_count = rest.trim().parse::<u32>().ok().filter(|&count| count > 0);
+        }
+    }
+    let state = state_char?;
+    let threads = thread_count?;
+    Some((state == 'Z' || state == 'X') && threads == 1)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ps_linux_is_waitable_zombie(stdout: &str) -> Option<bool> {
+    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
+    let row = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut parts = row.split_whitespace();
+    let stat = parts.next()?;
+    let nlwp = parts.next()?.parse::<u32>().ok().filter(|&count| count > 0)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(stat.starts_with('Z') && nlwp == 1)
 }
 
 #[cfg(unix)]
 fn probe_leader_is_zombie(pid: u32) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(is_zombie) = parse_proc_stat_is_zombie(&stat)
-        {
-            return Ok(is_zombie);
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            return parse_proc_status_is_waitable_zombie(&status)
+                .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
         }
+        let pid_arg = pid.to_string();
+        let output = Command::new("/bin/ps")
+            .env_clear()
+            .args(["-o", "stat=,nlwp=", "-p", &pid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("failed to inspect child process state"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return parse_ps_linux_is_waitable_zombie(&stdout)
+            .ok_or_else(|| io::Error::other("malformed ps output while probing child state"));
     }
-    let pid_arg = pid.to_string();
-    let output = Command::new("/bin/ps")
-        .env_clear()
-        .args(["-o", "stat=", "-p", &pid_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("failed to inspect child process state"));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid_arg = pid.to_string();
+        let output = Command::new("/bin/ps")
+            .env_clear()
+            .args(["-o", "stat=", "-p", &pid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("failed to inspect child process state"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_ps_leader_is_zombie(&stdout).unwrap_or(false))
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_ps_leader_is_zombie(&stdout).unwrap_or(false))
 }
 
 fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
@@ -3423,8 +3464,8 @@ mod tests {
             #[test]
             fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
                 use super::super::super::{
-                    parse_proc_stat_is_zombie, parse_ps_group_has_only_zombies,
-                    parse_ps_leader_is_zombie,
+                    parse_proc_status_is_waitable_zombie, parse_ps_group_has_only_zombies,
+                    parse_ps_leader_is_zombie, parse_ps_linux_is_waitable_zombie,
                 };
 
                 assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n", 42), Some(true));
@@ -3443,9 +3484,47 @@ mod tests {
                 assert_eq!(parse_ps_leader_is_zombie("Z+\n"), Some(true));
                 assert_eq!(parse_ps_leader_is_zombie("S\n"), Some(false));
                 assert_eq!(parse_ps_leader_is_zombie(""), None);
-                assert_eq!(parse_proc_stat_is_zombie("42 (my (cmd)) Z 1 42"), Some(true));
-                assert_eq!(parse_proc_stat_is_zombie("42 (sh) S 1 42"), Some(false));
-                assert_eq!(parse_proc_stat_is_zombie("malformed"), None);
+
+                // Linux /proc/<pid>/status: zombie leader with live subthreads (Threads: 2)
+                // MUST NOT report waitable exit (pthread_exit false positive prevention).
+                assert_eq!(
+                    parse_proc_status_is_waitable_zombie(
+                        "Name:\tworker\nState:\tZ (zombie)\nThreads:\t2\n"
+                    ),
+                    Some(false)
+                );
+                assert_eq!(
+                    parse_proc_status_is_waitable_zombie(
+                        "Name:\tworker\nState:\tZ (zombie)\nThreads:\t1\n"
+                    ),
+                    Some(true)
+                );
+                assert_eq!(
+                    parse_proc_status_is_waitable_zombie(
+                        "Name:\tworker\nState:\tX (dead)\nThreads:\t1\n"
+                    ),
+                    Some(true)
+                );
+                assert_eq!(
+                    parse_proc_status_is_waitable_zombie(
+                        "Name:\tworker\nState:\tS (sleeping)\nThreads:\t1\n"
+                    ),
+                    Some(false)
+                );
+                assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\n"), None);
+                assert_eq!(
+                    parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t0\n"),
+                    None
+                );
+                assert_eq!(parse_proc_status_is_waitable_zombie("malformed"), None);
+
+                // Linux ps fallback also requires nlwp == 1 alongside Z state.
+                assert_eq!(parse_ps_linux_is_waitable_zombie("Z 2\n"), Some(false));
+                assert_eq!(parse_ps_linux_is_waitable_zombie("Z+ 1\n"), Some(true));
+                assert_eq!(parse_ps_linux_is_waitable_zombie("S 1\n"), Some(false));
+                assert_eq!(parse_ps_linux_is_waitable_zombie("Z 0\n"), None);
+                assert_eq!(parse_ps_linux_is_waitable_zombie("Z\n"), None);
+                assert_eq!(parse_ps_linux_is_waitable_zombie(""), None);
             }
 
             #[test]
