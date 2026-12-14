@@ -2460,7 +2460,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
 #[derive(Debug)]
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
-    done_rx: Option<mpsc::Receiver<()>>,
+    join_handle: Option<thread::JoinHandle<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
     completed: bool,
@@ -2475,22 +2475,14 @@ impl ThreadedProcessHandle {
     }
 
     fn check_thread_exited(&mut self) -> bool {
-        if self.completed {
-            return true;
+        if self.join_handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return false;
         }
-        let exited = match self.done_rx.as_ref() {
-            None => true,
-            Some(rx) => match rx.try_recv() {
-                Ok(()) | Err(TryRecvError::Disconnected) => true,
-                Err(TryRecvError::Empty) => false,
-            },
-        };
-        if exited {
-            self.completed = true;
-            self.done_rx = None;
-            self.resource_tx = None;
+        if let Some(finished) = self.join_handle.take() {
+            drop(finished.join());
         }
-        exited
+        self.resource_tx = None;
+        true
     }
 }
 
@@ -2499,31 +2491,20 @@ impl SpawnedProcess for ThreadedProcessHandle {
         if self.completed {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         }
-        let Some(receiver) = self.receiver.as_ref() else {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
-        };
-        match receiver.try_recv() {
-            Ok(result) => {
-                self.completed = true;
-                self.receiver = None;
-                self.done_rx = None;
-                self.resource_tx = None;
-                result.map(Some)
-            }
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => {
-                self.completed = true;
-                self.receiver = None;
-                self.done_rx = None;
-                self.resource_tx = None;
-                Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
-            }
+        if !self.check_thread_exited() {
+            return Ok(None);
+        }
+        self.completed = true;
+        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
+            Some(result) => result.map(Some),
+            None => Err(ProcessError::IoFailed("worker thread exited without output".to_owned())),
         }
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.cancelled.store(true, AtomicOrdering::Release);
         if self.check_thread_exited() {
+            self.completed = true;
             self.receiver = None;
             return Ok(());
         }
@@ -2535,6 +2516,7 @@ impl SpawnedProcess for ThreadedProcessHandle {
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         if self.check_thread_exited() {
+            self.completed = true;
             self.receiver = None;
             ProcessStopStatus::ConfirmedStopped
         } else {
@@ -2637,51 +2619,43 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<Result<ProcessOutput, ProcessError>>(1);
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
 
-        let _handle = thread::Builder::new()
+        let join_handle = thread::Builder::new()
             .spawn(move || {
-                // `_done_tx` is declared first so it drops last — strictly after `runner`
-                // and `_retained_resources` finish dropping (even on early return or panic).
-                let _done_tx = done_tx;
-                let outcome = {
-                    let _retained_resources = resource_rx;
-                    if cancelled_worker.load(AtomicOrdering::Acquire) {
-                        return;
-                    }
-                    let result = match timeout {
-                        Some((limit, Some(budget_ms))) => {
-                            match runner.run_cancellable_with_budget(
-                                &owned_spec,
-                                limit,
-                                budget_ms,
-                                &cancelled_worker,
-                            ) {
-                                Ok(Some(output)) => Ok(output),
-                                Ok(None) => return,
-                                Err(err) => Err(err),
-                            }
-                        }
-                        Some((limit, None)) => {
-                            match runner.run_cancellable_with_timeout(
-                                &owned_spec,
-                                limit,
-                                &cancelled_worker,
-                            ) {
-                                Ok(Some(output)) => Ok(output),
-                                Ok(None) => return,
-                                Err(err) => Err(err),
-                            }
-                        }
-                        None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
+                let _retained_resources = resource_rx;
+                if cancelled_worker.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let outcome = match timeout {
+                    Some((limit, Some(budget_ms))) => {
+                        match runner.run_cancellable_with_budget(
+                            &owned_spec,
+                            limit,
+                            budget_ms,
+                            &cancelled_worker,
+                        ) {
                             Ok(Some(output)) => Ok(output),
                             Ok(None) => return,
                             Err(err) => Err(err),
-                        },
-                    };
-                    drop(runner);
-                    result
+                        }
+                    }
+                    Some((limit, None)) => {
+                        match runner.run_cancellable_with_timeout(
+                            &owned_spec,
+                            limit,
+                            &cancelled_worker,
+                        ) {
+                            Ok(Some(output)) => Ok(output),
+                            Ok(None) => return,
+                            Err(err) => Err(err),
+                        }
+                    }
+                    None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
+                        Ok(Some(output)) => Ok(output),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
+                    },
                 };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(outcome));
@@ -2694,7 +2668,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
 
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
-            done_rx: Some(done_rx),
+            join_handle: Some(join_handle),
             resource_tx: Some(resource_tx),
             cancelled,
             completed: false,
@@ -5554,37 +5528,74 @@ mod tests {
 
         #[test]
         fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
+            use std::sync::mpsc;
+
+            struct GatedSharedRunner {
+                inner: FakeProcessRunner,
+                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+            }
+
+            impl ProcessRunner for GatedSharedRunner {
+                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if let Some((entered_tx, release_rx)) = self.gate.take() {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                    self.inner.run(spec)
+                }
+            }
+
             let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("blocker-response");
             fake.push_stdout("first-response");
             fake.push_stdout("second-response");
-            let shared = Arc::new(Mutex::new(fake));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let shared = Arc::new(Mutex::new(GatedSharedRunner {
+                inner: fake,
+                gate: Some((entered_tx, release_rx)),
+            }));
             let mut spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
 
-            let checked = sample_spec("cli-cancelled", &[], "skip")
+            let checked = sample_spec("cli-blocker", &[], "hold")
+                .zip(sample_spec("cli-cancelled", &[], "skip"))
                 .zip(sample_spec("cli-live", &[], "run"))
-                .map(|(cancelled_spec, live_spec)| {
-                    let guard = shared.lock();
-                    assert!(guard.is_ok());
+                .map(|((blocker_spec, cancelled_spec), live_spec)| {
+                    let blocker_handle = spawner.spawn(&blocker_spec);
+                    assert!(blocker_handle.is_ok());
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
                     let cancelled_handle = spawner.spawn(&cancelled_spec);
                     assert!(cancelled_handle.is_ok());
-                    // Give the spawned worker time to reach the held mutex before cancelling.
-                    thread::sleep(Duration::from_millis(20));
 
-                    if let Ok(mut handle) = cancelled_handle {
-                        // While the mutex is still held, the worker thread is still active:
-                        // kill() sets cancellation but MUST NOT confirm stop yet.
-                        assert!(handle.kill().is_err());
-                        assert!(handle.is_cancelled());
+                    if let (Ok(mut blocker), Ok(mut cancelled)) = (blocker_handle, cancelled_handle)
+                    {
+                        // Blocker deterministically holds the shared mutex right now.
+                        assert!(blocker.kill().is_err());
+                        assert!(blocker.is_cancelled());
                         assert_eq!(
-                            handle.poll_stop_status(),
+                            blocker.poll_stop_status(),
                             super::super::ProcessStopStatus::StillRunning
                         );
-                        drop(guard);
+                        // Cancel the queued sibling before releasing the mutex.
+                        drop(cancelled.kill());
+                        assert!(cancelled.is_cancelled());
 
-                        // Once unlocked, the worker observes cancellation and exits cleanly.
+                        let _ = release_tx.send(());
+
                         let deadline = Instant::now() + Duration::from_secs(5);
-                        while handle.poll_stop_status()
+                        while blocker.poll_stop_status()
+                            != super::super::ProcessStopStatus::ConfirmedStopped
+                        {
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for blocker worker to exit"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(blocker.kill(), Ok(()));
+
+                        while cancelled.poll_stop_status()
                             != super::super::ProcessStopStatus::ConfirmedStopped
                         {
                             assert!(
@@ -5593,9 +5604,9 @@ mod tests {
                             );
                             thread::sleep(Duration::from_millis(1));
                         }
-                        assert_eq!(handle.kill(), Ok(()));
+                        assert_eq!(cancelled.kill(), Ok(()));
                     } else {
-                        drop(guard);
+                        let _ = release_tx.send(());
                     }
 
                     let live_handle = spawner.spawn(&live_spec);
@@ -5606,10 +5617,143 @@ mod tests {
                     }
 
                     if let Ok(locked) = shared.lock() {
-                        assert_eq!(locked.recorded(), &[live_spec]);
-                        assert_eq!(locked.remaining(), 1);
+                        assert_eq!(locked.inner.recorded(), &[blocker_spec, live_spec]);
+                        assert_eq!(locked.inner.remaining(), 1);
                     }
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct DropGate {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Drop for DropGate {
+            fn drop(&mut self) {
+                let _ = self.entered_tx.send(());
+                if let Ok(mut guard) = self.release_rx.lock()
+                    && let Some(rx) = guard.take()
+                {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct DropBlockingRunner {
+            run_entered_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            return_output: Option<ProcessOutput>,
+            _drop_gate: Option<Arc<DropGate>>,
+            pending_gate: Arc<Mutex<Option<DropGate>>>,
+        }
+
+        impl ProcessRunner for DropBlockingRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::NoScriptedResponse)
+            }
+
+            fn prepare_threaded(&mut self, _spec: &CommandSpec) -> Self {
+                let gate =
+                    self.pending_gate.lock().ok().and_then(|mut slot| slot.take()).map(Arc::new);
+                Self {
+                    run_entered_tx: self.run_entered_tx.clone(),
+                    return_output: self.return_output.clone(),
+                    _drop_gate: gate,
+                    pending_gate: Arc::new(Mutex::new(None)),
+                }
+            }
+
+            fn run_cancellable(
+                &mut self,
+                _spec: &CommandSpec,
+                cancelled: &std::sync::atomic::AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                if let Some(tx) = self.run_entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(output) = self.return_output.clone() {
+                    return Ok(Some(output));
+                }
+                while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                Ok(None)
+            }
+        }
+
+        #[test]
+        fn threaded_handle_waits_for_drop_completion_on_early_cancel_return() {
+            use std::sync::mpsc;
+
+            let checked = sample_spec("cli-drop-cancel", &[], "").map(|cancel_spec| {
+                let (run_tx, run_rx) = mpsc::sync_channel::<()>(1);
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let runner = DropBlockingRunner {
+                    run_entered_tx: Some(run_tx),
+                    return_output: None,
+                    _drop_gate: None,
+                    pending_gate: Arc::new(Mutex::new(Some(DropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                };
+                let mut spawner = ThreadedProcessSpawner::new(runner);
+                let handle = spawner.spawn(&cancel_spec);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(run_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(h.kill().is_err());
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::StillRunning);
+                    assert_eq!(h.try_wait(), Ok(None));
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != super::super::ProcessStopStatus::ConfirmedStopped
+                    {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(h.kill(), Ok(()));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_handle_waits_for_drop_completion_on_normal_result() {
+            use std::sync::mpsc;
+
+            let checked = sample_spec("cli-drop-ok", &[], "").map(|ok_spec| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "after-drop".to_owned(),
+                    stderr: String::new(),
+                };
+                let runner = DropBlockingRunner {
+                    run_entered_tx: None,
+                    return_output: Some(expected.clone()),
+                    _drop_gate: None,
+                    pending_gate: Arc::new(Mutex::new(Some(DropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                };
+                let mut spawner = ThreadedProcessSpawner::new(runner);
+                let handle = spawner.spawn(&ok_spec);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.try_wait(), Ok(None));
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::StillRunning);
+                    let _ = release_tx.send(());
+                    let result = poll_until_done(&mut h, Duration::from_secs(5));
+                    assert_eq!(result, Ok(expected));
+                }
+            });
             assert_eq!(checked, Some(()));
         }
 
