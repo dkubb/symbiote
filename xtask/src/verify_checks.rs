@@ -6939,18 +6939,43 @@ const MAX_IMPORT_CANDIDATES: usize = 64;
 struct ImportTarget {
     path: Vec<String>,
     absolute: bool,
+    cfg: CfgExpr,
 }
 
-fn push_unique_candidate(out: &mut Vec<Vec<String>>, cand: Vec<String>) {
-    if !cand.is_empty() && out.len() < MAX_IMPORT_CANDIDATES && !out.contains(&cand) {
-        out.push(cand);
+fn push_unique_resolved(out: &mut Vec<(Vec<String>, CfgExpr)>, path: Vec<String>, cfg: CfgExpr) {
+    if path.is_empty() || !cfg.is_possibly_satisfiable() {
+        return;
+    }
+    if let Some((_, existing_cfg)) = out.iter_mut().find(|(p, _)| *p == path) {
+        *existing_cfg = CfgExpr::or(existing_cfg.clone(), cfg);
+    } else if out.len() < MAX_IMPORT_CANDIDATES {
+        out.push((path, cfg));
     }
 }
 
 fn push_unique_target(out: &mut Vec<ImportTarget>, cand: ImportTarget) {
-    if !cand.path.is_empty() && out.len() < MAX_IMPORT_CANDIDATES && !out.contains(&cand) {
+    if cand.path.is_empty() || !cand.cfg.is_possibly_satisfiable() {
+        return;
+    }
+    if let Some(existing) =
+        out.iter_mut().find(|t| t.path == cand.path && t.absolute == cand.absolute)
+    {
+        existing.cfg = CfgExpr::or(existing.cfg.clone(), cand.cfg);
+    } else if out.len() < MAX_IMPORT_CANDIDATES {
         out.push(cand);
     }
+}
+
+fn restrict_targets_by_not_cfg(targets: &mut Vec<ImportTarget>, shadow_cfg: &CfgExpr) {
+    let not_shadow = shadow_cfg.clone().negate();
+    let mut kept = Vec::with_capacity(targets.len());
+    for mut target in targets.drain(..) {
+        target.cfg = CfgExpr::and(target.cfg, not_shadow.clone());
+        if target.cfg.is_possibly_satisfiable() {
+            kept.push(target);
+        }
+    }
+    *targets = kept;
 }
 
 #[derive(Debug, Clone)]
@@ -6958,7 +6983,7 @@ struct ImportScope {
     crate_ident: String,
     parent: Option<Box<Self>>,
     aliases: BTreeMap<String, Vec<ImportTarget>>,
-    local_defs: BTreeMap<String, Vec<String>>,
+    local_defs: BTreeMap<String, Vec<ImportTarget>>,
     super_glob_aliases: BTreeMap<String, Vec<ImportTarget>>,
     globs: Vec<ImportTarget>,
 }
@@ -6983,16 +7008,71 @@ impl ImportScope {
                 globs: Vec::new(),
             }
         };
-        scope.collect_items(inherited_cfg, items);
+        scope.collect_items(inherited_cfg, items, inherit_all_from_parent);
         scope.resolve_chained_aliases();
         scope
     }
 
-    fn collect_items(&mut self, inherited_cfg: &CfgExpr, items: &[syn::Item]) {
-        for item in items {
-            if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
-                continue;
+    fn shadow_inherited_name(&mut self, name: &str, shadow_cfg: &CfgExpr) {
+        if let Some(entries) = self.aliases.get_mut(name) {
+            restrict_targets_by_not_cfg(entries, shadow_cfg);
+        }
+        if let Some(entries) = self.local_defs.get_mut(name) {
+            restrict_targets_by_not_cfg(entries, shadow_cfg);
+        }
+        if let Some(entries) = self.super_glob_aliases.get_mut(name) {
+            restrict_targets_by_not_cfg(entries, shadow_cfg);
+        }
+    }
+
+    fn inherit_super_glob_from(&mut self, ancestor_levels: usize, item_cfg: &CfgExpr) {
+        let mut ancestor = self.parent.as_deref();
+        for _ in 1..ancestor_levels {
+            ancestor = ancestor.and_then(|s| s.parent.as_deref());
+        }
+        let Some(ancestor_scope) = ancestor else {
+            return;
+        };
+        for map in [
+            &ancestor_scope.aliases,
+            &ancestor_scope.local_defs,
+            &ancestor_scope.super_glob_aliases,
+        ] {
+            for (k, targets) in map {
+                let slot = self.super_glob_aliases.entry(k.clone()).or_default();
+                for target in targets {
+                    let combined = CfgExpr::and(target.cfg.clone(), item_cfg.clone());
+                    push_unique_target(
+                        slot,
+                        ImportTarget {
+                            path: target.path.clone(),
+                            absolute: target.absolute,
+                            cfg: combined,
+                        },
+                    );
+                }
             }
+        }
+        for g in &ancestor_scope.globs {
+            let combined = CfgExpr::and(g.cfg.clone(), item_cfg.clone());
+            push_unique_target(
+                &mut self.globs,
+                ImportTarget { path: g.path.clone(), absolute: g.absolute, cfg: combined },
+            );
+        }
+    }
+
+    fn collect_items(
+        &mut self,
+        inherited_cfg: &CfgExpr,
+        items: &[syn::Item],
+        shadow_inherited: bool,
+    ) {
+        let mut item_use_entries: Vec<(SynUseBinding, CfgExpr)> = Vec::new();
+        for item in items {
+            let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+                continue;
+            };
             let local_ident = match item {
                 syn::Item::Trait(i) => Some(&i.ident),
                 syn::Item::TraitAlias(i) => Some(&i.ident),
@@ -7005,22 +7085,36 @@ impl ImportScope {
             };
             if let Some(ident) = local_ident {
                 let name = unraw_ident(ident);
-                self.local_defs.insert(name.clone(), vec![self.crate_ident.clone(), name]);
+                if shadow_inherited {
+                    self.shadow_inherited_name(&name, &item_cfg);
+                }
+                let target = ImportTarget {
+                    path: vec![self.crate_ident.clone(), name.clone()],
+                    absolute: true,
+                    cfg: item_cfg.clone(),
+                };
+                push_unique_target(self.local_defs.entry(name).or_default(), target);
+            }
+            for binding in collect_item_use_bindings(std::iter::once(item)) {
+                item_use_entries.push((binding, item_cfg.clone()));
             }
         }
-        let bindings = collect_item_use_bindings(
-            items
-                .iter()
-                .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
-        );
-        let parent = self.parent.as_deref();
 
-        for binding in &bindings {
-            let expanded = Self::expand_binding_prefixes(&self.crate_ident, parent, binding);
+        for (binding, item_cfg) in &item_use_entries {
+            let expanded = {
+                let parent = self.parent.as_deref();
+                Self::expand_binding_prefixes(&self.crate_ident, parent, binding, item_cfg)
+            };
             match &binding.local_name {
                 Some(local) => {
                     if !expanded.is_empty() {
-                        self.aliases.insert(local.clone(), expanded);
+                        if shadow_inherited {
+                            self.shadow_inherited_name(local, item_cfg);
+                        }
+                        let slot = self.aliases.entry(local.clone()).or_default();
+                        for target in expanded {
+                            push_unique_target(slot, target);
+                        }
                     }
                 }
                 None => {
@@ -7028,30 +7122,7 @@ impl ImportScope {
                         && !binding.path.is_empty()
                         && binding.path.iter().all(|seg| seg == "super")
                     {
-                        let mut ancestor = parent;
-                        for _ in 1..binding.path.len() {
-                            ancestor = ancestor.and_then(|s| s.parent.as_deref());
-                        }
-                        if let Some(ancestor_scope) = ancestor {
-                            for (k, v) in &ancestor_scope.aliases {
-                                self.super_glob_aliases
-                                    .entry(k.clone())
-                                    .or_insert_with(|| v.clone());
-                            }
-                            for (k, v) in &ancestor_scope.local_defs {
-                                self.super_glob_aliases.entry(k.clone()).or_insert_with(|| {
-                                    vec![ImportTarget { path: v.clone(), absolute: true }]
-                                });
-                            }
-                            for (k, v) in &ancestor_scope.super_glob_aliases {
-                                self.super_glob_aliases
-                                    .entry(k.clone())
-                                    .or_insert_with(|| v.clone());
-                            }
-                            for g in &ancestor_scope.globs {
-                                push_unique_target(&mut self.globs, g.clone());
-                            }
-                        }
+                        self.inherit_super_glob_from(binding.path.len(), item_cfg);
                     } else {
                         for prefix in expanded {
                             push_unique_target(&mut self.globs, prefix);
@@ -7064,7 +7135,7 @@ impl ImportScope {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "recursive include absorption threads package, source paths, cfg, cycle guard, and alias collector"
+        reason = "recursive include absorption threads package, source paths, cfg, shadowing mode, cycle guard, and alias collector"
     )]
     fn absorb_included_items(
         &mut self,
@@ -7073,8 +7144,9 @@ impl ImportScope {
         file_dir: &Path,
         inherited_cfg: &CfgExpr,
         items: &[syn::Item],
+        shadow_inherited: bool,
         active_includes: &mut BTreeSet<PathBuf>,
-        mut extra_type_aliases: Option<&mut Vec<(String, syn::Path)>>,
+        mut extra_type_aliases: Option<&mut Vec<(String, syn::Path, CfgExpr)>>,
     ) -> Result<(), String> {
         let mut absorbed_any = false;
         for item in items {
@@ -7101,7 +7173,7 @@ impl ImportScope {
                 let Some(inc_cfg) = conjoin_attrs_cfg(&item_cfg, &parsed.attrs) else {
                     return Ok(());
                 };
-                self.collect_items(&inc_cfg, &parsed.items);
+                self.collect_items(&inc_cfg, &parsed.items, shadow_inherited);
                 if let Some(aliases_out) = extra_type_aliases.as_deref_mut() {
                     collect_type_alias_paths(&parsed.items, &inc_cfg, aliases_out);
                 }
@@ -7113,6 +7185,7 @@ impl ImportScope {
                     inc_dir,
                     &inc_cfg,
                     &parsed.items,
+                    shadow_inherited,
                     active_includes,
                     extra_type_aliases.as_deref_mut(),
                 )
@@ -7126,10 +7199,39 @@ impl ImportScope {
         Ok(())
     }
 
+    fn apply_replacements(
+        target: &ImportTarget,
+        skip_prefix: usize,
+        disallowed_first: &str,
+        replacements: &[ImportTarget],
+        covered_cfg: &mut CfgExpr,
+        out: &mut Vec<ImportTarget>,
+    ) {
+        for replacement in replacements {
+            if replacement.path.first().map(String::as_str) == Some(disallowed_first) {
+                continue;
+            }
+            let combined_cfg = CfgExpr::and(target.cfg.clone(), replacement.cfg.clone());
+            if combined_cfg.is_possibly_satisfiable() {
+                let mut rebuilt = replacement.path.clone();
+                rebuilt.extend(target.path.iter().skip(skip_prefix).cloned());
+                push_unique_target(
+                    out,
+                    ImportTarget {
+                        path: rebuilt,
+                        absolute: replacement.absolute,
+                        cfg: combined_cfg,
+                    },
+                );
+                *covered_cfg = CfgExpr::or(covered_cfg.clone(), replacement.cfg.clone());
+            }
+        }
+    }
+
     fn expand_alias_target(
         target: &ImportTarget,
         snapshot: &BTreeMap<String, Vec<ImportTarget>>,
-        local_defs: &BTreeMap<String, Vec<String>>,
+        local_defs: &BTreeMap<String, Vec<ImportTarget>>,
         super_glob_aliases: &BTreeMap<String, Vec<ImportTarget>>,
         out: &mut Vec<ImportTarget>,
     ) {
@@ -7142,72 +7244,57 @@ impl ImportScope {
                 push_unique_target(out, target.clone());
                 return;
             };
-            if let Some(local) = local_defs.get(second) {
-                let mut rebuilt = local.clone();
-                rebuilt.extend(target.path.iter().skip(2).cloned());
-                push_unique_target(out, ImportTarget { path: rebuilt, absolute: true });
-                return;
+            let mut covered = CfgExpr::False;
+            if let Some(locals) = local_defs.get(second) {
+                Self::apply_replacements(target, 2, "self", locals, &mut covered, out);
             }
             if let Some(replacements) = snapshot.get(second) {
-                let mut expanded_any = false;
-                for replacement in replacements {
-                    if replacement.path.first().map(String::as_str) != Some("self") {
-                        let mut rebuilt = replacement.path.clone();
-                        rebuilt.extend(target.path.iter().skip(2).cloned());
-                        push_unique_target(
-                            out,
-                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
-                        );
-                        expanded_any = true;
-                    }
-                }
-                if expanded_any {
-                    return;
-                }
+                Self::apply_replacements(target, 2, "self", replacements, &mut covered, out);
             }
-            if let Some(replacements) = super_glob_aliases.get(second) {
-                let mut expanded_any = false;
-                for replacement in replacements {
-                    if replacement.path.first().map(String::as_str) != Some("self") {
-                        let mut rebuilt = replacement.path.clone();
-                        rebuilt.extend(target.path.iter().skip(2).cloned());
-                        push_unique_target(
-                            out,
-                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
-                        );
-                        expanded_any = true;
-                    }
-                }
-                if expanded_any {
-                    return;
-                }
+            let after_explicit = CfgExpr::and(target.cfg.clone(), covered.clone().negate());
+            if after_explicit.is_possibly_satisfiable()
+                && let Some(replacements) = super_glob_aliases.get(second)
+            {
+                let rem_target = ImportTarget {
+                    path: target.path.clone(),
+                    absolute: target.absolute,
+                    cfg: after_explicit,
+                };
+                Self::apply_replacements(&rem_target, 2, "self", replacements, &mut covered, out);
             }
-            push_unique_target(out, target.clone());
+            let remainder = CfgExpr::and(target.cfg.clone(), covered.negate());
+            if remainder.is_possibly_satisfiable() {
+                push_unique_target(
+                    out,
+                    ImportTarget {
+                        path: target.path.clone(),
+                        absolute: target.absolute,
+                        cfg: remainder,
+                    },
+                );
+            }
             return;
         }
         if let Some(first) = target.path.first() {
+            let mut covered = CfgExpr::False;
             if let Some(replacements) = snapshot.get(first) {
-                let mut expanded_any = false;
-                for replacement in replacements {
-                    if replacement.path.first() != Some(first) {
-                        let mut rebuilt = replacement.path.clone();
-                        rebuilt.extend(target.path.iter().skip(1).cloned());
-                        push_unique_target(
-                            out,
-                            ImportTarget { path: rebuilt, absolute: replacement.absolute },
-                        );
-                        expanded_any = true;
-                    }
-                }
-                if expanded_any {
-                    return;
-                }
-            } else if let Some(local) = local_defs.get(first) {
-                let mut rebuilt = local.clone();
-                rebuilt.extend(target.path.iter().skip(1).cloned());
-                push_unique_target(out, ImportTarget { path: rebuilt, absolute: true });
-                return;
+                Self::apply_replacements(target, 1, first, replacements, &mut covered, out);
             }
+            if let Some(locals) = local_defs.get(first) {
+                Self::apply_replacements(target, 1, first, locals, &mut covered, out);
+            }
+            let remainder = CfgExpr::and(target.cfg.clone(), covered.negate());
+            if remainder.is_possibly_satisfiable() {
+                push_unique_target(
+                    out,
+                    ImportTarget {
+                        path: target.path.clone(),
+                        absolute: target.absolute,
+                        cfg: remainder,
+                    },
+                );
+            }
+            return;
         }
         push_unique_target(out, target.clone());
     }
@@ -7257,12 +7344,17 @@ impl ImportScope {
         crate_ident: &str,
         parent: Option<&Self>,
         binding: &SynUseBinding,
+        item_cfg: &CfgExpr,
     ) -> Vec<ImportTarget> {
         if binding.path.is_empty() {
             return Vec::new();
         }
         if binding.leading_colon {
-            return vec![ImportTarget { path: binding.path.clone(), absolute: true }];
+            return vec![ImportTarget {
+                path: binding.path.clone(),
+                absolute: true,
+                cfg: item_cfg.clone(),
+            }];
         }
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
         match segs.as_slice() {
@@ -7270,22 +7362,26 @@ impl ImportScope {
                 let mut out = Vec::with_capacity(1 + rest.len());
                 out.push(crate_ident.to_owned());
                 out.extend(rest.iter().map(|s| (*s).to_owned()));
-                vec![ImportTarget { path: out, absolute: true }]
+                vec![ImportTarget { path: out, absolute: true, cfg: item_cfg.clone() }]
             }
             ["self", rest @ ..] => {
                 if rest.is_empty() {
                     Vec::new()
                 } else {
-                    vec![ImportTarget { path: binding.path.clone(), absolute: false }]
+                    vec![ImportTarget {
+                        path: binding.path.clone(),
+                        absolute: false,
+                        cfg: item_cfg.clone(),
+                    }]
                 }
             }
             ["super", rest @ ..] => {
                 if let Some(parent_scope) = parent {
                     let tail: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
                     return parent_scope
-                        .resolve_segments(&tail)
+                        .resolve_segments(&tail, item_cfg)
                         .into_iter()
-                        .map(|path| ImportTarget { path, absolute: true })
+                        .map(|(path, cfg)| ImportTarget { path, absolute: true, cfg })
                         .collect();
                 }
                 if rest.is_empty() {
@@ -7294,22 +7390,35 @@ impl ImportScope {
                     vec![ImportTarget {
                         path: rest.iter().map(|s| (*s).to_owned()).collect(),
                         absolute: false,
+                        cfg: item_cfg.clone(),
                     }]
                 }
             }
-            _ => vec![ImportTarget { path: binding.path.clone(), absolute: false }],
+            _ => vec![ImportTarget {
+                path: binding.path.clone(),
+                absolute: false,
+                cfg: item_cfg.clone(),
+            }],
         }
     }
 
-    fn resolve_segments(&self, segs: &[String]) -> Vec<Vec<String>> {
-        self.resolve_segments_in_scope(segs, true)
+    fn resolve_segments(
+        &self,
+        segs: &[String],
+        query_cfg: &CfgExpr,
+    ) -> Vec<(Vec<String>, CfgExpr)> {
+        self.resolve_segments_in_scope(segs, query_cfg, true)
     }
 
     fn resolve_segments_in_scope(
         &self,
         segs: &[String],
+        query_cfg: &CfgExpr,
         allow_extern_root: bool,
-    ) -> Vec<Vec<String>> {
+    ) -> Vec<(Vec<String>, CfgExpr)> {
+        if !query_cfg.is_possibly_satisfiable() {
+            return Vec::new();
+        }
         let Some((first, tail)) = segs.split_first() else {
             return Vec::new();
         };
@@ -7317,61 +7426,91 @@ impl ImportScope {
             let mut out = Vec::with_capacity(segs.len());
             out.push(self.crate_ident.clone());
             out.extend(tail.iter().cloned());
-            return vec![out];
+            return vec![(out, query_cfg.clone())];
         }
         if first == "self" {
-            return self.resolve_segments_in_scope(tail, false);
+            return self.resolve_segments_in_scope(tail, query_cfg, false);
         }
         if first == "super" {
             if let Some(parent_scope) = &self.parent {
-                return parent_scope.resolve_segments(tail);
+                return parent_scope.resolve_segments(tail, query_cfg);
             }
-            return if tail.is_empty() { Vec::new() } else { vec![tail.to_vec()] };
-        }
-        if let Some(alias_targets) = self.aliases.get(first) {
-            let mut out = Vec::new();
-            for target in alias_targets {
-                let mut rebuilt = target.path.clone();
-                rebuilt.extend(tail.iter().cloned());
-                push_unique_candidate(&mut out, rebuilt);
-            }
-            return out;
-        }
-        if let Some(local_target) = self.local_defs.get(first) {
-            let mut out = local_target.clone();
-            out.extend(tail.iter().cloned());
-            return vec![out];
-        }
-        if let Some(super_targets) = self.super_glob_aliases.get(first) {
-            let mut out = Vec::new();
-            for target in super_targets {
-                let mut rebuilt = target.path.clone();
-                rebuilt.extend(tail.iter().cloned());
-                push_unique_candidate(&mut out, rebuilt);
-            }
-            return out;
+            return if tail.is_empty() {
+                Vec::new()
+            } else {
+                vec![(tail.to_vec(), query_cfg.clone())]
+            };
         }
         let mut candidates = Vec::new();
+        let mut explicit_covered = CfgExpr::False;
+        if let Some(alias_targets) = self.aliases.get(first) {
+            for target in alias_targets {
+                let combined = CfgExpr::and(query_cfg.clone(), target.cfg.clone());
+                if combined.is_possibly_satisfiable() {
+                    let mut rebuilt = target.path.clone();
+                    rebuilt.extend(tail.iter().cloned());
+                    push_unique_resolved(&mut candidates, rebuilt, combined);
+                    explicit_covered = CfgExpr::or(explicit_covered, target.cfg.clone());
+                }
+            }
+        }
+        if let Some(local_targets) = self.local_defs.get(first) {
+            for target in local_targets {
+                let combined = CfgExpr::and(query_cfg.clone(), target.cfg.clone());
+                if combined.is_possibly_satisfiable() {
+                    let mut rebuilt = target.path.clone();
+                    rebuilt.extend(tail.iter().cloned());
+                    push_unique_resolved(&mut candidates, rebuilt, combined);
+                    explicit_covered = CfgExpr::or(explicit_covered, target.cfg.clone());
+                }
+            }
+        }
+        let after_explicit = CfgExpr::and(query_cfg.clone(), explicit_covered.negate());
+        if !after_explicit.is_possibly_satisfiable() {
+            return candidates;
+        }
+        let mut super_covered = CfgExpr::False;
+        if let Some(super_targets) = self.super_glob_aliases.get(first) {
+            for target in super_targets {
+                let combined = CfgExpr::and(after_explicit.clone(), target.cfg.clone());
+                if combined.is_possibly_satisfiable() {
+                    let mut rebuilt = target.path.clone();
+                    rebuilt.extend(tail.iter().cloned());
+                    push_unique_resolved(&mut candidates, rebuilt, combined);
+                    super_covered = CfgExpr::or(super_covered, target.cfg.clone());
+                }
+            }
+        }
+        let after_super = CfgExpr::and(after_explicit, super_covered.negate());
+        if !after_super.is_possibly_satisfiable() {
+            return candidates;
+        }
         if allow_extern_root && segs.len() >= 2 {
-            push_unique_candidate(&mut candidates, segs.to_vec());
+            push_unique_resolved(&mut candidates, segs.to_vec(), after_super.clone());
         }
         for glob in &self.globs {
-            let mut candidate = glob.path.clone();
-            candidate.extend(segs.iter().cloned());
-            push_unique_candidate(&mut candidates, candidate);
+            let combined = CfgExpr::and(after_super.clone(), glob.cfg.clone());
+            if combined.is_possibly_satisfiable() {
+                let mut candidate = glob.path.clone();
+                candidate.extend(segs.iter().cloned());
+                push_unique_resolved(&mut candidates, candidate, combined);
+            }
         }
         candidates
     }
 
-    fn resolve_path(&self, path: &syn::Path) -> Vec<Vec<String>> {
+    fn resolve_path(&self, path: &syn::Path, query_cfg: &CfgExpr) -> Vec<(Vec<String>, CfgExpr)> {
+        if !query_cfg.is_possibly_satisfiable() {
+            return Vec::new();
+        }
         let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
         if segs.is_empty() {
             return Vec::new();
         }
         if path.leading_colon.is_some() {
-            return vec![segs];
+            return vec![(segs, query_cfg.clone())];
         }
-        self.resolve_segments(&segs)
+        self.resolve_segments(&segs, query_cfg)
     }
 }
 
@@ -7434,6 +7573,7 @@ fn collect_sim_impls_in_file(
             file_dir,
             &file_cfg,
             &parsed.items,
+            false,
             &mut include_cycle,
             None,
         )?;
@@ -7479,8 +7619,10 @@ fn collect_sim_impls_in_items(
         match item {
             syn::Item::Impl(item_impl) => {
                 if let Some((trait_path, _)) = &item_impl.trait_ {
-                    for candidate in scope.resolve_path(trait_path) {
-                        if let Some(key) = expected_port_paths.get(&candidate) {
+                    for (candidate, effective_cfg) in scope.resolve_path(trait_path, &item_cfg) {
+                        if effective_cfg.is_definitely_satisfiable()
+                            && let Some(key) = expected_port_paths.get(&candidate)
+                        {
                             implemented.insert(key.clone());
                         }
                     }
@@ -7558,6 +7700,7 @@ fn collect_sim_impls_in_mod(
                 file_dir,
                 &branch_cfg,
                 mod_items,
+                false,
                 &mut include_cycle,
                 None,
             )?;
@@ -8262,17 +8405,17 @@ fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
 fn collect_type_alias_paths(
     items: &[syn::Item],
     inherited_cfg: &CfgExpr,
-    out: &mut Vec<(String, syn::Path)>,
+    out: &mut Vec<(String, syn::Path, CfgExpr)>,
 ) {
     for item in items {
-        if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
-        }
+        };
         if let syn::Item::Type(item_type) = item
             && let syn::Type::Path(type_path) = item_type.ty.as_ref()
             && type_path.qself.is_none()
         {
-            out.push((unraw_ident(&item_type.ident), type_path.path.clone()));
+            out.push((unraw_ident(&item_type.ident), type_path.path.clone(), item_cfg));
         }
     }
 }
@@ -8280,10 +8423,10 @@ fn collect_type_alias_paths(
 fn extend_scope_with_type_aliases(
     scope: &mut ImportScope,
     items: &[syn::Item],
-    extra_aliases: &[(String, syn::Path)],
+    extra_aliases: &[(String, syn::Path, CfgExpr)],
     inherited_cfg: &CfgExpr,
 ) {
-    let mut type_aliases: Vec<(String, syn::Path)> = Vec::new();
+    let mut type_aliases: Vec<(String, syn::Path, CfgExpr)> = Vec::new();
     collect_type_alias_paths(items, inherited_cfg, &mut type_aliases);
     type_aliases.extend(extra_aliases.iter().cloned());
     if type_aliases.is_empty() {
@@ -8292,22 +8435,28 @@ fn extend_scope_with_type_aliases(
     let max_iters = (type_aliases.len() + 2).max(8);
     for _ in 0..max_iters {
         let mut changed = false;
-        for (alias, rhs_path) in &type_aliases {
+        for (alias, rhs_path, alias_cfg) in &type_aliases {
             let mut candidates = Vec::new();
-            for resolved in scope.resolve_path(rhs_path) {
+            for (resolved, effective_cfg) in scope.resolve_path(rhs_path, alias_cfg) {
                 let is_self_local = resolved.len() == 2
                     && resolved[0] == scope.crate_ident
                     && resolved[1] == *alias;
                 if !is_self_local {
                     push_unique_target(
                         &mut candidates,
-                        ImportTarget { path: resolved, absolute: true },
+                        ImportTarget { path: resolved, absolute: true, cfg: effective_cfg },
                     );
                 }
             }
-            if !candidates.is_empty() && scope.aliases.get(alias) != Some(&candidates) {
-                scope.aliases.insert(alias.clone(), candidates);
-                changed = true;
+            if !candidates.is_empty() {
+                let slot = scope.aliases.entry(alias.clone()).or_default();
+                let before = slot.clone();
+                for cand in candidates {
+                    push_unique_target(slot, cand);
+                }
+                if *slot != before {
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -8359,6 +8508,7 @@ fn scan_file_for_concrete_ports(
             file_dir,
             &file_cfg,
             &parsed.items,
+            false,
             &mut include_cycle,
             Some(&mut extra_aliases),
         )?;
@@ -8442,6 +8592,7 @@ impl ConcretePortScanCtx<'_> {
         path: &syn::Path,
         scope: &ImportScope,
         self_port: Option<ConcreteRealWorldPort>,
+        query_cfg: &CfgExpr,
     ) -> Option<ConcreteRealWorldPort> {
         let raw_segs: Vec<String> =
             path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
@@ -8459,7 +8610,7 @@ impl ConcretePortScanCtx<'_> {
             }
             return None;
         }
-        for candidate in scope.resolve_path(path) {
+        for (candidate, _) in scope.resolve_path(path, query_cfg) {
             if let Some(info) = self.match_resolved_type(&candidate) {
                 return Some(info.port);
             }
@@ -8480,6 +8631,7 @@ impl ConcretePortScanCtx<'_> {
         path: &syn::Path,
         scope: &ImportScope,
         self_port: Option<ConcreteRealWorldPort>,
+        query_cfg: &CfgExpr,
     ) -> Option<ConcreteRealWorldPort> {
         let raw_segs: Vec<String> =
             path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
@@ -8489,7 +8641,7 @@ impl ConcretePortScanCtx<'_> {
         {
             return Some(port);
         }
-        for candidate in scope.resolve_path(path) {
+        for (candidate, _) in scope.resolve_path(path, query_cfg) {
             if let Some(info) = self.match_resolved_type(&candidate) {
                 return Some(info.port);
             }
@@ -8549,7 +8701,7 @@ fn scan_impl_items_for_concrete_ports(
 ) -> Result<(), String> {
     let impl_self_port = match item_impl.self_ty.as_ref() {
         syn::Type::Path(tp) if tp.qself.is_none() => {
-            ctx.match_type_path(&tp.path, scope, self_port)
+            ctx.match_type_path(&tp.path, scope, self_port, item_cfg)
         }
         _ => None,
     };
@@ -8651,6 +8803,7 @@ fn scan_mod_for_concrete_ports(
                 ctx.file_dir,
                 &branch_cfg,
                 mod_items,
+                false,
                 &mut include_cycle,
                 Some(&mut extra_aliases),
             )?;
@@ -8752,6 +8905,7 @@ fn scan_block_for_concrete_ports(
             ctx.file_dir,
             inherited_cfg,
             &local_items,
+            true,
             &mut include_cycle,
             Some(&mut extra_aliases),
         )?;
@@ -8880,7 +9034,12 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if let Some(qself) = &expr_path.qself {
             if let syn::Type::Path(tp) = qself.ty.as_ref()
                 && tp.qself.is_none()
-                && let Some(port) = self.ctx.match_type_path(&tp.path, self.scope, self.self_port)
+                && let Some(port) = self.ctx.match_type_path(
+                    &tp.path,
+                    self.scope,
+                    self.self_port,
+                    &self.inherited_cfg,
+                )
             {
                 let item_name = expr_path.path.segments.last().map(|s| unraw_ident(&s.ident));
                 let is_constructing = if let Some(item_name) = item_name.as_deref() {
@@ -8913,7 +9072,12 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
             syn::visit::visit_expr_path(self, expr_path);
             return;
         }
-        if let Some(port) = self.ctx.match_expr_path(&expr_path.path, self.scope, self.self_port) {
+        if let Some(port) = self.ctx.match_expr_path(
+            &expr_path.path,
+            self.scope,
+            self.self_port,
+            &self.inherited_cfg,
+        ) {
             let line = expr_path.path.segments.first().map_or(1, |s| s.ident.span().start().line);
             self.ctx.record_match(port, line);
             return;
@@ -8925,8 +9089,12 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
         }
-        if let Some(port) = self.ctx.match_type_path(&expr_struct.path, self.scope, self.self_port)
-        {
+        if let Some(port) = self.ctx.match_type_path(
+            &expr_struct.path,
+            self.scope,
+            self.self_port,
+            &self.inherited_cfg,
+        ) {
             let line = expr_struct.path.segments.first().map_or(1, |s| s.ident.span().start().line);
             self.ctx.record_match(port, line);
             if self.ctx.violation.is_some() {
@@ -14055,6 +14223,72 @@ runs:
                 "use self::rt::ClockPort;\n",
                 "struct Sim;\n",
                 "impl ClockPort for Sim {}\n",
+            ),
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_include_imports_do_not_leak_across_contradictory_cfgs() -> Result<(), String> {
+        let dir = TempDir::new("cond-include-import-cfg")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write("crates/symbiote-sim/src/imports.inc", "use demo_rt::ClockPort as Bound;\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg(feature = \"x\")]\n",
+                "include!(\"imports.inc\");\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "trait Bound {}\n",
+                "struct Sim;\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "impl Bound for Sim {}\n",
+            ),
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected conditional include import not to leak into contradictory cfg impl".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Direct conditional `use` also must not leak into contradictory `#[cfg(not(...))]` impl.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg(feature = \"x\")]\n",
+                "use demo_rt::ClockPort as Bound;\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "trait Bound {}\n",
+                "struct Sim;\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "impl Bound for Sim {}\n",
+            ),
+        )?;
+        let direct_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected conditional use import not to leak into contradictory cfg impl".to_owned()
+            })?;
+        assert!(direct_err.contains("demo-rt::ClockPort"), "unexpected error: {direct_err}");
+
+        // Matching `#[cfg(feature = "x")]` on both include and impl satisfies parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "#[cfg(feature = \"x\")]\n",
+                "include!(\"imports.inc\");\n",
+                "#[cfg(not(feature = \"x\"))]\n",
+                "trait Bound {}\n",
+                "struct Sim;\n",
+                "#[cfg(feature = \"x\")]\n",
+                "impl Bound for Sim {}\n",
             ),
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
