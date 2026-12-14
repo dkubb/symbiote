@@ -1632,19 +1632,6 @@ fn build_persisted_plan_bindings(
     }
 }
 
-#[cfg(unix)]
-fn sync_plan_bindings_dir(dir: &Path) -> Result<(), AppError> {
-    File::open(dir).and_then(|dir_file| dir_file.sync_all()).map_err(|err| AppError::Io {
-        operation: "sync plan bindings directory",
-        detail: format!("`{}`: {err}", dir.display()),
-    })
-}
-
-#[cfg(not(unix))]
-const fn sync_plan_bindings_dir(_dir: &Path) -> Result<(), AppError> {
-    Ok(())
-}
-
 struct SerializedPlanBindings {
     bytes: Vec<u8>,
 }
@@ -1702,7 +1689,7 @@ fn plan_path_identity_check(
 #[cfg(unix)]
 #[derive(Debug)]
 struct PlanDirAnchor {
-    _handle: File,
+    handle: File,
     dev: u64,
     ino: u64,
 }
@@ -1724,7 +1711,7 @@ impl PlanDirAnchor {
             operation: "inspect plan state directory",
             detail: format!("`{}`: {err}", dir.display()),
         })?;
-        Ok(Self { _handle: handle, dev: meta.dev(), ino: meta.ino() })
+        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
     }
 
     fn open(dir: &Path) -> Result<Self, AppError> {
@@ -1743,6 +1730,20 @@ impl PlanDirAnchor {
     fn ensure_matches(&self, dir: &Path) -> Result<(), AppError> {
         ensure_plan_dir_identity_matches(self.check_path(dir), dir)
     }
+
+    fn sync_all_with<F>(&self, dir: &Path, sync_fn: F) -> Result<(), AppError>
+    where
+        F: FnOnce(&File) -> io::Result<()>,
+    {
+        sync_fn(&self.handle).map_err(|err| AppError::Io {
+            operation: "sync plan bindings directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })
+    }
+
+    fn sync_all(&self, dir: &Path) -> Result<(), AppError> {
+        self.sync_all_with(dir, File::sync_all)
+    }
 }
 
 #[cfg(not(unix))]
@@ -1760,6 +1761,10 @@ impl PlanDirAnchor {
     }
 
     const fn ensure_matches(&self, _dir: &Path) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    const fn sync_all(&self, _dir: &Path) -> Result<(), AppError> {
         Ok(())
     }
 }
@@ -1920,6 +1925,27 @@ where
     )
 }
 
+fn rollback_owned_plan_file_with_sync<R, S>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    path: &Path,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<(), String>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    let removed =
+        remove_owned_plan_file_with(dir_anchor, state_dir, file_identity, path, remove_fn)?;
+    if removed {
+        sync_dir_fn(dir_anchor, state_dir)
+            .map_err(|err| format!("sync directory after rollback: {err}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn create_temp_plan_bindings_file_with<'a, O, M>(
     tmp_path: &'a Path,
@@ -2025,7 +2051,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
 ) -> Result<(), AppError>
 where
     W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
-    S: FnOnce(&Path) -> Result<(), AppError>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
     R: FnMut(&Path) -> io::Result<()>,
     B: FnOnce(&Path),
 {
@@ -2071,16 +2097,17 @@ where
                 &target_path,
                 "verify published plan bindings file",
             )?;
-            match (ops.sync_dir)(state_dir) {
+            match (ops.sync_dir)(dir_anchor, state_dir) {
                 Ok(()) => Ok(()),
-                Err(sync_err) => match remove_owned_plan_file_with(
+                Err(sync_err) => match rollback_owned_plan_file_with_sync(
                     dir_anchor,
                     state_dir,
                     tmp_identity,
                     &target_path,
                     &mut ops.remove,
+                    &mut ops.sync_dir,
                 ) {
-                    Ok(_) => Err(sync_err),
+                    Ok(()) => Err(sync_err),
                     Err(rollback_err) => Err(AppError::Io {
                         operation: "sync plan bindings directory",
                         detail: format!(
@@ -2092,14 +2119,15 @@ where
             }
         }
         (Ok(()), Err(unlink_err)) => {
-            let detail = match remove_owned_plan_file_with(
+            let detail = match rollback_owned_plan_file_with_sync(
                 dir_anchor,
                 state_dir,
                 tmp_identity,
                 &target_path,
                 &mut ops.remove,
+                &mut ops.sync_dir,
             ) {
-                Ok(_) => format!("`{}`: {unlink_err}", tmp_path.display()),
+                Ok(()) => format!("`{}`: {unlink_err}", tmp_path.display()),
                 Err(rollback_err) => format!(
                     "`{}`: {unlink_err}; failed to roll back `{}`: {rollback_err}",
                     tmp_path.display(),
@@ -2134,7 +2162,7 @@ fn save_plan_bindings_bytes_with_ops<W, S, R>(
 ) -> Result<(), AppError>
 where
     W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
-    S: FnOnce(&Path) -> Result<(), AppError>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
     R: FnMut(&Path) -> io::Result<()>,
 {
     let dir_anchor = PlanDirAnchor::open(state_dir)?;
@@ -2148,7 +2176,7 @@ fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
     sync_dir_fn: F,
 ) -> Result<(), AppError>
 where
-    F: FnOnce(&Path) -> Result<(), AppError>,
+    F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
     save_plan_bindings_bytes_with_anchor_and_ops(
         state_dir,
@@ -2170,7 +2198,7 @@ fn save_plan_bindings_bytes_with_dir_sync<F>(
     sync_dir_fn: F,
 ) -> Result<(), AppError>
 where
-    F: FnOnce(&Path) -> Result<(), AppError>,
+    F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
     let dir_anchor = PlanDirAnchor::open(state_dir)?;
     save_plan_bindings_bytes_with_anchor_and_dir_sync(state_dir, &dir_anchor, encoded, sync_dir_fn)
@@ -2183,7 +2211,7 @@ fn save_plan_bindings_with_dir_sync<F>(
     sync_dir_fn: F,
 ) -> Result<(), AppError>
 where
-    F: FnOnce(&Path) -> Result<(), AppError>,
+    F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
     let encoded = SerializedPlanBindings::try_encode(bindings)?;
     save_plan_bindings_bytes_with_dir_sync(state_dir, &encoded, sync_dir_fn)
@@ -2191,7 +2219,7 @@ where
 
 #[cfg(test)]
 fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
-    save_plan_bindings_with_dir_sync(state_dir, bindings, sync_plan_bindings_dir)
+    save_plan_bindings_with_dir_sync(state_dir, bindings, PlanDirAnchor::sync_all)
 }
 
 fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
@@ -2610,7 +2638,7 @@ where
                     canonical_dir,
                     &dir_anchor,
                     encoded_bindings,
-                    sync_plan_bindings_dir,
+                    PlanDirAnchor::sync_all,
                 )?;
                 Ok(())
             },
@@ -5229,13 +5257,23 @@ tasks:
                 let state_dir = tmp.path.join("state");
                 fs::create_dir(&state_dir).ok()?;
 
-                let err =
-                    super::super::save_plan_bindings_with_dir_sync(&state_dir, &bindings, |dir| {
-                        Err(AppError::Io {
-                            operation: "sync plan bindings directory",
-                            detail: format!("`{}`: simulated EIO", dir.display()),
-                        })
-                    });
+                let mut sync_calls = 0usize;
+                let err = super::super::save_plan_bindings_with_dir_sync(
+                    &state_dir,
+                    &bindings,
+                    |anchor, dir| {
+                        sync_calls += 1;
+                        if sync_calls == 1 {
+                            Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: format!("`{}`: simulated EIO", dir.display()),
+                            })
+                        } else {
+                            anchor.sync_all(dir)
+                        }
+                    },
+                );
+                assert_eq!(sync_calls, 2);
                 assert!(matches!(
                     err,
                     Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
@@ -5243,13 +5281,50 @@ tasks:
                 ));
                 assert!(!state_dir.join("plan_bindings.json").exists());
 
+                // Rollback directory-sync failure is propagated alongside the primary sync error.
+                let mut fail_both_calls = 0usize;
+                let err_both = super::super::save_plan_bindings_with_dir_sync(
+                    &state_dir,
+                    &bindings,
+                    |_, dir| {
+                        fail_both_calls += 1;
+                        if fail_both_calls == 1 {
+                            Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: format!("`{}`: primary EIO", dir.display()),
+                            })
+                        } else {
+                            Err(AppError::Io {
+                                operation: "sync plan bindings directory",
+                                detail: format!("`{}`: rollback EIO", dir.display()),
+                            })
+                        }
+                    },
+                );
+                assert_eq!(fail_both_calls, 2);
+                assert!(matches!(
+                    err_both,
+                    Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                        if detail.contains("primary EIO")
+                            && detail.contains("sync directory after rollback")
+                            && detail.contains("rollback EIO")
+                ));
+                assert!(!state_dir.join("plan_bindings.json").exists());
+
                 #[cfg(unix)]
                 {
-                    let missing = tmp.path.join("no-such-dir");
+                    let vanished_dir = tmp.path.join("vanished-sync-dir");
+                    fs::create_dir(&vanished_dir).ok()?;
+                    let vanished_anchor = super::super::PlanDirAnchor::open(&vanished_dir).ok()?;
                     assert!(matches!(
-                        super::super::sync_plan_bindings_dir(&missing),
-                        Err(AppError::Io { operation: "sync plan bindings directory", .. })
+                        vanished_anchor.sync_all_with(&vanished_dir, |_| {
+                            Err(io::Error::other("fd sync fail"))
+                        }),
+                        Err(AppError::Io { operation: "sync plan bindings directory", ref detail })
+                            if detail.contains("fd sync fail")
                     ));
+                    fs::remove_dir(&vanished_dir).ok()?;
+                    assert_eq!(vanished_anchor.sync_all(&vanished_dir), Ok(()));
                 }
                 Some(())
             })();
@@ -5288,7 +5363,7 @@ tasks:
                             write_and_sync: |_: &mut fs::File, _: &[u8]| {
                                 Err(io::Error::other("simulated write fail"))
                             },
-                            sync_dir: super::super::sync_plan_bindings_dir,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
                             remove: super::super::remove_plan_path,
                         },
                     ),
@@ -5303,20 +5378,24 @@ tasks:
                             write_and_sync: |_: &mut fs::File, _: &[u8]| {
                                 Err(io::Error::other("simulated write fail"))
                             },
-                            sync_dir: super::super::sync_plan_bindings_dir,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
                             remove: |_: &Path| Err(io::Error::other("tmp unlink denied")),
                         },
                     ),
                     Err(AppError::Io { operation: "write temporary plan bindings file", ref detail })
                         if detail.contains("tmp unlink denied")
                 ));
+                let mut unlink_rb_sync_calls = 0usize;
                 assert!(matches!(
                     super::super::save_plan_bindings_bytes_with_ops(
                         &state_dir,
                         &encoded,
                         super::super::PlanBindingsSaveOps {
                             write_and_sync: super::super::write_and_sync_plan_file,
-                            sync_dir: super::super::sync_plan_bindings_dir,
+                            sync_dir: |anchor: &super::super::PlanDirAnchor, d: &Path| {
+                                unlink_rb_sync_calls += 1;
+                                anchor.sync_all(d)
+                            },
                             remove: |p: &Path| {
                                 if p == bindings_path {
                                     fs::remove_file(p)
@@ -5329,6 +5408,7 @@ tasks:
                     Err(AppError::Io { operation: "remove temporary plan bindings file", ref detail })
                         if detail.contains("tmp remove denied")
                 ));
+                assert_eq!(unlink_rb_sync_calls, 1);
                 assert!(!bindings_path.exists());
                 Some(())
             })();
@@ -5365,7 +5445,7 @@ tasks:
                         &encoded,
                         super::super::PlanBindingsSaveOps {
                             write_and_sync: super::super::write_and_sync_plan_file,
-                            sync_dir: super::super::sync_plan_bindings_dir,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
                             remove: |_: &Path| Err(io::Error::other("all removes denied")),
                         },
                     ),
@@ -5378,7 +5458,7 @@ tasks:
                         &encoded,
                         super::super::PlanBindingsSaveOps {
                             write_and_sync: super::super::write_and_sync_plan_file,
-                            sync_dir: super::super::sync_plan_bindings_dir,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
                             remove: |_: &Path| Err(io::Error::other("post-link tmp remove denied")),
                         },
                     ),
@@ -5392,10 +5472,12 @@ tasks:
                         &encoded,
                         super::super::PlanBindingsSaveOps {
                             write_and_sync: super::super::write_and_sync_plan_file,
-                            sync_dir: |dir: &Path| Err(AppError::Io {
-                                operation: "sync plan bindings directory",
-                                detail: format!("`{}`: simulated sync err", dir.display()),
-                            }),
+                            sync_dir: |_: &super::super::PlanDirAnchor, dir: &Path| Err(
+                                AppError::Io {
+                                    operation: "sync plan bindings directory",
+                                    detail: format!("`{}`: simulated sync err", dir.display()),
+                                }
+                            ),
                             remove: |p: &Path| {
                                 if p == bindings_path {
                                     Err(io::Error::other("target rollback denied"))
@@ -6302,7 +6384,7 @@ tasks:
                     },
                     super::super::PlanBindingsSaveOps {
                         write_and_sync: super::super::write_and_sync_plan_file,
-                        sync_dir: super::super::sync_plan_bindings_dir,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
                         remove: super::super::remove_plan_path,
                     },
                 );
@@ -6327,7 +6409,7 @@ tasks:
                     |_| {},
                     super::super::PlanBindingsSaveOps {
                         write_and_sync: super::super::write_and_sync_plan_file,
-                        sync_dir: super::super::sync_plan_bindings_dir,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
                         remove: |p: &Path| {
                             fs::remove_file(p)?;
                             fs::remove_file(&target2)?;
@@ -6381,7 +6463,7 @@ tasks:
                     |_| {},
                     super::super::PlanBindingsSaveOps {
                         write_and_sync: super::super::write_and_sync_plan_file,
-                        sync_dir: |_: &Path| {
+                        sync_dir: |_: &super::super::PlanDirAnchor, _: &Path| {
                             drop(fs::remove_file(&target3));
                             drop(fs::write(&target3, replacement));
                             Err(AppError::Io {
@@ -6411,7 +6493,7 @@ tasks:
                     |_| {},
                     super::super::PlanBindingsSaveOps {
                         write_and_sync: super::super::write_and_sync_plan_file,
-                        sync_dir: super::super::sync_plan_bindings_dir,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
                         remove: |_: &Path| {
                             drop(fs::remove_file(&target4));
                             drop(fs::write(&target4, replacement));
@@ -6425,6 +6507,41 @@ tasks:
                         if detail.contains("refused to unlink replaced")
                 ));
                 assert_eq!(fs::read(&target4).ok().as_deref(), Some(&replacement[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn rollback_owned_plan_file_skips_dir_sync_when_target_already_missing() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-rollback-already-missing").ok()?;
+                let anchor = super::super::PlanDirAnchor::open(&tmp.path).ok()?;
+                let target = tmp.path.join("plan_bindings.json");
+                let file = fs::File::create(&target).ok()?;
+                let identity = super::super::PlanFileIdentity::from_file_with(
+                    &file,
+                    &target,
+                    fs::File::metadata,
+                )
+                .ok()?;
+                drop(file);
+                fs::remove_file(&target).ok()?;
+                let mut sync_calls = 0usize;
+                let res = super::super::rollback_owned_plan_file_with_sync(
+                    &anchor,
+                    &tmp.path,
+                    identity,
+                    &target,
+                    &mut super::super::remove_plan_path,
+                    &mut |_: &super::super::PlanDirAnchor, _: &Path| {
+                        sync_calls += 1;
+                        Ok(())
+                    },
+                );
+                assert_eq!(res, Ok(()));
+                assert_eq!(sync_calls, 0);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
