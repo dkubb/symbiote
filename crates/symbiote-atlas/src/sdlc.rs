@@ -488,7 +488,10 @@ mod tests {
     }
 
     mod sdlc_full_pipeline_pattern {
+        use symbiote_petri::TransitionBody;
+
         use super::*;
+        use crate::action::{CapabilityClass, NativeOperation};
 
         #[test]
         fn composes_guarded_revision_composite_with_more_native_than_llm_transitions() {
@@ -528,6 +531,7 @@ mod tests {
                     wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &approved_tok).ok()
                 })
                 .and_then(|r| {
+                    assert!(wf.is_enabled(r.marking(), TransitionId::const_new::<5>(), &[0]));
                     assert!(!wf.is_enabled(r.marking(), TransitionId::const_new::<6>(), &[0]));
                     wf.fire(r.marking(), TransitionId::const_new::<5>(), &[0], &approved_tok).ok()
                 })
@@ -540,6 +544,98 @@ mod tests {
             {
                 let round_trip = pat.to_json().ok().and_then(|json| Pattern::from_json(&json).ok());
                 assert_eq!(round_trip, Some(pat));
+            }
+        }
+
+        #[test]
+        fn routes_revise_branch_and_nested_composite_child_sequence_to_exit() {
+            let pat = sdlc_full_pipeline_pattern();
+            let wf = pat.workflow();
+            let revise_tok = ColoredToken::new(2u64, 2u64, GUARD_PIPELINE_REVISE);
+            let m_revise = wf
+                .fire(
+                    &wf.initial_marking(revise_tok),
+                    TransitionId::const_new::<1>(),
+                    &[0],
+                    &revise_tok,
+                )
+                .ok()
+                .and_then(|r| {
+                    wf.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &revise_tok).ok()
+                })
+                .and_then(|r| {
+                    wf.fire(r.marking(), TransitionId::const_new::<3>(), &[0], &revise_tok).ok()
+                })
+                .and_then(|r| {
+                    wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &revise_tok).ok()
+                })
+                .and_then(|r| {
+                    assert!(!wf.is_enabled(r.marking(), TransitionId::const_new::<5>(), &[0]));
+                    assert!(wf.is_enabled(r.marking(), TransitionId::const_new::<6>(), &[0]));
+                    wf.fire(r.marking(), TransitionId::const_new::<6>(), &[0], &revise_tok).ok()
+                })
+                .and_then(|r| {
+                    wf.fire(r.marking(), TransitionId::const_new::<7>(), &[0], &revise_tok).ok()
+                });
+            assert_eq!(m_revise.map(|r| r.marking().count_at(wf.exit())), Some(1));
+
+            let child_wf = wf.net().transition(TransitionId::const_new::<6>()).and_then(|tr| {
+                match tr.body() {
+                    TransitionBody::Composite(child) => Some(child.as_ref()),
+                    TransitionBody::Atomic(_) => None,
+                }
+            });
+            assert!(child_wf.is_some());
+            if let Some(child) = child_wf {
+                let child_labels: Vec<&str> = child
+                    .net()
+                    .transitions()
+                    .iter()
+                    .filter_map(|tr| match tr.body() {
+                        TransitionBody::Atomic(action) => Some(action.label().as_str()),
+                        TransitionBody::Composite(_) => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    child_labels,
+                    alloc::vec!["fixup", "verify-gate-fixup", "rebase-and-integrate-fixup"]
+                );
+                assert!(matches!(
+                    child.net().transitions()[0].body(),
+                    TransitionBody::Atomic(a)
+                        if a.as_llm().is_some_and(|l| *l.capability() == CapabilityClass::Fixup)
+                ));
+                assert!(matches!(
+                    child.net().transitions()[1].body(),
+                    TransitionBody::Atomic(a)
+                        if a.as_native().is_some_and(|n| *n.operation() == NativeOperation::VerifyGate)
+                ));
+                assert!(matches!(
+                    child.net().transitions()[2].body(),
+                    TransitionBody::Atomic(a)
+                        if a.as_native().is_some_and(|n| *n.operation() == NativeOperation::RebaseAndIntegrate)
+                ));
+
+                let child_tok = ColoredToken::new(3u64, 3u64, GUARD_PIPELINE_REVISE);
+                let child_done = child
+                    .fire(
+                        &child.initial_marking(child_tok),
+                        TransitionId::const_new::<1>(),
+                        &[0],
+                        &child_tok,
+                    )
+                    .ok()
+                    .and_then(|r| {
+                        child
+                            .fire(r.marking(), TransitionId::const_new::<2>(), &[0], &child_tok)
+                            .ok()
+                    })
+                    .and_then(|r| {
+                        child
+                            .fire(r.marking(), TransitionId::const_new::<3>(), &[0], &child_tok)
+                            .ok()
+                    });
+                assert_eq!(child_done.map(|r| r.marking().count_at(child.exit())), Some(1));
             }
         }
     }
@@ -588,11 +684,50 @@ mod tests {
             }
         }
 
+        struct RecordingCatalog {
+            inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+            registered_order: Vec<PatternId>,
+        }
+
+        impl RecordingCatalog {
+            const fn new() -> Self {
+                Self { inner: InMemoryPatternCatalog::new(), registered_order: Vec::new() }
+            }
+        }
+
+        impl PatternCatalog<WorkflowAction, GuardTag> for RecordingCatalog {
+            fn register(
+                &mut self,
+                pattern: Pattern<WorkflowAction, GuardTag>,
+            ) -> Result<(), CatalogError> {
+                let id = pattern.id().clone();
+                self.inner.register(pattern)?;
+                self.registered_order.push(id);
+                Ok(())
+            }
+
+            fn get(
+                &self,
+                id: &PatternId,
+                version: PatternVersion,
+            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.get(id, version)
+            }
+
+            fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                self.inner.latest(id)
+            }
+
+            fn list_ids(&self) -> Vec<PatternId> {
+                self.inner.list_ids()
+            }
+        }
+
         #[test]
         fn registers_all_four_patterns_sorted_and_rejects_duplicate_registration() {
-            let mut catalog = InMemoryPatternCatalog::new();
+            let mut catalog = RecordingCatalog::new();
             assert_eq!(register_builtin_sdlc_patterns(&mut catalog), Ok(()));
-            assert_eq!(catalog.len(), 4);
+            assert_eq!(catalog.inner.len(), 4);
 
             let expected_ids: Vec<&str> = [
                 "core/sdlc-full-pipeline",
@@ -602,6 +737,9 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            let observed_order: Vec<&str> =
+                catalog.registered_order.iter().map(PatternId::as_str).collect();
+            assert_eq!(observed_order, expected_ids);
             let listed = catalog.list_ids();
             let listed_strs: Vec<&str> = listed.iter().map(PatternId::as_str).collect();
             assert_eq!(listed_strs, expected_ids);
@@ -616,6 +754,7 @@ mod tests {
                     CatalogError::DuplicateVersion { id, version: PatternVersion::const_new::<1>() }
                 });
             assert_eq!(register_builtin_sdlc_patterns(&mut catalog).err(), expected_dup);
+            assert_eq!(catalog.registered_order.len(), 4);
         }
 
         #[test]

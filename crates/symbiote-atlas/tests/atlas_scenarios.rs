@@ -11,14 +11,15 @@ use symbiote_atlas::PatternJson;
 #[cfg(feature = "schemars")]
 use symbiote_atlas::pattern_json_schema;
 use symbiote_atlas::{
-    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, GUARD_REVIEW_CLEAN,
-    GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName,
-    ModelRoute, NativeOperation, Pattern, PatternCatalog, PatternId, PatternVersion,
-    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction, builtin_sdlc_patterns,
-    composite_step, fan_out_join, fan_out_join_place_count, guarded_branch,
-    guarded_branch_place_count, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
-    sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
-    sequence, sequence_place_count, with_terminal_branch,
+    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, GUARD_PIPELINE_APPROVED,
+    GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog,
+    JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName, ModelRoute, NativeOperation, Pattern,
+    PatternCatalog, PatternId, PatternVersion, ProviderFamily, RoutingPolicy, StepLabel,
+    TokenBudget, WorkflowAction, builtin_sdlc_patterns, composite_step, fan_out_join,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count,
+    register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern, sdlc_implement_and_gate_pattern,
+    sdlc_integrate_pattern, sdlc_review_and_fixup_pattern, sequence, sequence_place_count,
+    with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, MAX_PLACES, PlaceId, PortKind, TransitionBody, TransitionId,
@@ -642,7 +643,59 @@ fn atlas_18_builtin_sdlc_patterns_satisfy_soundness_round_trip_and_cost_invarian
     let full = sdlc_full_pipeline_pattern();
     assert_eq!(full.id().as_str(), "core/sdlc-full-pipeline");
     let full_summary = policy.summarize_workflow(full.workflow())?;
+    assert_eq!(*full_summary.native_transitions(), 6);
+    assert_eq!(*full_summary.llm_transitions(), 3);
     assert!(*full_summary.native_transitions() > *full_summary.llm_transitions());
+
+    let full_wf = full.workflow();
+    let approved_tok = ColoredToken::new(3u64, 3u64, GUARD_PIPELINE_APPROVED);
+    let a1 = full_wf.fire(
+        &full_wf.initial_marking(approved_tok),
+        TransitionId::const_new::<1>(),
+        &[0],
+        &approved_tok,
+    )?;
+    let a2 = full_wf.fire(a1.marking(), TransitionId::const_new::<2>(), &[0], &approved_tok)?;
+    let a3 = full_wf.fire(a2.marking(), TransitionId::const_new::<3>(), &[0], &approved_tok)?;
+    let a4 = full_wf.fire(a3.marking(), TransitionId::const_new::<4>(), &[0], &approved_tok)?;
+    assert!(full_wf.is_enabled(a4.marking(), TransitionId::const_new::<5>(), &[0]));
+    assert!(!full_wf.is_enabled(a4.marking(), TransitionId::const_new::<6>(), &[0]));
+    let a5 = full_wf.fire(a4.marking(), TransitionId::const_new::<5>(), &[0], &approved_tok)?;
+    let a6 = full_wf.fire(a5.marking(), TransitionId::const_new::<7>(), &[0], &approved_tok)?;
+    assert_eq!(a6.marking().count_at(full_wf.exit()), 1);
+
+    let revise_tok = ColoredToken::new(4u64, 4u64, GUARD_PIPELINE_REVISE);
+    let r1 = full_wf.fire(
+        &full_wf.initial_marking(revise_tok),
+        TransitionId::const_new::<1>(),
+        &[0],
+        &revise_tok,
+    )?;
+    let r2 = full_wf.fire(r1.marking(), TransitionId::const_new::<2>(), &[0], &revise_tok)?;
+    let r3 = full_wf.fire(r2.marking(), TransitionId::const_new::<3>(), &[0], &revise_tok)?;
+    let r4 = full_wf.fire(r3.marking(), TransitionId::const_new::<4>(), &[0], &revise_tok)?;
+    assert!(!full_wf.is_enabled(r4.marking(), TransitionId::const_new::<5>(), &[0]));
+    assert!(full_wf.is_enabled(r4.marking(), TransitionId::const_new::<6>(), &[0]));
+    let r5 = full_wf.fire(r4.marking(), TransitionId::const_new::<6>(), &[0], &revise_tok)?;
+    let r6 = full_wf.fire(r5.marking(), TransitionId::const_new::<7>(), &[0], &revise_tok)?;
+    assert_eq!(r6.marking().count_at(full_wf.exit()), 1);
+
+    let t6 = full_wf
+        .net()
+        .transition(TransitionId::const_new::<6>())
+        .ok_or("missing revise composite transition")?;
+    let TransitionBody::Composite(child_wf) = t6.body() else {
+        return Err("expected revise transition to be Composite".into());
+    };
+    let c1 = child_wf.fire(
+        &child_wf.initial_marking(revise_tok),
+        TransitionId::const_new::<1>(),
+        &[0],
+        &revise_tok,
+    )?;
+    let c2 = child_wf.fire(c1.marking(), TransitionId::const_new::<2>(), &[0], &revise_tok)?;
+    let c3 = child_wf.fire(c2.marking(), TransitionId::const_new::<3>(), &[0], &revise_tok)?;
+    assert_eq!(c3.marking().count_at(child_wf.exit()), 1);
 
     #[cfg(feature = "serde")]
     {
@@ -658,21 +711,56 @@ fn atlas_18_builtin_sdlc_patterns_satisfy_soundness_round_trip_and_cost_invarian
 /// Scenario `@ATLAS-19`: `register_builtin_sdlc_patterns` seeds a `PatternCatalog` deterministically and rejects duplicate seeding.
 #[test]
 fn atlas_19_register_builtin_sdlc_patterns_seeds_sorted_and_rejects_duplicates() -> TestResult {
-    let mut catalog: InMemoryPatternCatalog<WorkflowAction, GuardTag> =
-        InMemoryPatternCatalog::new();
+    struct RecordingCatalog {
+        inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,
+        registered_order: Vec<PatternId>,
+    }
+
+    impl PatternCatalog<WorkflowAction, GuardTag> for RecordingCatalog {
+        fn register(
+            &mut self,
+            pattern: Pattern<WorkflowAction, GuardTag>,
+        ) -> Result<(), CatalogError> {
+            let id = pattern.id().clone();
+            self.inner.register(pattern)?;
+            self.registered_order.push(id);
+            Ok(())
+        }
+
+        fn get(
+            &self,
+            id: &PatternId,
+            version: PatternVersion,
+        ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+            self.inner.get(id, version)
+        }
+
+        fn latest(&self, id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+            self.inner.latest(id)
+        }
+
+        fn list_ids(&self) -> Vec<PatternId> {
+            self.inner.list_ids()
+        }
+    }
+
+    let mut catalog =
+        RecordingCatalog { inner: InMemoryPatternCatalog::new(), registered_order: Vec::new() };
     register_builtin_sdlc_patterns(&mut catalog)?;
-    assert_eq!(catalog.len(), 4);
+    assert_eq!(catalog.inner.len(), 4);
+
+    let expected = vec![
+        "core/sdlc-full-pipeline",
+        "core/sdlc-implement-gate",
+        "core/sdlc-integrate",
+        "core/sdlc-review-fixup",
+    ];
+    let observed_order: Vec<&str> =
+        catalog.registered_order.iter().map(PatternId::as_str).collect();
+    assert_eq!(observed_order, expected);
 
     let ids: Vec<String> = catalog.list_ids().into_iter().map(PatternId::into_inner).collect();
-    assert_eq!(
-        ids,
-        vec![
-            "core/sdlc-full-pipeline",
-            "core/sdlc-implement-gate",
-            "core/sdlc-integrate",
-            "core/sdlc-review-fixup",
-        ]
-    );
+    assert_eq!(ids, expected);
     for pattern in builtin_sdlc_patterns() {
         assert_eq!(catalog.get(pattern.id(), PatternVersion::const_new::<1>()), Some(&pattern));
         assert_eq!(catalog.latest(pattern.id()), Some(&pattern));
@@ -686,6 +774,7 @@ fn atlas_19_register_builtin_sdlc_patterns_seeds_sorted_and_rejects_duplicates()
             version: PatternVersion::const_new::<1>(),
         })
     );
+    assert_eq!(catalog.registered_order.len(), 4);
 
     let mut partial: InMemoryPatternCatalog<WorkflowAction, GuardTag> =
         InMemoryPatternCatalog::new();
