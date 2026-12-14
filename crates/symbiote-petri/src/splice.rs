@@ -1822,6 +1822,54 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn enforces_multi_target_unit_fanout_physical_output_limit() {
+                let t1 = TransitionId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                for target_place in [p2, p3] {
+                    let ok_checked = multi_mid_target_parent_wf(1)
+                        .zip(multi_exit_child_wf(32))
+                        .map(|(parent, child)| {
+                            let target_outputs = [target_place, target_place];
+                            let res = parent.splice_isolated_with_reservation(
+                                t1,
+                                &child,
+                                &target_outputs,
+                                &SpliceReservation::empty(),
+                            );
+                            assert!(res.is_ok());
+                            if let Ok(iso) = res {
+                                assert_eq!(iso.target_outputs(), target_outputs.as_slice());
+                            }
+                        });
+                    assert_eq!(ok_checked, Some(()));
+
+                    for (target_reps, child_exit_reps, expected_count) in [(5, 13, 65), (2, 33, 66)]
+                    {
+                        let err_checked = multi_mid_target_parent_wf(1)
+                            .zip(multi_exit_child_wf(child_exit_reps))
+                            .map(|(parent, child)| {
+                                let target_outputs = vec![target_place; target_reps];
+                                assert_eq!(
+                                    parent.splice_isolated_with_reservation(
+                                        t1,
+                                        &child,
+                                        &target_outputs,
+                                        &SpliceReservation::empty(),
+                                    ),
+                                    Err(SpliceError::OutputPortLimitExceeded {
+                                        transition: t1,
+                                        count: expected_count,
+                                        max: MAX_OUTPUT_PLACES,
+                                    })
+                                );
+                            });
+                        assert_eq!(err_checked, Some(()));
+                    }
+                }
+            }
         }
     }
 }
@@ -2936,6 +2984,47 @@ mod proptests {
                                         );
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn enforces_multi_target_unit_fanout_physical_output_bound(
+                    (target_reps, child_exit_reps) in multi_target_unit_fanout_case(),
+                    use_exit_place in any::<bool>(),
+                ) {
+                    let fixtures =
+                        multi_mid_target_parent_wf(1).zip(multi_exit_child_wf(child_exit_reps));
+                    prop_assert!(fixtures.is_some());
+                    if let Some((parent, child)) = fixtures {
+                        let t1 = TransitionId::const_new::<1>();
+                        let target_place = if use_exit_place {
+                            PlaceId::const_new::<3>()
+                        } else {
+                            PlaceId::const_new::<2>()
+                        };
+                        let target_outputs = vec![target_place; target_reps];
+                        let product = target_reps * child_exit_reps;
+                        let res = parent.splice_isolated_with_reservation(
+                            t1,
+                            &child,
+                            &target_outputs,
+                            &SpliceReservation::empty(),
+                        );
+                        if product > MAX_OUTPUT_PLACES {
+                            prop_assert_eq!(
+                                res,
+                                Err(SpliceError::OutputPortLimitExceeded {
+                                    transition: t1,
+                                    count: product,
+                                    max: MAX_OUTPUT_PLACES,
+                                })
+                            );
+                        } else {
+                            prop_assert!(res.is_ok());
+                            if let Ok(iso) = res {
+                                prop_assert_eq!(iso.target_outputs(), target_outputs.as_slice());
                             }
                         }
                     }
