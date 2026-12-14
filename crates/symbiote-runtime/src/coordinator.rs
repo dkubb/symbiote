@@ -2601,8 +2601,18 @@ where
                 });
             };
 
-            let input =
-                persisted.derive_effective_input(*job, contexts).map_err(RuntimeError::Kernel)?;
+            let input = match persisted.derive_effective_input(*job, contexts) {
+                Ok(input) => input,
+                Err(KernelError::Context(
+                    ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
+                )) => {
+                    return Ok(Command::ReportFailure {
+                        job: *job,
+                        reason: FailureKind::ValidationRejected,
+                    });
+                }
+                Err(err) => return Err(RuntimeError::Kernel(err)),
+            };
             let Ok(extended) = input.context().extend_checked_bytes(context_delta) else {
                 return Ok(Command::ReportFailure {
                     job: *job,
@@ -11583,6 +11593,153 @@ mod tests {
                     .ok()?;
                     assert!(recovered.view().is_root_exited());
                     assert!(recovered.view().is_all_scopes_drained());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            fn build_recovered_running_oversized_history(
+                tag: GuardTag,
+            ) -> Option<(InMemoryEventLogStore, ContextStore<SizedBytesItem>)> {
+                use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+                use symbiote_event_log::Proposal;
+                use symbiote_kernel::{Command, ExecutionState};
+
+                let wf = build_side_atomic_fan_in_with_main_workflow()?;
+                let mut contexts = ContextStore::<SizedBytesItem>::new();
+                let c1 = contexts.intern(Context::empty()).ok()?;
+                let c2 = contexts
+                    .intern(
+                        Context::try_new(vec![SizedBytesItem {
+                            tag: 1,
+                            bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1,
+                        }])
+                        .ok()?,
+                    )
+                    .ok()?;
+                let (j1, j2, j3, j4, j5) = (
+                    JobId::const_new::<1>(),
+                    JobId::const_new::<2>(),
+                    JobId::const_new::<3>(),
+                    JobId::const_new::<4>(),
+                    JobId::const_new::<5>(),
+                );
+                let mut state = ExecutionState::new();
+                let mut store = InMemoryEventLogStore::new();
+                let mut seq = 1u64;
+                let mut apply = |cmd: Command| -> Option<()> {
+                    let eid = EventId::try_new(1, seq).ok()?;
+                    seq += 1;
+                    let acc = state.apply_with_contexts(Proposal::new(eid, cmd), &contexts).ok()?;
+                    store.persist_accepted(&acc).ok()?;
+                    Some(())
+                };
+                apply(Command::StartSession {
+                    session: SessionId::const_new::<127>(),
+                    workflow: wf,
+                    initial_context_id: c1,
+                    entry_outcome: tag,
+                    run_salt: None,
+                })?;
+                for (job, tr, out) in [
+                    (j1, TransitionId::const_new::<1>(), c1),
+                    (j2, TransitionId::const_new::<2>(), c2),
+                    (j3, TransitionId::const_new::<3>(), c2),
+                ] {
+                    apply(Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: tr,
+                        selected_indices: vec![0],
+                    })?;
+                    apply(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                    apply(Command::MarkRunning { job })?;
+                    apply(Command::ReportSuccess {
+                        job,
+                        outcome: tag,
+                        output_context_id: out,
+                        proposed_expansion: None,
+                    })?;
+                }
+                for (job, tr, picks) in [
+                    (j4, TransitionId::const_new::<4>(), vec![0, 0]),
+                    (j5, TransitionId::const_new::<5>(), vec![0]),
+                ] {
+                    apply(Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: tr,
+                        selected_indices: picks,
+                    })?;
+                    apply(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                    apply(Command::MarkRunning { job })?;
+                }
+                Some((store, contexts))
+            }
+
+            #[test]
+            fn retires_recovered_running_job_with_oversized_derived_input_without_stranding() {
+                let checked = (|| -> Option<()> {
+                    let tag = GuardTag::const_new::<1>();
+                    let j4 = JobId::const_new::<4>();
+                    let j5 = JobId::const_new::<5>();
+                    let (store, contexts) = build_recovered_running_oversized_history(tag)?;
+
+                    let mut worker = SizedBytesWorker::default();
+                    worker.reports.push_back(WorkerReport::Succeeded {
+                        job: j4,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: None,
+                    });
+                    let mut coord = Coordinator::recover(
+                        store,
+                        InMemoryPatternCatalog::new(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        contexts,
+                    )
+                    .ok()?;
+
+                    let acks_before = coord.worker().acked.iter().filter(|&&j| j == j4).count();
+                    let retired = coord.tick().ok()?;
+                    assert!(matches!(
+                        retired,
+                        TickOutcome::Progressed(ref acc)
+                            if matches!(
+                                acc.payload(),
+                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                    if *job == j4
+                            )
+                    ));
+                    assert!(coord.pending_report.is_none());
+                    assert_eq!(
+                        coord.worker().acked.iter().filter(|&&j| j == j4).count(),
+                        acks_before + 1
+                    );
+
+                    // Sibling cancellation is not blocked by PendingWorkerReport.
+                    let mut cancel_branch = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        SizedBytesWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(cancel_branch.request_cancel(j5).is_ok());
+
+                    // Healthy sibling completes and the session drains cleanly.
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j5,
+                        outcome: tag,
+                        context_delta: vec![SizedBytesItem { tag: 5, bytes: 8 }],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));

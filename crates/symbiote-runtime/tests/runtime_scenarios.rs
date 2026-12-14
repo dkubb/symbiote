@@ -5049,6 +5049,156 @@ mod durable_persistence_scenarios {
         Some(())
     }
 
+    fn seed_rt25_recovered_running_stores(
+        dir: &TempSessionDir,
+        tag: GuardTag,
+    ) -> Option<(symbiote_runtime::InMemoryEventLogStore, ContextStore<String>)> {
+        use symbiote_atlas::fan_out_join;
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_event_log::{EventId, Proposal};
+        use symbiote_kernel::{Command, ExecutionState, ROOT_SCOPE_ID};
+        use symbiote_petri::TransitionId;
+        use symbiote_runtime::{ContextStoreSink, InMemoryEventLogStore};
+
+        let recovered_wf = fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()?;
+        let mut contexts = ContextStore::<String>::new();
+        let c1 = contexts.intern(Context::empty()).ok()?;
+        let c2 = contexts
+            .intern(Context::try_new(vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]).ok()?)
+            .ok()?;
+        let (j1, j2, j3, j4) = (
+            JobId::const_new::<1>(),
+            JobId::const_new::<2>(),
+            JobId::const_new::<3>(),
+            JobId::const_new::<4>(),
+        );
+        let mut state = ExecutionState::new();
+        let mut mem_store = InMemoryEventLogStore::new();
+        let bundle = SessionPersistence::open(dir.path()).ok()?;
+        let mut file_store = bundle.open_event_log().ok()?;
+        let (mut file_ctx_log, _) = bundle.open_context_log::<String>().ok()?;
+        file_ctx_log.persist_context(c1, contexts.get(c1)?).ok()?;
+        file_ctx_log.persist_context(c2, contexts.get(c2)?).ok()?;
+
+        let mut seq = 1u64;
+        let mut apply_both = |cmd: Command| -> Option<()> {
+            let eid = EventId::try_new(1, seq).ok()?;
+            seq += 1;
+            let acc = state.apply_with_contexts(Proposal::new(eid, cmd), &contexts).ok()?;
+            mem_store.persist_accepted(&acc).ok()?;
+            file_store.persist_accepted(&acc).ok()?;
+            Some(())
+        };
+        apply_both(Command::StartSession {
+            session: SessionId::const_new::<250>(),
+            workflow: recovered_wf,
+            initial_context_id: c1,
+            entry_outcome: tag,
+            run_salt: None,
+        })?;
+        for (job, tr, out) in [
+            (j1, TransitionId::const_new::<1>(), c1),
+            (j2, TransitionId::const_new::<2>(), c2),
+            (j3, TransitionId::const_new::<3>(), c2),
+        ] {
+            apply_both(Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job,
+                transition: tr,
+                selected_indices: vec![0],
+            })?;
+            apply_both(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            apply_both(Command::MarkRunning { job })?;
+            apply_both(Command::ReportSuccess {
+                job,
+                outcome: tag,
+                output_context_id: out,
+                proposed_expansion: None,
+            })?;
+        }
+        apply_both(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j4,
+            transition: TransitionId::const_new::<4>(),
+            selected_indices: vec![0, 0],
+        })?;
+        apply_both(Command::SubmitJob { job: j4, deadline_epoch_ms: None })?;
+        apply_both(Command::MarkRunning { job: j4 })?;
+        Some((mem_store, contexts))
+    }
+
+    fn assert_rt25_recovered_running_retires_cleanly(tag: GuardTag) -> Option<()> {
+        use super::DurableAckWorker;
+        use symbiote_kernel::FailureKind;
+        use symbiote_runtime::WorkerPort;
+
+        let dir_rec = TempSessionDir::new("rt25-recovered-running").ok()?;
+        let (mem_rec_store, rec_contexts) = seed_rt25_recovered_running_stores(&dir_rec, tag)?;
+        let j4 = JobId::const_new::<4>();
+        let report = WorkerReport::Succeeded {
+            job: j4,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        };
+        let mut mem_worker = DurableAckWorker::default();
+        mem_worker.reports.push_back(report.clone());
+        let mut mem_rec = Coordinator::recover(
+            mem_rec_store,
+            InMemoryPatternCatalog::new(),
+            mem_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            rec_contexts,
+        )
+        .ok()?;
+        let mem_outcome = mem_rec.tick().ok()?;
+        assert!(matches!(
+            mem_outcome,
+            TickOutcome::Progressed(ref acc)
+                if matches!(
+                    acc.payload(),
+                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                        if *job == j4
+                )
+        ));
+        assert_eq!(mem_rec.worker().unacknowledged_report(), None);
+
+        let bundle_reopen = SessionPersistence::open(dir_rec.path()).ok()?;
+        let file_store_reopen = bundle_reopen.open_event_log().ok()?;
+        let (file_ctx_log_reopen, file_ctx_store_reopen) =
+            bundle_reopen.open_context_log::<String>().ok()?;
+        let mut file_worker = DurableAckWorker::default();
+        file_worker.reports.push_back(report);
+        let mut file_rec = Coordinator::recover_with_context_sink(
+            file_store_reopen,
+            InMemoryPatternCatalog::new(),
+            file_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            file_ctx_store_reopen,
+            file_ctx_log_reopen,
+        )
+        .ok()?;
+        let file_outcome = file_rec.tick().ok()?;
+        assert!(matches!(
+            file_outcome,
+            TickOutcome::Progressed(ref acc)
+                if matches!(
+                    acc.payload(),
+                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                        if *job == j4
+                )
+        ));
+        assert_eq!(file_rec.worker().unacknowledged_report(), None);
+        Some(())
+    }
+
     /// Bound to `spec/features/runtime.feature` (`@RT-25`).
     #[test]
     fn rt_25_unified_context_byte_cap_parity_across_in_memory_and_durable_stores() {
@@ -5126,6 +5276,10 @@ mod durable_persistence_scenarios {
             let mut file_comp = make_rt25_file_coord(&dir_comp, Capacity::const_new::<4>())?;
             assert_eq!(drive_rt25_comp_to_done(&mut mem_comp, comp_wf.clone(), tag), Some(1));
             assert_eq!(drive_rt25_comp_to_done(&mut file_comp, comp_wf, tag), Some(1));
+
+            // 5. Already-Running recovered two-branch join exceeding MAX_CONTEXT_TOTAL_BYTES
+            //    retires cleanly with ValidationRejected without stranding pending_report.
+            assert_rt25_recovered_running_retires_cleanly(tag)?;
             Some(())
         })();
         assert_eq!(checked, Some(()));
