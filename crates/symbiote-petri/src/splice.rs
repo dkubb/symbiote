@@ -915,29 +915,6 @@ mod tests {
         WorkflowNet::try_new(net, p1, p3, vec![p4]).ok()
     }
 
-    #[test]
-    fn rewrite_child_outputs_independently_rejects_physical_arity_overflow() {
-        let c_exit = PlaceId::const_new::<2>();
-        let p_exit = PlaceId::const_new::<2>();
-        let child_outputs = vec![c_exit; 33];
-        let target_outputs = [p_exit, p_exit];
-        let place_map: PlaceMap = BTreeMap::new();
-        assert_eq!(
-            rewrite_child_outputs(
-                &child_outputs,
-                c_exit,
-                &target_outputs,
-                &place_map,
-                TransitionId::const_new::<1>(),
-            ),
-            Err(SpliceError::OutputPortLimitExceeded {
-                transition: TransitionId::const_new::<1>(),
-                count: 66,
-                max: MAX_OUTPUT_PLACES,
-            })
-        );
-    }
-
     mod splice_error {
         use super::*;
 
@@ -1404,6 +1381,29 @@ mod tests {
 
         mod splice_with_reservation {
             use super::*;
+
+            #[test]
+            fn rewrite_child_outputs_independently_rejects_physical_arity_overflow() {
+                let c_exit = PlaceId::const_new::<2>();
+                let p_exit = PlaceId::const_new::<2>();
+                let child_outputs = vec![c_exit; 33];
+                let target_outputs = [p_exit, p_exit];
+                let place_map: PlaceMap = BTreeMap::new();
+                assert_eq!(
+                    rewrite_child_outputs(
+                        &child_outputs,
+                        c_exit,
+                        &target_outputs,
+                        &place_map,
+                        TransitionId::const_new::<1>(),
+                    ),
+                    Err(SpliceError::OutputPortLimitExceeded {
+                        transition: TransitionId::const_new::<1>(),
+                        count: 66,
+                        max: MAX_OUTPUT_PLACES,
+                    })
+                );
+            }
 
             #[test]
             fn enforces_reserved_ids_budgets_ancestor_terminals_and_fanout() {
