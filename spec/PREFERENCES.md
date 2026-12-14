@@ -145,12 +145,36 @@ Verus gates over time.
 
 ## 4. Planning and Task Prioritization
 
-- **Fix confirmed bugs before extending the system:** When a confirmed bug
-    exists in current functionality, prioritize fixing that defect before
-    extending the system with new features.
-- **Task prioritization tie-breaker (`atomic-changes` verb order):** When
-    selecting among ready tasks in `plan.yaml` and all other factors
-    (dependencies, severity, blocking impact, and risk) are equal, break ties
-    using the canonical `atomic-changes` transformation-priority verb order:
-    `Remove`, `Fix`, `Move`, `Rename`, `Refactor`, `Change`, `Add`, `Upgrade`,
-    `Downgrade`.
+- **Prevention-first work prioritization:** Stabilize and harden existing
+    functionality before extending the system with new features, prioritizing
+    prevention and faster detection ahead of point-by-point fixes in this exact
+    order:
+    1. **Active user-facing regressions and data-loss or corruption bugs**
+       (broken operator workflows or silent corruption jump straight to the
+       front).
+    1. **Feedback-loop tightening** (fast compile-time, `xtask verify`, and
+       bounded in-tree DST seams and tracks so bugs surface immediately).
+    1. **Representation and proof hardening** (tighter `verin` domain bounds,
+       closed lifecycle enums or typestates, and `verin::verus!` invariants
+       that make impossible states unrepresentable).
+    1. **Remaining confirmed bugs on current functionality** (defects not
+       already eliminated by representation hardening).
+    1. **Refactoring and cleanup** (behavior-preserving structural
+       improvements).
+    1. **New features and system extensions.**
+- **Task prioritization tie-breaker (`atomic-changes` verb order):** Within any
+    priority tier, when dependencies, severity, blocking impact, and risk are
+    equal, break ties using the canonical `atomic-changes`
+    transformation-priority verb order: `Remove`, `Fix`, `Move`, `Rename`,
+    `Refactor`, `Change`, `Add`, `Upgrade`, `Downgrade`.
+- **Preferred bug-fix shape (tighter type over runtime check):** Prefer fixing
+    a bug by tightening the type, closed enum, typestate, or Verus invariant so
+    the buggy state fails to compile rather than layering a runtime guard onto
+    a loose representation. When a tighter representation causes an existing
+    bug to fail compilation, land the representation change and the fix
+    together in one atomic commit.
+- **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
+    engine, not only as a gate. When a DST oracle holds across thousands of
+    seeds and captures a durable system law, promote that invariant upward into
+    a Rust type, typestate, or Verus proof, then simplify the redundant runtime
+    oracle.

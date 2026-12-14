@@ -277,6 +277,14 @@ input to the SDLC itself:
        and the observed witness so the technique is folded into the repo and
        SDLC. If it fails to expose the defect, discard or refine the hypothesis
        instead of adding ceremonial checks.
+1. **Graduate proven DST oracles into types and proofs**: treat the DST as an
+   invariant discovery engine, not only as a gate. When a DST oracle holds
+   across thousands of seeds and expresses a real system invariant (such as
+   cancel lineage or report ordering), promote that law into a tighter `verin`
+   type, closed lifecycle enum or typestate, or Verus invariant, then simplify
+   the redundant runtime oracle. When tightening a type causes an existing bug
+   to fail compilation, land the tighter type and the fix together in one
+   atomic commit rather than adding an ad-hoc runtime check.
 1. **Promote to the narrowest durable owner** (strongest practical layer first):
     1. Compiler/type constraint, built-in Clippy lint, or custom `dylint` lint
        (moves mechanical checking out of prompt text).
