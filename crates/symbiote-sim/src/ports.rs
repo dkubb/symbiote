@@ -355,12 +355,12 @@ impl HttpTransport for SimHttpTransport {
 mod tests {
     use core::time::Duration;
 
-    use symbiote_atlas::sequence;
+    use symbiote_atlas::{composite_step, sequence};
     use symbiote_context::{Context, ContextId};
     use symbiote_event_log::{CausalDepth, EventId, ProducerId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, CreatedJobSummary, EpochMillis, ExecutionState, JobId,
-        ROOT_SCOPE_ID, RevisionId, SessionId,
+        ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, SessionId,
     };
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
@@ -373,208 +373,521 @@ mod tests {
     use crate::fault::Percent;
     use crate::rng::{SimRng, SimSeed};
 
+    fn sample_job(job_id: JobId) -> CreatedJobSummary {
+        CreatedJobSummary {
+            job_id,
+            scope: ROOT_SCOPE_ID,
+            revision: RevisionId::const_new::<1>(),
+            transition: TransitionId::const_new::<1>(),
+            capability: CapabilityId::const_new::<1>(),
+            causal_depth: CausalDepth::ZERO,
+        }
+    }
+
+    fn build_non_empty_state(
+        event_seq: u64,
+        job_id: JobId,
+        child_scope: ScopeInstanceId,
+    ) -> Result<ExecutionState, String> {
+        let inner = sequence(vec![CapabilityId::const_new::<2>()])
+            .map_err(|err| format!("valid inner workflow: {err}"))?;
+        let wf = composite_step(inner).map_err(|err| format!("valid composite workflow: {err}"))?;
+        let ev_start =
+            EventId::try_new(1, event_seq).map_err(|err| format!("valid start event: {err}"))?;
+        let ev_enter = EventId::try_new(1, event_seq + 1)
+            .map_err(|err| format!("valid enter event: {err}"))?;
+        let ev_job =
+            EventId::try_new(1, event_seq + 2).map_err(|err| format!("valid job event: {err}"))?;
+        let mut state = ExecutionState::new();
+        drop(
+            state
+                .apply(Proposal::new(
+                    ev_start,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .map_err(|err| format!("start session: {err}"))?,
+        );
+        drop(
+            state
+                .apply(Proposal::new(
+                    ev_enter,
+                    Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                        entry_context_id: ContextId::const_new::<1>(),
+                    },
+                ))
+                .map_err(|err| format!("enter composite: {err}"))?,
+        );
+        drop(
+            state
+                .apply(Proposal::new(
+                    ev_job,
+                    Command::CreateJob {
+                        scope: child_scope,
+                        job: job_id,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ))
+                .map_err(|err| format!("create job: {err}"))?,
+        );
+        Ok(state)
+    }
+
     mod sim_clock {
         use super::*;
 
-        #[test]
-        fn advances_deterministically_across_sleep_and_origin() {
-            let default_clock = SimClock::default();
-            assert_eq!(default_clock.now(), MonotonicInstant::ZERO);
-            assert_eq!(default_clock.now_epoch_millis(), EpochMillis::ZERO);
+        mod new {
+            use super::*;
 
-            let clock = SimClock::with_origin(
-                MonotonicInstant::from_millis(10),
-                EpochMillis::from_millis(1_000),
-            );
-            assert_eq!(clock.now(), MonotonicInstant::from_millis(10));
-            assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_010));
-            clock.sleep(Duration::from_millis(25));
-            assert_eq!(clock.now(), MonotonicInstant::from_millis(35));
-            let after = clock.advance(Duration::from_millis(15));
-            assert_eq!(after, MonotonicInstant::from_millis(50));
-            assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_050));
+            #[test]
+            fn initializes_monotonic_and_epoch_timestamps_at_zero() {
+                let clock = SimClock::new();
+                assert_eq!(clock.now(), MonotonicInstant::ZERO);
+                assert_eq!(clock.now_epoch_millis(), EpochMillis::ZERO);
+                assert_eq!(SimClock::default().now(), MonotonicInstant::ZERO);
+            }
+        }
+
+        mod with_origin {
+            use super::*;
+
+            #[test]
+            fn anchors_initial_monotonic_and_wall_clock_origin() {
+                let clock = SimClock::with_origin(
+                    MonotonicInstant::from_millis(10),
+                    EpochMillis::from_millis(1_000),
+                );
+                assert_eq!(clock.now(), MonotonicInstant::from_millis(10));
+                assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_010));
+            }
+        }
+
+        mod advance {
+            use super::*;
+
+            #[test]
+            fn advances_virtual_monotonic_time_and_returns_updated_instant() {
+                let clock = SimClock::with_origin(
+                    MonotonicInstant::from_millis(10),
+                    EpochMillis::from_millis(1_000),
+                );
+                let after = clock.advance(Duration::from_millis(15));
+                assert_eq!(after, MonotonicInstant::from_millis(25));
+                assert_eq!(clock.now(), MonotonicInstant::from_millis(25));
+            }
+        }
+
+        mod clock_port {
+            use super::*;
+
+            mod now {
+                use super::*;
+
+                #[test]
+                fn returns_current_monotonic_instant() {
+                    let clock = SimClock::with_origin(
+                        MonotonicInstant::from_millis(42),
+                        EpochMillis::from_millis(500),
+                    );
+                    assert_eq!(clock.now(), MonotonicInstant::from_millis(42));
+                    let _ = clock.advance(Duration::from_millis(8));
+                    assert_eq!(clock.now(), MonotonicInstant::from_millis(50));
+                }
+            }
+
+            mod now_epoch_millis {
+                use super::*;
+
+                #[test]
+                fn adds_wall_clock_origin_to_monotonic_instant() {
+                    let clock = SimClock::with_origin(
+                        MonotonicInstant::from_millis(10),
+                        EpochMillis::from_millis(1_000),
+                    );
+                    assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_010));
+                    let _ = clock.advance(Duration::from_millis(40));
+                    assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(1_050));
+                }
+            }
+
+            mod sleep {
+                use super::*;
+
+                #[test]
+                fn advances_virtual_clock_immediately_without_blocking() {
+                    let clock = SimClock::new();
+                    clock.sleep(Duration::from_millis(25));
+                    assert_eq!(clock.now(), MonotonicInstant::from_millis(25));
+                    assert_eq!(clock.now_epoch_millis(), EpochMillis::from_millis(25));
+                }
+            }
         }
     }
 
     mod sim_env {
         use super::*;
 
-        #[test]
-        fn allocates_monotonic_ids_and_advances_past_state() -> Result<(), String> {
-            let mut env = SimEnv::new();
-            let producer = ProducerId::const_new::<1>();
-            let ev1 = env.next_event_id(producer);
-            let ev2 = env.next_event_id(producer);
-            assert!(ev1.is_ok() && ev2.is_ok() && ev1 != ev2);
+        mod new {
+            use super::*;
 
-            let job1 = env.next_job_id();
-            let job2 = env.next_job_id();
-            assert!(job1.is_ok() && job2.is_ok() && job1 != job2);
+            #[test]
+            fn constructs_default_env_starting_at_initial_counters() {
+                let mut env = SimEnv::new();
+                assert_eq!(env, SimEnv::default());
+                assert_eq!(env.next_job_id(), Ok(JobId::const_new::<1>()));
+            }
+        }
 
-            let scope1 = env.next_scope_id();
-            let scope2 = env.next_scope_id();
-            assert!(scope1.is_ok() && scope2.is_ok() && scope1 != scope2);
+        mod runtime_env {
+            use super::*;
 
-            let rev1 = env.next_revision_id();
-            let rev2 = env.next_revision_id();
-            assert!(rev1.is_ok() && rev2.is_ok() && rev1 != rev2);
+            mod next_event_id {
+                use super::*;
 
-            let ts = env.diagnostic_timestamp();
-            assert_eq!(ts, env.diagnostic_timestamp());
+                #[test]
+                fn allocates_strictly_increasing_event_ids_per_producer() -> Result<(), String> {
+                    let mut env = SimEnv::new();
+                    let producer = ProducerId::const_new::<1>();
+                    let expected_1 =
+                        EventId::try_new(1, 1).map_err(|err| format!("event 1: {err}"))?;
+                    let expected_2 =
+                        EventId::try_new(1, 2).map_err(|err| format!("event 2: {err}"))?;
+                    assert_eq!(env.next_event_id(producer), Ok(expected_1));
+                    assert_eq!(env.next_event_id(producer), Ok(expected_2));
+                    Ok(())
+                }
+            }
 
-            let wf = sequence(vec![CapabilityId::const_new::<1>()])
-                .map_err(|err| format!("valid workflow: {err}"))?;
-            let ev_start =
-                EventId::try_new(1, 7).map_err(|err| format!("valid event id: {err}"))?;
-            let ev_job = EventId::try_new(1, 8).map_err(|err| format!("valid event id: {err}"))?;
-            let mut state = ExecutionState::new();
-            drop(
-                state
-                    .apply(Proposal::new(
-                        ev_start,
-                        Command::StartSession {
-                            session: SessionId::const_new::<1>(),
-                            workflow: wf,
-                            initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(),
-                            run_salt: None,
-                        },
-                    ))
-                    .map_err(|err| format!("start session: {err}"))?,
-            );
-            drop(
-                state
-                    .apply(Proposal::new(
-                        ev_job,
-                        Command::CreateJob {
-                            scope: ROOT_SCOPE_ID,
-                            job: JobId::const_new::<12>(),
-                            transition: TransitionId::const_new::<1>(),
-                            selected_indices: vec![0],
-                        },
-                    ))
-                    .map_err(|err| format!("create job: {err}"))?,
-            );
+            mod next_job_id {
+                use super::*;
 
-            let mut recovered = SimEnv::new();
-            recovered.advance_past_state(&state.view());
-            assert_eq!(recovered.next_job_id(), Ok(JobId::const_new::<13>()));
-            assert_eq!(
-                recovered.next_event_id(producer),
-                EventId::try_new(1, 9)
-                    .map_err(|err| format!("expected event id: {err}"))
-                    .map_or_else(
-                        |_| Err(symbiote_runtime::EnvError::EventSeqExhausted(producer)),
-                        Ok,
-                    )
-            );
-            Ok(())
+                #[test]
+                fn allocates_strictly_increasing_job_ids() {
+                    let mut env = SimEnv::new();
+                    assert_eq!(env.next_job_id(), Ok(JobId::const_new::<1>()));
+                    assert_eq!(env.next_job_id(), Ok(JobId::const_new::<2>()));
+                }
+            }
+
+            mod next_scope_id {
+                use super::*;
+
+                #[test]
+                fn allocates_strictly_increasing_scope_ids() {
+                    let mut env = SimEnv::new();
+                    assert_eq!(env.next_scope_id(), Ok(ScopeInstanceId::const_new::<2>()));
+                    assert_eq!(env.next_scope_id(), Ok(ScopeInstanceId::const_new::<3>()));
+                }
+            }
+
+            mod next_revision_id {
+                use super::*;
+
+                #[test]
+                fn allocates_strictly_increasing_revision_ids() {
+                    let mut env = SimEnv::new();
+                    assert_eq!(env.next_revision_id(), Ok(RevisionId::const_new::<2>()));
+                    assert_eq!(env.next_revision_id(), Ok(RevisionId::const_new::<3>()));
+                }
+            }
+
+            mod diagnostic_timestamp {
+                use super::*;
+
+                #[test]
+                fn advances_only_when_allocations_occur() {
+                    let mut env = SimEnv::new();
+                    let t0 = env.diagnostic_timestamp();
+                    assert_eq!(env.diagnostic_timestamp(), t0);
+                    assert_eq!(env.next_job_id(), Ok(JobId::const_new::<1>()));
+                    assert!(env.diagnostic_timestamp() > t0);
+                }
+            }
+
+            mod advance_past_state {
+                use super::*;
+
+                #[test]
+                fn advances_counters_strictly_past_replayed_identifiers() -> Result<(), String> {
+                    let state = build_non_empty_state(
+                        7,
+                        JobId::const_new::<12>(),
+                        ScopeInstanceId::const_new::<5>(),
+                    )?;
+                    let mut env = SimEnv::new();
+                    env.advance_past_state(&state.view());
+                    let expected_ev =
+                        EventId::try_new(1, 10).map_err(|err| format!("expected event: {err}"))?;
+                    assert_eq!(env.next_job_id(), Ok(JobId::const_new::<13>()));
+                    assert_eq!(env.next_scope_id(), Ok(ScopeInstanceId::const_new::<6>()));
+                    assert_eq!(env.next_event_id(ProducerId::const_new::<1>()), Ok(expected_ev));
+                    Ok(())
+                }
+            }
         }
     }
 
     mod sim_context_store_sink {
         use super::*;
 
-        #[test]
-        fn rejects_duplicate_ids_duplicate_values_conflicts_and_faults() -> Result<(), String> {
-            let ctx_a = Context::try_new(vec!["a".to_owned()])
-                .map_err(|err| format!("valid context a: {err}"))?;
-            let ctx_b = Context::try_new(vec!["b".to_owned()])
-                .map_err(|err| format!("valid context b: {err}"))?;
-            let id_1 = ContextId::const_new::<1>();
-            let id_2 = ContextId::const_new::<2>();
+        mod new {
+            use super::*;
 
-            let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
-            assert_eq!(sink.persisted_count(), 0);
-            assert!(matches!(sink.ensure_persisted(id_1, &ctx_a), Err(StoreError::Backend(_))));
-
-            assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
-            assert_eq!(sink.persisted_count(), 1);
-            // Repeated persistence of the same id is rejected, matching FileContextLog.
-            assert!(matches!(sink.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
-            assert!(matches!(sink.persist_context(id_1, &ctx_b), Err(StoreError::Backend(_))));
-            // Duplicate context value under a distinct id is rejected, matching FileContextLog.
-            assert!(matches!(sink.persist_context(id_2, &ctx_a), Err(StoreError::Backend(_))));
-            assert_eq!(sink.persisted_count(), 1);
-            assert!(matches!(sink.ensure_persisted(id_2, &ctx_a), Err(StoreError::Backend(_))));
-            // Distinct context value under a distinct id succeeds.
-            assert_eq!(sink.persist_context(id_2, &ctx_b), Ok(()));
-            assert_eq!(sink.persisted_count(), 2);
-            assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
-            assert_eq!(sink.ensure_persisted(id_2, &ctx_b), Ok(()));
-            assert!(matches!(sink.ensure_persisted(id_1, &ctx_b), Err(StoreError::Backend(_))));
-
-            let mut faulty = SimContextStoreSink::new(SimSeed::new(7), Percent::HUNDRED);
-            assert!(matches!(faulty.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
-            assert_eq!(faulty.persisted_count(), 0);
-
-            let half = Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
-            let mut seeded = SimContextStoreSink::new(SimSeed::new(19), half);
-            let mut rng = SimRng::new(SimSeed::new(19));
-            for offset in 10u64..18 {
-                let id = ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
-                let ctx = Context::try_new(vec![format!("item-{offset}")])
+            #[test]
+            fn constructs_empty_sink_with_configured_seed_and_fault_rate() -> Result<(), String> {
+                let sink = SimContextStoreSink::<String>::new(SimSeed::new(7), Percent::ZERO);
+                assert_eq!(sink.persisted_count(), 0);
+                let mut faulty =
+                    SimContextStoreSink::<String>::new(SimSeed::new(7), Percent::HUNDRED);
+                let ctx = Context::try_new(vec!["x".to_owned()])
                     .map_err(|err| format!("valid ctx: {err}"))?;
-                assert_eq!(seeded.persist_context(id, &ctx).is_err(), rng.chance_percent(50));
+                assert!(matches!(
+                    faulty.persist_context(ContextId::const_new::<1>(), &ctx),
+                    Err(StoreError::Backend(_))
+                ));
+                Ok(())
             }
-            Ok(())
+        }
+
+        mod persisted_count {
+            use super::*;
+
+            #[test]
+            fn tracks_distinct_persisted_bindings() -> Result<(), String> {
+                let ctx_a = Context::try_new(vec!["a".to_owned()])
+                    .map_err(|err| format!("valid ctx a: {err}"))?;
+                let ctx_b = Context::try_new(vec!["b".to_owned()])
+                    .map_err(|err| format!("valid ctx b: {err}"))?;
+                let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
+                assert_eq!(sink.persisted_count(), 0);
+                assert_eq!(sink.persist_context(ContextId::const_new::<1>(), &ctx_a), Ok(()));
+                assert_eq!(sink.persisted_count(), 1);
+                assert_eq!(sink.persist_context(ContextId::const_new::<2>(), &ctx_b), Ok(()));
+                assert_eq!(sink.persisted_count(), 2);
+                Ok(())
+            }
+        }
+
+        mod context_store_sink {
+            use super::*;
+
+            mod persist_context {
+                use super::*;
+
+                #[test]
+                fn rejects_reused_ids_duplicate_values_and_seeded_faults() -> Result<(), String> {
+                    let ctx_a = Context::try_new(vec!["a".to_owned()])
+                        .map_err(|err| format!("valid ctx a: {err}"))?;
+                    let ctx_b = Context::try_new(vec!["b".to_owned()])
+                        .map_err(|err| format!("valid ctx b: {err}"))?;
+                    let id_1 = ContextId::const_new::<1>();
+                    let id_2 = ContextId::const_new::<2>();
+                    let id_3 = ContextId::const_new::<3>();
+
+                    let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
+                    assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
+                    // Repeated persistence of same id is rejected.
+                    assert!(matches!(
+                        sink.persist_context(id_1, &ctx_a),
+                        Err(StoreError::Backend(_))
+                    ));
+                    assert!(matches!(
+                        sink.persist_context(id_1, &ctx_b),
+                        Err(StoreError::Backend(_))
+                    ));
+                    // Duplicate value under a distinct id is rejected.
+                    assert!(matches!(
+                        sink.persist_context(id_2, &ctx_a),
+                        Err(StoreError::Backend(_))
+                    ));
+                    // Distinct value under distinct id succeeds (exercises non-matching scan arm).
+                    assert_eq!(sink.persist_context(id_2, &ctx_b), Ok(()));
+                    assert!(matches!(
+                        sink.persist_context(id_3, &ctx_b),
+                        Err(StoreError::Backend(_))
+                    ));
+                    assert_eq!(sink.persisted_count(), 2);
+
+                    // Intermediate fault rate follows exact seeded RNG outcomes.
+                    let half =
+                        Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
+                    let mut seeded = SimContextStoreSink::new(SimSeed::new(19), half);
+                    let mut rng = SimRng::new(SimSeed::new(19));
+                    for offset in 10u64..18 {
+                        let id =
+                            ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
+                        let ctx = Context::try_new(vec![format!("item-{offset}")])
+                            .map_err(|err| format!("valid ctx: {err}"))?;
+                        assert_eq!(
+                            seeded.persist_context(id, &ctx).is_err(),
+                            rng.chance_percent(50)
+                        );
+                    }
+                    Ok(())
+                }
+            }
+
+            mod ensure_persisted {
+                use super::*;
+
+                #[test]
+                fn accepts_exact_bindings_and_rejects_missing_or_mismatched() -> Result<(), String>
+                {
+                    let ctx_a = Context::try_new(vec!["a".to_owned()])
+                        .map_err(|err| format!("valid ctx a: {err}"))?;
+                    let ctx_b = Context::try_new(vec!["b".to_owned()])
+                        .map_err(|err| format!("valid ctx b: {err}"))?;
+                    let id_1 = ContextId::const_new::<1>();
+                    let id_2 = ContextId::const_new::<2>();
+
+                    let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
+                    assert!(matches!(
+                        sink.ensure_persisted(id_1, &ctx_a),
+                        Err(StoreError::Backend(_))
+                    ));
+                    assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
+                    assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
+                    assert!(matches!(
+                        sink.ensure_persisted(id_1, &ctx_b),
+                        Err(StoreError::Backend(_))
+                    ));
+                    assert!(matches!(
+                        sink.ensure_persisted(id_2, &ctx_a),
+                        Err(StoreError::Backend(_))
+                    ));
+                    Ok(())
+                }
+            }
         }
     }
 
     mod sim_artifact_store {
         use super::*;
 
-        #[test]
-        fn stores_looks_up_overrides_and_injects_faults() -> Result<(), String> {
-            let mut store = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
-            let digest =
-                store.put(b"payload").map_err(|err| format!("zero-fault put failed: {err}"))?;
-            assert_eq!(store.get(&digest), ArtifactLookup::Available(b"payload".to_vec()));
+        mod new {
+            use super::*;
 
-            store.set_status_override(digest.clone(), ArtifactStatus::Redacted);
-            assert_eq!(store.get(&digest), ArtifactLookup::Unavailable(ArtifactStatus::Redacted));
-
-            let mut faulty = SimArtifactStore::new(SimSeed::new(11), Percent::HUNDRED);
-            assert!(faulty.put(b"payload").is_err());
-
-            let half = Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
-            let mut seeded = SimArtifactStore::new(SimSeed::new(23), half);
-            let mut rng = SimRng::new(SimSeed::new(23));
-            for step in 0u8..8 {
-                assert_eq!(seeded.put(&[step]).is_err(), rng.chance_percent(50));
+            #[test]
+            fn constructs_empty_store_with_configured_seed_and_fault_rate() {
+                let mut clean = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
+                assert!(clean.put(b"ok").is_ok());
+                let mut faulty = SimArtifactStore::new(SimSeed::new(11), Percent::HUNDRED);
+                assert!(faulty.put(b"fail").is_err());
             }
-            Ok(())
+        }
+
+        mod set_status_override {
+            use super::*;
+
+            #[test]
+            fn overrides_lookup_disposition_for_stored_digest() -> Result<(), String> {
+                let mut store = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
+                let digest = store.put(b"payload").map_err(|err| format!("put failed: {err}"))?;
+                store.set_status_override(digest.clone(), ArtifactStatus::Redacted);
+                assert_eq!(
+                    store.get(&digest),
+                    ArtifactLookup::Unavailable(ArtifactStatus::Redacted)
+                );
+                Ok(())
+            }
+        }
+
+        mod artifact_store {
+            use super::*;
+
+            mod put {
+                use super::*;
+
+                #[test]
+                fn persists_payloads_and_injects_seeded_intermediate_faults() -> Result<(), String>
+                {
+                    let mut store = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
+                    let digest =
+                        store.put(b"payload").map_err(|err| format!("put failed: {err}"))?;
+                    assert_eq!(store.get(&digest), ArtifactLookup::Available(b"payload".to_vec()));
+
+                    let half =
+                        Percent::try_new(50).map_err(|err| format!("valid 50% rate: {err}"))?;
+                    let mut seeded = SimArtifactStore::new(SimSeed::new(23), half);
+                    let mut rng = SimRng::new(SimSeed::new(23));
+                    for step in 0u8..8 {
+                        let expected_fail = rng.chance_percent(50);
+                        let outcome = seeded.put(&[step]);
+                        assert_eq!(outcome.is_err(), expected_fail);
+                        if let Ok(d) = outcome {
+                            assert_eq!(seeded.get(&d), ArtifactLookup::Available(vec![step]));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            mod get {
+                use super::*;
+
+                #[test]
+                fn returns_available_bytes_or_unavailable_for_missing_digest() -> Result<(), String>
+                {
+                    let mut store = SimArtifactStore::new(SimSeed::new(11), Percent::ZERO);
+                    let digest =
+                        store.put(b"payload").map_err(|err| format!("put failed: {err}"))?;
+                    assert_eq!(store.get(&digest), ArtifactLookup::Available(b"payload".to_vec()));
+                    let other_store = SimArtifactStore::new(SimSeed::new(12), Percent::ZERO);
+                    assert_eq!(
+                        other_store.get(&digest),
+                        ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                    );
+                    Ok(())
+                }
+            }
         }
     }
 
     mod sim_ranker {
         use super::*;
 
-        #[test]
-        fn ranks_deterministically_for_identical_seed_and_job() {
-            let job_a = CreatedJobSummary {
-                job_id: JobId::const_new::<42>(),
-                scope: ROOT_SCOPE_ID,
-                revision: RevisionId::const_new::<1>(),
-                transition: TransitionId::const_new::<1>(),
-                capability: CapabilityId::const_new::<1>(),
-                causal_depth: CausalDepth::ZERO,
-            };
-            let job_b = CreatedJobSummary {
-                job_id: JobId::const_new::<43>(),
-                scope: ROOT_SCOPE_ID,
-                revision: RevisionId::const_new::<1>(),
-                transition: TransitionId::const_new::<1>(),
-                capability: CapabilityId::const_new::<1>(),
-                causal_depth: CausalDepth::ZERO,
-            };
-            let r1 = SimRanker::new(SimSeed::new(99));
-            let r2 = SimRanker::new(SimSeed::new(99));
-            let r3 = SimRanker::new(SimSeed::new(100));
-            assert_eq!(r1.rank(&job_a), r2.rank(&job_a));
-            assert_ne!(r1.rank(&job_a), r3.rank(&job_a));
-            assert_ne!(r1.rank(&job_a), r1.rank(&job_b));
-            assert_ne!(r1.rank(&job_a), 99);
+        mod new {
+            use super::*;
+
+            #[test]
+            fn stores_distinct_seeds_for_ranking() {
+                let a = SimRanker::new(SimSeed::new(99));
+                let b = SimRanker::new(SimSeed::new(99));
+                let c = SimRanker::new(SimSeed::new(100));
+                assert_eq!(a, b);
+                assert_ne!(a, c);
+            }
+        }
+
+        mod ranker {
+            use super::*;
+
+            mod rank {
+                use super::*;
+
+                #[test]
+                fn varies_across_distinct_jobs_and_seeds_while_remaining_deterministic() {
+                    let job_a = sample_job(JobId::const_new::<42>());
+                    let job_b = sample_job(JobId::const_new::<43>());
+                    let r1 = SimRanker::new(SimSeed::new(99));
+                    let r2 = SimRanker::new(SimSeed::new(99));
+                    let r3 = SimRanker::new(SimSeed::new(100));
+                    assert_eq!(r1.rank(&job_a), r2.rank(&job_a));
+                    assert_ne!(r1.rank(&job_a), r3.rank(&job_a));
+                    assert_ne!(r1.rank(&job_a), r1.rank(&job_b));
+                    assert_ne!(r1.rank(&job_a), 99);
+                }
+            }
         }
     }
 
@@ -587,66 +900,149 @@ mod tests {
 
         use super::super::SimProcessRunner;
 
-        #[test]
-        fn replays_scripted_outputs_and_errors_and_records_specs() -> Result<(), String> {
+        fn sample_spec(name: &str) -> Result<CommandSpec, String> {
             let program =
-                ProgramName::try_new("codex").map_err(|err| format!("valid program: {err}"))?;
-            let spec = CommandSpec {
+                ProgramName::try_new(name).map_err(|err| format!("valid program {name}: {err}"))?;
+            Ok(CommandSpec {
                 program,
                 args: CommandArgs::empty(),
                 stdin: CommandStdin::empty(),
                 working_dir: None,
-            };
-            let out = ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: "ok".to_owned(),
-                stderr: String::new(),
-            };
-
-            let mut runner = SimProcessRunner::default();
-            runner.push_result(Ok(out.clone()));
-            runner.push_result(Err(ProcessError::IoFailed("boom".to_owned())));
-            assert_eq!(runner.run(&spec), Ok(out));
-            assert_eq!(runner.run(&spec), Err(ProcessError::IoFailed("boom".to_owned())));
-            assert_eq!(runner.recorded(), &[spec.clone(), spec]);
-            Ok(())
+            })
         }
 
-        #[test]
-        fn prepare_threaded_advances_shared_queue_and_records_on_parent() -> Result<(), String> {
-            let program_a =
-                ProgramName::try_new("codex").map_err(|err| format!("valid program a: {err}"))?;
-            let program_b =
-                ProgramName::try_new("agy").map_err(|err| format!("valid program b: {err}"))?;
-            let spec_a = CommandSpec {
-                program: program_a,
-                args: CommandArgs::empty(),
-                stdin: CommandStdin::empty(),
-                working_dir: None,
-            };
-            let spec_b = CommandSpec {
-                program: program_b,
-                args: CommandArgs::empty(),
-                stdin: CommandStdin::empty(),
-                working_dir: None,
-            };
-            let out = ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: "first".to_owned(),
-                stderr: String::new(),
-            };
-            let err = ProcessError::IoFailed("second".to_owned());
+        mod new {
+            use super::*;
 
-            let mut parent = SimProcessRunner::new();
-            parent.push_result(Ok(out.clone()));
-            parent.push_result(Err(err.clone()));
+            #[test]
+            fn constructs_empty_runner_with_no_recorded_commands() -> Result<(), String> {
+                let mut runner = SimProcessRunner::new();
+                assert_eq!(runner, SimProcessRunner::default());
+                assert_eq!(runner.recorded(), []);
+                let spec = sample_spec("codex")?;
+                assert_eq!(runner.run(&spec), Err(ProcessError::NoScriptedResponse));
+                Ok(())
+            }
+        }
 
-            let mut worker_a = parent.prepare_threaded(&spec_a);
-            let mut worker_b = parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
-            assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
-            assert_eq!(worker_a.run(&spec_a), Ok(out));
-            assert_eq!(worker_b.run(&spec_b), Err(err));
-            Ok(())
+        mod push_result {
+            use super::*;
+
+            #[test]
+            fn enqueues_both_output_and_error_variants_in_fifo_order() -> Result<(), String> {
+                let spec = sample_spec("codex")?;
+                let out = ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                };
+                let err = ProcessError::IoFailed("boom".to_owned());
+
+                let mut runner = SimProcessRunner::new();
+                runner.push_result(Ok(out.clone()));
+                runner.push_result(Err(err.clone()));
+                assert_eq!(runner.run(&spec), Ok(out));
+                assert_eq!(runner.run(&spec), Err(err));
+                Ok(())
+            }
+        }
+
+        mod recorded {
+            use super::*;
+
+            #[test]
+            fn returns_executed_command_specs_in_call_order() -> Result<(), String> {
+                let spec_a = sample_spec("codex")?;
+                let spec_b = sample_spec("agy")?;
+                let mut runner = SimProcessRunner::new();
+                assert_eq!(runner.recorded(), []);
+                drop(runner.run(&spec_a));
+                drop(runner.run(&spec_b));
+                assert_eq!(runner.recorded(), &[spec_a, spec_b]);
+                Ok(())
+            }
+        }
+
+        mod process_runner {
+            use super::*;
+
+            mod run {
+                use super::*;
+
+                #[test]
+                fn replays_scripted_outcomes_and_records_specs() -> Result<(), String> {
+                    let spec = sample_spec("codex")?;
+                    let out = ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "ok".to_owned(),
+                        stderr: String::new(),
+                    };
+                    let mut runner = SimProcessRunner::new();
+                    runner.push_result(Ok(out.clone()));
+                    runner.push_result(Err(ProcessError::IoFailed("boom".to_owned())));
+                    assert_eq!(runner.run(&spec), Ok(out));
+                    assert_eq!(runner.run(&spec), Err(ProcessError::IoFailed("boom".to_owned())));
+                    assert_eq!(runner.recorded(), &[spec.clone(), spec]);
+                    Ok(())
+                }
+            }
+
+            mod prepare_threaded {
+                use super::*;
+
+                #[test]
+                fn advances_shared_queue_and_records_on_parent() -> Result<(), String> {
+                    let spec_a = sample_spec("codex")?;
+                    let spec_b = sample_spec("agy")?;
+                    let out = ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "first".to_owned(),
+                        stderr: String::new(),
+                    };
+                    let err = ProcessError::IoFailed("second".to_owned());
+
+                    let mut parent = SimProcessRunner::new();
+                    parent.push_result(Ok(out.clone()));
+                    parent.push_result(Err(err.clone()));
+
+                    let mut worker_a = parent.prepare_threaded(&spec_a);
+                    let mut worker_b = parent.prepare_threaded(&spec_b);
+                    assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+                    assert_eq!(worker_a.run(&spec_a), Ok(out));
+                    assert_eq!(worker_b.run(&spec_b), Err(err));
+                    Ok(())
+                }
+            }
+
+            mod prepare_threaded_with {
+                use super::*;
+
+                #[test]
+                fn advances_shared_queue_and_records_on_parent_ignoring_fallback()
+                -> Result<(), String> {
+                    let spec_a = sample_spec("codex")?;
+                    let spec_b = sample_spec("agy")?;
+                    let out = ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "first".to_owned(),
+                        stderr: String::new(),
+                    };
+                    let err = ProcessError::IoFailed("second".to_owned());
+
+                    let mut parent = SimProcessRunner::new();
+                    parent.push_result(Ok(out.clone()));
+                    parent.push_result(Err(err.clone()));
+
+                    let mut worker_a =
+                        parent.prepare_threaded_with(&spec_a, SimProcessRunner::new());
+                    let mut worker_b =
+                        parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
+                    assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+                    assert_eq!(worker_a.run(&spec_a), Ok(out));
+                    assert_eq!(worker_b.run(&spec_b), Err(err));
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -659,62 +1055,143 @@ mod tests {
 
         use super::super::SimHttpTransport;
 
-        #[test]
-        fn replays_scripted_responses_and_errors_and_records_requests() -> Result<(), String> {
+        fn sample_request(body_text: &str) -> Result<HttpRequest, String> {
             let url = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned())
                 .map_err(|err| format!("valid url: {err}"))?;
-            let body = HttpBody::try_new("{\"ok\":true}".to_owned())
+            let body = HttpBody::try_new(body_text.to_owned())
                 .map_err(|err| format!("valid body: {err}"))?;
-            let req = HttpRequest {
+            Ok(HttpRequest {
                 url,
                 headers: HttpHeaders::empty(),
                 body,
                 timeout_secs: TimeoutSecs::const_new::<30>(),
-            };
-            let resp = HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
-
-            let mut transport = SimHttpTransport::default();
-            transport.push_result(Ok(resp.clone()));
-            transport.push_result(Err(TransportError::IoFailed("drop".to_owned())));
-            assert_eq!(transport.post_json(&req), Ok(resp));
-            assert_eq!(transport.post_json(&req), Err(TransportError::IoFailed("drop".to_owned())));
-            assert_eq!(transport.recorded(), &[req.clone(), req]);
-            Ok(())
+            })
         }
 
-        #[test]
-        fn prepare_threaded_advances_shared_queue_and_records_on_parent() -> Result<(), String> {
-            let url = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned())
-                .map_err(|err| format!("valid url: {err}"))?;
-            let body_a = HttpBody::try_new("{\"req\":1}".to_owned())
-                .map_err(|err| format!("valid body a: {err}"))?;
-            let body_b = HttpBody::try_new("{\"req\":2}".to_owned())
-                .map_err(|err| format!("valid body b: {err}"))?;
-            let req_a = HttpRequest {
-                url: url.clone(),
-                headers: HttpHeaders::empty(),
-                body: body_a,
-                timeout_secs: TimeoutSecs::const_new::<30>(),
-            };
-            let req_b = HttpRequest {
-                url,
-                headers: HttpHeaders::empty(),
-                body: body_b,
-                timeout_secs: TimeoutSecs::const_new::<30>(),
-            };
-            let resp = HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
-            let err = TransportError::IoFailed("second".to_owned());
+        mod new {
+            use super::*;
 
-            let mut parent = SimHttpTransport::new();
-            parent.push_result(Ok(resp.clone()));
-            parent.push_result(Err(err.clone()));
+            #[test]
+            fn constructs_empty_transport_with_no_recorded_requests() -> Result<(), String> {
+                let mut transport = SimHttpTransport::new();
+                assert_eq!(transport, SimHttpTransport::default());
+                assert_eq!(transport.recorded(), []);
+                let req = sample_request("{\"ok\":true}")?;
+                assert_eq!(transport.post_json(&req), Err(TransportError::NoScriptedResponse));
+                Ok(())
+            }
+        }
 
-            let mut worker_a = parent.prepare_threaded(&req_a);
-            let mut worker_b = parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
-            assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
-            assert_eq!(worker_a.post_json(&req_a), Ok(resp));
-            assert_eq!(worker_b.post_json(&req_b), Err(err));
-            Ok(())
+        mod push_result {
+            use super::*;
+
+            #[test]
+            fn enqueues_both_response_and_error_variants_in_fifo_order() -> Result<(), String> {
+                let req = sample_request("{\"ok\":true}")?;
+                let resp =
+                    HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
+                let err = TransportError::IoFailed("drop".to_owned());
+
+                let mut transport = SimHttpTransport::new();
+                transport.push_result(Ok(resp.clone()));
+                transport.push_result(Err(err.clone()));
+                assert_eq!(transport.post_json(&req), Ok(resp));
+                assert_eq!(transport.post_json(&req), Err(err));
+                Ok(())
+            }
+        }
+
+        mod recorded {
+            use super::*;
+
+            #[test]
+            fn returns_sent_requests_in_call_order() -> Result<(), String> {
+                let req_a = sample_request("{\"req\":1}")?;
+                let req_b = sample_request("{\"req\":2}")?;
+                let mut transport = SimHttpTransport::new();
+                assert_eq!(transport.recorded(), []);
+                drop(transport.post_json(&req_a));
+                drop(transport.post_json(&req_b));
+                assert_eq!(transport.recorded(), &[req_a, req_b]);
+                Ok(())
+            }
+        }
+
+        mod http_transport {
+            use super::*;
+
+            mod post_json {
+                use super::*;
+
+                #[test]
+                fn replays_scripted_responses_and_errors_and_records_requests() -> Result<(), String>
+                {
+                    let req = sample_request("{\"ok\":true}")?;
+                    let resp =
+                        HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
+                    let mut transport = SimHttpTransport::new();
+                    transport.push_result(Ok(resp.clone()));
+                    transport.push_result(Err(TransportError::IoFailed("drop".to_owned())));
+                    assert_eq!(transport.post_json(&req), Ok(resp));
+                    assert_eq!(
+                        transport.post_json(&req),
+                        Err(TransportError::IoFailed("drop".to_owned()))
+                    );
+                    assert_eq!(transport.recorded(), &[req.clone(), req]);
+                    Ok(())
+                }
+            }
+
+            mod prepare_threaded {
+                use super::*;
+
+                #[test]
+                fn advances_shared_queue_and_records_on_parent() -> Result<(), String> {
+                    let req_a = sample_request("{\"req\":1}")?;
+                    let req_b = sample_request("{\"req\":2}")?;
+                    let resp =
+                        HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
+                    let err = TransportError::IoFailed("second".to_owned());
+
+                    let mut parent = SimHttpTransport::new();
+                    parent.push_result(Ok(resp.clone()));
+                    parent.push_result(Err(err.clone()));
+
+                    let mut worker_a = parent.prepare_threaded(&req_a);
+                    let mut worker_b = parent.prepare_threaded(&req_b);
+                    assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+                    assert_eq!(worker_a.post_json(&req_a), Ok(resp));
+                    assert_eq!(worker_b.post_json(&req_b), Err(err));
+                    Ok(())
+                }
+            }
+
+            mod prepare_threaded_with {
+                use super::*;
+
+                #[test]
+                fn advances_shared_queue_and_records_on_parent_ignoring_fallback()
+                -> Result<(), String> {
+                    let req_a = sample_request("{\"req\":1}")?;
+                    let req_b = sample_request("{\"req\":2}")?;
+                    let resp =
+                        HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
+                    let err = TransportError::IoFailed("second".to_owned());
+
+                    let mut parent = SimHttpTransport::new();
+                    parent.push_result(Ok(resp.clone()));
+                    parent.push_result(Err(err.clone()));
+
+                    let mut worker_a =
+                        parent.prepare_threaded_with(&req_a, SimHttpTransport::new());
+                    let mut worker_b =
+                        parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
+                    assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+                    assert_eq!(worker_a.post_json(&req_a), Ok(resp));
+                    assert_eq!(worker_b.post_json(&req_b), Err(err));
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -724,14 +1201,16 @@ mod proptests {
     use core::time::Duration;
 
     use proptest::prelude::*;
+    use symbiote_atlas::{composite_step, sequence};
     use symbiote_context::{Context, ContextId};
-    use symbiote_event_log::{CausalDepth, ProducerId};
+    use symbiote_event_log::{CausalDepth, EventId, ProducerId, Proposal};
     use symbiote_kernel::{
-        CapabilityId, CreatedJobSummary, EpochMillis, JobId, ROOT_SCOPE_ID, RevisionId,
+        CapabilityId, Command, CreatedJobSummary, EpochMillis, ExecutionState, JobId,
+        ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, SessionId,
     };
-    use symbiote_petri::TransitionId;
+    use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
-        ArtifactLookup, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
+        ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
         MonotonicInstant, RuntimeEnv as _,
     };
     use symbiote_scheduler::Ranker as _;
@@ -740,27 +1219,142 @@ mod proptests {
     use crate::fault::Percent;
     use crate::rng::{SimRng, SimSeed};
 
+    fn sample_job(job_id: JobId) -> CreatedJobSummary {
+        CreatedJobSummary {
+            job_id,
+            scope: ROOT_SCOPE_ID,
+            revision: RevisionId::const_new::<1>(),
+            transition: TransitionId::const_new::<1>(),
+            capability: CapabilityId::const_new::<1>(),
+            causal_depth: CausalDepth::ZERO,
+        }
+    }
+
     mod sim_clock {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn sleep_and_advance_accumulate_monotonically(
-                initial in 0u64..1_000_000,
-                origin in 0u64..1_000_000,
-                sleep_ms in 0u64..100_000,
-                adv_ms in 0u64..100_000,
-            ) {
-                let clock = SimClock::with_origin(
-                    MonotonicInstant::from_millis(initial),
-                    EpochMillis::from_millis(origin),
-                );
-                clock.sleep(Duration::from_millis(sleep_ms));
-                let after = clock.advance(Duration::from_millis(adv_ms));
-                let expected = initial + sleep_ms + adv_ms;
-                prop_assert_eq!(after.as_millis(), expected);
-                prop_assert_eq!(clock.now().as_millis(), expected);
-                prop_assert_eq!(clock.now_epoch_millis().as_millis(), origin + expected);
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_starts_at_zero_before_any_advance(delta_ms in 0u64..100_000) {
+                    let clock = SimClock::new();
+                    prop_assert_eq!(clock.now(), MonotonicInstant::ZERO);
+                    prop_assert_eq!(clock.now_epoch_millis(), EpochMillis::ZERO);
+                    let after = clock.advance(Duration::from_millis(delta_ms));
+                    prop_assert_eq!(after.as_millis(), delta_ms);
+                }
+            }
+        }
+
+        mod with_origin {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_initial_and_origin_offset(
+                    initial in 0u64..1_000_000,
+                    origin in 0u64..1_000_000,
+                ) {
+                    let clock = SimClock::with_origin(
+                        MonotonicInstant::from_millis(initial),
+                        EpochMillis::from_millis(origin),
+                    );
+                    prop_assert_eq!(clock.now().as_millis(), initial);
+                    prop_assert_eq!(clock.now_epoch_millis().as_millis(), origin + initial);
+                }
+            }
+        }
+
+        mod advance {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn advances_monotonically_by_requested_millis(
+                    initial in 0u64..1_000_000,
+                    delta in 0u64..100_000,
+                ) {
+                    let clock = SimClock::with_origin(
+                        MonotonicInstant::from_millis(initial),
+                        EpochMillis::ZERO,
+                    );
+                    let after = clock.advance(Duration::from_millis(delta));
+                    prop_assert_eq!(after.as_millis(), initial + delta);
+                    prop_assert_eq!(clock.now(), after);
+                }
+            }
+        }
+
+        mod clock_port {
+            use super::*;
+
+            mod now {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn reflects_initial_plus_all_advances(
+                        initial in 0u64..1_000_000,
+                        adv_ms in 0u64..100_000,
+                    ) {
+                        let clock = SimClock::with_origin(
+                            MonotonicInstant::from_millis(initial),
+                            EpochMillis::ZERO,
+                        );
+                        prop_assert_eq!(clock.now().as_millis(), initial);
+                        let _ = clock.advance(Duration::from_millis(adv_ms));
+                        prop_assert_eq!(clock.now().as_millis(), initial + adv_ms);
+                    }
+                }
+            }
+
+            mod now_epoch_millis {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn equals_origin_plus_current_monotonic_millis(
+                        initial in 0u64..1_000_000,
+                        origin in 0u64..1_000_000,
+                        adv_ms in 0u64..100_000,
+                    ) {
+                        let clock = SimClock::with_origin(
+                            MonotonicInstant::from_millis(initial),
+                            EpochMillis::from_millis(origin),
+                        );
+                        let _ = clock.advance(Duration::from_millis(adv_ms));
+                        prop_assert_eq!(
+                            clock.now_epoch_millis().as_millis(),
+                            origin + initial + adv_ms
+                        );
+                    }
+                }
+            }
+
+            mod sleep {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn accumulates_virtual_sleep_duration_without_blocking(
+                        initial in 0u64..1_000_000,
+                        origin in 0u64..1_000_000,
+                        sleep_ms in 0u64..100_000,
+                    ) {
+                        let clock = SimClock::with_origin(
+                            MonotonicInstant::from_millis(initial),
+                            EpochMillis::from_millis(origin),
+                        );
+                        clock.sleep(Duration::from_millis(sleep_ms));
+                        prop_assert_eq!(clock.now().as_millis(), initial + sleep_ms);
+                        prop_assert_eq!(
+                            clock.now_epoch_millis().as_millis(),
+                            origin + initial + sleep_ms
+                        );
+                    }
+                }
             }
         }
     }
@@ -768,19 +1362,212 @@ mod proptests {
     mod sim_env {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn allocates_distinct_identifiers_per_call(producer_raw in 1u16..=100) {
-                let mut env = SimEnv::new();
-                let Ok(producer) = ProducerId::try_new(producer_raw) else {
-                    return Err(TestCaseError::fail("valid producer id"));
-                };
-                let e1 = env.next_event_id(producer);
-                let e2 = env.next_event_id(producer);
-                prop_assert!(e1.is_ok() && e2.is_ok() && e1 != e2);
-                let j1 = env.next_job_id();
-                let j2 = env.next_job_id();
-                prop_assert!(j1.is_ok() && j2.is_ok() && j1 != j2);
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn initializes_identical_fresh_envs(steps in 1usize..=8) {
+                    let mut a = SimEnv::new();
+                    let mut b = SimEnv::new();
+                    prop_assert_eq!(&a, &b);
+                    for _ in 0..steps {
+                        prop_assert_eq!(a.next_job_id(), b.next_job_id());
+                    }
+                }
+            }
+        }
+
+        mod runtime_env {
+            use super::*;
+
+            mod next_event_id {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn allocates_strictly_increasing_event_ids_per_producer(
+                        producer_raw in 1u16..=100,
+                        count in 1usize..=8,
+                    ) {
+                        let Ok(producer) = ProducerId::try_new(producer_raw) else {
+                            return Err(TestCaseError::fail("valid producer id"));
+                        };
+                        let mut env = SimEnv::new();
+                        let mut prev_seq = 0u64;
+                        for _ in 0..count {
+                            let Ok(ev) = env.next_event_id(producer) else {
+                                return Err(TestCaseError::fail("expected event id"));
+                            };
+                            prop_assert_eq!(*ev.seq(), prev_seq + 1);
+                            prev_seq = *ev.seq();
+                        }
+                    }
+                }
+            }
+
+            mod next_job_id {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn allocates_strictly_increasing_job_ids(count in 1usize..=8) {
+                        let mut env = SimEnv::new();
+                        let mut prev = 0u64;
+                        for _ in 0..count {
+                            let Ok(job) = env.next_job_id() else {
+                                return Err(TestCaseError::fail("expected job id"));
+                            };
+                            prop_assert_eq!(job.into_inner(), prev + 1);
+                            prev = job.into_inner();
+                        }
+                    }
+                }
+            }
+
+            mod next_scope_id {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn allocates_strictly_increasing_scope_ids(count in 1usize..=8) {
+                        let mut env = SimEnv::new();
+                        let mut prev = 1u64;
+                        for _ in 0..count {
+                            let Ok(scope) = env.next_scope_id() else {
+                                return Err(TestCaseError::fail("expected scope id"));
+                            };
+                            prop_assert_eq!(scope.as_u64(), prev + 1);
+                            prev = scope.as_u64();
+                        }
+                    }
+                }
+            }
+
+            mod next_revision_id {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn allocates_strictly_increasing_revision_ids(count in 1usize..=8) {
+                        let mut env = SimEnv::new();
+                        let mut prev = 1u64;
+                        for _ in 0..count {
+                            let Ok(rev) = env.next_revision_id() else {
+                                return Err(TestCaseError::fail("expected revision id"));
+                            };
+                            prop_assert_eq!(rev.as_u64(), prev + 1);
+                            prev = rev.as_u64();
+                        }
+                    }
+                }
+            }
+
+            mod diagnostic_timestamp {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn increases_monotonically_with_allocations(count in 1usize..=8) {
+                        let mut env = SimEnv::new();
+                        let mut last = env.diagnostic_timestamp();
+                        for _ in 0..count {
+                            prop_assert!(env.next_job_id().is_ok());
+                            let current = env.diagnostic_timestamp();
+                            prop_assert!(current > last);
+                            last = current;
+                        }
+                    }
+                }
+            }
+
+            mod advance_past_state {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn skips_past_arbitrary_replayed_job_scope_and_event_ids(
+                        ev_base in 1u64..=10_000,
+                        job_raw in 2u64..=10_000,
+                        scope_raw in 2u64..=10_000,
+                    ) {
+                        let Ok(inner) = sequence(vec![CapabilityId::const_new::<2>()]) else {
+                            return Err(TestCaseError::fail("valid inner workflow"));
+                        };
+                        let Ok(wf) = composite_step(inner) else {
+                            return Err(TestCaseError::fail("valid composite workflow"));
+                        };
+                        let Ok(ev_start) = EventId::try_new(1, ev_base) else {
+                            return Err(TestCaseError::fail("valid start event"));
+                        };
+                        let Ok(ev_enter) = EventId::try_new(1, ev_base + 1) else {
+                            return Err(TestCaseError::fail("valid enter event"));
+                        };
+                        let Ok(ev_job) = EventId::try_new(1, ev_base + 2) else {
+                            return Err(TestCaseError::fail("valid job event"));
+                        };
+                        let Ok(job_id) = JobId::try_new(job_raw) else {
+                            return Err(TestCaseError::fail("valid job id"));
+                        };
+                        let Ok(child_scope) = ScopeInstanceId::try_new(scope_raw) else {
+                            return Err(TestCaseError::fail("valid scope id"));
+                        };
+                        let mut state = ExecutionState::new();
+                        let Ok(a1) = state.apply(Proposal::new(
+                            ev_start,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        )) else {
+                            return Err(TestCaseError::fail("start session failed"));
+                        };
+                        drop(a1);
+                        let Ok(a2) = state.apply(Proposal::new(
+                            ev_enter,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ContextId::const_new::<1>(),
+                            },
+                        )) else {
+                            return Err(TestCaseError::fail("enter composite failed"));
+                        };
+                        drop(a2);
+                        let Ok(a3) = state.apply(Proposal::new(
+                            ev_job,
+                            Command::CreateJob {
+                                scope: child_scope,
+                                job: job_id,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        )) else {
+                            return Err(TestCaseError::fail("create job failed"));
+                        };
+                        drop(a3);
+
+                        let mut env = SimEnv::new();
+                        env.advance_past_state(&state.view());
+                        let Ok(next_job) = env.next_job_id() else {
+                            return Err(TestCaseError::fail("next job id failed"));
+                        };
+                        let Ok(next_scope) = env.next_scope_id() else {
+                            return Err(TestCaseError::fail("next scope id failed"));
+                        };
+                        let Ok(next_ev) = env.next_event_id(ProducerId::const_new::<1>()) else {
+                            return Err(TestCaseError::fail("next event id failed"));
+                        };
+                        prop_assert_eq!(next_job.into_inner(), job_raw + 1);
+                        prop_assert_eq!(next_scope.as_u64(), scope_raw + 1);
+                        prop_assert_eq!(*next_ev.seq(), ev_base + 3);
+                    }
+                }
             }
         }
     }
@@ -788,55 +1575,142 @@ mod proptests {
     mod sim_context_store_sink {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn rejects_duplicate_id_and_duplicate_value_across_distinct_ids(
-                seed in any::<u64>(),
-                id_raw in 1u64..=10_000,
-                item in "[a-z0-9]{1,16}",
-            ) {
-                let Ok(id_a) = ContextId::try_new(id_raw) else {
-                    return Err(TestCaseError::fail("valid context id a"));
-                };
-                let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
-                    return Err(TestCaseError::fail("valid context id b"));
-                };
-                let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {
-                    return Err(TestCaseError::fail("valid context a"));
-                };
-                let Ok(ctx_b) = Context::try_new(vec![format!("b-{item}")]) else {
-                    return Err(TestCaseError::fail("valid context b"));
-                };
-                let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
-                prop_assert_eq!(sink.persist_context(id_a, &ctx_a), Ok(()));
-                prop_assert!(sink.persist_context(id_a, &ctx_a).is_err());
-                prop_assert!(sink.persist_context(id_b, &ctx_a).is_err());
-                prop_assert_eq!(sink.persist_context(id_b, &ctx_b), Ok(()));
-                prop_assert_eq!(sink.ensure_persisted(id_a, &ctx_a), Ok(()));
-                prop_assert_eq!(sink.ensure_persisted(id_b, &ctx_b), Ok(()));
-                prop_assert_eq!(sink.persisted_count(), 2);
+        mod new {
+            use super::*;
 
-                let Ok(half) = Percent::try_new(50) else {
-                    return Err(TestCaseError::fail("valid 50% fault rate"));
-                };
-                let mut seeded = SimContextStoreSink::new(SimSeed::new(seed), half);
-                let mut expected_rng = SimRng::new(SimSeed::new(seed));
-                let mut expected_persisted = 0usize;
-                for offset in 0u64..8 {
-                    let Ok(step_id) = ContextId::try_new(id_raw + 100 + offset) else {
-                        return Err(TestCaseError::fail("valid step id"));
+            proptest! {
+                #[test]
+                fn initializes_empty_for_any_seed_and_fault_rate(
+                    seed in any::<u64>(),
+                    pct_raw in 0u8..=100,
+                ) {
+                    let Ok(pct) = Percent::try_new(pct_raw) else {
+                        return Err(TestCaseError::fail("valid percent"));
                     };
-                    let Ok(step_ctx) = Context::try_new(vec![format!("step-{offset}-{item}")]) else {
-                        return Err(TestCaseError::fail("valid step context"));
-                    };
-                    let should_fail = expected_rng.chance_percent(half.as_u8());
-                    let outcome = seeded.persist_context(step_id, &step_ctx);
-                    prop_assert_eq!(outcome.is_err(), should_fail);
-                    if !should_fail {
-                        expected_persisted += 1;
+                    let sink = SimContextStoreSink::<String>::new(SimSeed::new(seed), pct);
+                    prop_assert_eq!(sink.persisted_count(), 0);
+                }
+            }
+        }
+
+        mod persisted_count {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_number_of_distinct_persisted_bindings(
+                    seed in any::<u64>(),
+                    count in 0u64..=6,
+                ) {
+                    let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
+                    for idx in 1..=count {
+                        let Ok(id) = ContextId::try_new(idx) else {
+                            return Err(TestCaseError::fail("valid context id"));
+                        };
+                        let Ok(ctx) = Context::try_new(vec![format!("ctx-{idx}")]) else {
+                            return Err(TestCaseError::fail("valid context"));
+                        };
+                        prop_assert_eq!(sink.persist_context(id, &ctx), Ok(()));
+                    }
+                    prop_assert_eq!(sink.persisted_count(), usize::try_from(count).unwrap_or(0));
+                }
+            }
+        }
+
+        mod context_store_sink {
+            use super::*;
+
+            mod persist_context {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn enforces_uniqueness_and_deterministic_seeded_intermediate_faults(
+                        seed in any::<u64>(),
+                        id_raw in 1u64..=10_000,
+                        item in "[a-z0-9]{1,16}",
+                        pct_raw in 1u8..=99,
+                    ) {
+                        let Ok(id_a) = ContextId::try_new(id_raw) else {
+                            return Err(TestCaseError::fail("valid context id a"));
+                        };
+                        let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
+                            return Err(TestCaseError::fail("valid context id b"));
+                        };
+                        let Ok(id_c) = ContextId::try_new(id_raw + 2) else {
+                            return Err(TestCaseError::fail("valid context id c"));
+                        };
+                        let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {
+                            return Err(TestCaseError::fail("valid context a"));
+                        };
+                        let Ok(ctx_b) = Context::try_new(vec![format!("b-{item}")]) else {
+                            return Err(TestCaseError::fail("valid context b"));
+                        };
+                        let mut clean = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
+                        prop_assert_eq!(clean.persist_context(id_a, &ctx_a), Ok(()));
+                        prop_assert!(clean.persist_context(id_a, &ctx_a).is_err());
+                        prop_assert!(clean.persist_context(id_b, &ctx_a).is_err());
+                        prop_assert_eq!(clean.persist_context(id_b, &ctx_b), Ok(()));
+                        prop_assert!(clean.persist_context(id_c, &ctx_b).is_err());
+                        prop_assert_eq!(clean.persisted_count(), 2);
+
+                        let Ok(pct) = Percent::try_new(pct_raw) else {
+                            return Err(TestCaseError::fail("valid intermediate percent"));
+                        };
+                        let mut seeded = SimContextStoreSink::new(SimSeed::new(seed), pct);
+                        let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                        let mut expected_count = 0usize;
+                        for offset in 0u64..8 {
+                            let Ok(step_id) = ContextId::try_new(id_raw + 100 + offset) else {
+                                return Err(TestCaseError::fail("valid step id"));
+                            };
+                            let Ok(step_ctx) =
+                                Context::try_new(vec![format!("step-{offset}-{item}")])
+                            else {
+                                return Err(TestCaseError::fail("valid step context"));
+                            };
+                            let should_fail = expected_rng.chance_percent(pct.as_u8());
+                            let outcome = seeded.persist_context(step_id, &step_ctx);
+                            prop_assert_eq!(outcome.is_err(), should_fail);
+                            if !should_fail {
+                                expected_count += 1;
+                            }
+                        }
+                        prop_assert_eq!(seeded.persisted_count(), expected_count);
                     }
                 }
-                prop_assert_eq!(seeded.persisted_count(), expected_persisted);
+            }
+
+            mod ensure_persisted {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn accepts_exact_match_and_rejects_missing_or_mismatched_bindings(
+                        seed in any::<u64>(),
+                        id_raw in 1u64..=10_000,
+                        item in "[a-z0-9]{1,16}",
+                    ) {
+                        let Ok(id_a) = ContextId::try_new(id_raw) else {
+                            return Err(TestCaseError::fail("valid context id a"));
+                        };
+                        let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
+                            return Err(TestCaseError::fail("valid context id b"));
+                        };
+                        let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {
+                            return Err(TestCaseError::fail("valid context a"));
+                        };
+                        let Ok(ctx_b) = Context::try_new(vec![format!("b-{item}")]) else {
+                            return Err(TestCaseError::fail("valid context b"));
+                        };
+                        let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
+                        prop_assert!(sink.ensure_persisted(id_a, &ctx_a).is_err());
+                        prop_assert_eq!(sink.persist_context(id_a, &ctx_a), Ok(()));
+                        prop_assert_eq!(sink.ensure_persisted(id_a, &ctx_a), Ok(()));
+                        prop_assert!(sink.ensure_persisted(id_a, &ctx_b).is_err());
+                        prop_assert!(sink.ensure_persisted(id_b, &ctx_a).is_err());
+                    }
+                }
             }
         }
     }
@@ -844,31 +1718,101 @@ mod proptests {
     mod sim_artifact_store {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn zero_fault_round_trips_arbitrary_bytes(
-                seed in any::<u64>(),
-                bytes in prop::collection::vec(any::<u8>(), 0..=64),
-            ) {
-                let mut store = SimArtifactStore::new(SimSeed::new(seed), Percent::ZERO);
-                let Ok(digest) = store.put(&bytes) else {
-                    return Err(TestCaseError::fail("zero-fault put must succeed"));
-                };
-                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(bytes.clone()));
+        mod new {
+            use super::*;
 
-                let Ok(half) = Percent::try_new(50) else {
-                    return Err(TestCaseError::fail("valid 50% fault rate"));
-                };
-                let mut seeded = SimArtifactStore::new(SimSeed::new(seed), half);
-                let mut expected_rng = SimRng::new(SimSeed::new(seed));
-                for step in 0u8..8 {
-                    let mut payload = bytes.clone();
-                    payload.push(step);
-                    let should_fail = expected_rng.chance_percent(half.as_u8());
-                    let outcome = seeded.put(&payload);
-                    prop_assert_eq!(outcome.is_err(), should_fail);
-                    if let Ok(d) = outcome {
-                        prop_assert_eq!(seeded.get(&d), ArtifactLookup::Available(payload));
+            proptest! {
+                #[test]
+                fn identical_seeds_and_rates_produce_equal_stores(
+                    seed in any::<u64>(),
+                    pct_raw in 0u8..=100,
+                ) {
+                    let Ok(pct) = Percent::try_new(pct_raw) else {
+                        return Err(TestCaseError::fail("valid percent"));
+                    };
+                    let a = SimArtifactStore::new(SimSeed::new(seed), pct);
+                    let b = SimArtifactStore::new(SimSeed::new(seed), pct);
+                    prop_assert_eq!(a, b);
+                }
+            }
+        }
+
+        mod set_status_override {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forces_lookup_to_return_overridden_status(
+                    seed in any::<u64>(),
+                    bytes in prop::collection::vec(any::<u8>(), 0..=32),
+                ) {
+                    let mut store = SimArtifactStore::new(SimSeed::new(seed), Percent::ZERO);
+                    let Ok(digest) = store.put(&bytes) else {
+                        return Err(TestCaseError::fail("zero-fault put failed"));
+                    };
+                    store.set_status_override(digest.clone(), ArtifactStatus::Invalid);
+                    prop_assert_eq!(
+                        store.get(&digest),
+                        ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
+                    );
+                }
+            }
+        }
+
+        mod artifact_store {
+            use super::*;
+
+            mod put {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn matches_seeded_intermediate_fault_schedule_and_stores_successes(
+                        seed in any::<u64>(),
+                        bytes in prop::collection::vec(any::<u8>(), 0..=32),
+                        pct_raw in 1u8..=99,
+                    ) {
+                        let Ok(pct) = Percent::try_new(pct_raw) else {
+                            return Err(TestCaseError::fail("valid intermediate percent"));
+                        };
+                        let mut seeded = SimArtifactStore::new(SimSeed::new(seed), pct);
+                        let mut expected_rng = SimRng::new(SimSeed::new(seed));
+                        for step in 0u8..8 {
+                            let mut payload = bytes.clone();
+                            payload.push(step);
+                            let should_fail = expected_rng.chance_percent(pct.as_u8());
+                            let outcome = seeded.put(&payload);
+                            prop_assert_eq!(outcome.is_err(), should_fail);
+                            if let Ok(digest) = outcome {
+                                prop_assert_eq!(
+                                    seeded.get(&digest),
+                                    ArtifactLookup::Available(payload)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            mod get {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn round_trips_stored_payloads_and_reports_missing_on_empty_store(
+                        seed in any::<u64>(),
+                        bytes in prop::collection::vec(any::<u8>(), 0..=64),
+                    ) {
+                        let mut store = SimArtifactStore::new(SimSeed::new(seed), Percent::ZERO);
+                        let Ok(digest) = store.put(&bytes) else {
+                            return Err(TestCaseError::fail("zero-fault put must succeed"));
+                        };
+                        prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(bytes));
+                        let empty = SimArtifactStore::new(SimSeed::new(seed), Percent::ZERO);
+                        prop_assert_eq!(
+                            empty.get(&digest),
+                            ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                        );
                     }
                 }
             }
@@ -878,38 +1822,49 @@ mod proptests {
     mod sim_ranker {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn produces_deterministic_keys_for_any_seed_and_job(
-                seed in any::<u64>(),
-                job_raw in 1u64..=1_000_000,
-            ) {
-                let Ok(job_id_a) = JobId::try_new(job_raw) else {
-                    return Err(TestCaseError::fail("valid job id a"));
-                };
-                let Ok(job_id_b) = JobId::try_new(job_raw + 1) else {
-                    return Err(TestCaseError::fail("valid job id b"));
-                };
-                let job_a = CreatedJobSummary {
-                    job_id: job_id_a,
-                    scope: ROOT_SCOPE_ID,
-                    revision: RevisionId::const_new::<1>(),
-                    transition: TransitionId::const_new::<1>(),
-                    capability: CapabilityId::const_new::<1>(),
-                    causal_depth: CausalDepth::ZERO,
-                };
-                let job_b = CreatedJobSummary {
-                    job_id: job_id_b,
-                    scope: ROOT_SCOPE_ID,
-                    revision: RevisionId::const_new::<1>(),
-                    transition: TransitionId::const_new::<1>(),
-                    capability: CapabilityId::const_new::<1>(),
-                    causal_depth: CausalDepth::ZERO,
-                };
-                let a = SimRanker::new(SimSeed::new(seed));
-                let b = SimRanker::new(SimSeed::new(seed));
-                prop_assert_eq!(a.rank(&job_a), b.rank(&job_a));
-                prop_assert_ne!(a.rank(&job_a), a.rank(&job_b));
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn distinguishes_different_seeds_and_equates_identical_seeds(seed in any::<u64>()) {
+                    let a = SimRanker::new(SimSeed::new(seed));
+                    let b = SimRanker::new(SimSeed::new(seed));
+                    let c = SimRanker::new(SimSeed::new(seed.wrapping_add(1)));
+                    prop_assert_eq!(a, b);
+                    prop_assert_ne!(a, c);
+                }
+            }
+        }
+
+        mod ranker {
+            use super::*;
+
+            mod rank {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn produces_deterministic_bijective_keys_across_jobs_and_seeds(
+                        seed in any::<u64>(),
+                        job_raw in 1u64..=1_000_000,
+                    ) {
+                        let Ok(job_id_a) = JobId::try_new(job_raw) else {
+                            return Err(TestCaseError::fail("valid job id a"));
+                        };
+                        let Ok(job_id_b) = JobId::try_new(job_raw + 1) else {
+                            return Err(TestCaseError::fail("valid job id b"));
+                        };
+                        let job_a = sample_job(job_id_a);
+                        let job_b = sample_job(job_id_b);
+                        let a = SimRanker::new(SimSeed::new(seed));
+                        let b = SimRanker::new(SimSeed::new(seed));
+                        let c = SimRanker::new(SimSeed::new(seed.wrapping_add(1)));
+                        prop_assert_eq!(a.rank(&job_a), b.rank(&job_a));
+                        prop_assert_ne!(a.rank(&job_a), a.rank(&job_b));
+                        prop_assert_ne!(a.rank(&job_a), c.rank(&job_a));
+                    }
+                }
             }
         }
     }
@@ -924,46 +1879,161 @@ mod proptests {
         use super::super::SimProcessRunner;
         use super::*;
 
-        proptest! {
-            #[test]
-            fn prepare_threaded_dispatches_distinct_queued_outcomes_in_order(
-                stdout in "[a-z0-9]{1,16}",
-                err_msg in "[a-z0-9]{1,16}",
-            ) {
-                let Ok(prog_a) = ProgramName::try_new("codex") else {
-                    return Err(TestCaseError::fail("valid program a"));
-                };
-                let Ok(prog_b) = ProgramName::try_new("agy") else {
-                    return Err(TestCaseError::fail("valid program b"));
-                };
-                let spec_a = CommandSpec {
-                    program: prog_a,
-                    args: CommandArgs::empty(),
-                    stdin: CommandStdin::empty(),
-                    working_dir: None,
-                };
-                let spec_b = CommandSpec {
-                    program: prog_b,
-                    args: CommandArgs::empty(),
-                    stdin: CommandStdin::empty(),
-                    working_dir: None,
-                };
-                let expected_out = ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout,
-                    stderr: String::new(),
-                };
-                let expected_err = ProcessError::IoFailed(err_msg);
+        fn prop_spec(name: &str) -> Result<CommandSpec, TestCaseError> {
+            let Ok(program) = ProgramName::try_new(name) else {
+                return Err(TestCaseError::fail("valid program"));
+            };
+            Ok(CommandSpec {
+                program,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
 
-                let mut parent = SimProcessRunner::new();
-                parent.push_result(Ok(expected_out.clone()));
-                parent.push_result(Err(expected_err.clone()));
+        mod new {
+            use super::*;
 
-                let mut worker_a = parent.prepare_threaded(&spec_a);
-                let mut worker_b = parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
-                prop_assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
-                prop_assert_eq!(worker_a.run(&spec_a), Ok(expected_out));
-                prop_assert_eq!(worker_b.run(&spec_b), Err(expected_err));
+            proptest! {
+                #[test]
+                fn starts_empty_and_returns_no_scripted_response(name in "[a-z]{1,8}") {
+                    let spec = prop_spec(&name)?;
+                    let mut runner = SimProcessRunner::new();
+                    prop_assert_eq!(runner.recorded(), []);
+                    prop_assert_eq!(runner.run(&spec), Err(ProcessError::NoScriptedResponse));
+                }
+            }
+        }
+
+        mod push_result {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_fifo_order_for_outputs_and_errors(
+                    stdout in "[a-z0-9]{1,16}",
+                    err_msg in "[a-z0-9]{1,16}",
+                ) {
+                    let spec = prop_spec("codex")?;
+                    let out = ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout,
+                        stderr: String::new(),
+                    };
+                    let err = ProcessError::IoFailed(err_msg);
+                    let mut runner = SimProcessRunner::new();
+                    runner.push_result(Ok(out.clone()));
+                    runner.push_result(Err(err.clone()));
+                    prop_assert_eq!(runner.run(&spec), Ok(out));
+                    prop_assert_eq!(runner.run(&spec), Err(err));
+                }
+            }
+        }
+
+        mod recorded {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn captures_every_executed_spec_in_exact_order(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                ) {
+                    let spec_a = prop_spec(&first)?;
+                    let spec_b = prop_spec(&second)?;
+                    let mut runner = SimProcessRunner::new();
+                    drop(runner.run(&spec_a));
+                    drop(runner.run(&spec_b));
+                    prop_assert_eq!(runner.recorded(), &[spec_a, spec_b]);
+                }
+            }
+        }
+
+        mod process_runner {
+            use super::*;
+
+            mod run {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn replays_scripted_outcome_and_records_spec(stdout in "[a-z0-9]{1,16}") {
+                        let spec = prop_spec("codex")?;
+                        let out = ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout,
+                            stderr: String::new(),
+                        };
+                        let mut runner = SimProcessRunner::new();
+                        runner.push_result(Ok(out.clone()));
+                        prop_assert_eq!(runner.run(&spec), Ok(out));
+                        prop_assert_eq!(runner.recorded(), &[spec]);
+                    }
+                }
+            }
+
+            mod prepare_threaded {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn dispatches_distinct_queued_outcomes_in_order(
+                        stdout in "[a-z0-9]{1,16}",
+                        err_msg in "[a-z0-9]{1,16}",
+                    ) {
+                        let spec_a = prop_spec("codex")?;
+                        let spec_b = prop_spec("agy")?;
+                        let expected_out = ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout,
+                            stderr: String::new(),
+                        };
+                        let expected_err = ProcessError::IoFailed(err_msg);
+
+                        let mut parent = SimProcessRunner::new();
+                        parent.push_result(Ok(expected_out.clone()));
+                        parent.push_result(Err(expected_err.clone()));
+
+                        let mut worker_a = parent.prepare_threaded(&spec_a);
+                        let mut worker_b = parent.prepare_threaded(&spec_b);
+                        prop_assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+                        prop_assert_eq!(worker_a.run(&spec_a), Ok(expected_out));
+                        prop_assert_eq!(worker_b.run(&spec_b), Err(expected_err));
+                    }
+                }
+            }
+
+            mod prepare_threaded_with {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn advances_parent_queue_and_records_specs(
+                        stdout in "[a-z0-9]{1,16}",
+                        err_msg in "[a-z0-9]{1,16}",
+                    ) {
+                        let spec_a = prop_spec("codex")?;
+                        let spec_b = prop_spec("agy")?;
+                        let expected_out = ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout,
+                            stderr: String::new(),
+                        };
+                        let expected_err = ProcessError::IoFailed(err_msg);
+
+                        let mut parent = SimProcessRunner::new();
+                        parent.push_result(Ok(expected_out.clone()));
+                        parent.push_result(Err(expected_err.clone()));
+
+                        let mut worker_a =
+                            parent.prepare_threaded_with(&spec_a, SimProcessRunner::new());
+                        let mut worker_b =
+                            parent.prepare_threaded_with(&spec_b, SimProcessRunner::new());
+                        prop_assert_eq!(parent.recorded(), &[spec_a.clone(), spec_b.clone()]);
+                        prop_assert_eq!(worker_a.run(&spec_a), Ok(expected_out));
+                        prop_assert_eq!(worker_b.run(&spec_b), Err(expected_err));
+                    }
+                }
             }
         }
     }
@@ -978,45 +2048,154 @@ mod proptests {
         use super::super::SimHttpTransport;
         use super::*;
 
-        proptest! {
-            #[test]
-            fn prepare_threaded_dispatches_distinct_queued_outcomes_in_order(
-                body_out in "[a-z0-9]{1,16}",
-                err_msg in "[a-z0-9]{1,16}",
-            ) {
-                let Ok(url) = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned()) else {
-                    return Err(TestCaseError::fail("valid url"));
-                };
-                let Ok(body_a) = HttpBody::try_new("{\"req\":1}".to_owned()) else {
-                    return Err(TestCaseError::fail("valid body a"));
-                };
-                let Ok(body_b) = HttpBody::try_new("{\"req\":2}".to_owned()) else {
-                    return Err(TestCaseError::fail("valid body b"));
-                };
-                let req_a = HttpRequest {
-                    url: url.clone(),
-                    headers: HttpHeaders::empty(),
-                    body: body_a,
-                    timeout_secs: TimeoutSecs::const_new::<30>(),
-                };
-                let req_b = HttpRequest {
-                    url,
-                    headers: HttpHeaders::empty(),
-                    body: body_b,
-                    timeout_secs: TimeoutSecs::const_new::<30>(),
-                };
-                let expected_resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
-                let expected_err = TransportError::IoFailed(err_msg);
+        fn prop_request(body_text: &str) -> Result<HttpRequest, TestCaseError> {
+            let Ok(url) = EndpointUrl::try_new("https://api.example.test/v1/responses".to_owned())
+            else {
+                return Err(TestCaseError::fail("valid url"));
+            };
+            let Ok(body) = HttpBody::try_new(body_text.to_owned()) else {
+                return Err(TestCaseError::fail("valid body"));
+            };
+            Ok(HttpRequest {
+                url,
+                headers: HttpHeaders::empty(),
+                body,
+                timeout_secs: TimeoutSecs::const_new::<30>(),
+            })
+        }
 
-                let mut parent = SimHttpTransport::new();
-                parent.push_result(Ok(expected_resp.clone()));
-                parent.push_result(Err(expected_err.clone()));
+        mod new {
+            use super::*;
 
-                let mut worker_a = parent.prepare_threaded(&req_a);
-                let mut worker_b = parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
-                prop_assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
-                prop_assert_eq!(worker_a.post_json(&req_a), Ok(expected_resp));
-                prop_assert_eq!(worker_b.post_json(&req_b), Err(expected_err));
+            proptest! {
+                #[test]
+                fn starts_empty_and_returns_no_scripted_response(tag in "[a-z0-9]{1,8}") {
+                    let req = prop_request(&format!("{{\"tag\":\"{tag}\"}}"))?;
+                    let mut transport = SimHttpTransport::new();
+                    prop_assert_eq!(transport.recorded(), []);
+                    prop_assert_eq!(
+                        transport.post_json(&req),
+                        Err(TransportError::NoScriptedResponse)
+                    );
+                }
+            }
+        }
+
+        mod push_result {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_fifo_order_for_responses_and_errors(
+                    body_out in "[a-z0-9]{1,16}",
+                    err_msg in "[a-z0-9]{1,16}",
+                ) {
+                    let req = prop_request("{\"ok\":true}")?;
+                    let resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                    let err = TransportError::IoFailed(err_msg);
+                    let mut transport = SimHttpTransport::new();
+                    transport.push_result(Ok(resp.clone()));
+                    transport.push_result(Err(err.clone()));
+                    prop_assert_eq!(transport.post_json(&req), Ok(resp));
+                    prop_assert_eq!(transport.post_json(&req), Err(err));
+                }
+            }
+        }
+
+        mod recorded {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn captures_every_posted_request_in_exact_order(
+                    first in "[a-z0-9]{1,8}",
+                    second in "[a-z0-9]{1,8}",
+                ) {
+                    let req_a = prop_request(&format!("{{\"a\":\"{first}\"}}"))?;
+                    let req_b = prop_request(&format!("{{\"b\":\"{second}\"}}"))?;
+                    let mut transport = SimHttpTransport::new();
+                    drop(transport.post_json(&req_a));
+                    drop(transport.post_json(&req_b));
+                    prop_assert_eq!(transport.recorded(), &[req_a, req_b]);
+                }
+            }
+        }
+
+        mod http_transport {
+            use super::*;
+
+            mod post_json {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn replays_scripted_response_and_records_request(body_out in "[a-z0-9]{1,16}") {
+                        let req = prop_request("{\"ok\":true}")?;
+                        let resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                        let mut transport = SimHttpTransport::new();
+                        transport.push_result(Ok(resp.clone()));
+                        prop_assert_eq!(transport.post_json(&req), Ok(resp));
+                        prop_assert_eq!(transport.recorded(), &[req]);
+                    }
+                }
+            }
+
+            mod prepare_threaded {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn dispatches_distinct_queued_outcomes_in_order(
+                        body_out in "[a-z0-9]{1,16}",
+                        err_msg in "[a-z0-9]{1,16}",
+                    ) {
+                        let req_a = prop_request("{\"req\":1}")?;
+                        let req_b = prop_request("{\"req\":2}")?;
+                        let expected_resp =
+                            HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                        let expected_err = TransportError::IoFailed(err_msg);
+
+                        let mut parent = SimHttpTransport::new();
+                        parent.push_result(Ok(expected_resp.clone()));
+                        parent.push_result(Err(expected_err.clone()));
+
+                        let mut worker_a = parent.prepare_threaded(&req_a);
+                        let mut worker_b = parent.prepare_threaded(&req_b);
+                        prop_assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+                        prop_assert_eq!(worker_a.post_json(&req_a), Ok(expected_resp));
+                        prop_assert_eq!(worker_b.post_json(&req_b), Err(expected_err));
+                    }
+                }
+            }
+
+            mod prepare_threaded_with {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn advances_parent_queue_and_records_requests(
+                        body_out in "[a-z0-9]{1,16}",
+                        err_msg in "[a-z0-9]{1,16}",
+                    ) {
+                        let req_a = prop_request("{\"req\":1}")?;
+                        let req_b = prop_request("{\"req\":2}")?;
+                        let expected_resp =
+                            HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                        let expected_err = TransportError::IoFailed(err_msg);
+
+                        let mut parent = SimHttpTransport::new();
+                        parent.push_result(Ok(expected_resp.clone()));
+                        parent.push_result(Err(expected_err.clone()));
+
+                        let mut worker_a =
+                            parent.prepare_threaded_with(&req_a, SimHttpTransport::new());
+                        let mut worker_b =
+                            parent.prepare_threaded_with(&req_b, SimHttpTransport::new());
+                        prop_assert_eq!(parent.recorded(), &[req_a.clone(), req_b.clone()]);
+                        prop_assert_eq!(worker_a.post_json(&req_a), Ok(expected_resp));
+                        prop_assert_eq!(worker_b.post_json(&req_b), Err(expected_err));
+                    }
+                }
             }
         }
     }
