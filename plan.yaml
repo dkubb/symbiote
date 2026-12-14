@@ -1227,7 +1227,7 @@ tasks:
   - T-MODEL-NONZERO-DOMAINS
 - id: T-XTASK-NEXTEST
   title: Transition xtask test, coverage, dst-cov, and CI to cargo-nextest while keeping cargo test --doc
-  description: 'Transition non-doc test execution in xtask and GitHub Actions CI from cargo test to cargo nextest run (keeping cargo test --workspace --doc for doctests): (1) update plan_test_invocations in xtask/src/main.rs so workspace, unified-feature, isolated schemars schema_tests, and xtask tests execute via cargo nextest run while doc tests remain on cargo test --workspace --doc; (2) update xtask/src/coverage.rs and dst-cov in xtask/src/main.rs to run cargo llvm-cov nextest; (3) add .config/nextest.toml with strict zero-retry deterministic CI/local defaults; (4) pin cargo-nextest@0.9.122 via SHA-pinned taiki-e/install-action in .github/workflows/ci.yml for both ci and coverage jobs; (5) verify all 3,123+ workspace and xtask tests pass under nextest with zero skips/leaks and update docs/verification.md and xtask unit tests.'
+  description: 'Transition non-doc test execution in xtask and GitHub Actions CI from cargo test to cargo nextest run (keeping cargo test --workspace --doc for doctests): (1) update plan_test_invocations in xtask/src/main.rs so workspace, unified-feature, isolated schemars schema_tests, and xtask tests execute via cargo nextest run while doc tests remain on cargo test --workspace --doc; (2) update xtask/src/coverage.rs and dst-cov in xtask/src/main.rs to run cargo llvm-cov nextest; (3) add .config/nextest.toml with strict zero-retry deterministic CI/local defaults; (4) pin cargo-nextest@0.9.152 via SHA-pinned taiki-e/install-action in .github/workflows/ci.yml for both ci and coverage jobs; (5) verify workspace and xtask tests pass under nextest and update docs/verification.md and xtask unit tests.'
   status: completed
   assignee: https://github.com/dkubb
   depends_on:
@@ -1235,3 +1235,10 @@ tasks:
   git_branch: dkubb/change/xtask-nextest
   git_base_revision: 9295a9ae16c2b61d60fbef853cedbf2dcf2f19d3
   git_head_revision: 3969848e1c68ba7d5a3c0c29599d1ea4a1cab9ec
+- id: T-BUG-DST-COV-ARGS
+  title: Fix dst-cov mixed libtest/nextest argument routing and reject target-scope selectors
+  description: 'Follow-up from Codex Pass 45 on T-XTASK-NEXTEST (0 P1, 2 P2): (1) partition dst-cov extra_args cleanly in xtask/src/main.rs so native nextest options precede -- while supported libtest flags (--ignored, --include-ignored, --skip/--skip=..., --exact) follow -- without breaking mixed combinations like --test-threads=1 --ignored or --run-ignored all --skip sim_01; (2) reject Cargo target-selection flags (--lib, --bins, --bin, --examples, --example, --benches, --bench, --tests, --test, --all-targets, --workspace, -p/--package) before -- so dst-cov cannot silently broaden coverage beyond symbiote-sim --test sim_scenarios.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-XTASK-NEXTEST
