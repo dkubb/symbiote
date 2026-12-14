@@ -21,8 +21,8 @@ use std::sync::atomic::AtomicBool;
 
 pub use symbiote_adapter_cli::CliExecutionMode;
 use symbiote_adapter_cli::{
-    CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError, ProcessFailure,
-    ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
+    ChildEnvPolicy, CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError,
+    ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_runtime::{ClockPort, SystemClock};
@@ -91,6 +91,17 @@ impl ProcessRunner for DynProcessRunner<'_> {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
         self.0.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.0.run_with_env_policy(spec, env_policy, timeout, budget_ms, cancelled)
     }
 }
 
@@ -668,6 +679,8 @@ mod tests {
             ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
             last_budget_ms: Option<u64>,
             last_timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            last_env_policy: Option<symbiote_adapter_cli::ChildEnvPolicy>,
+            last_cancelled: Option<bool>,
             next_stop_mode: u8,
         }
 
@@ -743,6 +756,23 @@ mod tests {
                         symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(StubHandle)),
                     )),
                 }
+            }
+
+            fn run_with_env_policy(
+                &mut self,
+                spec: &symbiote_adapter_cli::CommandSpec,
+                env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+                timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+                budget_ms: Option<u64>,
+                cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<
+                Option<symbiote_adapter_cli::ProcessOutput>,
+                symbiote_adapter_cli::ProcessFailure,
+            > {
+                self.last_env_policy = Some(env_policy.clone());
+                self.last_cancelled =
+                    cancelled.map(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
             }
         }
 
@@ -836,6 +866,116 @@ mod tests {
                 ));
             }
             assert_eq!(spy.last_budget_ms, Some(210));
+        }
+
+        #[test]
+        fn dyn_process_runner_forwards_env_policy_for_direct_and_run_commands() {
+            use core::str::FromStr;
+            use std::sync::atomic::AtomicBool;
+            use symbiote_adapter_cli::{
+                ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+                ProcessError, ProcessFailure, ProcessRunner, ProgramName, SharedProcessRunner,
+            };
+
+            let call_timeout = CliTimeoutSecs::const_new::<7>();
+            let spec = ProgramName::from_str("echo").ok().map(|program| CommandSpec {
+                program,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: None,
+            });
+            assert!(spec.is_some());
+            let Some(spec) = spec else {
+                return;
+            };
+
+            let mut spy = ForwardingSpyRunner::default();
+            let policy = ChildEnvPolicy::codex_operational();
+            let cancel = AtomicBool::new(true);
+            {
+                let mut dyn_runner = super::super::DynProcessRunner(&mut spy);
+                let out = dyn_runner.run_with_env_policy(
+                    &spec,
+                    &policy,
+                    Some(call_timeout),
+                    Some(345),
+                    Some(&cancel),
+                );
+                assert_eq!(
+                    out.as_ref().ok().and_then(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                    Some("stop-ok")
+                );
+            }
+            assert_eq!(spy.last_env_policy, Some(policy.clone()));
+            assert_eq!(spy.last_timeout, Some(call_timeout));
+            assert_eq!(spy.last_budget_ms, Some(345));
+            assert_eq!(spy.last_cancelled, Some(true));
+
+            spy.next_stop_mode = 2;
+            {
+                let mut dyn_runner = super::super::DynProcessRunner(&mut spy);
+                let err = dyn_runner.run_with_env_policy(
+                    &spec,
+                    &ChildEnvPolicy::network_proxy_and_ca(),
+                    None,
+                    Some(123),
+                    None,
+                );
+                assert!(matches!(
+                    err,
+                    Err(ProcessFailure::Unconfirmed {
+                        error: ProcessError::UnconfirmedTermination(_),
+                        stop_handle: Some(_)
+                    })
+                ));
+            }
+            assert_eq!(spy.last_env_policy, Some(ChildEnvPolicy::network_proxy_and_ca()));
+            assert_eq!(spy.last_cancelled, None);
+
+            // End-to-end `sym run` via execute_command_with forwards provider env policies.
+            let mut agy_fake = FakeProcessRunner::new();
+            for note in ["p1", "v1"] {
+                agy_fake.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": [note] }
+                    })
+                    .to_string(),
+                );
+            }
+            let agy_shared = SharedProcessRunner::new(agy_fake);
+            let agy_cmd = parse_cli_args(["run", "--provider", "agy", "--goal", "g"]);
+            assert!(agy_cmd.is_ok());
+            if let Ok(cmd) = agy_cmd {
+                assert!(execute_command_with(&cmd, agy_shared.clone(), |_| None).is_ok());
+                let policies =
+                    agy_shared.inspect(|r| r.recorded_env_policies().to_vec()).unwrap_or_default();
+                assert_eq!(policies, vec![ChildEnvPolicy::network_proxy_and_ca(); 2]);
+            }
+
+            let mut codex_fake = FakeProcessRunner::new();
+            for note in ["p2", "v2"] {
+                codex_fake.push_stdout(
+                    json!({
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            let codex_shared = SharedProcessRunner::new(codex_fake);
+            let codex_cmd = parse_cli_args(["run", "--provider", "codex", "--goal", "g"]);
+            assert!(codex_cmd.is_ok());
+            if let Ok(cmd) = codex_cmd {
+                assert!(execute_command_with(&cmd, codex_shared.clone(), |_| None).is_ok());
+                let policies = codex_shared
+                    .inspect(|r| r.recorded_env_policies().to_vec())
+                    .unwrap_or_default();
+                assert_eq!(policies, vec![ChildEnvPolicy::codex_operational(); 2]);
+            }
         }
 
         #[test]
@@ -1217,6 +1357,112 @@ mod proptests {
                             prop_assert_eq!(v["splices_admitted"].as_u64(), Some(2));
                         }
                     }
+                }
+            }
+
+            #[test]
+            fn run_command_forwards_provider_env_policy_through_dyn_process_runner(
+                use_codex in any::<bool>(),
+                budget_ms in 1u64..=10_000,
+                cancelled_flag in any::<bool>(),
+            ) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                use serde_json::json;
+                use symbiote_adapter_cli::{
+                    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+                    ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+                    ProgramName, SharedProcessRunner,
+                };
+
+                #[derive(Default)]
+                struct PropEnvSpyRunner {
+                    env_policy: Option<ChildEnvPolicy>,
+                    timeout: Option<CliTimeoutSecs>,
+                    budget_ms: Option<u64>,
+                    cancelled: Option<bool>,
+                }
+
+                impl ProcessRunner for PropEnvSpyRunner {
+                    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                        Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()))
+                    }
+
+                    fn run_with_env_policy(
+                        &mut self,
+                        _spec: &CommandSpec,
+                        env_policy: &ChildEnvPolicy,
+                        timeout: Option<CliTimeoutSecs>,
+                        budget_ms: Option<u64>,
+                        cancelled: Option<&AtomicBool>,
+                    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                        self.env_policy = Some(env_policy.clone());
+                        self.timeout = timeout;
+                        self.budget_ms = budget_ms;
+                        self.cancelled = cancelled.map(|flag| flag.load(Ordering::Acquire));
+                        Ok(Some(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "ok".to_owned(),
+                            String::new(),
+                        )))
+                    }
+                }
+
+                let expected_policy = if use_codex {
+                    ChildEnvPolicy::codex_operational()
+                } else {
+                    ChildEnvPolicy::network_proxy_and_ca()
+                };
+                let mut spy = PropEnvSpyRunner::default();
+                let spec = CommandSpec {
+                    program: ProgramName::AGY,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let limit = CliTimeoutSecs::const_new::<5>();
+                let cancel = AtomicBool::new(cancelled_flag);
+                let direct_res = super::super::DynProcessRunner(&mut spy).run_with_env_policy(
+                    &spec,
+                    &expected_policy,
+                    Some(limit),
+                    Some(budget_ms),
+                    Some(&cancel),
+                );
+                prop_assert!(direct_res.is_ok());
+                prop_assert_eq!(spy.env_policy, Some(expected_policy.clone()));
+                prop_assert_eq!(spy.timeout, Some(limit));
+                prop_assert_eq!(spy.budget_ms, Some(budget_ms));
+                prop_assert_eq!(spy.cancelled, Some(cancelled_flag));
+
+                let mut fake = FakeProcessRunner::new();
+                for note in ["p", "v"] {
+                    let payload = if use_codex {
+                        json!({
+                            "type": "item.completed",
+                            "item": {
+                                "type": "agent_message",
+                                "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                            }
+                        })
+                    } else {
+                        json!({
+                            "status": "SUCCESS",
+                            "structured_output": { "outcome": 1, "context_delta": [note] }
+                        })
+                    };
+                    fake.push_stdout(payload.to_string());
+                }
+                let shared = SharedProcessRunner::new(fake);
+                let provider = if use_codex { "codex" } else { "agy" };
+                let parsed = parse_cli_args(["run", "--provider", provider, "--goal", "g"]);
+                prop_assert!(parsed.is_ok());
+                if let Ok(cmd) = parsed {
+                    let res = execute_command_with(&cmd, shared.clone(), |_| None);
+                    prop_assert!(res.is_ok());
+                    let recorded = shared
+                        .inspect(|r| r.recorded_env_policies().to_vec())
+                        .unwrap_or_default();
+                    prop_assert_eq!(recorded, vec![expected_policy; 2]);
                 }
             }
         }

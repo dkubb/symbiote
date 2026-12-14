@@ -22,8 +22,8 @@ use symbiote::{
     resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
 use symbiote_adapter_cli::{
-    CliTimeoutSecs, CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
-    ProcessRunner, StdProcessRunner, ThreadedProcessSpawner,
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, FakeProcessRunner, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, SharedProcessRunner, StdProcessRunner, ThreadedProcessSpawner,
 };
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
 use symbiote_kernel::{
@@ -2866,4 +2866,107 @@ fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_re
         Some(())
     })();
     assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn run_command_forwards_scoped_child_env_policies_through_dyn_process_runner_to_std_process_runner()
+{
+    let clock = Arc::new(ManualClock::new());
+
+    // 1. `sym run --provider agy` forwards ChildEnvPolicy::network_proxy_and_ca() through DynProcessRunner.
+    let mut agy_ctrl = SimProcessControlPort::new();
+    for note in ["agy-plan", "agy-verify"] {
+        let payload = json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": [note] }
+        })
+        .to_string()
+        .into_bytes();
+        agy_ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, payload, Vec::new()));
+    }
+    let agy_shared = SharedProcessRunner::new(StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        agy_ctrl,
+        CliTimeoutSecs::const_new::<30>(),
+    ));
+    let agy_cmd = parse_cli_args(["run", "--provider", "agy", "--goal", "check-env", "--json"]);
+    assert!(agy_cmd.is_ok());
+    if let Ok(cmd) = agy_cmd {
+        assert!(execute_command_with(&cmd, agy_shared.clone(), |_| None).is_ok());
+        let recorded = agy_shared
+            .inspect(|r| r.control().recorded_env_policies().to_vec())
+            .unwrap_or_default();
+        assert_eq!(recorded, vec![ChildEnvPolicy::network_proxy_and_ca(); 2]);
+    }
+
+    // 2. `sym run --provider codex` forwards ChildEnvPolicy::codex_operational() through DynProcessRunner.
+    let mut codex_ctrl = SimProcessControlPort::new();
+    for note in ["codex-plan", "codex-verify"] {
+        let payload = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+            }
+        })
+        .to_string()
+        .into_bytes();
+        codex_ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, payload, Vec::new()));
+    }
+    let codex_shared = SharedProcessRunner::new(StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        codex_ctrl,
+        CliTimeoutSecs::const_new::<30>(),
+    ));
+    let codex_cmd = parse_cli_args(["run", "--provider", "codex", "--goal", "check-env", "--json"]);
+    assert!(codex_cmd.is_ok());
+    if let Ok(cmd) = codex_cmd {
+        assert!(execute_command_with(&cmd, codex_shared.clone(), |_| None).is_ok());
+        let recorded = codex_shared
+            .inspect(|r| r.control().recorded_env_policies().to_vec())
+            .unwrap_or_default();
+        assert_eq!(recorded, vec![ChildEnvPolicy::codex_operational(); 2]);
+    }
+
+    // 3. `sym run --provider openresponses` forwards ChildEnvPolicy::network_proxy_and_ca() through DynProcessRunner.
+    let mut llm_ctrl = SimProcessControlPort::new();
+    for note in ["llm-plan", "llm-verify"] {
+        let body = json!({
+            "id": "resp-env-1",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                }]
+            }]
+        });
+        llm_ctrl.push_child(SimChildScript::completed(
+            ProcessExit::SUCCESS,
+            format!("{body}\n200").into_bytes(),
+            Vec::new(),
+        ));
+    }
+    let llm_shared = SharedProcessRunner::new(StdProcessRunner::with_clock_control_and_timeout(
+        clock,
+        llm_ctrl,
+        CliTimeoutSecs::const_new::<30>(),
+    ));
+    let llm_cmd =
+        parse_cli_args(["run", "--provider", "openresponses", "--goal", "check-env", "--json"]);
+    assert!(llm_cmd.is_ok());
+    if let Ok(cmd) = llm_cmd {
+        let res = execute_command_with(&cmd, llm_shared.clone(), |key| match key {
+            "OPENRESPONSES_BASE_URL" => Some("https://api.example.com/v1".to_owned()),
+            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+            "OPENRESPONSES_API_KEY" => Some("sk-secret-env".to_owned()),
+            _ => None,
+        });
+        assert!(res.is_ok());
+        let recorded = llm_shared
+            .inspect(|r| r.control().recorded_env_policies().to_vec())
+            .unwrap_or_default();
+        assert_eq!(recorded, vec![ChildEnvPolicy::network_proxy_and_ca(); 2]);
+    }
 }
