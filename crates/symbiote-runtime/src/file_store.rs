@@ -572,7 +572,9 @@ const MAX_LOCK_IDENTITY_ATTEMPTS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathIdentityCheck {
     Matches,
+    #[cfg(unix)]
     Missing,
+    #[cfg(unix)]
     Mismatch,
 }
 
@@ -615,6 +617,7 @@ fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError
     Ok(locked_file_path_identity(file, path)? == PathIdentityCheck::Matches)
 }
 
+#[cfg(unix)]
 fn verify_published_locked_file(
     locked: LockedFile,
     check: Result<PathIdentityCheck, StoreError>,
@@ -633,6 +636,19 @@ fn verify_published_locked_file(
     }
 }
 
+#[cfg(not(unix))]
+fn verify_published_locked_file(
+    locked: LockedFile,
+    check: Result<PathIdentityCheck, StoreError>,
+    _path: &Path,
+    _op: &str,
+) -> Result<LockedFile, StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(locked),
+        Err(err) => Err(err),
+    }
+}
+
 fn remove_owned_locked_file_for_check<R>(
     check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
@@ -647,7 +663,9 @@ where
                 .map_err(|err| io_backend_error("roll back newly created log", path, &err))?;
             Ok(true)
         }
+        #[cfg(unix)]
         Ok(PathIdentityCheck::Missing) => Ok(false),
+        #[cfg(unix)]
         Ok(PathIdentityCheck::Mismatch) => Err(StoreError::Backend(format!(
             "refused to roll back replaced log `{}`",
             path.display()
@@ -667,6 +685,7 @@ where
     remove_owned_locked_file_for_check(locked_file_path_identity(file, path), path, remove_fn)
 }
 
+#[cfg(unix)]
 fn ensure_locked_file_still_at_path_for_check(
     check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
@@ -680,10 +699,17 @@ fn ensure_locked_file_still_at_path_for_check(
     }
 }
 
+#[cfg(unix)]
 fn ensure_locked_file_still_at_path(file: &File, path: &Path) -> Result<(), StoreError> {
     ensure_locked_file_still_at_path_for_check(locked_file_path_identity(file, path), path)
 }
 
+#[cfg(not(unix))]
+const fn ensure_locked_file_still_at_path(_file: &File, _path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn ensure_dir_identity_matches(
     check: Result<PathIdentityCheck, StoreError>,
     dir: &Path,
@@ -3908,8 +3934,9 @@ mod tests {
                 drop(locked);
                 assert!(FileEventLogStore::open(lock_dir.path()).is_ok());
 
-                // Containing directory sync succeeds on existing dir and fails closed on missing dir.
+                // Containing directory sync succeeds on existing dir and fails closed on missing dir (Unix).
                 assert_eq!(sync_dir(lock_dir.path()), Ok(()));
+                #[cfg(unix)]
                 assert!(matches!(
                     sync_dir(&lock_dir.path().join("nonexistent-subdir")),
                     Err(StoreError::Backend(_))
@@ -5247,24 +5274,27 @@ mod tests {
                         Err(StoreError::Backend(ref msg)) if msg.contains("open missing tmp log")
                     ));
 
-                    // 4. Clean AlreadyExists falls back, and surfaces AlreadyExists if competitor
-                    //    unlinks the file before fallback lock completes.
-                    let p_vanished = dir.path().join("vanished_competitor.jsonl");
-                    let err_vanished = LockedFile::open_or_create_locked_with_hooks(
-                        &p_vanished,
-                        "open vanished competitor log",
-                        || {
-                            drop(fs::remove_file(&p_vanished));
-                        },
-                        |_| {
-                            drop(fs::write(&p_vanished, b"transient"));
-                        },
-                    );
-                    assert!(matches!(
-                        err_vanished,
-                        Err(StoreError::Backend(ref msg))
-                            if msg.contains("open vanished competitor log")
-                    ));
+                    // 4. Clean AlreadyExists falls back, and surfaces AlreadyExists on Unix if
+                    //    a competitor unlinks the file before fallback lock completes.
+                    #[cfg(unix)]
+                    {
+                        let p_vanished = dir.path().join("vanished_competitor.jsonl");
+                        let err_vanished = LockedFile::open_or_create_locked_with_hooks(
+                            &p_vanished,
+                            "open vanished competitor log",
+                            || {
+                                drop(fs::remove_file(&p_vanished));
+                            },
+                            |_| {
+                                drop(fs::write(&p_vanished, b"transient"));
+                            },
+                        );
+                        assert!(matches!(
+                            err_vanished,
+                            Err(StoreError::Backend(ref msg))
+                                if msg.contains("open vanished competitor log")
+                        ));
+                    }
 
                     // 5. On Unix, replaced temp file before hard_link fails closed through the
                     //    outer opener instead of reopening the hijacked destination.
