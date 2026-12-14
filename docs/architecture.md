@@ -19,9 +19,11 @@ workflow nets on demand to accomplish a goal.
     recursive pattern reuse, clean decomposition, and rollup observability.
 - **GADT-style witnessed state transitions:** Untrusted `Command` proposals
     cross the external boundary. The kernel parses `(ExecutionState, Command)`
-    into either a `Refusal` (permanently consuming the `EventId`) or a sealed
-    `WitnessedTransition` that fires the lowered Petri net and appends one
-    minimal `Fact` to the `EventLog`.
+    into either a `Refusal` (permanently consuming a fresh `EventId` up to
+    `max_rejected`; once rejected capacity is exhausted, additional refusals
+    return `Refusal::CapacityExceeded` without recording or persisting the
+    `EventId`) or a sealed `WitnessedTransition` that fires the lowered Petri
+    net and appends one minimal `Fact` to the `EventLog`.
 - **Verin and Verus across the board:** Bounded domain types, closed sets, and
     cross-field models use `verin` (`#[verin::domain]`, `#[verin::closed_set]`,
     `#[verin::model]`, `verin::verus!`) so runtime validation and Z3-verified
@@ -82,8 +84,10 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     `Composite` transition bodies, and safe `splice`).
 - **`symbiote-event-log`:** Timestamp-free causal `EventLog` (`ProducerId`,
     `LocalSeq`, `EventId`, `CausalRecord`, `Proposal`, sealed `Accepted<E>`,
-    permanent rejected-ID consumption, causal closure, same-producer causal
-    monotonicity, and view-independent `causal_depth`).
+    permanent rejected-ID consumption up to `max_rejected` with non-persisted
+    `Refusal::CapacityExceeded` once rejected capacity is exhausted, causal
+    closure, same-producer causal monotonicity, and view-independent
+    `causal_depth`).
 - **`symbiote-context`:** Bounded immutable `Context<Item>`, `ContextId`,
     longest-common-prefix `join` in declared input-port order, and
     content-addressed `EffectiveInput` keys excluding runtime `JobId` or timing.

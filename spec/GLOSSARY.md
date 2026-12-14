@@ -20,10 +20,10 @@ docstrings. Never introduce silent synonyms.
 | `SpliceRejectionReason` | Noun | A closed domain classification naming the structural bound violated when `Fact::SpliceRejected` declines an inadmissible pending `Splice`. | `splice_error_text` |
 | `CompositeEntryRejectionReason` | Noun | A closed domain classification naming the entry bound violated when `Fact::CompositeEntryRejected` consumes overflowing composite input `Token`s without opening a child `ScopeInstance`. | `composite_error_text` |
 | `EventId` | Noun | A unique `(ProducerId, LocalSeq)` event identifier with no cross-producer total order. | `log_id`, `record_id` |
-| `EventLog` | Noun | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
+| `EventLog` | Noun | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s up to `max_rejected`, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
 | `Proposal` | Noun | An untrusted input claim submitted for admission with a fresh `EventId` and optional diagnostic metadata. | `request`, `envelope` |
 | `Accepted` | Noun | A sealed fact wrapper minted only by `EventLog::admit` after causal and domain checks pass. | `committed`, `stored` |
-| `Refusal` | Noun | A typed rejection returned when admission fails; its `EventId` is permanently consumed. | `denial`, `nack` |
+| `Refusal` | Noun | A typed rejection returned when admission fails; fresh refusals permanently consume their `EventId` up to `max_rejected`, and overflow refusals after rejected capacity is exhausted are neither recorded nor persisted. | `denial`, `nack` |
 | `Context` | Noun | An immutable, bounded sequence of context items referenced by a `ContextId`. | `prompt`, `memory`, `bag` |
 | `ContextId` | Noun | An immutable identifier referencing a `Context` value. | `ctx_ref`, `context_key` |
 | `EffectiveInput` | Noun | The content-addressed `(CapabilityId, Context)` pair derived from `Dependency` input tokens, excluding `JobId` and timing. | `job_payload`, `input_blob` |

@@ -680,6 +680,101 @@ fn el13_bound_rejected_id_set_growth_at_capacity() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn exhausted_rejected_capacity_with_remaining_acceptance_does_not_consume_overflow_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Arrange: accepted capacity still has room (4), while rejected capacity is 1.
+    let mut log = EventLog::<TestFact>::with_limits(4, 1);
+    let recorded_rejected = EventId::try_new(1, 1)?;
+    let domain_overflow = EventId::try_new(1, 2)?;
+    let causal_overflow = EventId::try_new(1, 3)?;
+    let missing_cause = EventId::try_new(9, 1)?;
+
+    // Fill rejected capacity with one recorded domain refusal (persisted once).
+    let mut persist_refusals = 0usize;
+    let first = log.admit_with_persist(
+        Proposal::new(recorded_rejected, TestFact::root("bad-1")),
+        |_, _| Err("domain-denied"),
+        |decision| {
+            assert!(decision.is_err());
+            persist_refusals += 1;
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(first, Err(Refusal::DomainRejected("domain-denied")));
+    assert_eq!(persist_refusals, 1);
+    assert!(log.contains_rejected(recorded_rejected));
+
+    // Act & Assert: once rejected capacity is exhausted, fresh domain and causal
+    // refusals return CapacityExceeded without recording or persisting their IDs.
+    let mut overflow_persist_calls = 0usize;
+    let domain_res = log.admit_with_persist(
+        Proposal::new(domain_overflow, TestFact::root("bad-2")),
+        |_, _| Err("domain-denied"),
+        |_| {
+            overflow_persist_calls += 1;
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(domain_res, Err(Refusal::CapacityExceeded));
+
+    let causal_res = log.admit_with_persist(
+        Proposal::new(causal_overflow, TestFact::with_causes("bad-3", vec![missing_cause])),
+        accept_all(),
+        |_| {
+            overflow_persist_calls += 1;
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(causal_res, Err(Refusal::CapacityExceeded));
+    assert_eq!(overflow_persist_calls, 0);
+    assert!(!log.contains_rejected(domain_overflow));
+    assert!(!log.contains_rejected(causal_overflow));
+
+    // Because overflow IDs were not recorded and acceptance capacity remains,
+    // valid proposals carrying those overflow IDs can still be admitted and persisted.
+    let mut accepted_persist_calls = 0usize;
+    let admitted_domain = log.admit_with_persist(
+        Proposal::new(domain_overflow, TestFact::root("valid-after-domain-overflow")),
+        accept_all(),
+        |decision| {
+            assert!(decision.is_ok());
+            accepted_persist_calls += 1;
+            Ok::<(), &str>(())
+        },
+    )??;
+    assert_eq!(admitted_domain.id(), domain_overflow);
+
+    let admitted_causal = log.admit_with_persist(
+        Proposal::new(causal_overflow, TestFact::root("valid-after-causal-overflow")),
+        accept_all(),
+        |decision| {
+            assert!(decision.is_ok());
+            accepted_persist_calls += 1;
+            Ok::<(), &str>(())
+        },
+    )??;
+    assert_eq!(admitted_causal.id(), causal_overflow);
+    assert_eq!(accepted_persist_calls, 2);
+    assert!(log.contains_accepted(domain_overflow));
+    assert!(log.contains_accepted(causal_overflow));
+
+    // Contrast: the ID recorded before exhaustion remains permanently consumed.
+    let mut repeat_persist_calls = 0usize;
+    let repeat_recorded = log.admit_with_persist(
+        Proposal::new(recorded_rejected, TestFact::root("valid-but-recorded-rejected")),
+        accept_all(),
+        |_| {
+            repeat_persist_calls += 1;
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(repeat_recorded, Err(Refusal::RepeatedRejectedId(recorded_rejected)));
+    assert_eq!(repeat_persist_calls, 0);
+    assert!(!log.contains_accepted(recorded_rejected));
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn prop_rejected_set_never_exceeds_max_rejected(
