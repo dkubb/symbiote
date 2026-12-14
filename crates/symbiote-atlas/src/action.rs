@@ -859,6 +859,17 @@ mod tests {
             let schema = schemars::schema_for!(TokenBudget);
             assert!(schema.as_object().is_some());
         }
+
+        mod as_u32 {
+            use super::*;
+
+            #[test]
+            fn returns_exact_raw_budget_value() {
+                assert_eq!(TokenBudget::const_new::<1>().as_u32(), 1);
+                assert_eq!(TokenBudget::const_new::<64_000>().as_u32(), 64_000);
+                assert_eq!(TokenBudget::const_new::<2_000_000>().as_u32(), MAX_TOKEN_BUDGET);
+            }
+        }
     }
 
     mod step_label {
@@ -963,6 +974,21 @@ mod tests {
         fn exports_json_schema() {
             let schema = schemars::schema_for!(NativeTransition);
             assert!(schema.as_object().is_some());
+        }
+
+        mod token_cost_bound {
+            use super::*;
+
+            #[test]
+            fn always_returns_zero_for_native_transitions() {
+                let checked = StepLabel::try_new("format-check".to_owned()).map(|label| {
+                    for &op in NativeOperation::members() {
+                        let tr = NativeTransition::new(label.clone(), op);
+                        assert_eq!(tr.token_cost_bound(), 0);
+                    }
+                });
+                assert_eq!(checked, Ok(()));
+            }
         }
     }
 
@@ -1146,6 +1172,122 @@ mod tests {
             let schema = schemars::schema_for!(WorkflowAction);
             assert!(schema.as_object().is_some());
         }
+
+        mod native {
+            use super::*;
+
+            #[test]
+            fn constructs_native_variant_with_label_and_operation() {
+                let checked = StepLabel::try_new("verify-gate".to_owned()).map(|label| {
+                    let action = WorkflowAction::native(label.clone(), NativeOperation::VerifyGate);
+                    assert_eq!(
+                        action,
+                        WorkflowAction::Native(NativeTransition::new(
+                            label,
+                            NativeOperation::VerifyGate
+                        ))
+                    );
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
+
+        mod llm {
+            use super::*;
+
+            #[test]
+            fn constructs_llm_variant_with_label_and_capability() {
+                let checked = StepLabel::try_new("implement".to_owned()).map(|label| {
+                    let action = WorkflowAction::llm(label.clone(), CapabilityClass::Implement);
+                    assert_eq!(
+                        action,
+                        WorkflowAction::Llm(LlmTransition::new(label, CapabilityClass::Implement))
+                    );
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
+
+        mod label {
+            use super::*;
+
+            #[test]
+            fn returns_inner_step_label_for_both_variants() {
+                let checked = StepLabel::try_new("fmt".to_owned())
+                    .ok()
+                    .zip(StepLabel::try_new("review".to_owned()).ok())
+                    .map(|(n_lbl, l_lbl)| {
+                        let native =
+                            WorkflowAction::native(n_lbl.clone(), NativeOperation::FormatCheck);
+                        let llm = WorkflowAction::llm(l_lbl.clone(), CapabilityClass::Review);
+                        assert_eq!(native.label(), &n_lbl);
+                        assert_eq!(llm.label(), &l_lbl);
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod is_native {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_native_variant() {
+                let checked = StepLabel::try_new("step".to_owned()).map(|label| {
+                    let native = WorkflowAction::native(label.clone(), NativeOperation::LintCheck);
+                    let llm = WorkflowAction::llm(label, CapabilityClass::Plan);
+                    assert!(native.is_native());
+                    assert!(!llm.is_native());
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
+
+        mod is_llm {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_llm_variant() {
+                let checked = StepLabel::try_new("step".to_owned()).map(|label| {
+                    let native = WorkflowAction::native(label.clone(), NativeOperation::LintCheck);
+                    let llm = WorkflowAction::llm(label, CapabilityClass::Plan);
+                    assert!(!native.is_llm());
+                    assert!(llm.is_llm());
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
+
+        mod as_native {
+            use super::*;
+
+            #[test]
+            fn borrows_native_transition_or_returns_none_for_llm() {
+                let checked = StepLabel::try_new("step".to_owned()).map(|label| {
+                    let tr = NativeTransition::new(label.clone(), NativeOperation::VerusGate);
+                    let native = WorkflowAction::Native(tr.clone());
+                    let llm = WorkflowAction::llm(label, CapabilityClass::Fixup);
+                    assert_eq!(native.as_native(), Some(&tr));
+                    assert_eq!(llm.as_native(), None);
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
+
+        mod as_llm {
+            use super::*;
+
+            #[test]
+            fn borrows_llm_transition_or_returns_none_for_native() {
+                let checked = StepLabel::try_new("step".to_owned()).map(|label| {
+                    let tr = LlmTransition::new(label.clone(), CapabilityClass::Summarize);
+                    let llm = WorkflowAction::Llm(tr.clone());
+                    let native = WorkflowAction::native(label, NativeOperation::PlanStatusRecord);
+                    assert_eq!(llm.as_llm(), Some(&tr));
+                    assert_eq!(native.as_llm(), None);
+                });
+                assert_eq!(checked, Ok(()));
+            }
+        }
     }
 }
 
@@ -1292,6 +1434,22 @@ mod proptests {
                 prop_assert!(budget.as_u32() <= MAX_TOKEN_BUDGET);
             }
         }
+
+        mod as_u32 {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_underlying_nonzero_value(raw in 1u32..=MAX_TOKEN_BUDGET) {
+                    let budget = NonZeroU32::new(raw).and_then(|nz| TokenBudget::try_new(nz).ok());
+                    prop_assert!(budget.is_some());
+                    if let Some(budget) = budget {
+                        prop_assert_eq!(budget.as_u32(), raw);
+                        prop_assert_eq!(budget.as_u32(), budget.into_inner().get());
+                    }
+                }
+            }
+        }
     }
 
     mod step_label {
@@ -1347,6 +1505,27 @@ mod proptests {
             #[test]
             fn arbitrary_native_transitions_have_zero_token_cost(tr in any::<NativeTransition>()) {
                 prop_assert_eq!(tr.token_cost_bound(), 0);
+            }
+        }
+
+        mod token_cost_bound {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn is_always_zero_across_labels_and_operations(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    op_idx in 0usize..NativeOperation::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label)
+                        .ok()
+                        .zip(NativeOperation::members().get(op_idx).copied());
+                    prop_assert!(built.is_some());
+                    if let Some((label, op)) = built {
+                        let tr = NativeTransition::new(label, op);
+                        prop_assert_eq!(tr.token_cost_bound(), 0);
+                    }
+                }
             }
         }
     }
@@ -1435,6 +1614,191 @@ mod proptests {
             #[test]
             fn arbitrary_actions_partition_into_native_or_llm(action in any::<WorkflowAction>()) {
                 prop_assert_ne!(action.is_native(), action.is_llm());
+            }
+        }
+
+        mod native {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn wraps_label_and_operation_in_native_variant(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    op_idx in 0usize..NativeOperation::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label)
+                        .ok()
+                        .zip(NativeOperation::members().get(op_idx).copied());
+                    prop_assert!(built.is_some());
+                    if let Some((label, op)) = built {
+                        let action = WorkflowAction::native(label.clone(), op);
+                        prop_assert_eq!(
+                            action,
+                            WorkflowAction::Native(NativeTransition::new(label, op))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod llm {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn wraps_label_and_capability_in_llm_variant(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label)
+                        .ok()
+                        .zip(CapabilityClass::members().get(cap_idx).copied());
+                    prop_assert!(built.is_some());
+                    if let Some((label, cap)) = built {
+                        let action = WorkflowAction::llm(label.clone(), cap);
+                        prop_assert_eq!(
+                            action,
+                            WorkflowAction::Llm(LlmTransition::new(label, cap))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod label {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_label_across_both_variants(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label).ok().map(|label| {
+                        let action = if is_native {
+                            WorkflowAction::native(label.clone(), NativeOperation::members()[op_idx])
+                        } else {
+                            WorkflowAction::llm(label.clone(), CapabilityClass::members()[cap_idx])
+                        };
+                        (label, action)
+                    });
+                    prop_assert!(built.is_some());
+                    if let Some((label, action)) = built {
+                        prop_assert_eq!(action.label(), &label);
+                    }
+                }
+            }
+        }
+
+        mod is_native {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_native_variant_membership(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let action = StepLabel::try_new(raw_label).ok().map(|label| {
+                        if is_native {
+                            WorkflowAction::native(label, NativeOperation::members()[op_idx])
+                        } else {
+                            WorkflowAction::llm(label, CapabilityClass::members()[cap_idx])
+                        }
+                    });
+                    prop_assert!(action.is_some());
+                    if let Some(action) = action {
+                        prop_assert_eq!(action.is_native(), is_native);
+                    }
+                }
+            }
+        }
+
+        mod is_llm {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_llm_variant_membership(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    is_llm in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let action = StepLabel::try_new(raw_label).ok().map(|label| {
+                        if is_llm {
+                            WorkflowAction::llm(label, CapabilityClass::members()[cap_idx])
+                        } else {
+                            WorkflowAction::native(label, NativeOperation::members()[op_idx])
+                        }
+                    });
+                    prop_assert!(action.is_some());
+                    if let Some(action) = action {
+                        prop_assert_eq!(action.is_llm(), is_llm);
+                    }
+                }
+            }
+        }
+
+        mod as_native {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_for_native_and_none_for_llm(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    is_native in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label).ok().map(|label| {
+                        let op = NativeOperation::members()[op_idx];
+                        let cap = CapabilityClass::members()[cap_idx];
+                        if is_native {
+                            let expected = NativeTransition::new(label.clone(), op);
+                            (Some(expected), WorkflowAction::native(label, op))
+                        } else {
+                            (None, WorkflowAction::llm(label, cap))
+                        }
+                    });
+                    prop_assert!(built.is_some());
+                    if let Some((expected, action)) = built {
+                        prop_assert_eq!(action.as_native(), expected.as_ref());
+                    }
+                }
+            }
+        }
+
+        mod as_llm {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_for_llm_and_none_for_native(
+                    raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                    is_llm in any::<bool>(),
+                    op_idx in 0usize..NativeOperation::members().len(),
+                    cap_idx in 0usize..CapabilityClass::members().len(),
+                ) {
+                    let built = StepLabel::try_new(raw_label).ok().map(|label| {
+                        let op = NativeOperation::members()[op_idx];
+                        let cap = CapabilityClass::members()[cap_idx];
+                        if is_llm {
+                            let expected = LlmTransition::new(label.clone(), cap);
+                            (Some(expected), WorkflowAction::llm(label, cap))
+                        } else {
+                            (None, WorkflowAction::native(label, op))
+                        }
+                    });
+                    prop_assert!(built.is_some());
+                    if let Some((expected, action)) = built {
+                        prop_assert_eq!(action.as_llm(), expected.as_ref());
+                    }
+                }
             }
         }
     }
