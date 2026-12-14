@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
-    CliProviderConfig, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs, CommandSpec,
-    CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess,
-    StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
-    build_command_spec, provider_response_json_schema, render_job_prompt,
+    CliProviderConfig, CliProviderKind, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs,
+    CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
+    ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText,
+    ResponseSchemaProfile, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, SyntheticOutcome,
+    TaskRoute, TaskRouteKey, WorkingDir, build_command_spec, provider_response_json_schema,
+    provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
+    render_routed_job_prompt_for_profile,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -1977,4 +1979,241 @@ fn crash_recovery_records_cli_deadline_and_times_out_unowned_expired_job() {
         Some(())
     });
     assert_eq!(checked, Some(()));
+}
+
+#[derive(Clone)]
+struct CodexSchemaObservation {
+    stdin: String,
+    file_schema: Option<serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct CodexSchemaCaptureRunner {
+    observed: Arc<Mutex<Vec<CodexSchemaObservation>>>,
+}
+
+impl ProcessRunner for CodexSchemaCaptureRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let file_schema = spec
+            .args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        if let Ok(mut guard) = self.observed.lock() {
+            guard.push(CodexSchemaObservation {
+                stdin: spec.stdin.as_str().to_owned(),
+                file_schema,
+            });
+        }
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#.to_owned(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn assert_agy_schema_parity(
+    job: &DispatchedJob<String>,
+    standard_schema: &serde_json::Value,
+    marker: &str,
+) {
+    use symbiote_runtime::{WorkerPort, WorkerReport};
+
+    let agy_stdout =
+        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"agy-ok\"]}"}"#;
+    let mut agy_sync_runner = FakeProcessRunner::new();
+    agy_sync_runner.push_stdout(agy_stdout);
+    let mut agy_sync = CliWorkerPort::new(CliProviderConfig::agy(), agy_sync_runner, Vec::new());
+    assert_eq!(agy_sync.dispatch(job.clone()), Ok(()));
+    assert_eq!(agy_sync.poll_report(), Some(WorkerReport::Started { job: job.job_id }));
+    assert!(matches!(agy_sync.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+    let mut agy_conc_runner = FakeProcessRunner::new();
+    agy_conc_runner.push_stdout(agy_stdout);
+    let mut agy_conc =
+        ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), agy_conc_runner, Vec::new());
+    let job_2 = DispatchedJob { job_id: JobId::const_new::<2>(), ..job.clone() };
+    assert_eq!(agy_conc.dispatch(job_2), Ok(()));
+    assert_eq!(
+        agy_conc.poll_report(),
+        Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+    );
+    let agy_conc_terminal = loop {
+        if let Some(report) = agy_conc.poll_report() {
+            break report;
+        }
+        thread::yield_now();
+    };
+    assert!(matches!(agy_conc_terminal, WorkerReport::Succeeded { .. }));
+
+    for recorded in [agy_sync.runner().recorded(), agy_conc.spawner().runner().recorded()] {
+        assert_eq!(recorded.len(), 1);
+        let spec = &recorded[0];
+        let flag_schema = spec
+            .args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--json-schema").then(|| pair[1].clone()))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let embedded_schema = spec
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--print="))
+            .and_then(|body| body.split_once(marker))
+            .and_then(|(_, schema_text)| {
+                serde_json::from_str::<serde_json::Value>(schema_text).ok()
+            });
+        assert_eq!(flag_schema.as_ref(), Some(standard_schema));
+        assert_eq!(embedded_schema, flag_schema);
+        let input_port = embedded_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+        assert_eq!(
+            input_port.and_then(|d| d.get("required")).and_then(serde_json::Value::as_array),
+            Some(&vec![serde_json::json!("place"), serde_json::json!("kind")])
+        );
+        assert_eq!(input_port.and_then(|d| d.pointer("/properties/guard/anyOf")), None);
+    }
+}
+
+fn assert_codex_schema_parity(
+    job: &DispatchedJob<String>,
+    strict_schema: &serde_json::Value,
+    marker: &str,
+) {
+    use symbiote_runtime::{WorkerPort, WorkerReport};
+
+    let codex_sync_obs = Arc::new(Mutex::new(Vec::new()));
+    let mut codex_sync = CliWorkerPort::new(
+        CliProviderConfig::codex(),
+        CodexSchemaCaptureRunner { observed: Arc::clone(&codex_sync_obs) },
+        Vec::new(),
+    );
+    let job_3 = DispatchedJob { job_id: JobId::const_new::<3>(), ..job.clone() };
+    assert_eq!(codex_sync.dispatch(job_3), Ok(()));
+    assert_eq!(
+        codex_sync.poll_report(),
+        Some(WorkerReport::Started { job: JobId::const_new::<3>() })
+    );
+    assert!(matches!(codex_sync.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+    let codex_conc_obs = Arc::new(Mutex::new(Vec::new()));
+    let mut codex_conc = ConcurrentCliWorkerPort::from_runner(
+        CliProviderConfig::codex(),
+        CodexSchemaCaptureRunner { observed: Arc::clone(&codex_conc_obs) },
+        Vec::new(),
+    );
+    let job_4 = DispatchedJob { job_id: JobId::const_new::<4>(), ..job.clone() };
+    assert_eq!(codex_conc.dispatch(job_4), Ok(()));
+    assert_eq!(
+        codex_conc.poll_report(),
+        Some(WorkerReport::Started { job: JobId::const_new::<4>() })
+    );
+    let codex_conc_terminal = loop {
+        if let Some(report) = codex_conc.poll_report() {
+            break report;
+        }
+        thread::yield_now();
+    };
+    assert!(matches!(codex_conc_terminal, WorkerReport::Succeeded { .. }));
+
+    for observed_arc in [codex_sync_obs, codex_conc_obs] {
+        let captured = observed_arc.lock().ok().map(|g| g.clone());
+        assert_eq!(captured.as_ref().map(Vec::len), Some(1));
+        if let Some(runs) = captured {
+            let entry = &runs[0];
+            let embedded_schema = entry.stdin.split_once(marker).and_then(|(_, schema_text)| {
+                serde_json::from_str::<serde_json::Value>(schema_text).ok()
+            });
+            assert_eq!(entry.file_schema.as_ref(), Some(strict_schema));
+            assert_eq!(embedded_schema, entry.file_schema);
+            let input_port = embedded_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+            assert_eq!(
+                input_port.and_then(|d| d.get("required")).and_then(serde_json::Value::as_array),
+                Some(&vec![
+                    serde_json::json!("guard"),
+                    serde_json::json!("kind"),
+                    serde_json::json!("place"),
+                ])
+            );
+            assert!(
+                input_port
+                    .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arms| arms.contains(&serde_json::json!({"type": "null"})))
+            );
+        }
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-15`).
+#[test]
+fn acli_15_workers_embed_exact_response_schema_profile() {
+    let standard_schema = provider_response_json_schema();
+    let strict_schema = provider_response_openai_strict_schema();
+    assert_ne!(standard_schema, strict_schema);
+
+    assert_eq!(ResponseSchemaProfile::Standard.as_str(), "standard");
+    assert_eq!(ResponseSchemaProfile::OpenAiStrict.as_str(), "openai-strict");
+    assert_eq!(ResponseSchemaProfile::parse("standard"), Ok(ResponseSchemaProfile::Standard));
+    assert_eq!(
+        ResponseSchemaProfile::parse("openai-strict"),
+        Ok(ResponseSchemaProfile::OpenAiStrict)
+    );
+    assert_eq!(ResponseSchemaProfile::Standard.json_schema(), standard_schema);
+    assert_eq!(ResponseSchemaProfile::OpenAiStrict.json_schema(), strict_schema);
+
+    assert_eq!(CliProviderKind::Agy.schema_profile(), ResponseSchemaProfile::Standard);
+    assert_eq!(CliProviderKind::Codex.schema_profile(), ResponseSchemaProfile::OpenAiStrict);
+
+    let marker = "Return only one JSON object matching this schema:\n";
+    let job = DispatchedJob {
+        job_id: JobId::const_new::<1>(),
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+    };
+
+    let rendered_std = render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::Standard);
+    let rendered_strict =
+        render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::OpenAiStrict);
+    assert_eq!(rendered_std, render_job_prompt(&job, &[]));
+    assert_ne!(rendered_std, rendered_strict);
+    assert_eq!(
+        rendered_strict
+            .split_once(marker)
+            .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()),
+        Some(strict_schema.clone())
+    );
+
+    let routed_instructions = PromptText::try_new("Verify schema profile.".to_owned()).ok();
+    assert!(routed_instructions.is_some());
+    if let Some(instructions) = routed_instructions.as_ref() {
+        let routed_std = render_routed_job_prompt_for_profile(
+            &job,
+            &[],
+            Some(instructions),
+            ResponseSchemaProfile::Standard,
+        );
+        let routed_strict = render_routed_job_prompt_for_profile(
+            &job,
+            &[],
+            Some(instructions),
+            ResponseSchemaProfile::OpenAiStrict,
+        );
+        assert_eq!(
+            routed_std
+                .split_once(marker)
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()),
+            Some(standard_schema.clone())
+        );
+        assert_eq!(
+            routed_strict
+                .split_once(marker)
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()),
+            Some(strict_schema.clone())
+        );
+    }
+
+    assert_agy_schema_parity(&job, &standard_schema, marker);
+    assert_codex_schema_parity(&job, &strict_schema, marker);
 }

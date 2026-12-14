@@ -135,3 +135,15 @@ Feature: Local CLI provider adapter for agy and codex
       When a child process exceeds the configured wall-clock deadline without completing
       Then the worker terminates the subprocess process group and emits Failed with FailureKind::TimedOut
       And failure_diagnostic records CliFailureClass::TimedOut and releases in-flight capacity
+
+  Rule: ResponseSchemaProfile aligns embedded schemas with provider flags
+
+    @ACLI-15
+    Scenario: CLI workers embed the JSON Schema enforced by each provider
+      Given CliProviderConfig values for agy and codex
+      When ResponseSchemaProfile renders Job instructions for each provider
+      Then CliProviderKind::schema_profile selects Standard for agy
+      And CliProviderKind::schema_profile selects OpenAiStrict for codex
+      And agy workers embed the Standard schema matching --json-schema
+      And codex workers embed OpenAiStrict matching --output-schema
+      And OpenAiStrict requires nullable InputPort.guard unlike Standard
