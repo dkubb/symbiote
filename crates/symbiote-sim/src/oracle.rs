@@ -3194,9 +3194,166 @@ mod proptests {
     mod state_fingerprint {
         use symbiote_atlas::sequence;
         use symbiote_kernel::RevisionId;
-        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+        use symbiote_petri::{InputPort, Marking, PetriNet, PlaceId, Transition, WorkflowNet};
 
         use super::*;
+
+        fn build_three_branch_root_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let net = PetriNet::try_new(
+                vec![p1, p2, p3, p4, p5, p6],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3, p6],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<3>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p6, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<5>(),
+                    )
+                    .ok()?,
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p5],
+                        CapabilityId::const_new::<4>(),
+                    )
+                    .ok()?,
+                ],
+            )
+            .ok()?;
+            WorkflowNet::try_new(net, p1, p5, Vec::new()).ok()
+        }
+
+        fn build_two_continuation_state(
+            first_cap_raw: u16,
+            second_cap_raw: u16,
+            first_ctx_raw: u64,
+            second_ctx_raw: u64,
+        ) -> Option<ExecutionState> {
+            let root_wf = build_three_branch_root_workflow()?;
+            let child_root = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
+            let child_first = sequence(vec![CapabilityId::try_new(first_cap_raw).ok()?]).ok()?;
+            let child_second = sequence(vec![CapabilityId::try_new(second_cap_raw).ok()?]).ok()?;
+            let first_ctx = ContextId::try_new(first_ctx_raw).ok()?;
+            let second_ctx = ContextId::try_new(second_ctx_raw).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let ctx1 = ContextId::const_new::<1>();
+            let mut st = ExecutionState::new();
+            let mut seq = 1u64;
+            let mut apply_one = |cmd: Command| -> Option<EventId> {
+                let eid = EventId::try_new(1, seq).ok()?;
+                seq += 1;
+                st.apply(Proposal::new(eid, cmd)).ok().map(|a| a.id())
+            };
+            let _ = apply_one(Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: root_wf,
+                initial_context_id: ctx1,
+                entry_outcome: tag,
+                run_salt: None,
+            })?;
+            for (job, tr, ctx) in [
+                (JobId::const_new::<1>(), TransitionId::const_new::<1>(), ctx1),
+                (
+                    JobId::const_new::<2>(),
+                    TransitionId::const_new::<2>(),
+                    ContextId::const_new::<2>(),
+                ),
+                (
+                    JobId::const_new::<3>(),
+                    TransitionId::const_new::<3>(),
+                    ContextId::const_new::<3>(),
+                ),
+                (
+                    JobId::const_new::<7>(),
+                    TransitionId::const_new::<5>(),
+                    ContextId::const_new::<4>(),
+                ),
+            ] {
+                let _ = apply_one(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job,
+                    transition: tr,
+                    selected_indices: vec![0],
+                })?;
+                let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                let _ = apply_one(Command::MarkRunning { job })?;
+                let _ = apply_one(Command::ReportSuccess {
+                    job,
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                })?;
+            }
+            let job_root = JobId::const_new::<4>();
+            let job_first = JobId::const_new::<5>();
+            let job_second = JobId::const_new::<6>();
+            for job in [job_root, job_first, job_second] {
+                let _ = apply_one(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job,
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0],
+                })?;
+                let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                let _ = apply_one(Command::MarkRunning { job })?;
+            }
+            let res_root = apply_one(Command::ReportSuccess {
+                job: job_root,
+                outcome: tag,
+                output_context_id: ContextId::const_new::<10>(),
+                proposed_expansion: Some(child_root),
+            })?;
+            let res_first = apply_one(Command::ReportSuccess {
+                job: job_first,
+                outcome: tag,
+                output_context_id: first_ctx,
+                proposed_expansion: Some(child_first),
+            })?;
+            let res_second = apply_one(Command::ReportSuccess {
+                job: job_second,
+                outcome: tag,
+                output_context_id: second_ctx,
+                proposed_expansion: Some(child_second),
+            })?;
+            for (src, rev) in [
+                (res_root, RevisionId::const_new::<2>()),
+                (res_first, RevisionId::const_new::<3>()),
+                (res_second, RevisionId::const_new::<4>()),
+            ] {
+                let _ = apply_one(Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: src,
+                    new_revision: rev,
+                })?;
+            }
+            Some(st)
+        }
 
         mod from_view {
             use super::*;
@@ -3204,138 +3361,72 @@ mod proptests {
             proptest! {
                 #[test]
                 fn distinguishes_distinct_isolated_continuation_capabilities_and_contexts(
-                    cap_a_raw in 100u16..=200,
-                    cap_b_raw in 100u16..=200,
-                    ctx_a_raw in 20u64..=80,
-                    ctx_b_raw in 20u64..=80,
+                    lhs_first_cap in 100u16..=200,
+                    rhs_first_cap in 100u16..=200,
+                    lhs_second_cap in 201u16..=300,
+                    rhs_second_cap in 201u16..=300,
+                    lhs_first_ctx in 20u64..=80,
+                    rhs_first_ctx in 20u64..=80,
+                    lhs_second_ctx in 81u64..=140,
+                    rhs_second_ctx in 81u64..=140,
                 ) {
-                    let p1 = PlaceId::const_new::<1>();
-                    let p2 = PlaceId::const_new::<2>();
-                    let p3 = PlaceId::const_new::<3>();
-                    let p4 = PlaceId::const_new::<4>();
-                    let p5 = PlaceId::const_new::<5>();
-                    let build = |cap_raw: u16, ctx_raw: u64| -> Option<ExecutionState> {
-                        let root_wf = PetriNet::try_new(
-                            vec![p1, p2, p3, p4, p5],
-                            vec![
-                                Transition::try_atomic(
-                                    TransitionId::const_new::<1>(),
-                                    vec![InputPort::dependency(p1, None)],
-                                    vec![p2, p3],
-                                    CapabilityId::const_new::<1>(),
-                                )
-                                .ok()?,
-                                Transition::try_atomic(
-                                    TransitionId::const_new::<2>(),
-                                    vec![InputPort::dependency(p2, None)],
-                                    vec![p4],
-                                    CapabilityId::const_new::<2>(),
-                                )
-                                .ok()?,
-                                Transition::try_atomic(
-                                    TransitionId::const_new::<3>(),
-                                    vec![InputPort::dependency(p3, None)],
-                                    vec![p4],
-                                    CapabilityId::const_new::<3>(),
-                                )
-                                .ok()?,
-                                Transition::try_atomic(
-                                    TransitionId::const_new::<4>(),
-                                    vec![InputPort::dependency(p4, None)],
-                                    vec![p5],
-                                    CapabilityId::const_new::<4>(),
-                                )
-                                .ok()?,
-                            ],
-                        )
-                        .ok()
-                        .and_then(|net| WorkflowNet::try_new(net, p1, p5, Vec::new()).ok())?;
-                        let child_a = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
-                        let child_b = sequence(vec![CapabilityId::try_new(cap_raw).ok()?]).ok()?;
-                        let ctx_b = ContextId::try_new(ctx_raw).ok()?;
-                        let tag = GuardTag::const_new::<1>();
-                        let ctx1 = ContextId::const_new::<1>();
-                        let j1 = JobId::const_new::<1>();
-                        let j2 = JobId::const_new::<2>();
-                        let j3 = JobId::const_new::<3>();
-                        let ja = JobId::const_new::<4>();
-                        let jb = JobId::const_new::<5>();
-                        let mut st = ExecutionState::new();
-                        let mut seq = 1u64;
-                        let mut apply_one = |cmd: Command| -> Option<EventId> {
-                            let eid = EventId::try_new(1, seq).ok()?;
-                            seq += 1;
-                            st.apply(Proposal::new(eid, cmd)).ok().map(|a| a.id())
-                        };
-                        let _ = apply_one(Command::StartSession {
-                            session: SessionId::const_new::<1>(),
-                            workflow: root_wf,
-                            initial_context_id: ctx1,
-                            entry_outcome: tag,
-                            run_salt: None,
-                        })?;
-                        for (job, tr, ctx) in [
-                            (j1, TransitionId::const_new::<1>(), ctx1),
-                            (j2, TransitionId::const_new::<2>(), ContextId::const_new::<2>()),
-                            (j3, TransitionId::const_new::<3>(), ContextId::const_new::<3>()),
-                        ] {
-                            let _ = apply_one(Command::CreateJob {
-                                scope: ROOT_SCOPE_ID,
-                                job,
-                                transition: tr,
-                                selected_indices: vec![0],
-                            })?;
-                            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
-                            let _ = apply_one(Command::MarkRunning { job })?;
-                            let _ = apply_one(Command::ReportSuccess {
-                                job,
-                                outcome: tag,
-                                output_context_id: ctx,
-                                proposed_expansion: None,
-                            })?;
+                    let st_lhs = build_two_continuation_state(
+                        lhs_first_cap,
+                        lhs_second_cap,
+                        lhs_first_ctx,
+                        lhs_second_ctx,
+                    );
+                    let st_rhs = build_two_continuation_state(
+                        rhs_first_cap,
+                        rhs_second_cap,
+                        rhs_first_ctx,
+                        rhs_second_ctx,
+                    );
+                    prop_assert!(st_lhs.is_some());
+                    prop_assert!(st_rhs.is_some());
+                    if let (Some(st_lhs), Some(st_rhs)) = (st_lhs, st_rhs) {
+                        let view_lhs = st_lhs.view();
+                        let view_rhs = st_rhs.view();
+                        let fp_lhs = StateFingerprint::from_view(&view_lhs);
+                        let fp_rhs = StateFingerprint::from_view(&view_rhs);
+
+                        for (view, fp) in [(&view_lhs, &fp_lhs), (&view_rhs, &fp_rhs)] {
+                            let raw_conts = view.scope_continuations(ROOT_SCOPE_ID);
+                            let expected_conts: Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)> =
+                                raw_conts.iter().map(|&(rev, wf)| (rev, wf.clone())).collect();
+                            let expected_markings: Vec<(RevisionId, Marking<symbiote_kernel::KernelToken>)> =
+                                raw_conts
+                                    .iter()
+                                    .filter_map(|&(rev, _)| {
+                                        view.scope_continuation_marking(ROOT_SCOPE_ID, rev)
+                                            .map(|marking| (rev, marking.clone()))
+                                    })
+                                    .collect();
+                            prop_assert_eq!(expected_conts.len(), 2);
+                            prop_assert_eq!(expected_conts[0].0, RevisionId::const_new::<3>());
+                            prop_assert_eq!(expected_conts[1].0, RevisionId::const_new::<4>());
+                            prop_assert_ne!(&expected_conts[0].1, &expected_conts[1].1);
+                            prop_assert_eq!(expected_markings.len(), 2);
+                            prop_assert_eq!(expected_markings[0].0, RevisionId::const_new::<3>());
+                            prop_assert_eq!(expected_markings[1].0, RevisionId::const_new::<4>());
+                            prop_assert_ne!(&expected_markings[0].1, &expected_markings[1].1);
+                            prop_assert_eq!(
+                                fp.scope_continuations.get(&ROOT_SCOPE_ID),
+                                Some(&expected_conts)
+                            );
+                            prop_assert_eq!(
+                                fp.scope_continuation_markings.get(&ROOT_SCOPE_ID),
+                                Some(&expected_markings)
+                            );
                         }
-                        for job in [ja, jb] {
-                            let _ = apply_one(Command::CreateJob {
-                                scope: ROOT_SCOPE_ID,
-                                job,
-                                transition: TransitionId::const_new::<4>(),
-                                selected_indices: vec![0],
-                            })?;
-                            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
-                            let _ = apply_one(Command::MarkRunning { job })?;
-                        }
-                        let res_a = apply_one(Command::ReportSuccess {
-                            job: ja,
-                            outcome: tag,
-                            output_context_id: ContextId::const_new::<10>(),
-                            proposed_expansion: Some(child_a),
-                        })?;
-                        let res_b = apply_one(Command::ReportSuccess {
-                            job: jb,
-                            outcome: tag,
-                            output_context_id: ctx_b,
-                            proposed_expansion: Some(child_b),
-                        })?;
-                        let _ = apply_one(Command::AdmitSplice {
-                            scope: ROOT_SCOPE_ID,
-                            source_result_event: res_a,
-                            new_revision: RevisionId::const_new::<2>(),
-                        })?;
-                        let _ = apply_one(Command::AdmitSplice {
-                            scope: ROOT_SCOPE_ID,
-                            source_result_event: res_b,
-                            new_revision: RevisionId::const_new::<3>(),
-                        })?;
-                        Some(st)
-                    };
-                    if let (Some(st_a), Some(st_b)) =
-                        (build(cap_a_raw, ctx_a_raw), build(cap_b_raw, ctx_b_raw))
-                    {
-                        let fp_a = StateFingerprint::from_view(&st_a.view());
-                        let fp_b = StateFingerprint::from_view(&st_b.view());
+
+                        let same_caps =
+                            lhs_first_cap == rhs_first_cap && lhs_second_cap == rhs_second_cap;
+                        let same_ctxs =
+                            lhs_first_ctx == rhs_first_ctx && lhs_second_ctx == rhs_second_ctx;
                         prop_assert_eq!(
-                            check_fingerprint_match(&fp_a, &fp_b).is_ok(),
-                            cap_a_raw == cap_b_raw && ctx_a_raw == ctx_b_raw
+                            check_fingerprint_match(&fp_lhs, &fp_rhs).is_ok(),
+                            same_caps && same_ctxs
                         );
                     }
                 }
