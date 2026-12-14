@@ -1208,6 +1208,9 @@ where
             &self.contexts,
             &mut self.worker,
         ));
+        for job in collect_cancel_observed_jobs(self.persisted.view()) {
+            let _ = self.recovered_jobs.insert(job);
+        }
         self.needs_cancel_redelivery = false;
         dropped
     }
@@ -1504,6 +1507,18 @@ fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     active
 }
 
+fn collect_cancel_observed_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
+    let mut observed = BTreeSet::new();
+    for accepted in view.event_log().accepted() {
+        if let Fact::CancelAcknowledged { job, .. } = accepted.payload()
+            && view.job(*job).is_some_and(|rec| rec.phase == JobPhase::CancelObserved)
+        {
+            let _ = observed.insert(*job);
+        }
+    }
+    observed
+}
+
 fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, EventId> {
     let mut pending_cancels = BTreeMap::new();
     for accepted in view.event_log().accepted() {
@@ -1516,6 +1531,7 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, E
                             | JobPhase::Running
                             | JobPhase::InDoubt
                             | JobPhase::CancelObserved
+                            | JobPhase::Cancelled
                     )
             })
         {
@@ -6216,9 +6232,9 @@ mod tests {
                     .ok()?;
                     assert_eq!(recovered.worker().cancelled, vec![j1]);
 
-                    // 2. While CancelObserved is open, recover STILL redelivers send_cancel so
-                    //    a pre-cancel worker snapshot cannot execute queued work; once Cancelled
-                    //    (terminal) is persisted, recover does NOT resend send_cancel.
+                    // 2. While CancelObserved or Cancelled is persisted, recover STILL redelivers
+                    //    send_cancel so a retained pre-cancel worker snapshot cannot execute
+                    //    queued work; once Succeeded wins a cancel race, send_cancel is skipped.
                     before
                         .worker_mut()
                         .reports
@@ -6254,7 +6270,7 @@ mod tests {
                         before.contexts().clone(),
                     )
                     .ok()?;
-                    assert_eq!(recovered_cancelled.worker().cancelled, Vec::new());
+                    assert_eq!(recovered_cancelled.worker().cancelled, vec![j1]);
 
                     // 3. Submitted job with persisted CancelRequested also redelivers send_cancel.
                     let mut sub_before = make_coordinator(1);

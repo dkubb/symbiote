@@ -2691,6 +2691,82 @@ fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() 
     assert_eq!(checked, Some(()));
 }
 
+#[test]
+fn resolve_in_doubt_cancelled_fences_pre_cancel_worker_and_fresh_session_cancel_observed_swap() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        // 1. Exact Pass 36 #2 repro: retain pre-cancel worker -> request_cancel -> recover empty
+        //    -> InDoubt -> resolve_in_doubt_cancelled -> swap retained worker back -> tick.
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        before
+            .start_session(SessionId::const_new::<38>(), wf.clone(), Context::empty(), tag)
+            .ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let pre_cancel_worker = before.worker().clone();
+        before.request_cancel(j1).ok()?;
+
+        let mut recovered = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+        recovered.resolve_in_doubt_cancelled(j1).ok()?;
+        assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+
+        *recovered.worker_mut() = pre_cancel_worker;
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(recovered.worker().executed, Vec::new());
+
+        // 2. Fresh session: swapping to an empty worker immediately after CancelObserved
+        //    reconciles the unowned job to Cancelled instead of remaining Blocked indefinitely.
+        let mut fresh = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        fresh.start_session(SessionId::const_new::<39>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        fresh.request_cancel(j1).ok()?;
+        assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(fresh.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+        let empty_worker = QueuedCancelRetainingWorker {
+            session: fresh.worker().session,
+            ..QueuedCancelRetainingWorker::default()
+        };
+        *fresh.worker_mut() = empty_worker;
+        assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(fresh.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(fresh.view().admission_count(), 0);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-21`).
 #[test]
 fn rt_21_recover_acknowledges_already_persisted_cancel_ack_without_refusal() {
