@@ -317,105 +317,188 @@ impl serde::Serialize for WorkflowAction {
 }
 
 #[cfg(feature = "serde")]
+const MAX_SERDE_DIAGNOSTIC_BYTES: usize = 64;
+
+#[cfg(feature = "serde")]
+const WORKFLOW_ACTION_FIELDS: &[&str] = &["kind", "label", "operation", "capability"];
+
+#[cfg(feature = "serde")]
+const fn bounded_serde_label(raw: &str) -> &str {
+    if raw.len() <= MAX_SERDE_DIAGNOSTIC_BYTES { raw } else { "<oversized>" }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Clone, Copy)]
+enum ActionField {
+    Kind,
+    Label,
+    Operation,
+    Capability,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ActionField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ActionFieldVisitor;
+
+        impl serde::de::Visitor<'_> for ActionFieldVisitor {
+            type Value = ActionField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a WorkflowAction field (`kind`, `label`, `operation`, or `capability`)",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "kind" => Ok(ActionField::Kind),
+                    "label" => Ok(ActionField::Label),
+                    "operation" => Ok(ActionField::Operation),
+                    "capability" => Ok(ActionField::Capability),
+                    other => Err(serde::de::Error::unknown_field(
+                        bounded_serde_label(other),
+                        WORKFLOW_ACTION_FIELDS,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(ActionFieldVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Clone, Copy)]
+enum ActionKind {
+    Native,
+    Llm,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ActionKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ActionKindVisitor;
+
+        impl serde::de::Visitor<'_> for ActionKindVisitor {
+            type Value = ActionKind;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a WorkflowAction kind (`native` or `llm`)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "native" => Ok(ActionKind::Native),
+                    "llm" => Ok(ActionKind::Llm),
+                    other => Err(serde::de::Error::unknown_variant(
+                        bounded_serde_label(other),
+                        &["native", "llm"],
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(ActionKindVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct WorkflowActionVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
+    type Value = WorkflowAction;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a tagged WorkflowAction JSON object with kind `native` or `llm`")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: serde::de::MapAccess<'de>,
+    {
+        let mut kind: Option<ActionKind> = None;
+        let mut label: Option<StepLabel> = None;
+        let mut operation: Option<NativeOperation> = None;
+        let mut capability: Option<CapabilityClass> = None;
+
+        while let Some(field) = map.next_key::<ActionField>()? {
+            match field {
+                ActionField::Kind => {
+                    if kind.is_some() {
+                        return Err(serde::de::Error::duplicate_field("kind"));
+                    }
+                    kind = Some(map.next_value::<ActionKind>()?);
+                }
+                ActionField::Label => {
+                    if label.is_some() {
+                        return Err(serde::de::Error::duplicate_field("label"));
+                    }
+                    label = Some(map.next_value()?);
+                }
+                ActionField::Operation => {
+                    if operation.is_some() {
+                        return Err(serde::de::Error::duplicate_field("operation"));
+                    }
+                    operation = Some(map.next_value()?);
+                }
+                ActionField::Capability => {
+                    if capability.is_some() {
+                        return Err(serde::de::Error::duplicate_field("capability"));
+                    }
+                    capability = Some(map.next_value()?);
+                }
+            }
+        }
+
+        let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        let label = label.ok_or_else(|| serde::de::Error::missing_field("label"))?;
+        match kind {
+            ActionKind::Native => {
+                if capability.is_some() {
+                    return Err(serde::de::Error::unknown_field(
+                        "capability",
+                        &["kind", "label", "operation"],
+                    ));
+                }
+                let operation =
+                    operation.ok_or_else(|| serde::de::Error::missing_field("operation"))?;
+                Ok(WorkflowAction::native(label, operation))
+            }
+            ActionKind::Llm => {
+                if operation.is_some() {
+                    return Err(serde::de::Error::unknown_field(
+                        "operation",
+                        &["kind", "label", "capability"],
+                    ));
+                }
+                let capability =
+                    capability.ok_or_else(|| serde::de::Error::missing_field("capability"))?;
+                Ok(WorkflowAction::llm(label, capability))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for WorkflowAction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Clone, Copy)]
-        enum ActionKind {
-            Native,
-            Llm,
-        }
-
-        struct WorkflowActionVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
-            type Value = WorkflowAction;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a tagged WorkflowAction JSON object with kind `native` or `llm`")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: serde::de::MapAccess<'de>,
-            {
-                const FIELDS: &[&str] = &["kind", "label", "operation", "capability"];
-                let mut kind: Option<ActionKind> = None;
-                let mut label: Option<StepLabel> = None;
-                let mut operation: Option<NativeOperation> = None;
-                let mut capability: Option<CapabilityClass> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "kind" => {
-                            if kind.is_some() {
-                                return Err(serde::de::Error::duplicate_field("kind"));
-                            }
-                            let raw_kind: String = map.next_value()?;
-                            kind = Some(match raw_kind.as_str() {
-                                "native" => ActionKind::Native,
-                                "llm" => ActionKind::Llm,
-                                other => {
-                                    return Err(serde::de::Error::unknown_variant(
-                                        other,
-                                        &["native", "llm"],
-                                    ));
-                                }
-                            });
-                        }
-                        "label" => {
-                            if label.is_some() {
-                                return Err(serde::de::Error::duplicate_field("label"));
-                            }
-                            label = Some(map.next_value()?);
-                        }
-                        "operation" => {
-                            if operation.is_some() {
-                                return Err(serde::de::Error::duplicate_field("operation"));
-                            }
-                            operation = Some(map.next_value()?);
-                        }
-                        "capability" => {
-                            if capability.is_some() {
-                                return Err(serde::de::Error::duplicate_field("capability"));
-                            }
-                            capability = Some(map.next_value()?);
-                        }
-                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
-                    }
-                }
-
-                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
-                let label = label.ok_or_else(|| serde::de::Error::missing_field("label"))?;
-                match kind {
-                    ActionKind::Native => {
-                        if capability.is_some() {
-                            return Err(serde::de::Error::unknown_field(
-                                "capability",
-                                &["kind", "label", "operation"],
-                            ));
-                        }
-                        let operation = operation
-                            .ok_or_else(|| serde::de::Error::missing_field("operation"))?;
-                        Ok(WorkflowAction::native(label, operation))
-                    }
-                    ActionKind::Llm => {
-                        if operation.is_some() {
-                            return Err(serde::de::Error::unknown_field(
-                                "operation",
-                                &["kind", "label", "capability"],
-                            ));
-                        }
-                        let capability = capability
-                            .ok_or_else(|| serde::de::Error::missing_field("capability"))?;
-                        Ok(WorkflowAction::llm(label, capability))
-                    }
-                }
-            }
-        }
-
         deserializer.deserialize_map(WorkflowActionVisitor)
     }
 }
@@ -962,6 +1045,36 @@ mod tests {
                         "expected invalid WorkflowAction JSON to be rejected: {payload}"
                     );
                 }
+
+                let oversized_key = "k".repeat(256);
+                let oversized_key_json = alloc::format!(
+                    r#"{{"kind":"native","label":"a","operation":"format_check","{oversized_key}":1}}"#
+                );
+                let key_err = serde_json::from_str::<WorkflowAction>(&oversized_key_json)
+                    .err()
+                    .map(|err| err.to_string());
+                assert!(key_err.as_deref().is_some_and(|msg| msg.contains("<oversized>")));
+                assert!(key_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_key)));
+
+                let oversized_kind = "x".repeat(256);
+                let oversized_kind_json = alloc::format!(
+                    r#"{{"kind":"{oversized_kind}","label":"a","operation":"format_check"}}"#
+                );
+                let kind_err = serde_json::from_str::<WorkflowAction>(&oversized_kind_json)
+                    .err()
+                    .map(|err| err.to_string());
+                assert!(kind_err.as_deref().is_some_and(|msg| msg.contains("<oversized>")));
+                assert!(kind_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_kind)));
+
+                let non_string_key =
+                    serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                        core::iter::once((1u32, 2u32)),
+                    );
+                let non_str_err =
+                    <WorkflowAction as serde::Deserialize>::deserialize(non_string_key)
+                        .err()
+                        .map(|err| err.to_string());
+                assert!(non_str_err.as_deref().is_some_and(|msg| msg.contains("WorkflowAction field")));
             });
             assert_eq!(checked, Some(()));
         }
