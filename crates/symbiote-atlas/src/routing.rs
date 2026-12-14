@@ -2670,6 +2670,64 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn accepts_exact_u16_max_sum_and_rejects_u16_max_plus_one() {
+                let checked = WorkflowCostSummary::try_new(65_534, 0, 65_534, 0)
+                    .ok()
+                    .zip(WorkflowCostSummary::try_new(0, 1, 1, u64::from(MAX_TOKEN_BUDGET)).ok())
+                    .zip(WorkflowCostSummary::try_new(1, 1, 2, u64::from(MAX_TOKEN_BUDGET)).ok())
+                    .zip(
+                        WorkflowCostSummary::try_new(
+                            10_000,
+                            20_000,
+                            30_000,
+                            20_000 * u64::from(MAX_TOKEN_BUDGET),
+                        )
+                        .ok(),
+                    )
+                    .zip(
+                        WorkflowCostSummary::try_new(
+                            15_535,
+                            20_000,
+                            35_535,
+                            20_000 * u64::from(MAX_TOKEN_BUDGET),
+                        )
+                        .ok(),
+                    )
+                    .zip(
+                        WorkflowCostSummary::try_new(
+                            15_536,
+                            20_000,
+                            35_536,
+                            20_000 * u64::from(MAX_TOKEN_BUDGET),
+                        )
+                        .ok(),
+                    )
+                    .map(
+                        |(
+                            ((((a65534, one_llm), two_mixed), left_30k), right_35535),
+                            right_35536,
+                        )| {
+                            assert_eq!(
+                                a65534.merge(one_llm).map(WorkflowCostSummary::into_parts),
+                                Some((65_534, 1, u16::MAX, u64::from(MAX_TOKEN_BUDGET)))
+                            );
+                            assert_eq!(a65534.merge(two_mixed), None);
+                            assert_eq!(
+                                left_30k.merge(right_35535).map(WorkflowCostSummary::into_parts),
+                                Some((
+                                    25_535,
+                                    40_000,
+                                    u16::MAX,
+                                    40_000 * u64::from(MAX_TOKEN_BUDGET)
+                                ))
+                            );
+                            assert_eq!(left_30k.merge(right_35536), None);
+                        },
+                    );
+                assert_eq!(checked, Some(()));
+            }
         }
 
         mod summarize_actions {
@@ -3535,6 +3593,35 @@ mod proptests {
                                 Some((n1 + n2, l1 + l2, t1 + t2, b1 + b2))
                             );
                         }
+                    }
+                }
+
+                #[test]
+                fn accepts_exact_u16_max_and_rejects_u16_max_plus_one(
+                    t1 in 1u16..=u16::MAX,
+                    l1_raw in 0u16..=u16::MAX,
+                    l2_raw in 0u16..=u16::MAX,
+                    per_llm in 1u32..=MAX_TOKEN_BUDGET,
+                ) {
+                    let t2_exact = u16::MAX - t1;
+                    let t2_over = t2_exact + 1;
+                    let l1 = l1_raw.min(t1);
+                    let n1 = t1 - l1;
+                    let l2 = l2_raw.min(t2_exact);
+                    let n2 = t2_exact - l2;
+                    let b1 = u64::from(l1) * u64::from(per_llm);
+                    let b2 = u64::from(l2) * u64::from(per_llm);
+                    let built = WorkflowCostSummary::try_new(n1, l1, t1, b1)
+                        .ok()
+                        .zip(WorkflowCostSummary::try_new(n2, l2, t2_exact, b2).ok())
+                        .zip(WorkflowCostSummary::try_new(n2 + 1, l2, t2_over, b2).ok());
+                    prop_assert!(built.is_some());
+                    if let Some(((a, b_exact), b_over)) = built {
+                        prop_assert_eq!(
+                            a.merge(b_exact).map(WorkflowCostSummary::into_parts),
+                            Some((n1 + n2, l1 + l2, u16::MAX, b1 + b2))
+                        );
+                        prop_assert_eq!(a.merge(b_over), None);
                     }
                 }
             }
