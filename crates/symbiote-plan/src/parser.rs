@@ -216,10 +216,28 @@ fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
                 }
                 start = i;
             }
+            0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: lines.len() + 1,
+                    detail: alloc::format!(
+                        "raw control character U+{:04X} is not permitted in YAML",
+                        bytes[i]
+                    ),
+                });
+            }
             0xC2 if bytes.get(i + 1) == Some(&0x85) => {
                 return Err(PlanParseError::YamlSyntax {
                     line: lines.len() + 1,
                     detail: "raw Unicode line separator U+0085 is not permitted in YAML".to_owned(),
+                });
+            }
+            0xC2 if matches!(bytes.get(i + 1), Some(0x80..=0x9F)) => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: lines.len() + 1,
+                    detail: alloc::format!(
+                        "raw control character U+{:04X} is not permitted in YAML",
+                        bytes[i + 1]
+                    ),
                 });
             }
             0xE2 if bytes.get(i + 1) == Some(&0x80)
@@ -3550,6 +3568,50 @@ tasks:
                 ));
             }
         }
+
+        /// Bound to `spec/features/plan.feature` (`@PLAN-04`).
+        #[test]
+        fn rejects_forbidden_raw_control_characters_with_exact_physical_line() {
+            // Form feed inside next-line multiline flow sequence must fail closed on line 9.
+            let form_feed_flow = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on:
+    [T-A\x0c]
+";
+            assert!(matches!(
+                TaskGraph::from_str(form_feed_flow),
+                Err(PlanParseError::YamlSyntax { line: 9, ref detail })
+                    if detail.contains("U+000C")
+            ));
+
+            // Every YAML 1.2 forbidden raw C0, DEL, and C1 control character fails closed.
+            for (ch, code) in [
+                ('\x00', "U+0000"),
+                ('\x08', "U+0008"),
+                ('\x0b', "U+000B"),
+                ('\x0c', "U+000C"),
+                ('\x0e', "U+000E"),
+                ('\x1f', "U+001F"),
+                ('\x7f', "U+007F"),
+                ('\u{0080}', "U+0080"),
+                ('\u{009f}', "U+009F"),
+            ] {
+                let raw = alloc::format!(
+                    "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n    [T-A{ch}]\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&raw),
+                    Err(PlanParseError::YamlSyntax { line: 9, ref detail })
+                        if detail.contains(code)
+                ));
+            }
+        }
     }
 }
 
@@ -3604,6 +3666,33 @@ mod proptests {
                 Err(super::PlanParseError::YamlSyntax { line: 7, .. })
             );
             prop_assert!(is_syntax_err);
+        }
+
+        #[test]
+        fn raw_control_characters_fail_closed_with_exact_physical_line(
+            ctrl_code in prop_oneof![
+                0x00u32..=0x08,
+                Just(0x0Bu32),
+                Just(0x0Cu32),
+                0x0Eu32..=0x1F,
+                Just(0x7Fu32),
+                0x80u32..=0x84,
+                0x86u32..=0x9F,
+            ],
+            extra_blank_lines in 0usize..=4,
+        ) {
+            if let Some(ch) = char::from_u32(ctrl_code) {
+                let blanks = "\n".repeat(extra_blank_lines);
+                let expected_line = 9 + extra_blank_lines;
+                let yaml = format!(
+                    "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n{blanks}    [T-A{ch}]\n"
+                );
+                let is_expected = matches!(
+                    yaml.parse::<TaskGraph>(),
+                    Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+                );
+                prop_assert!(is_expected);
+            }
         }
 
         #[test]

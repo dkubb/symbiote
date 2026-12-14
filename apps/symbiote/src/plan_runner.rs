@@ -5661,36 +5661,67 @@ tasks:
 
         #[test]
         fn oversized_escaped_plan_bindings_fail_closed_before_creating_session_logs() {
-            use core::fmt::Write as _;
-
             let checked = (|| -> Option<()> {
                 let tmp = TempPlanDir::new("oversized-escaped-bindings").ok()?;
-                let control_payload = "\u{0001}".repeat(15_000);
-                let mut yaml = String::from("tasks:\n");
-                for idx in 1..=50 {
-                    let _ = writeln!(yaml, "- id: T-{idx}");
-                    let _ = writeln!(yaml, "  title: Task {idx}");
-                    let _ = writeln!(yaml, "  status: pending");
-                    let _ = writeln!(yaml, "  description: '{control_payload}'");
-                    if idx > 1 {
-                        let _ = writeln!(yaml, "  depends_on:");
-                        let _ = writeln!(yaml, "  - T-{}", idx - 1);
-                    }
-                }
-                let oversized_plan = tmp.write_plan("oversized.yaml", &yaml)?;
+                let small_plan = tmp.write_plan(
+                    "small.yaml",
+                    "tasks:\n- id: T-1\n  title: Small\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&small_plan, PlanFilterMode::Runnable).ok()?;
+                let (router, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &small_plan,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
 
-                // 1. Existing empty state directory stays empty and reusable after refusal.
                 let empty_dir = tmp.path.join("empty-state");
                 fs::create_dir(&empty_dir).ok()?;
                 let empty_state = tmp.state_dir("empty-state")?;
-                let mut oversized_opts = base_options(oversized_plan.clone());
+                let mut oversized_opts = base_options(small_plan.clone());
                 oversized_opts.state_dir = Some(empty_state.clone());
+                let mut oversized_bindings = super::super::build_persisted_plan_bindings(
+                    &compiled,
+                    &steps,
+                    &oversized_opts,
+                    &base_dir,
+                );
+                oversized_bindings.bindings[0].description =
+                    Some("a".repeat(super::super::MAX_PLAN_BINDINGS_BYTES + 1));
+
+                let make_worker = || {
+                    let mut cfg = super::super::build_cli_provider_config(
+                        oversized_opts.provider.to_cli_provider_kind(),
+                        oversized_opts.model.clone(),
+                        oversized_opts.worker_mode,
+                    );
+                    cfg.working_dir = Some(base_dir.clone());
+                    super::super::ConcurrentCliWorkerPort::new(
+                        cfg,
+                        super::super::PinnedWorktreeSpawner::new(ThreadedProcessSpawner::new(
+                            FakeProcessRunner::new(),
+                        )),
+                        Vec::new(),
+                    )
+                    .with_task_router(router.clone())
+                };
+                let params = super::super::PlanLoopParams {
+                    options: &oversized_opts,
+                    compiled: &compiled,
+                    max_ticks: oversized_opts.max_ticks,
+                    poll_ms: oversized_opts.poll_ms,
+                    max_blocked_polls: oversized_opts.max_blocked_polls,
+                };
+
+                // 1. Existing empty state directory stays empty and reusable after refusal.
                 assert!(matches!(
-                    execute_plan_with_spawner(
-                        &oversized_opts,
-                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                        |_| {},
-                        |_| {},
+                    super::super::execute_fresh_persistent(
+                        &empty_state,
+                        &oversized_bindings,
+                        &params,
+                        make_worker(),
+                        &mut |_| {},
+                        &mut |_| {},
                     ),
                     Err(AppError::InvalidConfig { field: "plan_bindings", ref detail })
                         if detail.contains("exceed maximum")
@@ -5700,23 +5731,20 @@ tasks:
                 // 2. Non-existent state directory is never created on refusal.
                 let missing_dir = tmp.path.join("never-created");
                 let missing_state = tmp.state_dir("never-created")?;
-                oversized_opts.state_dir = Some(missing_state);
                 assert!(matches!(
-                    execute_plan_with_spawner(
-                        &oversized_opts,
-                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                        |_| {},
-                        |_| {},
+                    super::super::execute_fresh_persistent(
+                        &missing_state,
+                        &oversized_bindings,
+                        &params,
+                        make_worker(),
+                        &mut |_| {},
+                        &mut |_| {},
                     ),
                     Err(AppError::InvalidConfig { field: "plan_bindings", .. })
                 ));
                 assert!(!missing_dir.exists());
 
                 // 3. Corrected fresh run immediately reuses empty_state cleanly!
-                let small_plan = tmp.write_plan(
-                    "small.yaml",
-                    "tasks:\n- id: T-1\n  title: Small\n  status: pending\n",
-                )?;
                 let mut fake = FakeProcessRunner::new();
                 fake.push_stdout(agy_ok("done"));
                 let mut good_opts = base_options(small_plan);
