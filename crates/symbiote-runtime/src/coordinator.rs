@@ -146,35 +146,42 @@ mod persisted {
             Ok(())
         }
 
+        fn restore_rejected_ids(
+            state: &mut ExecutionState,
+            rejected: &[EventId],
+        ) -> Result<(), RuntimeError> {
+            for &rejected_id in rejected {
+                if let Err(err) = state.restore_rejected(rejected_id) {
+                    return Err(match err {
+                        KernelError::EventLogCapacityExceeded => {
+                            RuntimeError::EventLogCapacityExceeded
+                        }
+                        KernelError::EventIdConflict(id) => RuntimeError::SnapshotConflict(id),
+                        other => RuntimeError::Kernel(other),
+                    });
+                }
+            }
+            Ok(())
+        }
+
         pub(super) fn replay_store<Item: Clone + Eq + Hash + ContextItemBytes>(
             store: &S,
             contexts: &ContextStore<Item>,
         ) -> Result<ExecutionState, RuntimeError> {
-            store.load_snapshot().map_err(RuntimeError::Store).and_then(|snapshot| {
-                ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
-                    |mut state| {
-                        for &rejected_id in &snapshot.rejected {
-                            if let Err(err) = state.restore_rejected(rejected_id) {
-                                return Err(match err {
-                                    KernelError::EventLogCapacityExceeded => {
-                                        RuntimeError::EventLogCapacityExceeded
-                                    }
-                                    KernelError::EventIdConflict(id) => {
-                                        RuntimeError::SnapshotConflict(id)
-                                    }
-                                    other => RuntimeError::Kernel(other),
-                                });
-                            }
-                        }
-                        super::verify_recovered_contexts(state.view(), contexts)?;
-                        drop(
-                            ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-                                .map_err(RuntimeError::Kernel)?,
-                        );
-                        Ok(state)
-                    },
-                )
-            })
+            let snapshot = store.load_snapshot().map_err(RuntimeError::Store)?;
+            let mut state = match ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+            {
+                Ok(state) => state,
+                Err(KernelError::MissingContext(missing)) => {
+                    let mut unchecked =
+                        ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+                    Self::restore_rejected_ids(&mut unchecked, &snapshot.rejected)?;
+                    return Err(RuntimeError::IncompleteContextRecovery(missing));
+                }
+                Err(other) => return Err(RuntimeError::Kernel(other)),
+            };
+            Self::restore_rejected_ids(&mut state, &snapshot.rejected)?;
+            Ok(state)
         }
 
         pub(super) fn recover<Item: Clone + Eq + Hash + ContextItemBytes>(
@@ -2304,22 +2311,6 @@ fn verify_or_bind_worker<Item, W: WorkerPort<Item>>(
     Ok(())
 }
 
-fn verify_recovered_contexts<Item>(
-    view: ExecutionView<'_>,
-    contexts: &ContextStore<Item>,
-) -> Result<(), RuntimeError> {
-    let mut referenced = Vec::new();
-    for accepted in view.event_log().accepted() {
-        collect_fact_context_ids(accepted.payload(), &mut referenced);
-    }
-    for ctx_id in referenced {
-        if contexts.get(ctx_id).is_none() {
-            return Err(RuntimeError::IncompleteContextRecovery(ctx_id));
-        }
-    }
-    Ok(())
-}
-
 fn verify_recovered_contexts_against_sink<Item, C: ContextStoreSink<Item>>(
     view: ExecutionView<'_>,
     contexts: &ContextStore<Item>,
@@ -2700,7 +2691,7 @@ mod tests {
         }
     }
 
-    mod coordinator {
+    pub(in crate::coordinator) mod coordinator {
         use super::*;
 
         #[test]
@@ -6336,7 +6327,7 @@ mod tests {
             }
         }
 
-        mod recover {
+        pub(in crate::coordinator) mod recover {
             use super::*;
 
             #[test]
@@ -7308,6 +7299,333 @@ mod tests {
                         assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                         assert_eq!(a_rec.worker().acked, vec![j1, j1]);
                     }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[derive(Debug, Clone)]
+            pub(in crate::coordinator) struct EqCountingItem {
+                value: u32,
+                eq_count: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+            }
+
+            impl PartialEq for EqCountingItem {
+                fn eq(&self, other: &Self) -> bool {
+                    self.eq_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    self.value == other.value
+                }
+            }
+
+            impl Eq for EqCountingItem {}
+
+            impl core::hash::Hash for EqCountingItem {
+                fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                    self.value.hash(state);
+                }
+            }
+
+            impl symbiote_context::ContextItemBytes for EqCountingItem {
+                fn context_item_bytes(&self) -> usize {
+                    core::mem::size_of::<u32>()
+                }
+            }
+
+            #[derive(Debug, Default)]
+            pub(in crate::coordinator) struct EqCountingWorker {
+                pub(in crate::coordinator) dispatched: Vec<DispatchedJob<EqCountingItem>>,
+                reports: VecDeque<WorkerReport<EqCountingItem>>,
+            }
+
+            impl WorkerPort<EqCountingItem> for EqCountingWorker {
+                fn dispatch(
+                    &mut self,
+                    job: DispatchedJob<EqCountingItem>,
+                ) -> Result<(), WorkerError> {
+                    self.dispatched.push(job);
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn poll_report(&mut self) -> Option<WorkerReport<EqCountingItem>> {
+                    self.reports.pop_front()
+                }
+            }
+
+            fn build_prefix_fork_join_workflow(
+                prefix_steps: usize,
+            ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let mut places = Vec::new();
+                let mut transitions = Vec::new();
+                let mut next_place = 1u16;
+                let mut next_tr = 1u16;
+                let mut alloc_place = || -> Option<PlaceId> {
+                    let p = PlaceId::try_new(next_place).ok()?;
+                    next_place = next_place.checked_add(1)?;
+                    places.push(p);
+                    Some(p)
+                };
+                let mut alloc_tr = || -> Option<TransitionId> {
+                    let t = TransitionId::try_new(next_tr).ok()?;
+                    next_tr = next_tr.checked_add(1)?;
+                    Some(t)
+                };
+                let p_entry = alloc_place()?;
+                let mut cursor = p_entry;
+                for _ in 0..prefix_steps {
+                    let p_next = alloc_place()?;
+                    let tr_id = alloc_tr()?;
+                    let tr = Transition::try_atomic(
+                        tr_id,
+                        vec![InputPort::dependency(cursor, None)],
+                        vec![p_next],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?;
+                    transitions.push(tr);
+                    cursor = p_next;
+                }
+                let p_left_in = alloc_place()?;
+                let p_right_in = alloc_place()?;
+                let p_left_out = alloc_place()?;
+                let p_right_out = alloc_place()?;
+                let p_exit = alloc_place()?;
+                let fork_tr = Transition::try_atomic(
+                    alloc_tr()?,
+                    vec![InputPort::dependency(cursor, None)],
+                    vec![p_left_in, p_right_in],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let left_tr = Transition::try_atomic(
+                    alloc_tr()?,
+                    vec![InputPort::dependency(p_left_in, None)],
+                    vec![p_left_out],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let right_tr = Transition::try_atomic(
+                    alloc_tr()?,
+                    vec![InputPort::dependency(p_right_in, None)],
+                    vec![p_right_out],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let join_tr = Transition::try_atomic(
+                    alloc_tr()?,
+                    vec![
+                        InputPort::dependency(p_left_out, None),
+                        InputPort::dependency(p_right_out, None),
+                    ],
+                    vec![p_exit],
+                    CapabilityId::const_new::<4>(),
+                )
+                .ok()?;
+                transitions.extend([fork_tr, left_tr, right_tr, join_tr]);
+                let net = PetriNet::try_new(places, transitions).ok()?;
+                WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok()
+            }
+
+            pub(in crate::coordinator) fn run_prefix_fork_join_to_created_join(
+                prefix_steps: usize,
+            ) -> Option<(
+                InMemoryEventLogStore,
+                ContextStore<EqCountingItem>,
+                JobId,
+                std::sync::Arc<core::sync::atomic::AtomicUsize>,
+            )> {
+                let eq_count = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+                let wf = build_prefix_fork_join_workflow(prefix_steps)?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    EqCountingWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<EqCountingItem>::new(),
+                );
+                let seed = Context::try_new(vec![EqCountingItem {
+                    value: 0,
+                    eq_count: std::sync::Arc::clone(&eq_count),
+                }])
+                .ok()?;
+                drop(coord.start_session(SessionId::const_new::<91>(), wf, seed, tag).ok()?);
+                let total_pre_join_jobs = prefix_steps + 3;
+                let mut next_val = 1u32;
+                let mut dispatched_idx = 0usize;
+                for _ in 0..(total_pre_join_jobs * 4) {
+                    if coord.worker().dispatched.len() > dispatched_idx {
+                        let job = coord.worker().dispatched[dispatched_idx].job_id;
+                        dispatched_idx += 1;
+                        let item = EqCountingItem {
+                            value: next_val,
+                            eq_count: std::sync::Arc::clone(&eq_count),
+                        };
+                        next_val += 1;
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job,
+                            outcome: tag,
+                            context_delta: vec![item],
+                            expansion: None,
+                        });
+                    }
+                    drop(coord.tick().ok()?);
+                }
+                // One more tick creates the 2-branch join job without dispatching it yet.
+                let join_job = loop {
+                    let out = coord.tick().ok()?;
+                    if let TickOutcome::Progressed(acc) = out
+                        && let Fact::JobCreated { job, .. } = acc.payload()
+                        && job.as_u64() > u64::try_from(total_pre_join_jobs).ok()?
+                    {
+                        break *job;
+                    }
+                };
+                Some((coord.store().clone(), coord.contexts().clone(), join_job, eq_count))
+            }
+
+            #[test]
+            fn retains_verified_provenance_cache_across_recovery() {
+                let checked = (|| -> Option<()> {
+                    let (store, contexts, join_job, eq_count) =
+                        run_prefix_fork_join_to_created_join(3)?;
+                    let mut recovered = Coordinator::recover(
+                        store,
+                        InMemoryPatternCatalog::new(),
+                        EqCountingWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        contexts,
+                    )
+                    .ok()?;
+
+                    eq_count.store(0, core::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(eq_count.load(core::sync::atomic::Ordering::SeqCst), 0);
+                    let dispatched = recovered.worker().dispatched.first()?;
+                    assert_eq!(dispatched.job_id, join_job);
+                    let recovered_input = dispatched.input.context().clone();
+
+                    let unchecked = symbiote_kernel::ExecutionState::replay(
+                        recovered.view().event_log().accepted(),
+                    )
+                    .ok()?;
+                    eq_count.store(0, core::sync::atomic::Ordering::SeqCst);
+                    let unchecked_input =
+                        unchecked.derive_effective_input(join_job, recovered.contexts()).ok()?;
+                    assert!(eq_count.load(core::sync::atomic::Ordering::SeqCst) > 0);
+                    assert_eq!(recovered_input, *unchecked_input.context());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn preserves_error_precedence_for_valid_conflict_structural_error_and_tampered_context()
+            {
+                struct StaticSnapshotStore(EventLogSnapshot);
+
+                impl EventLogStore for StaticSnapshotStore {
+                    fn persist_accepted(
+                        &mut self,
+                        _event: &symbiote_event_log::Accepted<Fact>,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    fn persist_rejected(
+                        &mut self,
+                        _event_id: EventId,
+                        _reason: &str,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                        Ok(self.0.clone())
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = make_coordinator(1);
+                    let acc = coord
+                        .start_session(
+                            SessionId::const_new::<92>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?;
+
+                    // 1. Valid contexts + conflicting rejected ID fails with SnapshotConflict.
+                    let conflict_with_ctx = StaticSnapshotStore(EventLogSnapshot {
+                        accepted: vec![acc.clone()],
+                        rejected: vec![acc.id()],
+                    });
+                    let res_conflict = Coordinator::recover(
+                        conflict_with_ctx,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    );
+                    assert_eq!(res_conflict.err(), Some(RuntimeError::SnapshotConflict(acc.id())));
+
+                    // 2. Missing context on Fact 0 + structural duplicate SessionStarted on Fact 1
+                    // preserves structural KernelError precedence over IncompleteContextRecovery.
+                    let mut env2 = DeterministicEnv::new();
+                    let _ = crate::env::RuntimeEnv::next_event_id(&mut env2, COORDINATOR_PRODUCER);
+                    let mut coord2 = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        env2,
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    let dup_acc = coord2
+                        .start_session(SessionId::const_new::<93>(), wf, Context::empty(), tag)
+                        .ok()?;
+                    let structural_and_missing = StaticSnapshotStore(EventLogSnapshot {
+                        accepted: vec![acc.clone(), dup_acc.clone()],
+                        rejected: Vec::new(),
+                    });
+                    let res_structural = Coordinator::recover(
+                        structural_and_missing,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    assert_eq!(
+                        res_structural.err(),
+                        Some(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))
+                    );
+
+                    // 3. Structural error with valid contexts surfaces directly from replay_with_contexts.
+                    let structural_with_ctx = StaticSnapshotStore(EventLogSnapshot {
+                        accepted: vec![acc, dup_acc],
+                        rejected: Vec::new(),
+                    });
+                    let res_direct = Coordinator::recover(
+                        structural_with_ctx,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    );
+                    assert_eq!(
+                        res_direct.err(),
+                        Some(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -9697,7 +10015,7 @@ mod proptests {
         }
     }
 
-    mod coordinator {
+    pub(in crate::coordinator) mod coordinator {
         use super::*;
 
         proptest! {
@@ -10589,6 +10907,59 @@ mod proptests {
                                 actual,
                             })
                         );
+                    }
+                }
+
+                #[test]
+                fn retains_verified_provenance_cache_for_any_prefix_depth(
+                    prefix_steps in 1usize..=5,
+                ) {
+                    let built =
+                        crate::coordinator::tests::coordinator::recover::run_prefix_fork_join_to_created_join(
+                            prefix_steps,
+                        );
+                    prop_assert!(built.is_some());
+                    if let Some((store, contexts, join_job, eq_count)) = built {
+                        let recovered = Coordinator::recover(
+                            store,
+                            InMemoryPatternCatalog::new(),
+                            crate::coordinator::tests::coordinator::recover::EqCountingWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                            contexts,
+                        );
+                        prop_assert!(recovered.is_ok());
+                        if let Ok(mut recovered) = recovered {
+                            eq_count.store(0, core::sync::atomic::Ordering::SeqCst);
+                            prop_assert_eq!(
+                                recovered.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                            prop_assert_eq!(
+                                eq_count.load(core::sync::atomic::Ordering::SeqCst),
+                                0
+                            );
+                            let dispatched = recovered.worker().dispatched.first().cloned();
+                            prop_assert!(dispatched.is_some());
+
+                            let unchecked = symbiote_kernel::ExecutionState::replay(
+                                recovered.view().event_log().accepted(),
+                            );
+                            prop_assert!(unchecked.is_ok());
+                            if let (Some(dispatched), Ok(unchecked)) = (dispatched, unchecked) {
+                                prop_assert_eq!(dispatched.job_id, join_job);
+                                eq_count.store(0, core::sync::atomic::Ordering::SeqCst);
+                                let unchecked_input = unchecked
+                                    .derive_effective_input(join_job, recovered.contexts());
+                                prop_assert!(
+                                    eq_count.load(core::sync::atomic::Ordering::SeqCst) > 0
+                                );
+                                prop_assert_eq!(
+                                    unchecked_input.ok().map(|i| i.context().clone()),
+                                    Some(dispatched.input.context().clone())
+                                );
+                            }
+                        }
                     }
                 }
             }
