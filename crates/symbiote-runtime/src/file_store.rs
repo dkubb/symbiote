@@ -3516,42 +3516,33 @@ mod tests {
 
             #[test]
             fn create_new_locked_publishes_already_locked_against_concurrent_shared_probe() {
-                use std::sync::{Arc, Barrier};
+                use std::sync::mpsc;
 
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("publish-already-locked").ok()?;
                     fs::create_dir_all(dir.path()).ok()?;
                     let target = dir.path().join(EVENT_LOG_FILE_NAME);
 
-                    let before_pub_hit = Arc::new(Barrier::new(2));
-                    let before_pub_release = Arc::new(Barrier::new(2));
-                    let after_pub_hit = Arc::new(Barrier::new(2));
-                    let after_pub_release = Arc::new(Barrier::new(2));
-                    let tmp_slot = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+                    let (pre_tx, pre_rx) = mpsc::channel::<PathBuf>();
+                    let (post_tx, post_rx) = mpsc::channel::<()>();
+                    let (ack_tx, ack_rx) = mpsc::channel::<()>();
 
                     let reader_target = target.clone();
-                    let b1 = Arc::clone(&before_pub_hit);
-                    let b2 = Arc::clone(&before_pub_release);
-                    let b3 = Arc::clone(&after_pub_hit);
-                    let b4 = Arc::clone(&after_pub_release);
-                    let reader_tmp = Arc::clone(&tmp_slot);
-
                     let reader = std::thread::spawn(move || -> Option<()> {
-                        let _ = b1.wait();
+                        let tmp_path = pre_rx.recv().ok()?;
                         assert_eq!(
                             fs::File::open(&reader_target).err().map(|e| e.kind()),
                             Some(io::ErrorKind::NotFound)
                         );
-                        let tmp_path = reader_tmp.lock().ok()?.clone()?;
                         let tmp_probe = fs::File::open(&tmp_path).ok()?;
                         assert!(matches!(
                             tmp_probe.try_lock_shared(),
                             Err(fs::TryLockError::WouldBlock)
                         ));
                         drop(tmp_probe);
-                        let _ = b2.wait();
+                        ack_tx.send(()).ok()?;
 
-                        let _ = b3.wait();
+                        post_rx.recv().ok()?;
                         let target_probe = fs::File::open(&reader_target).ok()?;
                         assert!(matches!(
                             target_probe.try_lock_shared(),
@@ -3559,28 +3550,30 @@ mod tests {
                         ));
                         assert!(!tmp_path.exists());
                         drop(target_probe);
-                        let _ = b4.wait();
+                        ack_tx.send(()).ok()?;
                         Some(())
                     });
 
-                    let w_b1 = Arc::clone(&before_pub_hit);
-                    let w_b2 = Arc::clone(&before_pub_release);
-                    let w_tmp = Arc::clone(&tmp_slot);
+                    let mut pre_ack_ok = false;
                     let locked = super::super::super::LockedFile::create_new_locked_with_hook(
                         &target,
                         "create event log",
                         |tmp_path| {
-                            if let Ok(mut guard) = w_tmp.lock() {
-                                *guard = Some(tmp_path.to_path_buf());
+                            if pre_tx.send(tmp_path.to_path_buf()).is_ok() {
+                                pre_ack_ok = ack_rx.recv().is_ok();
                             }
-                            let _ = w_b1.wait();
-                            let _ = w_b2.wait();
                         },
-                    )
-                    .ok()?;
-                    let _ = after_pub_hit.wait();
-                    let _ = after_pub_release.wait();
+                    );
+                    drop(pre_tx);
+                    let post_ack_ok = locked.is_ok()
+                        && pre_ack_ok
+                        && post_tx.send(()).is_ok()
+                        && ack_rx.recv().is_ok();
+                    drop(post_tx);
                     assert_eq!(reader.join().ok()?, Some(()));
+                    assert!(pre_ack_ok);
+                    assert!(post_ack_ok);
+                    let locked = locked.ok()?;
                     drop(locked);
 
                     let after_drop = fs::File::open(&target).ok()?;
