@@ -2767,6 +2767,75 @@ fn resolve_in_doubt_cancelled_fences_pre_cancel_worker_and_fresh_session_cancel_
     assert_eq!(checked, Some(()));
 }
 
+#[test]
+fn buffered_cancel_ack_committed_after_worker_swap_reconciles_orphan() {
+    struct FailOnceOnCancelAckStore {
+        inner: InMemoryEventLogStore,
+        failed_once: bool,
+    }
+
+    impl EventLogStore for FailOnceOnCancelAckStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            self.inner.load_snapshot()
+        }
+
+        fn persist_accepted(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+        ) -> Result<(), StoreError> {
+            if !self.failed_once && matches!(event.payload(), Fact::CancelAcknowledged { .. }) {
+                self.failed_once = true;
+                return Err(StoreError::Backend("transient cancel ack persist error".to_owned()));
+            }
+            self.inner.persist_accepted(event)
+        }
+
+        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+    }
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let mut buffered = Coordinator::new(
+            FailOnceOnCancelAckStore { inner: InMemoryEventLogStore::new(), failed_once: false },
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        buffered
+            .start_session(
+                SessionId::const_new::<40>(),
+                sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                Context::empty(),
+                tag,
+            )
+            .ok()?;
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        buffered.request_cancel(j1).ok()?;
+        assert!(matches!(buffered.tick(), Err(RuntimeError::Store(_))));
+        assert_eq!(buffered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+        let empty_after_fail = QueuedCancelRetainingWorker {
+            session: buffered.worker().session,
+            ..QueuedCancelRetainingWorker::default()
+        };
+        *buffered.worker_mut() = empty_after_fail;
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(buffered.view().admission_count(), 0);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-21`).
 #[test]
 fn rt_21_recover_acknowledges_already_persisted_cancel_ack_without_refusal() {

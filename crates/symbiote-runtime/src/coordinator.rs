@@ -411,11 +411,12 @@ impl TickOutcome {
 struct PendingWorkerReport<Item> {
     report: WorkerReport<Item>,
     event_id: Option<EventId>,
+    worker_mutated: bool,
 }
 
 impl<Item> PendingWorkerReport<Item> {
     const fn new(report: WorkerReport<Item>) -> Self {
-        Self { report, event_id: None }
+        Self { report, event_id: None, worker_mutated: false }
     }
 
     fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
@@ -1362,6 +1363,9 @@ where
         if !self.needs_cancel_redelivery {
             return 0;
         }
+        if let Some(pending) = self.pending_report.as_mut() {
+            pending.worker_mutated = true;
+        }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
         restore_worker_report_cursors(self.persisted.view(), &mut self.worker);
         let dropped = match reconcile_persisted_unacknowledged_report(
@@ -1452,6 +1456,12 @@ where
             match outcome {
                 PersistedOutcome::Accepted(accepted) => {
                     if let Some(completed) = self.pending_report.take() {
+                        if completed.worker_mutated
+                            && let Fact::CancelAcknowledged { job, .. }
+                            | Fact::JobRunning { job, .. } = accepted.payload()
+                        {
+                            let _ = self.recovered_jobs.insert(*job);
+                        }
                         let digest = compute_worker_report_digest(&completed.report);
                         let _ = self.persisted_report_digests.insert(accepted.id(), digest);
                         self.persisted.record_report_digest(accepted.id(), digest);
@@ -9701,6 +9711,113 @@ mod tests {
             }
 
             #[test]
+            fn buffered_cancel_ack_committed_after_worker_replacement_reconciles_orphan() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<142>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(coord.request_cancel(j1).ok()?);
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    // Fail persistence of CancelAcknowledged once so it stays in pending_report.
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // Replace worker with an empty same-session worker, restore store, then tick.
+                    let binding = coord.session_binding()?;
+                    let mut empty_worker = DurableMockWorker::default();
+                    assert_eq!(empty_worker.bind_session(binding), Ok(()));
+                    *coord.worker_mut() = empty_worker;
+                    coord.store_mut().fail_accept = false;
+
+                    // Tick 1 commits buffered CancelAcknowledged -> CancelObserved and registers orphan.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::CancelObserved)
+                    );
+                    // Tick 2 (without another worker_mut) reconciles unowned orphan to Cancelled.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                    assert_eq!(coord.view().admission_count(), 0);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn buffered_reconciled_committed_after_worker_swap_reconciles_unowned_running_job() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<88>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                    let mut w1 = coord.worker().clone();
+                    w1.unacked = Some(WorkerReport::Reconciled { job: j1 });
+                    let w2 = DurableMockWorker::default();
+                    assert_eq!(w2.job_ownership(j1), WorkerJobOwnership::Unknown);
+                    let mut rec = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        w1,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                    )
+                    .ok()?;
+                    *rec.worker_mut() = w2;
+
+                    // Tick 1 commits buffered Reconciled -> Running and registers j1 as recovered.
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    // Tick 2 detects w2 does not own j1 and reconciles Running -> InDoubt.
+                    assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn drop_budget_exhaustion_reports_completed_when_session_already_completed() {
                 use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
 
@@ -12684,6 +12801,69 @@ mod proptests {
                         coord.tick(),
                         Ok(TickOutcome::Completed(coord.view().root_exit_tokens()))
                     );
+                }
+
+                #[test]
+                fn buffered_cancel_ack_after_worker_swap_always_reconciles_to_cancelled(
+                    raw_sid in 1u64..=1_000,
+                    cap_raw in 1u16..=64,
+                ) {
+                    if let (Ok(sid), Ok(cap)) =
+                        (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore::default(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(sid, wf, Context::empty(), tag).is_ok());
+                        for _ in 0..3 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        prop_assert!(coord.request_cancel(j1).is_ok());
+                        coord.worker_mut().reports.clear();
+                        coord
+                            .worker_mut()
+                            .reports
+                            .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        coord.store_mut().fail_next = true;
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                        let Some(binding) = coord.session_binding() else {
+                            prop_assert!(false, "expected session binding");
+                            return Ok(());
+                        };
+                        let mut empty = PropDurableWorker::default();
+                        prop_assert_eq!(empty.bind_session(binding), Ok(()));
+                        *coord.worker_mut() = empty;
+
+                        prop_assert_eq!(
+                            coord.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            coord.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::CancelObserved)
+                        );
+                        prop_assert_eq!(
+                            coord.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            coord.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Cancelled)
+                        );
+                        prop_assert_eq!(coord.view().admission_count(), 0);
+                    }
                 }
             }
         }
