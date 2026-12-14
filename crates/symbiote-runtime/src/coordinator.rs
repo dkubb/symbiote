@@ -407,6 +407,28 @@ impl TickOutcome {
     }
 }
 
+#[derive(Debug)]
+struct PendingWorkerReport<Item> {
+    report: WorkerReport<Item>,
+    event_id: Option<EventId>,
+}
+
+impl<Item> PendingWorkerReport<Item> {
+    const fn new(report: WorkerReport<Item>) -> Self {
+        Self { report, event_id: None }
+    }
+
+    fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
+        if let Some(id) = self.event_id {
+            Ok(id)
+        } else {
+            let id = env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env)?;
+            self.event_id = Some(id);
+            Ok(id)
+        }
+    }
+}
+
 /// Thin steppable `Runtime` `Coordinator` connecting `ExecutionState`, `Scheduler`, and five ports.
 ///
 /// Contains zero Tokio, network, or filesystem I/O; every effect flows through
@@ -420,8 +442,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     policy: SchedulerPolicy<R>,
     contexts: ContextStore<Item>,
     context_sink: C,
-    pending_report: Option<WorkerReport<Item>>,
-    pending_report_event_id: Option<EventId>,
+    pending_report: Option<PendingWorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
@@ -561,7 +582,6 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             contexts,
             context_sink,
             pending_report: None,
-            pending_report_event_id: None,
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
             session_binding: None,
@@ -840,15 +860,22 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
+        restore_worker_report_cursors(persisted.view(), &mut worker);
         let empty_digests = BTreeMap::new();
-        let _ = reconcile_persisted_unacknowledged_report(
+        let pending_report = match reconcile_persisted_unacknowledged_report(
             &persisted,
             &catalog,
             &contexts,
             &empty_digests,
             &mut worker,
-        );
-        restore_worker_report_cursors(persisted.view(), &mut worker);
+        ) {
+            UnackedReconcileOutcome::RetainedUnresolved(report) => {
+                Some(PendingWorkerReport::new(report))
+            }
+            UnackedReconcileOutcome::None
+            | UnackedReconcileOutcome::AcknowledgedPersisted
+            | UnackedReconcileOutcome::DroppedCapped => None,
+        };
         Ok(Self {
             persisted,
             catalog,
@@ -857,8 +884,7 @@ where
             policy,
             contexts,
             context_sink,
-            pending_report: None,
-            pending_report_event_id: None,
+            pending_report,
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
@@ -1139,8 +1165,8 @@ where
     where
         W: WorkerPort<Item>,
     {
-        if let Some(report) = self.pending_report.as_ref() {
-            return Err(RuntimeError::PendingWorkerReport(report.job_id()));
+        if let Some(pending) = self.pending_report.as_ref() {
+            return Err(RuntimeError::PendingWorkerReport(pending.report.job_id()));
         }
         if let Some(report) = self.worker.unacknowledged_report() {
             return Err(RuntimeError::PendingWorkerReport(report.job_id()));
@@ -1239,16 +1265,14 @@ where
             if self.pending_report.is_none()
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
-                self.pending_report = Some(polled);
-                self.pending_report_event_id = None;
+                self.pending_report = Some(PendingWorkerReport::new(polled));
             }
-            let Some(report) = self.pending_report.as_ref() else {
+            let Some(pending) = self.pending_report.as_mut() else {
                 break;
             };
-            if is_capped_droppable_report(self.persisted.view(), report) {
-                if let Some(completed_report) = self.pending_report.take() {
-                    self.pending_report_event_id = None;
-                    self.acknowledge_pending_report(&completed_report);
+            if is_capped_droppable_report(self.persisted.view(), &pending.report) {
+                if let Some(completed) = self.pending_report.take() {
+                    self.acknowledge_pending_report(&completed.report);
                 }
                 dropped_capped += 1;
                 if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
@@ -1261,17 +1285,21 @@ where
                 }
                 continue;
             }
-            self.ensure_event_log_capacity()?;
-            let report_job = report.job_id();
+            let report_job = pending.report.job_id();
+            let log = self.persisted.view().event_log();
+            if log.len() >= log.max_events() {
+                return Err(RuntimeError::EventLogCapacityExceeded);
+            }
             let command = translate_worker_report(
                 &self.persisted,
                 &self.catalog,
                 &mut self.contexts,
                 &mut self.context_sink,
                 self.worker.requires_cancel_token(),
-                report,
+                &pending.report,
             )?;
-            return self.admit_pending_worker_command(report_job, command);
+            let event_id = pending.ensure_event_id(&mut self.env)?;
+            return self.admit_pending_worker_command(report_job, event_id, command);
         }
 
         if !skip_orphan_sweep && let Some((job, command)) = self.next_unowned_recovered_job() {
@@ -1335,14 +1363,23 @@ where
             return 0;
         }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
-        let dropped = usize::from(reconcile_persisted_unacknowledged_report(
+        restore_worker_report_cursors(self.persisted.view(), &mut self.worker);
+        let dropped = match reconcile_persisted_unacknowledged_report(
             &self.persisted,
             &self.catalog,
             &self.contexts,
             &self.persisted_report_digests,
             &mut self.worker,
-        ));
-        restore_worker_report_cursors(self.persisted.view(), &mut self.worker);
+        ) {
+            UnackedReconcileOutcome::DroppedCapped => 1,
+            UnackedReconcileOutcome::RetainedUnresolved(report) => {
+                if self.pending_report.is_none() {
+                    self.pending_report = Some(PendingWorkerReport::new(report));
+                }
+                0
+            }
+            UnackedReconcileOutcome::None | UnackedReconcileOutcome::AcknowledgedPersisted => 0,
+        };
         for job in collect_cancel_observed_jobs(self.persisted.view()) {
             let _ = self.recovered_jobs.insert(job);
         }
@@ -1365,15 +1402,9 @@ where
     fn admit_pending_worker_command(
         &mut self,
         report_job: JobId,
+        event_id: EventId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
-        let event_id = if let Some(id) = self.pending_report_event_id {
-            id
-        } else {
-            let id = self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env)?;
-            self.pending_report_event_id = Some(id);
-            id
-        };
         let result = match self.admit_worker_command_with_id(report_job, event_id, command) {
             Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
                 if err.is_permanent_record_error() =>
@@ -1392,8 +1423,9 @@ where
             Ok(outcome) => Ok(outcome),
         };
         if matches!(result, Err(RuntimeError::Store(StoreError::DuplicateEvent(dup))) if dup == event_id)
+            && let Some(pending) = self.pending_report.as_mut()
         {
-            self.pending_report_event_id = None;
+            pending.event_id = None;
         }
         result
     }
@@ -1419,12 +1451,11 @@ where
         self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).and_then(|outcome| {
             match outcome {
                 PersistedOutcome::Accepted(accepted) => {
-                    if let Some(completed_report) = self.pending_report.take() {
-                        let digest = compute_worker_report_digest(&completed_report);
+                    if let Some(completed) = self.pending_report.take() {
+                        let digest = compute_worker_report_digest(&completed.report);
                         let _ = self.persisted_report_digests.insert(accepted.id(), digest);
                         self.persisted.record_report_digest(accepted.id(), digest);
-                        self.pending_report_event_id = None;
-                        self.acknowledge_pending_report(&completed_report);
+                        self.acknowledge_pending_report(&completed.report);
                     }
                     Ok(TickOutcome::Progressed(accepted))
                 }
@@ -1432,9 +1463,8 @@ where
                     Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
                 }
                 PersistedOutcome::Refused { id, refusal } => {
-                    if let Some(completed_report) = self.pending_report.take() {
-                        self.pending_report_event_id = None;
-                        self.acknowledge_pending_report(&completed_report);
+                    if let Some(completed) = self.pending_report.take() {
+                        self.acknowledge_pending_report(&completed.report);
                     }
                     Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
                 }
@@ -2004,6 +2034,13 @@ fn is_capped_droppable_report<Item>(view: ExecutionView<'_>, report: &WorkerRepo
     is_capped_late_notification(view, report) || is_capped_retry_evidence(view, report)
 }
 
+enum UnackedReconcileOutcome<Item> {
+    None,
+    AcknowledgedPersisted,
+    DroppedCapped,
+    RetainedUnresolved(WorkerReport<Item>),
+}
+
 fn reconcile_persisted_unacknowledged_report<
     Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
@@ -2015,9 +2052,9 @@ fn reconcile_persisted_unacknowledged_report<
     contexts: &ContextStore<Item>,
     in_memory_digests: &BTreeMap<EventId, WorkerReportDigest>,
     worker: &mut W,
-) -> bool {
+) -> UnackedReconcileOutcome<Item> {
     let Some(report) = worker.unacknowledged_report() else {
-        return false;
+        return UnackedReconcileOutcome::None;
     };
     if is_unacknowledged_report_already_persisted(
         persisted,
@@ -2028,13 +2065,13 @@ fn reconcile_persisted_unacknowledged_report<
         &report,
     ) {
         worker.acknowledge_report(report.job_id());
-        return false;
+        return UnackedReconcileOutcome::AcknowledgedPersisted;
     }
     if is_capped_droppable_report(persisted.view(), &report) {
         worker.acknowledge_report(report.job_id());
-        return true;
+        return UnackedReconcileOutcome::DroppedCapped;
     }
-    false
+    UnackedReconcileOutcome::RetainedUnresolved(normalize_worker_report(report))
 }
 
 fn compute_worker_report_digest<Item: Hash>(report: &WorkerReport<Item>) -> WorkerReportDigest {
@@ -4587,7 +4624,6 @@ mod tests {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
-                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4877,7 +4913,6 @@ mod tests {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
-                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4910,7 +4945,6 @@ mod tests {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
-                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4942,7 +4976,6 @@ mod tests {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
-                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4985,7 +5018,6 @@ mod tests {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
-                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -7845,6 +7877,74 @@ mod tests {
             use super::*;
 
             #[test]
+            fn captures_unresolved_unacknowledged_success_across_pre_tick_worker_replacement() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<141>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["survived".to_owned()],
+                        expansion: None,
+                    });
+                    // Fail persistence of Succeeded so worker retains unacknowledged report.
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert!(coord.worker().unacknowledged_report().is_some());
+
+                    let binding = coord.session_binding()?;
+                    let mut recovered = Coordinator::try_recover_with_context_sink(
+                        coord.store().inner.clone(),
+                        InMemoryPatternCatalog::new(),
+                        coord.worker().clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::NoopContextSink,
+                    )
+                    .ok()?;
+
+                    // Replace recovered worker with an empty same-session worker BEFORE first tick.
+                    let mut empty_worker = DurableMockWorker::default();
+                    assert_eq!(empty_worker.bind_session(binding), Ok(()));
+                    *recovered.worker_mut() = empty_worker;
+
+                    // Direct command MUST still fail closed with PendingWorkerReport(j1).
+                    assert_eq!(
+                        recovered.mark_in_doubt(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    // First tick MUST persist the captured Succeeded report instead of marking InDoubt.
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        recovered.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::Succeeded)
+                    );
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn returns_foreign_worker_without_dropping() {
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9788,7 +9888,6 @@ mod tests {
                         contexts: ContextStore::<String>::new(),
                         context_sink: super::super::super::NoopContextSink,
                         pending_report: None,
-                        pending_report_event_id: None,
                         pending_dispatch_failure: None,
                         recovered_jobs: BTreeSet::new(),
                         session_binding: None,
@@ -9877,6 +9976,10 @@ mod tests {
                     .ok()?;
 
                     *recovered.worker_mut() = newer_snap.clone();
+                    // Tick 1 flushes old_snap's preserved unresolved CancelAcknowledged (refused)
+                    // without acknowledging newer_snap's distinct Succeeded report.
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert!(recovered.worker().unacked.is_some());
                     assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     assert_eq!(
                         recovered.view().job(j1).map(|r| r.phase),
@@ -9895,7 +9998,10 @@ mod tests {
                         before.contexts().clone(),
                     )
                     .ok()?;
-                    recovered2.pending_report = Some(WorkerReport::Started { job: j1 });
+                    recovered2.pending_report =
+                        Some(super::super::super::PendingWorkerReport::new(
+                            WorkerReport::Started { job: j1 },
+                        ));
 
                     assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                     assert!(recovered2.worker().unacked.is_some());
@@ -11485,6 +11591,77 @@ mod proptests {
                         );
                     }
                 }
+
+                #[test]
+                fn preserves_unresolved_unacknowledged_success_across_pre_tick_worker_swap(
+                    raw_sid in 1u64..=1_000,
+                    cap_raw in 1u16..=64,
+                ) {
+                    if let (Ok(sid), Ok(cap)) =
+                        (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore::default(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(sid, wf, Context::empty(), tag).is_ok());
+                        // Create, submit (auto-queues Started+Succeeded), persist Started.
+                        for _ in 0..3 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        coord.store_mut().fail_next = true;
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                        prop_assert!(coord.worker().unacknowledged_report().is_some());
+
+                        let Some(binding) = coord.session_binding() else {
+                            prop_assert!(false, "expected session binding");
+                            return Ok(());
+                        };
+                        let Ok(mut recovered) = Coordinator::try_recover_with_context_sink(
+                            coord.store().inner.clone(),
+                            InMemoryPatternCatalog::new(),
+                            coord.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+
+                        let mut empty = PropDurableWorker::default();
+                        prop_assert_eq!(empty.bind_session(binding), Ok(()));
+                        *recovered.worker_mut() = empty;
+
+                        prop_assert_eq!(
+                            recovered.mark_in_doubt(j1),
+                            Err(RuntimeError::PendingWorkerReport(j1))
+                        );
+                        prop_assert_eq!(
+                            recovered.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            recovered.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Succeeded)
+                        );
+                        prop_assert_eq!(
+                            recovered.tick().map(|o| o.kind()),
+                            Ok(TickKind::Completed)
+                        );
+                    }
+                }
             }
         }
 
@@ -11562,6 +11739,77 @@ mod proptests {
                                 expected: binding_b,
                                 actual,
                             })
+                        );
+                    }
+                }
+
+                #[test]
+                fn preserves_unresolved_unacknowledged_success_across_pre_tick_worker_swap(
+                    raw_sid in 1u64..=1_000,
+                    cap_raw in 1u16..=64,
+                ) {
+                    if let (Ok(sid), Ok(cap)) =
+                        (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore::default(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(sid, wf, Context::empty(), tag).is_ok());
+                        // Create, submit (auto-queues Started+Succeeded), persist Started.
+                        for _ in 0..3 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        coord.store_mut().fail_next = true;
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                        prop_assert!(coord.worker().unacknowledged_report().is_some());
+
+                        let Some(binding) = coord.session_binding() else {
+                            prop_assert!(false, "expected session binding");
+                            return Ok(());
+                        };
+                        let Ok(mut recovered) = Coordinator::try_recover_with_context_sink(
+                            coord.store().inner.clone(),
+                            InMemoryPatternCatalog::new(),
+                            coord.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+
+                        let mut empty = PropDurableWorker::default();
+                        prop_assert_eq!(empty.bind_session(binding), Ok(()));
+                        *recovered.worker_mut() = empty;
+
+                        prop_assert_eq!(
+                            recovered.mark_in_doubt(j1),
+                            Err(RuntimeError::PendingWorkerReport(j1))
+                        );
+                        prop_assert_eq!(
+                            recovered.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            recovered.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Succeeded)
+                        );
+                        prop_assert_eq!(
+                            recovered.tick().map(|o| o.kind()),
+                            Ok(TickKind::Completed)
                         );
                     }
                 }
