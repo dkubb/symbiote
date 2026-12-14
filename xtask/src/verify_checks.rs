@@ -59,6 +59,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_generic_json_schema_id(repo_root)?;
     check_github_workflows_pinned(repo_root)?;
     check_verin_pin_parity(repo_root)?;
+    check_port_parity(repo_root)?;
     Ok(())
 }
 
@@ -5173,6 +5174,861 @@ fn check_verification_doc_verin_pin(
     Ok(())
 }
 
+/// Classification of a `pub trait` declared in `crates/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicTraitKind {
+    /// Injectable I/O or runtime boundary that must have a simulator `impl` in
+    /// `crates/symbiote-sim/src/`.
+    Port,
+    /// Pure value or domain abstraction that does not require a simulator port `impl`.
+    DomainTrait,
+}
+
+/// Closed-manifest entry classifying one `pub trait` declared under `crates/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublicTraitManifestEntry {
+    crate_name: &'static str,
+    trait_name: &'static str,
+    kind: PublicTraitKind,
+}
+
+/// Canonical closed manifest of every `pub trait` declared across `crates/`.
+///
+/// Any new `pub trait` must be classified here as either [`PublicTraitKind::Port`]
+/// (requiring a deterministic simulator implementation in `crates/symbiote-sim/src/`)
+/// or [`PublicTraitKind::DomainTrait`], and any removed trait fails verification
+/// until pruned.
+const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "ProcessRunner",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "ProcessSpawner",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
+        trait_name: "SpawnedProcess",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-llm",
+        trait_name: "HttpTransport",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-llm",
+        trait_name: "HttpTransportSpawner",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-llm",
+        trait_name: "SpawnedHttpRequest",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-atlas",
+        trait_name: "PatternCatalog",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-context",
+        trait_name: "ContextItemBytes",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-event-log",
+        trait_name: "CausalRecord",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-petri",
+        trait_name: "GuardedToken",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ArtifactStore",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ClockPort",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ContextStoreSink",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "EventLogStore",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "RuntimeEnv",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "WorkerPort",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-scheduler",
+        trait_name: "Ranker",
+        kind: PublicTraitKind::Port,
+    },
+];
+
+/// Enforce closed `pub trait` classification across `crates/` and verify every
+/// declared [`PublicTraitKind::Port`] has a non-test `impl` in `crates/symbiote-sim/src/`.
+pub(crate) fn check_port_parity(repo_root: &Path) -> Result<(), String> {
+    check_port_parity_with(repo_root, PUBLIC_TRAIT_MANIFEST)
+}
+
+fn check_port_parity_with(
+    repo_root: &Path,
+    manifest: &[PublicTraitManifestEntry],
+) -> Result<(), String> {
+    let mut manifest_map: BTreeMap<(&str, &str), PublicTraitKind> = BTreeMap::new();
+    for entry in manifest {
+        if manifest_map.insert((entry.crate_name, entry.trait_name), entry.kind).is_some() {
+            return Err(format!(
+                "duplicate `PUBLIC_TRAIT_MANIFEST` entry `{}::{}`",
+                entry.crate_name, entry.trait_name
+            ));
+        }
+    }
+
+    let crates_dir = repo_root.join("crates");
+    let packages = discover_package_dirs(&crates_dir)?;
+    let mut discovered_traits: BTreeMap<(String, String), (PathBuf, usize)> = BTreeMap::new();
+    for (pkg_name, pkg_dir) in &packages {
+        let mut crate_traits = Vec::new();
+        collect_crate_pub_traits(pkg_dir, &mut crate_traits)?;
+        for (trait_name, file_path, line_no) in crate_traits {
+            discovered_traits.entry((pkg_name.clone(), trait_name)).or_insert((file_path, line_no));
+        }
+    }
+
+    for ((crate_name, trait_name), (file_path, line_no)) in &discovered_traits {
+        if !manifest_map.contains_key(&(crate_name.as_str(), trait_name.as_str())) {
+            return Err(format!(
+                "unclassified `pub trait {trait_name}` in `{crate_name}` (`{}:{line_no}`): classify it as `Port` or `DomainTrait` in `PUBLIC_TRAIT_MANIFEST`",
+                file_path.display(),
+            ));
+        }
+    }
+
+    for entry in manifest {
+        if !discovered_traits
+            .contains_key(&(entry.crate_name.to_owned(), entry.trait_name.to_owned()))
+        {
+            return Err(format!(
+                "stale `PUBLIC_TRAIT_MANIFEST` entry `{}::{}` no longer exists under `crates/`",
+                entry.crate_name, entry.trait_name
+            ));
+        }
+    }
+
+    let expected_ports: BTreeMap<(String, String), (&str, &str)> = manifest
+        .iter()
+        .filter(|entry| entry.kind == PublicTraitKind::Port)
+        .map(|entry| {
+            (
+                (entry.crate_name.replace('-', "_"), entry.trait_name.to_owned()),
+                (entry.crate_name, entry.trait_name),
+            )
+        })
+        .collect();
+
+    if expected_ports.is_empty() {
+        return Ok(());
+    }
+
+    let sim_dir = repo_root.join("crates/symbiote-sim");
+    if !sim_dir.join("src").is_dir() {
+        return Err(format!(
+            "missing simulator crate source directory `{}`",
+            sim_dir.join("src").display()
+        ));
+    }
+    let implemented_ports = collect_sim_implemented_ports(&sim_dir, &expected_ports)?;
+    let mut missing: Vec<String> = Vec::new();
+    for (key, (crate_name, trait_name)) in &expected_ports {
+        if !implemented_ports.contains(key) {
+            missing.push(format!("{crate_name}::{trait_name}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "port-parity violation: `crates/symbiote-sim/src/` lacks simulator `impl` for port(s): {}",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    if !root_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut dirs = Vec::new();
+    let entries = fs::read_dir(root_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", root_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read directory entry: {err}"))?;
+        let pkg_dir = entry.path();
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        if !pkg_dir.is_dir() || !manifest_path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let table: toml::Table = toml::from_str(&raw)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        let pkg_name = table
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(toml::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing `[package] name` in `{}`", manifest_path.display()))?;
+        dirs.push((pkg_name, pkg_dir));
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(dirs)
+}
+
+fn is_cfg_test_meta(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) => {
+            let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+            let Ok(nested) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                nested.iter().any(is_cfg_test_meta)
+            } else if list.path.is_ident("any") {
+                !nested.is_empty() && nested.iter().all(is_cfg_test_meta)
+            } else {
+                false
+            }
+        }
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let segs: Vec<String> =
+            attr.meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if !matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        syn::parse2::<syn::Meta>(list.tokens.clone()).is_ok_and(|meta| is_cfg_test_meta(&meta))
+    })
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn item_is_cfg_test(item: &syn::Item) -> bool {
+    has_cfg_test_attr(item_attrs(item))
+}
+
+fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> Option<String> {
+    let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
+    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+        drop(tokens.pop());
+    }
+    if tokens.len() == 1
+        && matches!(tokens[0], TokenTree::Literal(_))
+        && let Ok(lit) = syn::parse2::<syn::LitStr>(tokens.iter().cloned().collect())
+    {
+        return Some(lit.value());
+    }
+    let mut idx = 0;
+    if matches!(
+        tokens.get(idx..idx + 2),
+        Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
+            if p1.as_char() == ':' && p2.as_char() == ':'
+    ) {
+        idx += 2;
+    }
+    if matches!(
+        tokens.get(idx..idx + 3),
+        Some([TokenTree::Ident(ns), TokenTree::Punct(p1), TokenTree::Punct(p2)])
+            if matches!(unraw_ident(ns).as_str(), "core" | "std")
+                && p1.as_char() == ':'
+                && p2.as_char() == ':'
+    ) {
+        idx += 3;
+    }
+    let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)] =
+        tokens.get(idx..)?
+    else {
+        return None;
+    };
+    if bang.as_char() != '!' {
+        return None;
+    }
+    match unraw_ident(name).as_str() {
+        "concat" => {
+            let mut out = String::new();
+            let mut part = Vec::new();
+            for tt in group.stream() {
+                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    if !part.is_empty() {
+                        out.push_str(&eval_static_str_tokens(
+                            part.drain(..).collect(),
+                            manifest_dir,
+                        )?);
+                    }
+                } else {
+                    part.push(tt);
+                }
+            }
+            if !part.is_empty() {
+                out.push_str(&eval_static_str_tokens(part.into_iter().collect(), manifest_dir)?);
+            }
+            Some(out)
+        }
+        "env" => {
+            let mut first_arg = Vec::new();
+            for tt in group.stream() {
+                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    break;
+                }
+                first_arg.push(tt);
+            }
+            let var = eval_static_str_tokens(first_arg.into_iter().collect(), manifest_dir)?;
+            if var == "CARGO_MANIFEST_DIR" {
+                manifest_dir.and_then(Path::to_str).map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_include_macro_file(
+    mac: &syn::Macro,
+    file_dir: &Path,
+    manifest_dir: &Path,
+) -> Option<PathBuf> {
+    let segs: Vec<String> = mac.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if !matches!(seg_refs.as_slice(), ["include"] | ["core" | "std", "include"]) {
+        return None;
+    }
+    let rel = eval_static_str_tokens(mac.tokens.clone(), Some(manifest_dir))?;
+    Some(file_dir.join(rel))
+}
+
+fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let src_dir = pkg_dir.join("src");
+    let mut roots = Vec::new();
+    for rel in ["lib.rs", "main.rs"] {
+        let candidate = src_dir.join(rel);
+        if candidate.is_file() {
+            roots.push(candidate);
+        }
+    }
+    let bin_dir = src_dir.join("bin");
+    if bin_dir.is_dir() {
+        let mut bin_files = Vec::new();
+        collect_files(&bin_dir, &mut bin_files)?;
+        bin_files.sort();
+        for file in bin_files {
+            if file.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                roots.push(file);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+#[derive(Debug, Default)]
+struct CrateSourceFiles {
+    files: Vec<(PathBuf, bool)>,
+    visited: BTreeSet<PathBuf>,
+    cfg_test_files: BTreeSet<PathBuf>,
+}
+
+fn collect_crate_non_test_files(pkg_dir: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut state = CrateSourceFiles::default();
+    for entry in collect_crate_entry_files(pkg_dir)? {
+        visit_crate_source_file(pkg_dir, &entry, false, &mut state)?;
+    }
+
+    // Also inspect any remaining `.rs` files in `src/` not declared as `#[cfg(test)] mod`.
+    let src_dir = pkg_dir.join("src");
+    let mut all_src_files = Vec::new();
+    collect_files(&src_dir, &mut all_src_files)?;
+    all_src_files.sort();
+    for file in all_src_files {
+        if file.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let canonical = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        if state.visited.contains(&canonical) || state.cfg_test_files.contains(&canonical) {
+            continue;
+        }
+        visit_crate_source_file(pkg_dir, &file, false, &mut state)?;
+    }
+    Ok(state.files)
+}
+
+fn visit_crate_source_file(
+    pkg_dir: &Path,
+    file: &Path,
+    is_path_attr_mod: bool,
+    state: &mut CrateSourceFiles,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !state.visited.insert(canonical) {
+        return Ok(());
+    }
+    let content = fs::read_to_string(file)
+        .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+    let parsed = syn::parse_file(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+    state.files.push((file.to_path_buf(), is_path_attr_mod));
+
+    let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+    discover_nested_module_files(
+        pkg_dir,
+        file_dir,
+        &path_attr_dir,
+        &submod_dir,
+        &parsed.items,
+        state,
+    )
+}
+
+fn discover_nested_module_files(
+    pkg_dir: &Path,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    items: &[syn::Item],
+    state: &mut CrateSourceFiles,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Mod(item_mod) => {
+                if item_is_cfg_test(item) {
+                    if item_mod.content.is_none()
+                        && let Some((mod_file, _)) =
+                            resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
+                    {
+                        let canonical =
+                            fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
+                        state.cfg_test_files.insert(canonical);
+                    }
+                    continue;
+                }
+                if let Some((_, mod_items)) = &item_mod.content {
+                    let name = unraw_ident(&item_mod.ident);
+                    let inner_dir = extract_mod_path_attr(&item_mod.attrs)
+                        .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
+                    discover_nested_module_files(
+                        pkg_dir, file_dir, &inner_dir, &inner_dir, mod_items, state,
+                    )?;
+                } else if let Some((mod_file, is_path_attr)) =
+                    resolve_out_of_line_mod_file(item_mod, path_attr_dir, submod_dir)
+                {
+                    visit_crate_source_file(pkg_dir, &mod_file, is_path_attr, state)?;
+                }
+            }
+            syn::Item::Macro(item_macro) if !item_is_cfg_test(item) => {
+                if let Some(inc_file) =
+                    resolve_include_macro_file(&item_macro.mac, file_dir, pkg_dir)
+                    && inc_file.is_file()
+                {
+                    visit_crate_source_file(pkg_dir, &inc_file, false, state)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_crate_pub_traits(
+    pkg_dir: &Path,
+    out: &mut Vec<(String, PathBuf, usize)>,
+) -> Result<(), String> {
+    for (file, _) in collect_crate_non_test_files(pkg_dir)? {
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        collect_pub_traits_in_items(&parsed.items, &file, out);
+    }
+    Ok(())
+}
+
+fn collect_pub_traits_in_items(
+    items: &[syn::Item],
+    file: &Path,
+    out: &mut Vec<(String, PathBuf, usize)>,
+) {
+    for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        match item {
+            syn::Item::Trait(item_trait) => {
+                if matches!(item_trait.vis, syn::Visibility::Public(_)) {
+                    let line = item_trait.ident.span().start().line;
+                    out.push((unraw_ident(&item_trait.ident), file.to_path_buf(), line));
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, mod_items)) = &item_mod.content {
+                    collect_pub_traits_in_items(mod_items, file, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ImportScope {
+    crate_ident: String,
+    aliases: BTreeMap<String, Vec<String>>,
+    globs: Vec<Vec<String>>,
+}
+
+impl ImportScope {
+    fn from_items(
+        crate_ident: &str,
+        parent: Option<&Self>,
+        inherit_all_from_parent: bool,
+        items: &[syn::Item],
+    ) -> Self {
+        let mut scope = if inherit_all_from_parent && let Some(parent_scope) = parent {
+            parent_scope.clone()
+        } else {
+            Self {
+                crate_ident: crate_ident.to_owned(),
+                aliases: BTreeMap::new(),
+                globs: Vec::new(),
+            }
+        };
+        let bindings =
+            collect_item_use_bindings(items.iter().filter(|item| !item_is_cfg_test(item)));
+
+        for binding in &bindings {
+            let expanded = Self::expand_binding_prefix(crate_ident, parent, binding);
+            match &binding.local_name {
+                Some(local) => {
+                    if let Some(path) = expanded {
+                        scope.aliases.insert(local.clone(), path);
+                    }
+                }
+                None => {
+                    if !binding.leading_colon
+                        && binding.path.len() == 1
+                        && binding.path[0] == "super"
+                        && let Some(parent_scope) = parent
+                    {
+                        for (k, v) in &parent_scope.aliases {
+                            scope.aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        for g in &parent_scope.globs {
+                            if !scope.globs.contains(g) {
+                                scope.globs.push(g.clone());
+                            }
+                        }
+                    } else if let Some(prefix) = expanded
+                        && !prefix.is_empty()
+                        && !scope.globs.contains(&prefix)
+                    {
+                        scope.globs.push(prefix);
+                    }
+                }
+            }
+        }
+
+        // Resolve chained module aliases (e.g. `use symbiote_runtime as rt; use rt::ClockPort;`).
+        for _ in 0..8 {
+            let snapshot = scope.aliases.clone();
+            let mut changed = false;
+            for target in scope.aliases.values_mut() {
+                if let Some(first) = target.first()
+                    && let Some(replacement) = snapshot.get(first)
+                    && replacement.first() != Some(first)
+                {
+                    let mut rebuilt = replacement.clone();
+                    rebuilt.extend(target.iter().skip(1).cloned());
+                    *target = rebuilt;
+                    changed = true;
+                }
+            }
+            for glob in &mut scope.globs {
+                if let Some(first) = glob.first()
+                    && let Some(replacement) = snapshot.get(first)
+                    && replacement.first() != Some(first)
+                {
+                    let mut rebuilt = replacement.clone();
+                    rebuilt.extend(glob.iter().skip(1).cloned());
+                    *glob = rebuilt;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        scope
+    }
+
+    fn expand_binding_prefix(
+        crate_ident: &str,
+        parent: Option<&Self>,
+        binding: &SynUseBinding,
+    ) -> Option<Vec<String>> {
+        if binding.path.is_empty() {
+            return None;
+        }
+        if binding.leading_colon {
+            return Some(binding.path.clone());
+        }
+        let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
+        match segs.as_slice() {
+            ["crate", rest @ ..] => {
+                let mut out = Vec::with_capacity(1 + rest.len());
+                out.push(crate_ident.to_owned());
+                out.extend(rest.iter().map(|s| (*s).to_owned()));
+                Some(out)
+            }
+            ["self", rest @ ..] => {
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.iter().map(|s| (*s).to_owned()).collect())
+                }
+            }
+            ["super", rest @ ..] => {
+                if let Some(parent_scope) = parent {
+                    if let Some((&first, tail)) = rest.split_first()
+                        && let Some(parent_target) = parent_scope.aliases.get(first)
+                    {
+                        let mut out = parent_target.clone();
+                        out.extend(tail.iter().map(|s| (*s).to_owned()));
+                        return Some(out);
+                    }
+                    if rest.len() == 1
+                        && let Some(first_glob) = parent_scope.globs.first()
+                    {
+                        let mut out = first_glob.clone();
+                        out.push(rest[0].to_owned());
+                        return Some(out);
+                    }
+                }
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.iter().map(|s| (*s).to_owned()).collect())
+                }
+            }
+            _ => Some(binding.path.clone()),
+        }
+    }
+
+    fn resolve_path(&self, path: &syn::Path) -> Vec<Vec<String>> {
+        let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if segs.is_empty() {
+            return Vec::new();
+        }
+        if path.leading_colon.is_some() {
+            return vec![segs];
+        }
+        if segs[0] == "crate" {
+            let mut out = Vec::with_capacity(segs.len());
+            out.push(self.crate_ident.clone());
+            out.extend(segs.into_iter().skip(1));
+            return vec![out];
+        }
+        if let Some(alias_target) = self.aliases.get(&segs[0]) {
+            let mut out = alias_target.clone();
+            out.extend(segs.into_iter().skip(1));
+            return vec![out];
+        }
+        if segs.len() == 1 {
+            let mut candidates = Vec::new();
+            for glob in &self.globs {
+                let mut candidate = glob.clone();
+                candidate.push(segs[0].clone());
+                candidates.push(candidate);
+            }
+            return candidates;
+        }
+        vec![segs]
+    }
+}
+
+fn collect_sim_implemented_ports(
+    sim_dir: &Path,
+    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+) -> Result<BTreeSet<(String, String)>, String> {
+    let mut implemented = BTreeSet::new();
+    let mut active_stack = BTreeSet::new();
+    let files = collect_crate_non_test_files(sim_dir)?;
+    for (file, _) in files {
+        collect_sim_impls_in_file(
+            sim_dir,
+            &file,
+            None,
+            expected_ports,
+            &mut active_stack,
+            &mut implemented,
+        )?;
+    }
+    Ok(implemented)
+}
+
+fn collect_sim_impls_in_file(
+    sim_dir: &Path,
+    file: &Path,
+    parent_scope: Option<&ImportScope>,
+    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    implemented: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let result = (|| {
+        let content = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let scope = ImportScope::from_items(
+            "symbiote_sim",
+            parent_scope,
+            parent_scope.is_some(),
+            &parsed.items,
+        );
+        collect_sim_impls_in_items(
+            sim_dir,
+            file_dir,
+            &parsed.items,
+            &scope,
+            expected_ports,
+            active_stack,
+            implemented,
+        )
+    })();
+    active_stack.remove(&canonical);
+    result
+}
+
+fn collect_sim_impls_in_items(
+    sim_dir: &Path,
+    file_dir: &Path,
+    items: &[syn::Item],
+    scope: &ImportScope,
+    expected_ports: &BTreeMap<(String, String), (&str, &str)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    implemented: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        match item {
+            syn::Item::Impl(item_impl) => {
+                if let Some((trait_path, _)) = &item_impl.trait_ {
+                    for candidate in scope.resolve_path(trait_path) {
+                        if let (Some(crate_seg), Some(trait_seg)) =
+                            (candidate.first(), candidate.last())
+                            && candidate.len() >= 2
+                        {
+                            let key = (crate_seg.clone(), trait_seg.clone());
+                            if expected_ports.contains_key(&key) {
+                                implemented.insert(key);
+                            }
+                        }
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, mod_items)) = &item_mod.content {
+                    let child_scope =
+                        ImportScope::from_items("symbiote_sim", Some(scope), false, mod_items);
+                    collect_sim_impls_in_items(
+                        sim_dir,
+                        file_dir,
+                        mod_items,
+                        &child_scope,
+                        expected_ports,
+                        active_stack,
+                        implemented,
+                    )?;
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                if let Some(inc_file) =
+                    resolve_include_macro_file(&item_macro.mac, file_dir, sim_dir)
+                    && inc_file.is_file()
+                {
+                    collect_sim_impls_in_file(
+                        sim_dir,
+                        &inc_file,
+                        Some(scope),
+                        expected_ports,
+                        active_stack,
+                        implemented,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -7872,6 +8728,155 @@ runs:
             assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn public_trait_manifest_is_sorted_and_unique() {
+        for pair in super::PUBLIC_TRAIT_MANIFEST.windows(2) {
+            let a = (pair[0].crate_name, pair[0].trait_name);
+            let b = (pair[1].crate_name, pair[1].trait_name);
+            assert!(a < b, "PUBLIC_TRAIT_MANIFEST unsorted or duplicate: `{a:?}` >= `{b:?}`");
+        }
+    }
+
+    #[test]
+    fn port_parity_rejects_unclassified_pub_trait_and_stale_manifest_entry() -> Result<(), String> {
+        let dir = TempDir::new("port-parity-manifest")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub trait PureDomain {}\n#[cfg(test)]\npub trait TestOnlyTrait {}\n",
+        )?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "use demo_rt::ClockPort;\nstruct SimClock;\nimpl ClockPort for SimClock {}\n",
+        )?;
+
+        let valid_manifest = [
+            super::PublicTraitManifestEntry {
+                crate_name: "demo-rt",
+                trait_name: "ClockPort",
+                kind: super::PublicTraitKind::Port,
+            },
+            super::PublicTraitManifestEntry {
+                crate_name: "demo-rt",
+                trait_name: "PureDomain",
+                kind: super::PublicTraitKind::DomainTrait,
+            },
+        ];
+        assert_eq!(super::check_port_parity_with(&dir.path, &valid_manifest), Ok(()));
+
+        // Adding a new unclassified `pub trait` must fail loudly.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub trait PureDomain {}\npub trait SneakyPort {}\n",
+        )?;
+        let unclassified_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+            .err()
+            .ok_or_else(|| "expected unclassified pub trait to fail".to_owned())?;
+        assert!(
+            unclassified_err.contains("SneakyPort") && unclassified_err.contains("unclassified"),
+            "unexpected error: {unclassified_err}"
+        );
+
+        // Removing a trait declared in the manifest must fail as a stale entry.
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        let stale_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+            .err()
+            .ok_or_else(|| "expected stale manifest entry to fail".to_owned())?;
+        assert!(
+            stale_err.contains("PureDomain") && stale_err.contains("stale"),
+            "unexpected error: {stale_err}"
+        );
+
+        // Also detect `pub trait` declarations brought in via `include!()`.
+        dir.write("crates/demo-rt/src/extra.inc", "pub trait IncludedPort {}\n")?;
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub trait PureDomain {}\ninclude!(\"extra.inc\");\n",
+        )?;
+        let inc_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+            .err()
+            .ok_or_else(|| "expected included pub trait to fail".to_owned())?;
+        assert!(inc_err.contains("IncludedPort"), "unexpected error: {inc_err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn port_parity_rejects_missing_or_shadowed_sim_impl_and_accepts_aliases() -> Result<(), String>
+    {
+        let dir = TempDir::new("port-parity-sim-impls")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub trait StoragePort {}\npub trait TransportPort {}\n",
+        )?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+
+        let manifest = [
+            super::PublicTraitManifestEntry {
+                crate_name: "demo-rt",
+                trait_name: "ClockPort",
+                kind: super::PublicTraitKind::Port,
+            },
+            super::PublicTraitManifestEntry {
+                crate_name: "demo-rt",
+                trait_name: "StoragePort",
+                kind: super::PublicTraitKind::Port,
+            },
+            super::PublicTraitManifestEntry {
+                crate_name: "demo-rt",
+                trait_name: "TransportPort",
+                kind: super::PublicTraitKind::Port,
+            },
+        ];
+
+        // Local shadowing trait and `#[cfg(test)]` impl must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "trait ClockPort {}\n",
+                "struct FakeClock;\n",
+                "impl ClockPort for FakeClock {}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use demo_rt::StoragePort;\n",
+                "    struct TestStore;\n",
+                "    impl StoragePort for TestStore {}\n",
+                "}\n",
+            ),
+        )?;
+        let missing_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected missing sim port impls to fail".to_owned())?;
+        assert!(
+            missing_err.contains("demo-rt::ClockPort")
+                && missing_err.contains("demo-rt::StoragePort")
+                && missing_err.contains("demo-rt::TransportPort"),
+            "unexpected error: {missing_err}"
+        );
+
+        // Path-qualified, renamed-trait alias, and aliased-crate `impl` blocks must all pass.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            concat!(
+                "use demo_rt::ClockPort as SimClockTrait;\n",
+                "use demo_rt as rt;\n",
+                "struct SimClock;\n",
+                "impl SimClockTrait for SimClock {}\n",
+                "struct SimStore;\n",
+                "impl rt::StoragePort for SimStore {}\n",
+                "include!(\"transport_impl.inc\");\n",
+            ),
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/transport_impl.inc",
+            "struct SimTransport;\nimpl ::demo_rt::TransportPort for SimTransport {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
         Ok(())
     }
 }
