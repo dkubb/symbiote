@@ -10003,5 +10003,122 @@ mod proptests {
                 }
             }
         }
+
+        mod tick {
+            use super::*;
+
+            struct PropFallbackStore {
+                inner: InMemoryEventLogStore,
+                transient_failures_left: u8,
+            }
+
+            impl EventLogStore for PropFallbackStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    self.inner.load_snapshot()
+                }
+
+                fn persist_accepted(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                ) -> Result<(), StoreError> {
+                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                        return Err(StoreError::RecordTooLarge {
+                            actual: 5_000_000,
+                            limit: 4_194_304,
+                        });
+                    }
+                    if self.transient_failures_left > 0
+                        && matches!(event.payload(), Fact::JobFailed { .. })
+                    {
+                        self.transient_failures_left -= 1;
+                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    }
+                    self.inner.persist_accepted(event)
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected(id, reason)
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn transient_fallback_retries_preserve_uncommitted_worker_event_id(
+                    cap_raw in 1u16..=16,
+                    transient_failures in 0u8..=3,
+                    pin_near_max_seq in any::<bool>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut env = DeterministicEnv::new();
+                        let expected_fallback_seq = if pin_near_max_seq {
+                            env.set_producer_next_seq(
+                                super::super::super::WORKER_PRODUCER,
+                                symbiote_event_log::LocalSeq::const_new::<
+                                    9_223_372_036_854_775_806,
+                                >(),
+                            );
+                            9_223_372_036_854_775_807
+                        } else {
+                            2
+                        };
+                        let mut coord = Coordinator::new(
+                            PropFallbackStore {
+                                inner: InMemoryEventLogStore::new(),
+                                transient_failures_left: transient_failures,
+                            },
+                            InMemoryPatternCatalog::new(),
+                            AutoWorker::default(),
+                            env,
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                                .is_ok()
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        for _ in 0..transient_failures {
+                            prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                            prop_assert_eq!(
+                                coord.view().job(j1).map(|r| r.phase),
+                                Some(JobPhase::Running)
+                            );
+                        }
+                        let final_tick = coord.tick();
+                        prop_assert!(final_tick.is_ok());
+                        if let Ok(TickOutcome::Progressed(acc)) = final_tick {
+                            prop_assert_eq!(
+                                EventId::try_new(2, expected_fallback_seq).ok(),
+                                Some(acc.id())
+                            );
+                            let is_val_rejected = matches!(
+                                acc.payload(),
+                                Fact::JobFailed {
+                                    job,
+                                    reason: FailureKind::ValidationRejected,
+                                    ..
+                                } if *job == j1
+                            );
+                            prop_assert!(is_val_rejected);
+                        }
+                        prop_assert_eq!(coord.view().admission_count(), 0);
+                        prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                    }
+                }
+            }
+        }
     }
 }
