@@ -297,29 +297,24 @@ pub fn builtin_sdlc_patterns() -> [Pattern<WorkflowAction, GuardTag>; 4] {
 
 /// Register all four built-in SDLC `Pattern` entries deterministically in `catalog`.
 ///
-/// Preflights all four built-in `(PatternId, PatternVersion)` pairs before
-/// inserting so a duplicate collision leaves `catalog` unchanged.
+/// Delegates to [`PatternCatalog::register_batch`] with [`builtin_sdlc_patterns`]
+/// in sorted `PatternId` order. Duplicate collisions detected during preflight
+/// leave `catalog` unchanged, and catalogs that implement transactional
+/// [`PatternCatalog::register_batch`] (such as
+/// [`InMemoryPatternCatalog`](crate::catalog::InMemoryPatternCatalog)) provide
+/// all-or-nothing atomicity. Custom catalogs using the default `register_batch`
+/// implementation cannot roll back earlier entries if [`PatternCatalog::register`]
+/// fails mid-batch.
 ///
 /// # Errors
 ///
 /// Returns [`CatalogError::DuplicateVersion`] if any built-in `(PatternId, PatternVersion)`
-/// is already registered in `catalog`.
+/// is already registered in `catalog`, or propagates any error returned by
+/// [`PatternCatalog::register_batch`].
 pub fn register_builtin_sdlc_patterns(
     catalog: &mut impl PatternCatalog<WorkflowAction, GuardTag>,
 ) -> Result<(), CatalogError> {
-    let patterns = builtin_sdlc_patterns();
-    for pattern in &patterns {
-        if catalog.get(pattern.id(), pattern.version()).is_some() {
-            return Err(CatalogError::DuplicateVersion {
-                id: pattern.id().clone(),
-                version: pattern.version(),
-            });
-        }
-    }
-    for pattern in patterns {
-        catalog.register(pattern)?;
-    }
-    Ok(())
+    catalog.register_batch(builtin_sdlc_patterns())
 }
 
 #[cfg(test)]
@@ -772,6 +767,12 @@ mod tests {
                     version: PatternVersion::const_new::<1>(),
                 })
             );
+            // Default register_batch does not roll back entries committed before a mid-batch error.
+            assert_eq!(rejecting.inner.len(), 1);
+            assert_eq!(
+                rejecting.registered_order,
+                alloc::vec![sdlc_full_pipeline_pattern().id().clone()]
+            );
         }
     }
 }
@@ -1123,6 +1124,18 @@ mod proptests {
                 prop_assert_eq!(partial.inner.len(), 1);
                 prop_assert!(partial.order.is_empty());
 
+                let mut mem = InMemoryPatternCatalog::new();
+                prop_assert_eq!(mem.register(pre_pattern.clone()), Ok(()));
+                prop_assert_eq!(
+                    register_builtin_sdlc_patterns(&mut mem),
+                    Err(CatalogError::DuplicateVersion {
+                        id: pre_pattern.id().clone(),
+                        version: pre_pattern.version(),
+                    })
+                );
+                prop_assert_eq!(mem.len(), 1);
+                prop_assert_eq!(mem.list_ids(), alloc::vec![pre_pattern.id().clone()]);
+
                 let mut failing = PropRecordingCatalog::new(Some(fail_idx));
                 let prop_err = register_builtin_sdlc_patterns(&mut failing);
                 prop_assert_eq!(
@@ -1132,6 +1145,8 @@ mod proptests {
                         version: PatternVersion::const_new::<1>(),
                     })
                 );
+                prop_assert_eq!(failing.inner.len(), fail_idx);
+                prop_assert_eq!(failing.order, expected[..fail_idx].to_vec());
             }
         }
     }
