@@ -1281,44 +1281,6 @@ enum PlanField {
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for PlanField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct PlanFieldVisitor;
-
-        impl serde::de::Visitor<'_> for PlanFieldVisitor {
-            type Value = PlanField;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(
-                    "an ActionExecutionPlan field (`kind`, `operation`, `capability`, or `route`)",
-                )
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "kind" => Ok(PlanField::Kind),
-                    "operation" => Ok(PlanField::Operation),
-                    "capability" => Ok(PlanField::Capability),
-                    "route" => Ok(PlanField::Route),
-                    other => Err(serde::de::Error::unknown_field(
-                        bounded_serde_label(other),
-                        EXECUTION_PLAN_FIELDS,
-                    )),
-                }
-            }
-        }
-
-        deserializer.deserialize_identifier(PlanFieldVisitor)
-    }
-}
-
-#[cfg(feature = "serde")]
 #[derive(Clone, Copy)]
 enum PlanKind {
     Native,
@@ -1326,205 +1288,282 @@ enum PlanKind {
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for PlanKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct PlanKindVisitor;
+fn next_plan_field<'de, M>(map: &mut M) -> Result<Option<PlanField>, M::Error>
+where
+    M: serde::de::MapAccess<'de>,
+{
+    struct FieldSeed;
 
-        impl serde::de::Visitor<'_> for PlanKindVisitor {
-            type Value = PlanKind;
+    impl<'de> serde::de::DeserializeSeed<'de> for FieldSeed {
+        type Value = PlanField;
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an ActionExecutionPlan kind (`native` or `llm`)")
-            }
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct FieldVisitor;
 
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "native" => Ok(PlanKind::Native),
-                    "llm" => Ok(PlanKind::Llm),
-                    other => Err(serde::de::Error::unknown_variant(
-                        bounded_serde_label(other),
-                        EXECUTION_PLAN_VARIANTS,
-                    )),
+            impl serde::de::Visitor<'_> for FieldVisitor {
+                type Value = PlanField;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(
+                        "an ActionExecutionPlan field (`kind`, `operation`, `capability`, or `route`)",
+                    )
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    match value {
+                        "kind" => Ok(PlanField::Kind),
+                        "operation" => Ok(PlanField::Operation),
+                        "capability" => Ok(PlanField::Capability),
+                        "route" => Ok(PlanField::Route),
+                        other => Err(serde::de::Error::unknown_field(
+                            bounded_serde_label(other),
+                            EXECUTION_PLAN_FIELDS,
+                        )),
+                    }
                 }
             }
+
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    map.next_key_seed(FieldSeed)
+}
+
+#[cfg(feature = "serde")]
+fn next_plan_kind<'de, M>(map: &mut M) -> Result<PlanKind, M::Error>
+where
+    M: serde::de::MapAccess<'de>,
+{
+    struct KindSeed;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for KindSeed {
+        type Value = PlanKind;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct KindVisitor;
+
+            impl serde::de::Visitor<'_> for KindVisitor {
+                type Value = PlanKind;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an ActionExecutionPlan kind (`native` or `llm`)")
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    match value {
+                        "native" => Ok(PlanKind::Native),
+                        "llm" => Ok(PlanKind::Llm),
+                        other => Err(serde::de::Error::unknown_variant(
+                            bounded_serde_label(other),
+                            EXECUTION_PLAN_VARIANTS,
+                        )),
+                    }
+                }
+            }
+
+            deserializer.deserialize_str(KindVisitor)
+        }
+    }
+
+    map.next_value_seed(KindSeed)
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_execution_plan_map<'de, D>(deserializer: D) -> Result<ActionExecutionPlan, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ActionExecutionPlanMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanMapVisitor {
+        type Value = ActionExecutionPlan;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a tagged ActionExecutionPlan object with kind `native` or `llm`")
         }
 
-        deserializer.deserialize_str(PlanKindVisitor)
-    }
-}
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut kind: Option<PlanKind> = None;
+            let mut operation: Option<NativeOperation> = None;
+            let mut capability: Option<CapabilityClass> = None;
+            let mut route: Option<ModelRoute> = None;
 
-#[cfg(feature = "serde")]
-#[derive(Clone, Copy)]
-enum CompactPlanVariant {
-    Native,
-    Llm,
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for CompactPlanVariant {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct CompactPlanVariantVisitor;
-
-        impl serde::de::Visitor<'_> for CompactPlanVariantVisitor {
-            type Value = CompactPlanVariant;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an ActionExecutionPlan variant (`native`/0 or `llm`/1)")
-            }
-
-            fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    0 => Ok(CompactPlanVariant::Native),
-                    1 => Ok(CompactPlanVariant::Llm),
-                    other => Err(serde::de::Error::invalid_value(
-                        serde::de::Unexpected::Unsigned(u64::from(other)),
-                        &self,
-                    )),
-                }
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "native" => Ok(CompactPlanVariant::Native),
-                    "llm" => Ok(CompactPlanVariant::Llm),
-                    other => Err(serde::de::Error::unknown_variant(
-                        bounded_serde_label(other),
-                        EXECUTION_PLAN_VARIANTS,
-                    )),
-                }
-            }
-        }
-
-        deserializer.deserialize_identifier(CompactPlanVariantVisitor)
-    }
-}
-
-#[cfg(feature = "serde")]
-struct ActionExecutionPlanMapVisitor;
-
-#[cfg(feature = "serde")]
-impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanMapVisitor {
-    type Value = ActionExecutionPlan;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a tagged ActionExecutionPlan object with kind `native` or `llm`")
-    }
-
-    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-    where
-        M: serde::de::MapAccess<'de>,
-    {
-        let mut kind: Option<PlanKind> = None;
-        let mut operation: Option<NativeOperation> = None;
-        let mut capability: Option<CapabilityClass> = None;
-        let mut route: Option<ModelRoute> = None;
-
-        while let Some(field) = map.next_key::<PlanField>()? {
-            match field {
-                PlanField::Kind => {
-                    if kind.is_some() {
-                        return Err(serde::de::Error::duplicate_field("kind"));
+            while let Some(field) = next_plan_field(&mut map)? {
+                match field {
+                    PlanField::Kind => {
+                        if kind.is_some() {
+                            return Err(serde::de::Error::duplicate_field("kind"));
+                        }
+                        kind = Some(next_plan_kind(&mut map)?);
                     }
-                    kind = Some(map.next_value::<PlanKind>()?);
-                }
-                PlanField::Operation => {
-                    if operation.is_some() {
-                        return Err(serde::de::Error::duplicate_field("operation"));
+                    PlanField::Operation => {
+                        if operation.is_some() {
+                            return Err(serde::de::Error::duplicate_field("operation"));
+                        }
+                        operation = Some(map.next_value()?);
                     }
-                    operation = Some(map.next_value()?);
+                    PlanField::Capability => {
+                        if capability.is_some() {
+                            return Err(serde::de::Error::duplicate_field("capability"));
+                        }
+                        capability = Some(map.next_value()?);
+                    }
+                    PlanField::Route => {
+                        if route.is_some() {
+                            return Err(serde::de::Error::duplicate_field("route"));
+                        }
+                        route = Some(map.next_value()?);
+                    }
                 }
-                PlanField::Capability => {
+            }
+
+            let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+            match kind {
+                PlanKind::Native => {
                     if capability.is_some() {
-                        return Err(serde::de::Error::duplicate_field("capability"));
+                        return Err(serde::de::Error::unknown_field(
+                            "capability",
+                            &["kind", "operation"],
+                        ));
                     }
-                    capability = Some(map.next_value()?);
-                }
-                PlanField::Route => {
                     if route.is_some() {
-                        return Err(serde::de::Error::duplicate_field("route"));
+                        return Err(serde::de::Error::unknown_field(
+                            "route",
+                            &["kind", "operation"],
+                        ));
                     }
-                    route = Some(map.next_value()?);
+                    let operation =
+                        operation.ok_or_else(|| serde::de::Error::missing_field("operation"))?;
+                    Ok(ActionExecutionPlan::Native { operation })
                 }
-            }
-        }
-
-        let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
-        match kind {
-            PlanKind::Native => {
-                if capability.is_some() {
-                    return Err(serde::de::Error::unknown_field(
-                        "capability",
-                        &["kind", "operation"],
-                    ));
+                PlanKind::Llm => {
+                    if operation.is_some() {
+                        return Err(serde::de::Error::unknown_field(
+                            "operation",
+                            &["kind", "capability", "route"],
+                        ));
+                    }
+                    let capability =
+                        capability.ok_or_else(|| serde::de::Error::missing_field("capability"))?;
+                    let route = route.ok_or_else(|| serde::de::Error::missing_field("route"))?;
+                    Ok(ActionExecutionPlan::Llm { capability, route })
                 }
-                if route.is_some() {
-                    return Err(serde::de::Error::unknown_field("route", &["kind", "operation"]));
-                }
-                let operation =
-                    operation.ok_or_else(|| serde::de::Error::missing_field("operation"))?;
-                Ok(ActionExecutionPlan::Native { operation })
-            }
-            PlanKind::Llm => {
-                if operation.is_some() {
-                    return Err(serde::de::Error::unknown_field(
-                        "operation",
-                        &["kind", "capability", "route"],
-                    ));
-                }
-                let capability =
-                    capability.ok_or_else(|| serde::de::Error::missing_field("capability"))?;
-                let route = route.ok_or_else(|| serde::de::Error::missing_field("route"))?;
-                Ok(ActionExecutionPlan::Llm { capability, route })
             }
         }
     }
+
+    deserializer.deserialize_map(ActionExecutionPlanMapVisitor)
 }
 
 #[cfg(feature = "serde")]
-struct ActionExecutionPlanEnumVisitor;
-
-#[cfg(feature = "serde")]
-impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanEnumVisitor {
-    type Value = ActionExecutionPlan;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a compact ActionExecutionPlan enum (`native` or `llm`)")
+fn deserialize_execution_plan_enum<'de, D>(deserializer: D) -> Result<ActionExecutionPlan, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Clone, Copy)]
+    enum CompactPlanVariant {
+        Native,
+        Llm,
     }
 
-    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::EnumAccess<'de>,
-    {
-        use serde::de::VariantAccess;
+    impl<'de> serde::Deserialize<'de> for CompactPlanVariant {
+        fn deserialize<D2>(deserializer: D2) -> Result<Self, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            struct CompactPlanVariantVisitor;
 
-        let (variant, access) = data.variant::<CompactPlanVariant>()?;
-        match variant {
-            CompactPlanVariant::Native => {
-                let operation = access.newtype_variant::<NativeOperation>()?;
-                Ok(ActionExecutionPlan::Native { operation })
+            impl serde::de::Visitor<'_> for CompactPlanVariantVisitor {
+                type Value = CompactPlanVariant;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an ActionExecutionPlan variant (`native`/0 or `llm`/1)")
+                }
+
+                fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    match value {
+                        0 => Ok(CompactPlanVariant::Native),
+                        1 => Ok(CompactPlanVariant::Llm),
+                        other => Err(serde::de::Error::invalid_value(
+                            serde::de::Unexpected::Unsigned(u64::from(other)),
+                            &self,
+                        )),
+                    }
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    match value {
+                        "native" => Ok(CompactPlanVariant::Native),
+                        "llm" => Ok(CompactPlanVariant::Llm),
+                        other => Err(serde::de::Error::unknown_variant(
+                            bounded_serde_label(other),
+                            EXECUTION_PLAN_VARIANTS,
+                        )),
+                    }
+                }
             }
-            CompactPlanVariant::Llm => {
-                let (capability, route) =
-                    access.newtype_variant::<(CapabilityClass, ModelRoute)>()?;
-                Ok(ActionExecutionPlan::Llm { capability, route })
+
+            deserializer.deserialize_identifier(CompactPlanVariantVisitor)
+        }
+    }
+
+    struct ActionExecutionPlanEnumVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanEnumVisitor {
+        type Value = ActionExecutionPlan;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a compact ActionExecutionPlan enum (`native` or `llm`)")
+        }
+
+        fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::EnumAccess<'de>,
+        {
+            use serde::de::VariantAccess;
+
+            let (variant, access) = data.variant::<CompactPlanVariant>()?;
+            match variant {
+                CompactPlanVariant::Native => {
+                    let operation = access.newtype_variant::<NativeOperation>()?;
+                    Ok(ActionExecutionPlan::Native { operation })
+                }
+                CompactPlanVariant::Llm => {
+                    let (capability, route) =
+                        access.newtype_variant::<(CapabilityClass, ModelRoute)>()?;
+                    Ok(ActionExecutionPlan::Llm { capability, route })
+                }
             }
         }
     }
+
+    deserializer.deserialize_enum(
+        "ActionExecutionPlan",
+        EXECUTION_PLAN_VARIANTS,
+        ActionExecutionPlanEnumVisitor,
+    )
 }
 
 #[cfg(feature = "serde")]
@@ -1534,13 +1573,9 @@ impl<'de> serde::Deserialize<'de> for ActionExecutionPlan {
         D: serde::Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            deserializer.deserialize_map(ActionExecutionPlanMapVisitor)
+            deserialize_execution_plan_map(deserializer)
         } else {
-            deserializer.deserialize_enum(
-                "ActionExecutionPlan",
-                EXECUTION_PLAN_VARIANTS,
-                ActionExecutionPlanEnumVisitor,
-            )
+            deserialize_execution_plan_enum(deserializer)
         }
     }
 }
