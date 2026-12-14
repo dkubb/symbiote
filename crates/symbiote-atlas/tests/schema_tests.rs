@@ -394,3 +394,121 @@ fn workflow_action_pattern_schema_validates_native_and_llm_and_rejects_extra_fie
         }
     }
 }
+
+struct CommaLeftAction;
+impl JsonSchema for CommaLeftAction {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommaLeftAction")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("X, Y")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+struct CommaRightGuard;
+impl JsonSchema for CommaRightGuard {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommaRightGuard")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Y, Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        bool::json_schema(generator)
+    }
+}
+
+struct FramedLeftAction;
+impl JsonSchema for FramedLeftAction {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FramedLeftAction")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("1:X, 1:Y")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+struct FramedRightGuard;
+impl JsonSchema for FramedRightGuard {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FramedRightGuard")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("1:Y, 1:Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        bool::json_schema(generator)
+    }
+}
+
+struct PlainAtomX;
+impl JsonSchema for PlainAtomX {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PlainAtomX")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("X")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u16::json_schema(generator)
+    }
+}
+
+struct PlainAtomZ;
+impl JsonSchema for PlainAtomZ {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PlainAtomZ")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u16::json_schema(generator)
+    }
+}
+
+/// Bound to `spec/features/atlas.feature` (`@ATLAS-20`).
+#[test]
+fn atlas_20_pattern_length_prefixed_schema_id_prevents_delimiter_collisions() {
+    assert_eq!(
+        <Pattern<CommaLeftAction, PlainAtomZ> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_atlas::pattern::Pattern<4:X, Y, 1:Z>"
+    );
+    assert_eq!(
+        <Pattern<PlainAtomX, CommaRightGuard> as JsonSchema>::schema_id().as_ref(),
+        "symbiote_atlas::pattern::Pattern<1:X, 4:Y, Z>"
+    );
+    assert_ne!(
+        <Pattern<CommaLeftAction, PlainAtomZ> as JsonSchema>::schema_id(),
+        <Pattern<PlainAtomX, CommaRightGuard> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Pattern<FramedLeftAction, PlainAtomZ> as JsonSchema>::schema_id(),
+        <Pattern<PlainAtomX, FramedRightGuard> as JsonSchema>::schema_id()
+    );
+
+    let first_pat = sample_pattern_json(&json!("alpha"), Some(&json!(1)));
+    let second_pat = sample_pattern_json(&json!(7), Some(&json!(true)));
+
+    let comma_pair = schemars::schema_for!((
+        Pattern<CommaLeftAction, PlainAtomZ>,
+        Pattern<PlainAtomX, CommaRightGuard>
+    ));
+    assert!(validate_schema(&comma_pair, &json!([first_pat, second_pat])));
+    assert!(!validate_schema(&comma_pair, &json!([first_pat, first_pat])));
+    assert!(!validate_schema(&comma_pair, &json!([second_pat, second_pat])));
+
+    let framed_pair = schemars::schema_for!((
+        Pattern<FramedLeftAction, PlainAtomZ>,
+        Pattern<PlainAtomX, FramedRightGuard>
+    ));
+    assert!(validate_schema(&framed_pair, &json!([first_pat, second_pat])));
+    assert!(!validate_schema(&framed_pair, &json!([first_pat, first_pat])));
+    assert!(!validate_schema(&framed_pair, &json!([second_pat, second_pat])));
+}

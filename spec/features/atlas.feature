@@ -148,3 +148,14 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When register_builtin_sdlc_patterns runs once and then runs a second time
       Then the first call registers all four version 1 SDLC Patterns in sorted PatternId order
       And the second call fails with CatalogError::DuplicateVersion
+
+  Rule: Pattern JsonSchema identity prevents generic parameter collisions
+
+    @ATLAS-20
+    Scenario: Length-prefixed Pattern schema_id stays disjoint for delimiters
+      Given Pattern types with comma-bearing and colon-bearing parameter IDs
+      When JsonSchema::schema_id and schemars::schema_for generate schemas
+      Then Pattern::schema_id encodes action and guard IDs as <len>:<id>
+      And distinct parameter splits produce distinct Pattern schema_id values
+      And combined Pattern tuple schemas keep separate valid definitions
+
