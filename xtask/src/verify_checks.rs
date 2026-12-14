@@ -6948,17 +6948,12 @@ impl ImportScope {
                 globs: Vec::new(),
             }
         };
-        scope.collect_items(parent, inherited_cfg, items);
+        scope.collect_items(inherited_cfg, items);
         scope.resolve_chained_aliases();
         scope
     }
 
-    fn collect_items(
-        &mut self,
-        parent: Option<&Self>,
-        inherited_cfg: &CfgExpr,
-        items: &[syn::Item],
-    ) {
+    fn collect_items(&mut self, inherited_cfg: &CfgExpr, items: &[syn::Item]) {
         for item in items {
             if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
                 continue;
@@ -6983,6 +6978,7 @@ impl ImportScope {
                 .iter()
                 .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
         );
+        let parent = self.parent.as_deref();
 
         for binding in &bindings {
             let expanded = Self::expand_binding_prefixes(&self.crate_ident, parent, binding);
@@ -7033,14 +7029,13 @@ impl ImportScope {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "recursive include absorption threads package, source paths, parent scope, cfg, cycle guard, and alias collector"
+        reason = "recursive include absorption threads package, source paths, cfg, cycle guard, and alias collector"
     )]
     fn absorb_included_items(
         &mut self,
         pkg_dir: &Path,
         source_file: &Path,
         file_dir: &Path,
-        parent: Option<&Self>,
         inherited_cfg: &CfgExpr,
         items: &[syn::Item],
         active_includes: &mut BTreeSet<PathBuf>,
@@ -7071,7 +7066,7 @@ impl ImportScope {
                 let Some(inc_cfg) = conjoin_attrs_cfg(&item_cfg, &parsed.attrs) else {
                     return Ok(());
                 };
-                self.collect_items(parent, &inc_cfg, &parsed.items);
+                self.collect_items(&inc_cfg, &parsed.items);
                 if let Some(aliases_out) = extra_type_aliases.as_deref_mut() {
                     collect_type_alias_paths(&parsed.items, &inc_cfg, aliases_out);
                 }
@@ -7081,7 +7076,6 @@ impl ImportScope {
                     pkg_dir,
                     &inc_file,
                     inc_dir,
-                    parent,
                     &inc_cfg,
                     &parsed.items,
                     active_includes,
@@ -7324,7 +7318,6 @@ fn collect_sim_impls_in_file(
             sim_dir,
             file,
             file_dir,
-            parent_scope,
             &file_cfg,
             &parsed.items,
             &mut include_cycle,
@@ -7449,7 +7442,6 @@ fn collect_sim_impls_in_mod(
                 sim_dir,
                 source_file,
                 file_dir,
-                Some(scope),
                 &branch_cfg,
                 mod_items,
                 &mut include_cycle,
@@ -8248,7 +8240,6 @@ fn scan_file_for_concrete_ports(
             pkg_dir,
             file,
             file_dir,
-            parent_scope,
             &file_cfg,
             &parsed.items,
             &mut include_cycle,
@@ -8541,7 +8532,6 @@ fn scan_mod_for_concrete_ports(
                 ctx.pkg_dir,
                 ctx.source_file,
                 ctx.file_dir,
-                Some(scope),
                 &branch_cfg,
                 mod_items,
                 &mut include_cycle,
@@ -8643,7 +8633,6 @@ fn scan_block_for_concrete_ports(
             ctx.pkg_dir,
             ctx.source_file,
             ctx.file_dir,
-            Some(enclosing),
             inherited_cfg,
             &local_items,
             &mut include_cycle,
@@ -13801,6 +13790,85 @@ runs:
                 && plain_err.contains("demo-rt::SystemClock"),
             "unexpected error: {plain_err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn function_local_super_imports_preserve_enclosing_module_ancestry() -> Result<(), String> {
+        let comp = setup_composition_root_fixture("fn-local-super-ancestry")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        for (label, snippet) in [
+            (
+                "function-local use super::SystemClock",
+                concat!(
+                    "use demo_cli::*;\n",
+                    "use demo_rt::*;\n",
+                    "mod child {\n",
+                    "    pub fn bad() {\n",
+                    "        use super::SystemClock;\n",
+                    "        let _ = SystemClock::new();\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "function-local use super::super::*",
+                concat!(
+                    "use demo_cli::*;\n",
+                    "use demo_rt::*;\n",
+                    "mod mid {\n",
+                    "    mod leaf {\n",
+                    "        pub fn bad() {\n",
+                    "            use super::super::*;\n",
+                    "            let _ = SystemClock::new();\n",
+                    "        }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "nested block use super::SystemClock",
+                concat!(
+                    "use demo_cli::*;\n",
+                    "use demo_rt::*;\n",
+                    "mod child {\n",
+                    "    pub fn bad() {\n",
+                    "        {\n",
+                    "            use super::SystemClock;\n",
+                    "            let _ = SystemClock::new();\n",
+                    "        }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+        ] {
+            comp.write("crates/demo-core/src/lib.rs", snippet)?;
+            let err =
+                super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+            assert!(
+                err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
