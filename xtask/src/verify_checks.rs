@@ -12943,7 +12943,7 @@ runs:
         )?;
         dir.write(
             "crates/symbiote-sim/src/lib.rs",
-            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+            "#[derive(PartialEq)]\nstruct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
         )?;
         let shadow_err =
             super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
