@@ -25,7 +25,7 @@ use crate::routing::{
 };
 use crate::runner::{
     CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-    ProcessSpawner, SpawnedProcess, ThreadedProcessSpawner,
+    ProcessSpawner, ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -1317,15 +1317,26 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             return Some(reason.clone().into_confirmed_completion(job_id));
         }
 
-        if let Ok(Some(output)) = self.handle.try_wait() {
-            return Some(Self::complete_after_confirmed_exit(
-                job_id,
-                provider,
-                reason,
-                &output,
-                now,
-                self.deadline,
-            ));
+        match self.handle.poll_stop_status() {
+            ProcessStopStatus::ConfirmedWithOutput(output) => {
+                return Some(Self::complete_after_confirmed_exit(
+                    job_id,
+                    provider,
+                    reason,
+                    &output,
+                    now,
+                    self.deadline,
+                ));
+            }
+            ProcessStopStatus::ConfirmedStopped => {
+                return Some(Self::complete_after_confirmed_stop(
+                    job_id,
+                    reason,
+                    now,
+                    self.deadline,
+                ));
+            }
+            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {}
         }
 
         *attempts_remaining = attempts_remaining.saturating_sub(1);
@@ -1346,17 +1357,42 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             return None;
         };
 
-        if let Ok(Some(output)) = self.handle.try_wait() {
-            return Some(Self::complete_after_confirmed_exit(
-                job_id,
-                provider,
-                reason,
-                &output,
-                now,
-                self.deadline,
-            ));
+        match self.handle.poll_stop_status() {
+            ProcessStopStatus::ConfirmedWithOutput(output) => {
+                Some(Self::complete_after_confirmed_exit(
+                    job_id,
+                    provider,
+                    reason,
+                    &output,
+                    now,
+                    self.deadline,
+                ))
+            }
+            ProcessStopStatus::ConfirmedStopped => {
+                Some(Self::complete_after_confirmed_stop(job_id, reason, now, self.deadline))
+            }
+            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
         }
-        None
+    }
+
+    fn complete_after_confirmed_stop(
+        job_id: JobId,
+        reason: &StopReason,
+        now: MonotonicInstant,
+        deadline: MonotonicInstant,
+    ) -> CompletedCliJob {
+        match reason {
+            StopReason::Cancelled => {
+                if now.has_reached(deadline) {
+                    StopReason::TimedOut.into_confirmed_completion(job_id)
+                } else {
+                    StopReason::Cancelled.into_confirmed_completion(job_id)
+                }
+            }
+            StopReason::TimedOut | StopReason::PollFailure(_) => {
+                reason.clone().into_confirmed_completion(job_id)
+            }
+        }
     }
 
     fn complete_after_confirmed_exit(
@@ -4545,6 +4581,107 @@ mod tests {
                 port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
                 Some(CliFailureClass::TimedOut)
             );
+        }
+
+        #[test]
+        fn unconfirmed_stop_uses_poll_stop_status_to_release_capacity_without_extra_kills() {
+            use crate::runner::{CliTimeoutSecs, ProcessStopStatus};
+
+            #[derive(Clone)]
+            struct StopStatusHandle {
+                kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+                try_wait_calls: Arc<std::sync::atomic::AtomicUsize>,
+                status: Arc<Mutex<ProcessStopStatus>>,
+            }
+            impl SpawnedProcess for StopStatusHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    let _ = self.try_wait_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() })
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+                fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                    self.status
+                        .lock()
+                        .map_or(ProcessStopStatus::Inconclusive, |guard| guard.clone())
+                }
+            }
+            struct StopStatusSpawner(Option<StopStatusHandle>);
+            impl ProcessSpawner for StopStatusSpawner {
+                type Handle = StopStatusHandle;
+                fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let try_wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let status = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
+            let clock = Arc::new(ManualClock::new());
+            let mut port = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                StopStatusSpawner(Some(StopStatusHandle {
+                    kill_calls: Arc::clone(&kill_calls),
+                    try_wait_calls: Arc::clone(&try_wait_calls),
+                    status: Arc::clone(&status),
+                })),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+
+            let job = JobId::const_new::<191>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            // Exhaust 1 + MAX_STOPPING_KILL_ATTEMPTS kill failures and enter UnconfirmedStop.
+            port.send_cancel(job);
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 6 {
+                assert_eq!(port.poll_report(), None);
+            }
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(
+                try_wait_calls.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "Stopping and UnconfirmedStop must inspect poll_stop_status instead of try_wait"
+            );
+            assert_eq!(port.in_flight_count(), 1);
+
+            // Inconclusive inspection keeps capacity held without extra kills.
+            if let Ok(mut guard) = status.lock() {
+                *guard = ProcessStopStatus::Inconclusive;
+            }
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+
+            // Advance past deadline and mark confirmed stopped (e.g. reaped TimedOut):
+            // UnconfirmedStop recognizes ConfirmedStopped, emits TimedOut, and frees capacity.
+            assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+            if let Ok(mut guard) = status.lock() {
+                *guard = ProcessStopStatus::ConfirmedStopped;
+            }
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(try_wait_calls.load(std::sync::atomic::Ordering::Acquire), 0);
         }
 
         #[test]

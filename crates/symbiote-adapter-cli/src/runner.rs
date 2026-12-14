@@ -896,6 +896,20 @@ pub trait ProcessRunner {
     }
 }
 
+/// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessStopStatus {
+    /// Execution is confirmed terminated and reaped with captured output.
+    ConfirmedWithOutput(ProcessOutput),
+    /// Execution is confirmed terminated and reaped without usable output
+    /// (for example, already terminated by timeout or cancellation).
+    ConfirmedStopped,
+    /// Execution is still running.
+    StillRunning,
+    /// Termination state could not be confirmed; callers must retain capacity conservatively.
+    Inconclusive,
+}
+
 /// Injectable handle to a running child process supporting non-blocking
 /// completion polling and real termination on cooperative cancellation.
 pub trait SpawnedProcess: Send {
@@ -915,6 +929,25 @@ pub trait SpawnedProcess: Send {
     ///
     /// Returns [`ProcessError`] if terminating the child fails unexpectedly.
     fn kill(&mut self) -> Result<(), ProcessError>;
+
+    /// Non-destructively probe whether this handle's underlying execution has
+    /// confirmed termination, without issuing additional kill signals.
+    ///
+    /// Defaults to delegating to [`Self::try_wait`], mapping `Ok(Some(output))`
+    /// to [`ProcessStopStatus::ConfirmedWithOutput`], `Ok(None)` to
+    /// [`ProcessStopStatus::StillRunning`], and `Err(_)` to
+    /// [`ProcessStopStatus::Inconclusive`]. Handles whose [`Self::try_wait`]
+    /// enforces deadlines via kill signals or reports errors after confirmed
+    /// reaping override this method so parked polling never issues extra kills
+    /// and recognizes already-reaped termination cleanly.
+    #[must_use]
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        match self.try_wait() {
+            Ok(Some(output)) => ProcessStopStatus::ConfirmedWithOutput(output),
+            Ok(None) => ProcessStopStatus::StillRunning,
+            Err(_) => ProcessStopStatus::Inconclusive,
+        }
+    }
 
     /// Transfer ownership of an auxiliary execution resource (such as a
     /// temporary schema file guard) to the background execution lifetime when
@@ -1812,6 +1845,37 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         self.streams.clear();
         Ok(())
     }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        let confirmed = match self.lifecycle.as_mut() {
+            None | Some(ActiveChild::Draining { reaped_exit: Some(_), .. }) => {
+                ProcessStopStatus::ConfirmedStopped
+            }
+            Some(
+                ActiveChild::Running(child)
+                | ActiveChild::Draining { child, reaped_exit: None, .. },
+            ) => match child.poll_leader_state() {
+                Ok(LeaderPoll::Running) => ProcessStopStatus::StillRunning,
+                Ok(LeaderPoll::ExitedUnreaped) => match child.confirm_group_stopped() {
+                    Ok(GroupStopState::NoLiveMembers) => match child.try_wait_exit() {
+                        Ok(Some(_)) => ProcessStopStatus::ConfirmedStopped,
+                        Ok(None) => ProcessStopStatus::StillRunning,
+                        Err(_) => ProcessStopStatus::Inconclusive,
+                    },
+                    Ok(GroupStopState::LiveMembersRemain) => ProcessStopStatus::StillRunning,
+                    Err(_) => ProcessStopStatus::Inconclusive,
+                },
+                #[cfg(not(unix))]
+                Ok(LeaderPoll::Reaped(_)) => ProcessStopStatus::ConfirmedStopped,
+                Err(_) => ProcessStopStatus::Inconclusive,
+            },
+        };
+        if matches!(confirmed, ProcessStopStatus::ConfirmedStopped) {
+            self.lifecycle = None;
+            self.streams.clear();
+        }
+        confirmed
+    }
 }
 
 const BOUNDED_REAP_ATTEMPTS: usize = 50;
@@ -2030,6 +2094,10 @@ impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.inner.kill()
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        self.inner.poll_stop_status()
     }
 }
 
@@ -4283,6 +4351,80 @@ mod tests {
                 assert_eq!(clock3.now(), MonotonicInstant::from_millis(2_004));
                 assert!(!crossing.is_active());
                 assert_eq!(reaps3.load(Ordering::Acquire), 1);
+            }
+
+            #[test]
+            fn poll_stop_status_confirms_exit_without_issuing_kills_even_past_deadline() {
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{
+                    ActiveChild, GroupStopState, LeaderPoll, ManagedChild, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, ProcessStopStatus, StreamSlots,
+                };
+
+                struct CountingKillChild {
+                    leader_polls: std::collections::VecDeque<io::Result<LeaderPoll>>,
+                    group_checks: std::collections::VecDeque<io::Result<GroupStopState>>,
+                    try_wait_outcomes: std::collections::VecDeque<io::Result<Option<ProcessExit>>>,
+                    kill_calls: Arc<AtomicUsize>,
+                }
+                impl ManagedChild for CountingKillChild {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
+                        self.leader_polls.pop_front().unwrap_or(Ok(LeaderPoll::Running))
+                    }
+                    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                        self.try_wait_outcomes.pop_front().unwrap_or(Ok(None))
+                    }
+                    fn send_kill(&mut self) -> io::Result<()> {
+                        let _ = self.kill_calls.fetch_add(1, Ordering::AcqRel);
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))
+                    }
+                    fn confirm_group_stopped(&mut self) -> io::Result<GroupStopState> {
+                        self.group_checks.pop_front().unwrap_or(Ok(GroupStopState::NoLiveMembers))
+                    }
+                }
+
+                let timeout = CliTimeoutSecs::const_new::<2>();
+                let clock = Arc::new(ManualClock::new());
+                let kill_calls = Arc::new(AtomicUsize::new(0));
+                let child = CountingKillChild {
+                    leader_polls: std::collections::VecDeque::from([
+                        Ok(LeaderPoll::Running),
+                        Err(io::Error::other("probe failed")),
+                        Ok(LeaderPoll::ExitedUnreaped),
+                        Ok(LeaderPoll::ExitedUnreaped),
+                    ]),
+                    group_checks: std::collections::VecDeque::from([
+                        Ok(GroupStopState::LiveMembersRemain),
+                        Ok(GroupStopState::NoLiveMembers),
+                    ]),
+                    try_wait_outcomes: std::collections::VecDeque::from([Ok(Some(
+                        ProcessExit::Signaled,
+                    ))]),
+                    kill_calls: Arc::clone(&kill_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock),
+                    deadline: clock.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+
+                // Advance past runner deadline: poll_stop_status MUST NOT issue kill().
+                assert_eq!(clock.advance_millis(5_000), MonotonicInstant::from_millis(5_000));
+                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::StillRunning);
+                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::StillRunning);
+                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+                assert!(!managed.is_active());
+                assert_eq!(kill_calls.load(Ordering::Acquire), 0);
+                // Subsequent polls continue reporting ConfirmedStopped (never "already completed").
+                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
             }
 
             #[test]
