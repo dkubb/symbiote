@@ -160,7 +160,16 @@ impl FileEventLogStore {
                 })?;
         }
 
-        Ok(Self {
+        Ok(Self::from_locked_replayed(dir, path, file, replayed))
+    }
+
+    fn from_locked_replayed(
+        dir: PathBuf,
+        path: PathBuf,
+        file: LockedFile,
+        replayed: ReplayedLog,
+    ) -> Self {
+        Self {
             dir,
             path,
             file,
@@ -172,7 +181,7 @@ impl FileEventLogStore {
             causal_log: replayed.causal_log,
             rejected: replayed.rejected,
             rejected_reason_bytes: replayed.rejected_reason_bytes,
-        })
+        }
     }
 
     /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
@@ -426,6 +435,24 @@ impl LockedFile {
             ))
         })?;
         Ok(Self(file))
+    }
+
+    fn try_open_existing_locked(path: &Path, op: &str) -> Result<Option<Self>, StoreError> {
+        match OpenOptions::new().read(true).append(true).open(path) {
+            Ok(file) => Self::lock(file, path).map(Some),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_backend_error(op, path, &err)),
+        }
+    }
+
+    fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|err| io_backend_error(op, path, &err))?;
+        Self::lock(file, path)
     }
 
     const fn as_file(&self) -> &File {
@@ -1126,6 +1153,15 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                     io_backend_error("truncate incomplete trailing context log line", &path, &err)
                 })?;
         }
+        Ok(Self::from_locked_replayed(dir, path, file, replayed))
+    }
+
+    fn from_locked_replayed(
+        dir: PathBuf,
+        path: PathBuf,
+        file: LockedFile,
+        replayed: ReplayedContextLog<Item>,
+    ) -> (Self, ContextStore<Item>) {
         let hash_builder = RandomState::new();
         let mut persisted_index: HashMap<u64, Vec<ContextId>> =
             HashMap::with_capacity(replayed.persisted_entries.len());
@@ -1133,7 +1169,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
             let hash = hash_builder.hash_one(ctx);
             persisted_index.entry(hash).or_default().push(id);
         }
-        Ok((
+        (
             Self {
                 dir,
                 path,
@@ -1149,7 +1185,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 persisted_index,
             },
             replayed.store,
-        ))
+        )
     }
 
     /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
@@ -1312,6 +1348,18 @@ struct ReplayedContextLog<Item> {
     committed_len: u64,
     line_count: usize,
     tail_health: LogTailHealth,
+}
+
+impl<Item> ReplayedContextLog<Item> {
+    fn empty() -> Self {
+        Self {
+            store: ContextStore::new(),
+            persisted_entries: BTreeMap::new(),
+            committed_len: 0,
+            line_count: 0,
+            tail_health: LogTailHealth::Clean,
+        }
+    }
 }
 
 impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::DeserializeOwned>
@@ -1706,6 +1754,144 @@ impl SessionPersistence {
         &self,
     ) -> Result<(FileContextLog<Item>, ContextStore<Item>), StoreError> {
         FileContextLog::<Item>::open(&self.dir)
+    }
+
+    /// Acquire exclusive writer locks on both `event_log.jsonl` and
+    /// `contexts.jsonl` before validating either log or truncating any torn
+    /// trailing line.
+    ///
+    /// Existing files are locked first without creating missing files so lock
+    /// contention or validation failure on either log fails closed with zero
+    /// new files and zero mutated or truncated bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when acquiring either exclusive lock, parsing
+    /// either log, or syncing/truncating fails.
+    pub fn open_session_logs<
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+    >(
+        &self,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), StoreError> {
+        self.open_session_logs_with_guard::<Item, StoreError, _>(|_, _| Ok(()))
+    }
+
+    /// Acquire exclusive writer locks on both `event_log.jsonl` and
+    /// `contexts.jsonl`, parse and validate both logs without mutating either
+    /// file, invoke `guard(&event_snapshot, &contexts)` under both locks, and
+    /// only create missing log files or truncate torn trailing lines once
+    /// `guard` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `E` when locking, parsing, `guard`, or durability sync fails;
+    /// any failure prior to `guard` returning `Ok(())` leaves persisted files
+    /// byte-for-byte unchanged.
+    pub fn open_session_logs_with_guard<Item, E, F>(
+        &self,
+        guard: F,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+    {
+        ensure_session_dir(&self.dir).map_err(E::from)?;
+        let event_path = self.event_log_path();
+        let context_path = self.context_log_path();
+
+        let event_existing =
+            LockedFile::try_open_existing_locked(&event_path, "open event log").map_err(E::from)?;
+        let context_existing =
+            LockedFile::try_open_existing_locked(&context_path, "open context log")
+                .map_err(E::from)?;
+
+        let replayed_events = match &event_existing {
+            Some(file) => parse_event_log_reader_with_policy(
+                BufReader::new(file.as_file()),
+                &event_path,
+                EventLogReplayLimits {
+                    line_bytes: MAX_EVENT_LOG_LINE_BYTES,
+                    rejected_events: MAX_REJECTED_EVENTS,
+                    rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+                },
+                TrailingLinePolicy::IgnoreIncomplete,
+            )
+            .map_err(E::from)?,
+            None => ReplayedLog::empty(),
+        };
+        let replayed_contexts = match &context_existing {
+            Some(file) => parse_context_log_reader_with_policy::<_, Item>(
+                BufReader::new(file.as_file()),
+                &context_path,
+                MAX_CONTEXT_LOG_LINE_BYTES,
+                MAX_CONTEXT_LOG_ENTRIES,
+                MAX_CONTEXT_LOG_LINES,
+                TrailingLinePolicy::IgnoreIncomplete,
+            )
+            .map_err(E::from)?,
+            None => ReplayedContextLog::empty(),
+        };
+
+        let snapshot = EventLogSnapshot {
+            accepted: replayed_events.causal_log.accepted().to_vec(),
+            rejected: replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
+        };
+        guard(&snapshot, &replayed_contexts.store)?;
+
+        let mut event_file = match event_existing {
+            Some(file) => file,
+            None => {
+                LockedFile::create_new_locked(&event_path, "create event log").map_err(E::from)?
+            }
+        };
+        let mut context_file = match context_existing {
+            Some(file) => file,
+            None => LockedFile::create_new_locked(&context_path, "create context log")
+                .map_err(E::from)?,
+        };
+        sync_dir(&self.dir).map_err(E::from)?;
+
+        if replayed_events.tail_health.is_torn() {
+            event_file
+                .as_file_mut()
+                .set_len(replayed_events.committed_len)
+                .and_then(|()| event_file.as_file_mut().sync_data())
+                .map_err(|err| {
+                    E::from(io_backend_error(
+                        "truncate incomplete trailing event log line",
+                        &event_path,
+                        &err,
+                    ))
+                })?;
+        }
+        if replayed_contexts.tail_health.is_torn() {
+            context_file
+                .as_file_mut()
+                .set_len(replayed_contexts.committed_len)
+                .and_then(|()| context_file.as_file_mut().sync_data())
+                .map_err(|err| {
+                    E::from(io_backend_error(
+                        "truncate incomplete trailing context log line",
+                        &context_path,
+                        &err,
+                    ))
+                })?;
+        }
+
+        let event_store = FileEventLogStore::from_locked_replayed(
+            self.dir.clone(),
+            event_path,
+            event_file,
+            replayed_events,
+        );
+        let (context_log, contexts) = FileContextLog::from_locked_replayed(
+            self.dir.clone(),
+            context_path,
+            context_file,
+            replayed_contexts,
+        );
+        Ok((event_store, context_log, contexts))
     }
 
     /// Open and replay the session's coupled [`DurableContextStore`] owning both
@@ -2925,6 +3111,93 @@ mod tests {
                 assert_eq!(recovered_log.accepted(), &[ev1]);
                 assert_eq!(recovered_contexts, contexts);
                 assert_eq!(replayed_contexts, streamed_contexts);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn open_session_logs_locks_both_files_before_truncating_torn_tails() {
+            use std::io::Write as _;
+
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("paired-lock-no-trunc").ok()?;
+                let bundle = SessionPersistence::open(dir.path()).ok()?;
+                let (mut ev_store, mut ctx_log, mut ctxs) =
+                    bundle.open_session_logs::<String>().ok()?;
+                let (ev1, _) = sample_two_accepted()?;
+                ev_store.persist_accepted(&ev1).ok()?;
+                let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                let _ = ctxs
+                    .intern_with_persist(c1, |id, c| ctx_log.persist_context(id, c))
+                    .ok()?
+                    .ok()?;
+                drop((ev_store, ctx_log));
+
+                // Append torn trailing lines to BOTH event_log.jsonl and contexts.jsonl.
+                let mut ev_f =
+                    fs::OpenOptions::new().append(true).open(bundle.event_log_path()).ok()?;
+                ev_f.write_all(b"{\"kind\":\"accepted\",\"torn_ev").ok()?;
+                let mut ctx_f =
+                    fs::OpenOptions::new().append(true).open(bundle.context_log_path()).ok()?;
+                ctx_f.write_all(b"{\"kind\":\"entry\",\"torn_ctx").ok()?;
+                drop((ev_f, ctx_f));
+
+                let ev_bytes_before = fs::read(bundle.event_log_path()).ok()?;
+                let ctx_bytes_before = fs::read(bundle.context_log_path()).ok()?;
+
+                // 1. Hold an exclusive lock on contexts.jsonl -> open_session_logs MUST NOT truncate event_log.jsonl!
+                let ctx_holder = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(bundle.context_log_path())
+                    .ok()?;
+                ctx_holder.try_lock().ok()?;
+                assert!(matches!(
+                    bundle.open_session_logs::<String>(),
+                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                ));
+                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+                drop(ctx_holder.unlock());
+                drop(ctx_holder);
+
+                // 2. Hold an exclusive lock on event_log.jsonl -> open_session_logs MUST NOT truncate contexts.jsonl!
+                let ev_holder = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(bundle.event_log_path())
+                    .ok()?;
+                ev_holder.try_lock().ok()?;
+                assert!(matches!(
+                    bundle.open_session_logs::<String>(),
+                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                ));
+                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+                drop(ev_holder.unlock());
+                drop(ev_holder);
+
+                // 3. Failing guard in open_session_logs_with_guard MUST NOT truncate either torn tail!
+                let guard_res =
+                    bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
+                        Err(StoreError::Backend("guard refused".to_owned()))
+                    });
+                assert!(matches!(
+                    guard_res,
+                    Err(StoreError::Backend(ref msg)) if msg == "guard refused"
+                ));
+                assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
+                assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
+
+                // 4. Once unlocked and guard succeeds, both torn tails are truncated cleanly!
+                let (reopened_ev, _reopened_ctx_log, reopened_ctxs) =
+                    bundle.open_session_logs::<String>().ok()?;
+                assert_eq!(reopened_ev.accepted(), &[ev1]);
+                assert_eq!(reopened_ctxs.len(), 1);
+                drop(reopened_ev);
+                assert!(fs::read(bundle.event_log_path()).ok()?.len() < ev_bytes_before.len());
+                assert!(fs::read(bundle.context_log_path()).ok()?.len() < ctx_bytes_before.len());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
