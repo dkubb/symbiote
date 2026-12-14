@@ -1374,11 +1374,13 @@ tasks:
 - id: T-BUG-DST-COV-PASS55
   title: Fix dst-cov lone-hyphen exact routing, --run-id alias, and empty --timings= validation
   description: 'Follow-up from Codex Pass 55 on T-BUG-DST-COV-PASS50 (0 P1, 2 P2, 1 P3 in xtask/src/main.rs): (1) P2: route literal lone hyphen (-) under --exact into the trailing filter segment after the second -- separator (-- --exact -- -) and cover an existing second separator; (2) P2: add --run-id alias for --rerun to nextest 0.9.152 value-taking long options with mixed-option, missing-value, and empty-value regressions; (3) P3: reject empty --timings= while preserving bare --timings and --timings=html.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-COV-PASS50
   git_branch: dkubb/fix/dst-cov-pass55
+  git_base_revision: 224508e7dd44a273fb821d1b3457cfbc9317cb48
+  git_head_revision: b4878a371bb10929f74bb87654acc9daf3f1988e
 - id: T-BUG-VERIFY-PORT-PARITY-PASS56
   title: Fix port-parity Cargo root resolution, contradictory cfg, include shadowing, reexports, alias/super globs, and ports test guards
   description: 'Follow-up from Codex Pass 56 on T-BUG-VERIFY-PORT-PARITY-PASS51 (6 P1, 4 P2, 2 P3 in xtask/src/verify_checks.rs and crates/symbiote-sim/src/ports.rs): (1) P1: preserve custom Cargo root identity ([lib] path = src/entry.rs resolves src/child.rs) and honor autolib = false; (2) P1: carry ancestor cfg constraints into child traversal to reject contradictory configurations (e.g. cfg(feature=x) parent with cfg(not(feature=x)) child and complementary cfg_attr path alternatives); (3) P1: collect include!-declared local items and imports into the enclosing module scope before resolving impls so included declarations shadow glob imports; (4) P1: resolve pub use reexports transitively and apply explicit reexport precedence over root globs; (5) P1: preserve all viable multi-segment glob candidates across type alias fixpoint resolution; (6) P1: use recursive binding resolution for super:: and super::super:: imports preserving all viable parent glob candidates; (7) P2: handle forwarding macro_rules! metavariables ($item:item) with scope-aware macro classification, parse/evaluate literal #[cfg(true)]/#[cfg(false)]/#[cfg_attr(true, ...)], and resolve constructor return aliases + distinguish derived non-constructors like SystemClock::eq; (8) P2+P3: add (id_a, ctx_b) and binding-recheck assertions to SimContextStoreSink::persist_context proptest, derive Clone on SystemClock in repeat-form fixture, and tighten producer/schedule assertions in next_event_id and sink/artifact constructor proptests in ports.rs.'
@@ -1390,7 +1392,8 @@ tasks:
 - id: T-TEST-ATLAS-RTI-PASS57
   title: Fix Atlas proptest ToString scope, malformed JSON deserialize properties, and duplicate-version control
   description: 'Follow-up from Codex Pass 57 on T-TEST-ATLAS-RTI-HARDENING (0 production bugs; test-only hardening in crates/symbiote-atlas): (1) move ToString import out of root proptests in catalog.rs into catalog_error::fmt::display::fmt so RTI does not select unrelated catalog functions; (2) add malformed JSON proptests (duplicate fields, missing required fields, unknown field names) under WorkflowAction::serde::deserialize (action.rs) and ActionExecutionPlan::serde::deserialize (routing.rs); (3) add same-ID/different-version control to PatternCatalog::register_batch duplicate property (catalog.rs), expand generated model-name length from 32 to 128 in routing.rs serializer proptest, and deduplicate BatchOnlyCatalog double in sdlc.rs.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-TEST-ATLAS-RTI-HARDENING
+  git_branch: dkubb/fix/atlas-rti-pass57
