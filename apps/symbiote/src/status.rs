@@ -590,11 +590,14 @@ mod tests {
                 let store = persistence.open_event_log().ok()?;
                 let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
 
-                // Empty event log -> NotStarted.
-                let empty_status = inspect_session_status(&state_dir).ok()?;
-                assert_eq!(empty_status.session_id, None);
-                assert_eq!(empty_status.disposition, StatusDisposition::NotStarted);
-                assert_eq!(empty_status.jobs.len(), 0);
+                // Empty event log -> NotStarted (live-writer second-handle read is Unix-only).
+                #[cfg(unix)]
+                {
+                    let empty_status = inspect_session_status(&state_dir).ok()?;
+                    assert_eq!(empty_status.session_id, None);
+                    assert_eq!(empty_status.disposition, StatusDisposition::NotStarted);
+                    assert_eq!(empty_status.jobs.len(), 0);
+                }
 
                 // Start session and run job to Running + CancelRequested while locks are held!
                 let mut coord = Coordinator::with_context_sink(
@@ -619,32 +622,41 @@ mod tests {
                         .ok()?,
                 );
                 // Ready atomic transition before CreateJob -> Active.
-                let ready_status = inspect_session_status(&state_dir).ok()?;
-                assert_eq!(ready_status.disposition, StatusDisposition::Active);
-                assert_eq!(ready_status.final_context, None);
+                #[cfg(unix)]
+                {
+                    let ready_status = inspect_session_status(&state_dir).ok()?;
+                    assert_eq!(ready_status.disposition, StatusDisposition::Active);
+                    assert_eq!(ready_status.final_context, None);
+                }
 
                 // Tick 1: CreateJob (Selected) -> Active.
                 drop(coord.tick().ok()?);
-                let created_status = inspect_session_status(&state_dir).ok()?;
-                assert_eq!(created_status.disposition, StatusDisposition::Active);
-                assert_eq!(created_status.final_context, None);
+                #[cfg(unix)]
+                {
+                    let created_status = inspect_session_status(&state_dir).ok()?;
+                    assert_eq!(created_status.disposition, StatusDisposition::Active);
+                    assert_eq!(created_status.final_context, None);
+                }
 
                 // Tick 2: SubmitJob, Tick 3: MarkRunning.
                 drop(coord.tick().ok()?);
                 drop(coord.tick().ok()?);
                 drop(coord.request_cancel(JobId::const_new::<1>()).ok()?);
 
-                let active = inspect_session_status(&state_dir).ok()?;
-                assert_eq!(active.session_id, Some(SessionId::const_new::<1>()));
-                assert_eq!(active.disposition, StatusDisposition::Active);
-                assert_eq!(active.context_status, ContextRecoveryStatus::Verified);
-                assert_eq!(active.admission_count.into_inner(), 1);
-                assert_eq!(active.jobs.len(), 1);
-                assert_eq!(active.jobs[0].job_id, JobId::const_new::<1>());
-                assert_eq!(active.jobs[0].scope, ROOT_SCOPE_ID);
-                assert_eq!(active.jobs[0].phase, JobPhase::Running);
-                assert_eq!(active.jobs[0].cancel_state, CancelRequestState::Requested);
-                assert_eq!(active.final_context, None);
+                #[cfg(unix)]
+                {
+                    let active = inspect_session_status(&state_dir).ok()?;
+                    assert_eq!(active.session_id, Some(SessionId::const_new::<1>()));
+                    assert_eq!(active.disposition, StatusDisposition::Active);
+                    assert_eq!(active.context_status, ContextRecoveryStatus::Verified);
+                    assert_eq!(active.admission_count.into_inner(), 1);
+                    assert_eq!(active.jobs.len(), 1);
+                    assert_eq!(active.jobs[0].job_id, JobId::const_new::<1>());
+                    assert_eq!(active.jobs[0].scope, ROOT_SCOPE_ID);
+                    assert_eq!(active.jobs[0].phase, JobPhase::Running);
+                    assert_eq!(active.jobs[0].cancel_state, CancelRequestState::Requested);
+                    assert_eq!(active.final_context, None);
+                }
 
                 // Now push success so session completes and verify Completed + final_context!
                 coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
@@ -959,10 +971,14 @@ mod tests {
                 drop(coord.tick().ok()?);
                 drop(coord.tick().ok()?);
 
-                // While the coordinator process still holds the writer lock, status is Active.
-                let while_live = inspect_session_status(&state_dir).ok()?;
-                assert_eq!(while_live.jobs[0].phase, JobPhase::Running);
-                assert_eq!(while_live.disposition, StatusDisposition::Active);
+                // While the coordinator process still holds the writer lock, status is Active
+                // on Unix (Windows LockFileEx rejects second-handle reads while exclusively locked).
+                #[cfg(unix)]
+                {
+                    let while_live = inspect_session_status(&state_dir).ok()?;
+                    assert_eq!(while_live.jobs[0].phase, JobPhase::Running);
+                    assert_eq!(while_live.disposition, StatusDisposition::Active);
+                }
 
                 // Dropping the coordinator (simulating --max-ticks / --max-blocked-polls exit)
                 // without persisting JobInDoubt must immediately surface StatusDisposition::InDoubt.
