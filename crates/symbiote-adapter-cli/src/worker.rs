@@ -6310,12 +6310,47 @@ mod tests {
 
         #[test]
         fn concurrent_cli_worker_retains_capacity_on_threaded_unconfirmed_without_handle() {
+            use std::sync::mpsc;
+
             use symbiote_runtime::WorkerRetentionState;
 
-            let mut fake = FakeProcessRunner::new();
-            fake.push_error(ProcessError::UnconfirmedTermination("no stop handle".to_owned()));
+            #[derive(Clone)]
+            struct WorkerDropSignal(Option<mpsc::SyncSender<()>>);
+
+            impl Drop for WorkerDropSignal {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            #[derive(Clone)]
+            struct DropSignalingUnconfirmedRunner {
+                worker_done_tx: Option<mpsc::SyncSender<()>>,
+                _drop_signal: WorkerDropSignal,
+            }
+
+            impl ProcessRunner for DropSignalingUnconfirmedRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    Err(ProcessError::UnconfirmedTermination("no stop handle".to_owned()))
+                }
+
+                fn prepare_threaded(&mut self, _spec: &CommandSpec) -> Self {
+                    Self {
+                        worker_done_tx: None,
+                        _drop_signal: WorkerDropSignal(self.worker_done_tx.take()),
+                    }
+                }
+            }
+
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            let runner = DropSignalingUnconfirmedRunner {
+                worker_done_tx: Some(done_tx),
+                _drop_signal: WorkerDropSignal(None),
+            };
             let mut port =
-                ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), fake, Vec::new());
+                ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), runner, Vec::new());
             let job = JobId::const_new::<7>();
             assert_eq!(
                 port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
@@ -6323,10 +6358,16 @@ mod tests {
             );
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-            for _ in 0..32 {
-                assert_eq!(port.poll_report(), None);
-                thread::sleep(Duration::from_millis(2));
-            }
+            // Wait deterministically until the background worker has sent the outcome and exited.
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.in_flight_count(), 1);
+
+            port.send_cancel(job);
+            assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
             assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
             assert_eq!(port.in_flight_count(), 1);
