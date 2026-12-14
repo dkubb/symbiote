@@ -1649,9 +1649,15 @@ mod tests {
                 assert_eq!(leaf.cleanup_leaf(), Ok(()));
 
                 // Exercise comparison & hashing traits on CgroupV2Leaf.
-                let Ok(leaf_a) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
+                let Ok(mut leaf_a) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
                     return;
                 };
+                let Ok(leaf_a_same) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
+                    return;
+                };
+                assert_eq!(leaf_a, leaf_a_same);
+                assert_eq!(leaf_a.cleanup_leaf(), Ok(()));
+                assert_ne!(leaf_a, leaf_a_same);
                 let Ok(name_b) = CgroupLeafName::try_new("leaf-2") else {
                     return;
                 };
