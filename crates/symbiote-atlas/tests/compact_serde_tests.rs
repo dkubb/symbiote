@@ -5,13 +5,512 @@
 
 use core::fmt;
 
-use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
-use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
+use serde::de::{self, DeserializeSeed, EnumAccess, SeqAccess, VariantAccess, Visitor};
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTupleVariant, Serializer,
+};
 use symbiote_atlas::{
     ActionExecutionPlan, CapabilityClass, LlmTransition, ModelName, ModelRoute, NativeOperation,
     NativeTransition, ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction,
     WorkflowCostSummary,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BinToken {
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    Str(String),
+    NotEnum,
+}
+
+fn to_arity_tokens<T: Serialize>(
+    value: &T,
+    human_readable: bool,
+    fail_at: Option<usize>,
+) -> Result<Vec<BinToken>, Error> {
+    let mut out = Vec::new();
+    let mut step = 0usize;
+    value.serialize(&mut ArityBinarySerializer {
+        out: &mut out,
+        human_readable,
+        fail_at,
+        step: &mut step,
+    })?;
+    Ok(out)
+}
+
+fn from_arity_tokens<'de, T: serde::Deserialize<'de>>(tokens: Vec<BinToken>) -> Result<T, Error> {
+    let mut de = ArityBinaryDeserializer { tokens, pos: 0 };
+    let value = T::deserialize(&mut de)?;
+    if de.pos != de.tokens.len() {
+        return Err(Error(String::from("trailing compact binary tokens")));
+    }
+    Ok(value)
+}
+
+struct ArityBinarySerializer<'a> {
+    out: &'a mut Vec<BinToken>,
+    human_readable: bool,
+    fail_at: Option<usize>,
+    step: &'a mut usize,
+}
+
+impl ArityBinarySerializer<'_> {
+    fn check_fail(&mut self) -> Result<(), Error> {
+        let current = *self.step;
+        *self.step += 1;
+        if self.fail_at == Some(current) {
+            return Err(Error(String::from("injected serialize failure")));
+        }
+        Ok(())
+    }
+}
+
+struct ArityCompound<'a, 'b> {
+    ser: &'a mut ArityBinarySerializer<'b>,
+}
+
+impl SerializeSeq for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl SerializeMap for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        key.serialize(&mut *self.ser)
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl SerializeStruct for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl SerializeTupleVariant for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl SerializeStructVariant for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        _key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<'a, 'b> Serializer for &'a mut ArityBinarySerializer<'b> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = ArityCompound<'a, 'b>;
+    type SerializeTuple = ArityCompound<'a, 'b>;
+    type SerializeTupleStruct = ser::Impossible<(), Error>;
+    type SerializeTupleVariant = ArityCompound<'a, 'b>;
+    type SerializeMap = ArityCompound<'a, 'b>;
+    type SerializeStruct = ArityCompound<'a, 'b>;
+    type SerializeStructVariant = ArityCompound<'a, 'b>;
+
+    fn is_human_readable(&self) -> bool {
+        self.human_readable
+    }
+
+    fn serialize_bool(self, _v: bool) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_i8(self, _v: i8) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_i16(self, _v: i16) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_i32(self, _v: i32) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_i64(self, _v: i64) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_u8(self, _v: u8) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), Error> {
+        self.out.push(BinToken::U16(v));
+        Ok(())
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), Error> {
+        self.out.push(BinToken::U32(v));
+        Ok(())
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), Error> {
+        self.out.push(BinToken::U64(v));
+        Ok(())
+    }
+    fn serialize_f32(self, _v: f32) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_f64(self, _v: f64) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_char(self, _v: char) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), Error> {
+        self.out.push(BinToken::Str(String::from(v)));
+        Ok(())
+    }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_none(self) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _v: &T) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_unit(self) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _idx: u32,
+        _variant: &'static str,
+    ) -> Result<(), Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        self.check_fail()?;
+        self.out.push(BinToken::U32(variant_index));
+        value.serialize(self)
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
+        self.check_fail()?;
+        let count = len.ok_or_else(|| Error(String::from("seq length required")))?;
+        self.out.push(BinToken::U64(count as u64));
+        Ok(ArityCompound { ser: self })
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Error> {
+        self.check_fail()?;
+        Ok(ArityCompound { ser: self })
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct, Error> {
+        Err(Error(String::from("unsupported")))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Error> {
+        self.check_fail()?;
+        self.out.push(BinToken::U32(variant_index));
+        Ok(ArityCompound { ser: self })
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
+        self.check_fail()?;
+        Ok(ArityCompound { ser: self })
+    }
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, Error> {
+        self.check_fail()?;
+        Ok(ArityCompound { ser: self })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Error> {
+        self.check_fail()?;
+        self.out.push(BinToken::U32(variant_index));
+        Ok(ArityCompound { ser: self })
+    }
+}
+
+impl ser::SerializeTuple for ArityCompound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.ser.check_fail()?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Genuine arity-driven compact binary deserializer mirroring `bincode` 1.3.3:
+/// - `deserialize_struct` reads strictly `fields.len()` elements without peeking length.
+/// - `deserialize_enum` reads the variant discriminator followed by exact variant arity.
+/// - `deserialize_any` and `deserialize_ignored_any` are explicitly rejected.
+struct ArityBinaryDeserializer {
+    tokens: Vec<BinToken>,
+    pos: usize,
+}
+
+impl ArityBinaryDeserializer {
+    fn next_token(&mut self) -> Result<BinToken, Error> {
+        if self.pos < self.tokens.len() {
+            let tok = self.tokens[self.pos].clone();
+            self.pos += 1;
+            Ok(tok)
+        } else {
+            Err(Error(String::from("unexpected end of compact stream")))
+        }
+    }
+}
+
+struct AritySeqAccess<'a> {
+    de: &'a mut ArityBinaryDeserializer,
+    remaining: usize,
+}
+
+impl<'de> SeqAccess<'de> for AritySeqAccess<'_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            seed.deserialize(&mut *self.de).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct ArityEnumAccess<'a> {
+    de: &'a mut ArityBinaryDeserializer,
+}
+
+impl<'de> EnumAccess<'de> for ArityEnumAccess<'_> {
+    type Error = Error;
+    type Variant = Self;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Error> {
+        let variant = seed.deserialize(&mut *self.de)?;
+        Ok((variant, self))
+    }
+}
+
+impl<'de> VariantAccess<'de> for ArityEnumAccess<'_> {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<(), Error> {
+        Err(Error(String::from("unexpected unit variant")))
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Error> {
+        seed.deserialize(&mut *self.de)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_tuple(&mut *self.de, len, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_tuple(&mut *self.de, fields.len(), visitor)
+    }
+}
+
+impl<'de> de::Deserializer<'de> for &mut ArityBinaryDeserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error(String::from("deserialize_any is not supported")))
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::U16(v) => visitor.visit_u16(v),
+            other => Err(Error(format!("expected u16, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::U32(v) => visitor.visit_u32(v),
+            other => Err(Error(format!("expected u32, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::U64(v) => visitor.visit_u64(v),
+            other => Err(Error(format!("expected u64, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::Str(s) => visitor.visit_str(&s),
+            other => Err(Error(format!("expected str, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::Str(s) => visitor.visit_string(s),
+            other => Err(Error(format!("expected string, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.next_token()? {
+            BinToken::U32(v) => visitor.visit_u32(v),
+            BinToken::Str(s) => visitor.visit_str(&s),
+            BinToken::U16(v) => visitor.visit_u16(v),
+            BinToken::U64(v) => visitor.visit_u64(v),
+            BinToken::NotEnum => visitor.visit_unit(),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let len = match self.next_token()? {
+            BinToken::U64(n) => usize::try_from(n).map_err(|e| Error(format!("{e}")))?,
+            other => return Err(Error(format!("expected seq length u64, got {other:?}"))),
+        };
+        visitor.visit_seq(AritySeqAccess { de: self, remaining: len })
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(AritySeqAccess { de: self, remaining: len })
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_tuple(fields.len(), visitor)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        if matches!(self.tokens.get(self.pos), Some(BinToken::NotEnum)) {
+            self.pos += 1;
+            return visitor.visit_unit();
+        }
+        visitor.visit_enum(ArityEnumAccess { de: self })
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error(String::from("deserialize_ignored_any is not supported")))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 f32 f64 char bytes byte_buf option unit
+        unit_struct tuple_struct map
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
@@ -416,94 +915,139 @@ fn workflow_actions_round_trip_compact_serde() -> Result<(), Box<dyn std::error:
         StepLabel::try_new("verify-gate".to_owned())?,
         NativeOperation::VerifyGate,
     );
-    let _hr_native = to_value(&native_action, true, None)?;
+    let _hr_native = to_arity_tokens(&native_action, true, None)?;
     for fail_step in 0..=6 {
-        assert!(to_value(&native_action, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&native_action, true, Some(fail_step)).is_err());
     }
     for fail_step in 0..=3 {
-        assert!(to_value(&native_action, false, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&native_action, false, Some(fail_step)).is_err());
     }
-    let encoded_native = to_value(&native_action, false, None)?;
-    assert_eq!(from_value::<WorkflowAction>(encoded_native.clone(), false)?, native_action);
-    assert!(from_value::<WorkflowAction>(encoded_native.clone(), true).is_err());
-    assert!(from_value::<WorkflowAction>(Value::Seq(vec![]), false).is_err());
-    assert!(from_value::<WorkflowAction>(Value::Seq(vec![Value::U32(1)]), false).is_err());
-    assert!(
-        from_value::<WorkflowAction>(Value::Seq(vec![Value::Str("native".to_owned())]), false)
-            .is_err()
+    let encoded_native = to_arity_tokens(&native_action, false, None)?;
+    assert_eq!(
+        encoded_native,
+        vec![
+            BinToken::U32(0),
+            BinToken::Str("verify-gate".to_owned()),
+            BinToken::Str("verify_gate".to_owned()),
+        ]
     );
-    assert!(
-        from_value::<WorkflowAction>(
-            Value::Seq(vec![Value::Str("native".to_owned()), Value::Str(String::new())]),
-            false
-        )
-        .is_err()
-    );
-    assert!(
-        from_value::<WorkflowAction>(
-            Value::Seq(
-                vec![Value::Str("native".to_owned()), Value::Str("verify-gate".to_owned()),]
-            ),
-            false
-        )
-        .is_err()
-    );
-    assert!(
-        from_value::<WorkflowAction>(
-            Value::Seq(vec![
-                Value::Str("native".to_owned()),
-                Value::Str("verify-gate".to_owned()),
-                Value::Str("bogus".to_owned()),
-            ]),
-            false
-        )
-        .is_err()
-    );
-    if let Value::Seq(mut extra) = encoded_native {
-        let mut fail_trailing = extra.clone();
-        fail_trailing.push(Value::Fail);
-        assert!(from_value::<WorkflowAction>(Value::Seq(fail_trailing), false).is_err());
-        extra.push(Value::Str("trailing".to_owned()));
-        assert!(from_value::<WorkflowAction>(Value::Seq(extra), false).is_err());
-    }
+    assert_eq!(from_arity_tokens::<WorkflowAction>(encoded_native.clone())?, native_action);
+    let mut extra_native = encoded_native;
+    extra_native.push(BinToken::Str("trailing".to_owned()));
+    assert!(from_arity_tokens::<WorkflowAction>(extra_native).is_err());
 
     let llm_action = WorkflowAction::llm(
         StepLabel::try_new("implement".to_owned())?,
         CapabilityClass::Implement,
     );
-    let _hr_llm = to_value(&llm_action, true, None)?;
+    let _hr_llm = to_arity_tokens(&llm_action, true, None)?;
     for fail_step in 0..=6 {
-        assert!(to_value(&llm_action, true, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&llm_action, true, Some(fail_step)).is_err());
     }
     for fail_step in 0..=3 {
-        assert!(to_value(&llm_action, false, Some(fail_step)).is_err());
+        assert!(to_arity_tokens(&llm_action, false, Some(fail_step)).is_err());
     }
-    let encoded_llm = to_value(&llm_action, false, None)?;
-    assert_eq!(from_value::<WorkflowAction>(encoded_llm.clone(), false)?, llm_action);
-    assert!(from_value::<WorkflowAction>(encoded_llm.clone(), true).is_err());
-    assert!(
-        from_value::<WorkflowAction>(
-            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("implement".to_owned())]),
-            false
-        )
-        .is_err()
+    let encoded_llm = to_arity_tokens(&llm_action, false, None)?;
+    assert_eq!(
+        encoded_llm,
+        vec![
+            BinToken::U32(1),
+            BinToken::Str("implement".to_owned()),
+            BinToken::Str("implement".to_owned()),
+        ]
     );
-    assert!(
-        from_value::<WorkflowAction>(
-            Value::Seq(vec![
-                Value::Str("llm".to_owned()),
-                Value::Str("implement".to_owned()),
-                Value::Str("bogus".to_owned()),
-            ]),
-            false
-        )
-        .is_err()
-    );
-    if let Value::Seq(mut extra) = encoded_llm {
-        extra.push(Value::Str("trailing".to_owned()));
-        assert!(from_value::<WorkflowAction>(Value::Seq(extra), false).is_err());
-    }
+    assert_eq!(from_arity_tokens::<WorkflowAction>(encoded_llm.clone())?, llm_action);
+    let mut extra_llm = encoded_llm;
+    extra_llm.push(BinToken::Str("trailing".to_owned()));
+    assert!(from_arity_tokens::<WorkflowAction>(extra_llm).is_err());
+
+    // Back-to-back stream round-trip proves exact arity framing with no delimiters.
+    let pair = vec![native_action, llm_action];
+    let encoded_pair = to_arity_tokens(&pair, false, None)?;
+    assert_eq!(from_arity_tokens::<Vec<WorkflowAction>>(encoded_pair)?, pair);
     Ok(())
+}
+
+#[test]
+fn workflow_actions_reject_invalid_compact_and_numeric_discriminators() {
+    assert!(from_arity_tokens::<WorkflowAction>(vec![]).is_err());
+    assert!(from_arity_tokens::<WorkflowAction>(vec![BinToken::NotEnum]).is_err());
+    // Replace only the discriminator in an otherwise complete valid payload sequence.
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(2),
+            BinToken::Str("verify-gate".to_owned()),
+            BinToken::Str("verify_gate".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U16(0),
+            BinToken::Str("verify-gate".to_owned()),
+            BinToken::Str("verify_gate".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::Str("x".repeat(256)),
+            BinToken::Str("verify-gate".to_owned()),
+            BinToken::Str("verify_gate".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WorkflowAction>(
+            r#"{"kind":0,"label":"verify-gate","operation":"verify_gate"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WorkflowAction>(
+            r#"{"kind":1,"label":"implement","capability":"implement"}"#
+        )
+        .is_err()
+    );
+    assert!(from_arity_tokens::<WorkflowAction>(vec![BinToken::U32(0)]).is_err());
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(0),
+            BinToken::Str(String::new()),
+            BinToken::Str("verify_gate".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(0),
+            BinToken::Str("verify-gate".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(0),
+            BinToken::Str("verify-gate".to_owned()),
+            BinToken::Str("bogus".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(1),
+            BinToken::Str("implement".to_owned()),
+        ])
+        .is_err()
+    );
+    assert!(
+        from_arity_tokens::<WorkflowAction>(vec![
+            BinToken::U32(1),
+            BinToken::Str("implement".to_owned()),
+            BinToken::Str("bogus".to_owned()),
+        ])
+        .is_err()
+    );
 }
 
 #[test]

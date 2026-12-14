@@ -300,7 +300,7 @@ impl serde::Serialize for WorkflowAction {
     where
         S: serde::Serializer,
     {
-        use serde::ser::{SerializeMap, SerializeStruct};
+        use serde::ser::SerializeMap;
 
         if serializer.is_human_readable() {
             let mut map = serializer.serialize_map(Some(3))?;
@@ -318,20 +318,14 @@ impl serde::Serialize for WorkflowAction {
             }
             map.end()
         } else {
-            let mut state = serializer.serialize_struct("WorkflowAction", 3)?;
             match self {
                 Self::Native(tr) => {
-                    state.serialize_field("kind", "native")?;
-                    state.serialize_field("label", tr.label())?;
-                    state.serialize_field("operation", tr.operation())?;
+                    serializer.serialize_newtype_variant("WorkflowAction", 0, "native", tr)
                 }
                 Self::Llm(tr) => {
-                    state.serialize_field("kind", "llm")?;
-                    state.serialize_field("label", tr.label())?;
-                    state.serialize_field("capability", tr.capability())?;
+                    serializer.serialize_newtype_variant("WorkflowAction", 1, "llm", tr)
                 }
             }
-            state.end()
         }
     }
 }
@@ -341,6 +335,9 @@ const MAX_SERDE_DIAGNOSTIC_BYTES: usize = 64;
 
 #[cfg(feature = "serde")]
 const WORKFLOW_ACTION_FIELDS: &[&str] = &["kind", "label", "operation", "capability"];
+
+#[cfg(feature = "serde")]
+const WORKFLOW_ACTION_VARIANTS: &[&str] = &["native", "llm"];
 
 #[cfg(feature = "serde")]
 const fn bounded_serde_label(raw: &str) -> &str {
@@ -425,7 +422,7 @@ impl<'de> serde::Deserialize<'de> for ActionKind {
                     "llm" => Ok(ActionKind::Llm),
                     other => Err(serde::de::Error::unknown_variant(
                         bounded_serde_label(other),
-                        &["native", "llm"],
+                        WORKFLOW_ACTION_VARIANTS,
                     )),
                 }
             }
@@ -436,49 +433,69 @@ impl<'de> serde::Deserialize<'de> for ActionKind {
 }
 
 #[cfg(feature = "serde")]
-struct WorkflowActionVisitor {
-    human_readable: bool,
+#[derive(Clone, Copy)]
+enum CompactActionVariant {
+    Native,
+    Llm,
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
+impl<'de> serde::Deserialize<'de> for CompactActionVariant {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CompactActionVariantVisitor;
+
+        impl serde::de::Visitor<'_> for CompactActionVariantVisitor {
+            type Value = CompactActionVariant;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a WorkflowAction variant (`native`/0 or `llm`/1)")
+            }
+
+            fn visit_u32<E>(self, value: u32) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    0 => Ok(CompactActionVariant::Native),
+                    1 => Ok(CompactActionVariant::Llm),
+                    other => Err(serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Unsigned(u64::from(other)),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "native" => Ok(CompactActionVariant::Native),
+                    "llm" => Ok(CompactActionVariant::Llm),
+                    other => Err(serde::de::Error::unknown_variant(
+                        bounded_serde_label(other),
+                        WORKFLOW_ACTION_VARIANTS,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(CompactActionVariantVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct WorkflowActionMapVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for WorkflowActionMapVisitor {
     type Value = WorkflowAction;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a tagged WorkflowAction with kind `native` or `llm`")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        if self.human_readable {
-            return Err(serde::de::Error::invalid_type(serde::de::Unexpected::Seq, &self));
-        }
-        let kind = seq
-            .next_element::<ActionKind>()?
-            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-        let label = seq
-            .next_element::<StepLabel>()?
-            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-        let action = match kind {
-            ActionKind::Native => {
-                let operation = seq
-                    .next_element::<NativeOperation>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                WorkflowAction::native(label, operation)
-            }
-            ActionKind::Llm => {
-                let capability = seq
-                    .next_element::<CapabilityClass>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                WorkflowAction::llm(label, capability)
-            }
-        };
-        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-            return Err(serde::de::Error::invalid_length(4, &self));
-        }
-        Ok(action)
+        f.write_str("a tagged WorkflowAction object with kind `native` or `llm`")
     }
 
     fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
@@ -549,17 +566,51 @@ impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
 }
 
 #[cfg(feature = "serde")]
+struct WorkflowActionEnumVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for WorkflowActionEnumVisitor {
+    type Value = WorkflowAction;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a compact WorkflowAction enum (`native` or `llm`)")
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        use serde::de::VariantAccess;
+
+        let (variant, access) = data.variant::<CompactActionVariant>()?;
+        match variant {
+            CompactActionVariant::Native => {
+                let tr = access.newtype_variant::<NativeTransition>()?;
+                Ok(WorkflowAction::Native(tr))
+            }
+            CompactActionVariant::Llm => {
+                let tr = access.newtype_variant::<LlmTransition>()?;
+                Ok(WorkflowAction::Llm(tr))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for WorkflowAction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let human_readable = deserializer.is_human_readable();
-        deserializer.deserialize_struct(
-            "WorkflowAction",
-            WORKFLOW_ACTION_FIELDS,
-            WorkflowActionVisitor { human_readable },
-        )
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_map(WorkflowActionMapVisitor)
+        } else {
+            deserializer.deserialize_enum(
+                "WorkflowAction",
+                WORKFLOW_ACTION_VARIANTS,
+                WorkflowActionEnumVisitor,
+            )
+        }
     }
 }
 
@@ -1288,6 +1339,264 @@ mod tests {
                 assert_eq!(checked, Ok(()));
             }
         }
+
+        #[cfg(feature = "serde")]
+        mod serialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <WorkflowAction as Serialize>::serialize as serialize::serialize"
+            )]
+            mod serialize {
+                use super::super::*;
+                use crate::compact_codec::{BinToken, encode_tokens};
+
+                #[test]
+                fn serializes_human_readable_json_and_compact_enum_variants() {
+                    let pair = StepLabel::try_new("verus-gate".to_owned())
+                        .ok()
+                        .zip(StepLabel::try_new("fixup".to_owned()).ok());
+                    let checked = pair.map(|(native_label, llm_label)| {
+                        let native =
+                            WorkflowAction::native(native_label, NativeOperation::VerusGate);
+                        assert_eq!(
+                            serde_json::to_string(&native).ok().as_deref(),
+                            Some(
+                                r#"{"kind":"native","label":"verus-gate","operation":"verus_gate"}"#
+                            )
+                        );
+                        assert!(encode_tokens(&native, true, None).is_ok());
+                        assert_eq!(
+                            encode_tokens(&native, false, None),
+                            Ok(alloc::vec![
+                                BinToken::U32(0),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("verus_gate".to_owned()),
+                            ])
+                        );
+                        for fail_step in 0..=6 {
+                            assert!(encode_tokens(&native, true, Some(fail_step)).is_err());
+                        }
+                        for fail_step in 0..=3 {
+                            assert!(encode_tokens(&native, false, Some(fail_step)).is_err());
+                        }
+
+                        let llm = WorkflowAction::llm(llm_label, CapabilityClass::Fixup);
+                        assert_eq!(
+                            serde_json::to_string(&llm).ok().as_deref(),
+                            Some(r#"{"kind":"llm","label":"fixup","capability":"fixup"}"#)
+                        );
+                        assert_eq!(
+                            encode_tokens(&llm, false, None),
+                            Ok(alloc::vec![
+                                BinToken::U32(1),
+                                BinToken::Str("fixup".to_owned()),
+                                BinToken::Str("fixup".to_owned()),
+                            ])
+                        );
+                        for fail_step in 0..=6 {
+                            assert!(encode_tokens(&llm, true, Some(fail_step)).is_err());
+                        }
+                        for fail_step in 0..=3 {
+                            assert!(encode_tokens(&llm, false, Some(fail_step)).is_err());
+                        }
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <WorkflowAction as Deserialize>::deserialize as deserialize::deserialize"
+            )]
+            mod deserialize {
+                use super::super::*;
+                use crate::compact_codec::{
+                    BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
+                };
+
+                #[test]
+                fn deserializes_compact_enum_variants_and_rejects_invalid_discriminators() {
+                    let pair = StepLabel::try_new("verus-gate".to_owned())
+                        .ok()
+                        .zip(StepLabel::try_new("fixup".to_owned()).ok());
+                    let checked = pair.map(|(native_label, llm_label)| {
+                        let native =
+                            WorkflowAction::native(native_label, NativeOperation::VerusGate);
+                        let llm = WorkflowAction::llm(llm_label, CapabilityClass::Fixup);
+
+                        for action in [&native, &llm] {
+                            let tokens = encode_tokens(action, false, None).ok();
+                            assert_eq!(
+                                tokens.and_then(|t| decode_tokens::<WorkflowAction>(t).ok()),
+                                Some(action.clone())
+                            );
+                        }
+
+                        assert_eq!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::Str("native".to_owned()),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("verus_gate".to_owned()),
+                            ]),
+                            Ok(native)
+                        );
+                        assert_eq!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::Str("llm".to_owned()),
+                                BinToken::Str("fixup".to_owned()),
+                                BinToken::Str("fixup".to_owned()),
+                            ]),
+                            Ok(llm)
+                        );
+
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![BinToken::NotEnum])
+                                .is_err()
+                        );
+                        assert!(
+                            decode_tokens_with_mode::<WorkflowAction>(
+                                alloc::vec![BinToken::U32(0)],
+                                true,
+                            )
+                            .is_err()
+                        );
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U32(2),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("verus_gate".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U16(0),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("verus_gate".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::Str("bogus".to_owned()),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("verus_gate".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        let oversized = "x".repeat(256);
+                        let oversized_compact = decode_tokens::<WorkflowAction>(alloc::vec![
+                            BinToken::Str(oversized),
+                            BinToken::Str("verus-gate".to_owned()),
+                            BinToken::Str("verus_gate".to_owned()),
+                        ])
+                        .err()
+                        .map(|err| err.to_string());
+                        assert!(
+                            oversized_compact.as_deref().is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U32(0),
+                                BinToken::Str("verus-gate".to_owned()),
+                                BinToken::Str("bogus".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                        assert!(
+                            decode_tokens::<WorkflowAction>(alloc::vec![
+                                BinToken::U32(1),
+                                BinToken::Str("fixup".to_owned()),
+                                BinToken::Str("bogus".to_owned()),
+                            ])
+                            .is_err()
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn deserializes_strict_json_and_rejects_malformed_and_numeric_discriminators() {
+                    let pair = StepLabel::try_new("verus-gate".to_owned())
+                        .ok()
+                        .zip(StepLabel::try_new("fixup".to_owned()).ok());
+                    let checked = pair.map(|(native_label, llm_label)| {
+                        let native =
+                            WorkflowAction::native(native_label, NativeOperation::VerusGate);
+                        let llm = WorkflowAction::llm(llm_label, CapabilityClass::Fixup);
+
+                        for action in [&native, &llm] {
+                            let json = serde_json::to_string(action).ok();
+                            assert_eq!(
+                                json.and_then(|raw| {
+                                    serde_json::from_str::<WorkflowAction>(&raw).ok()
+                                }),
+                                Some(action.clone())
+                            );
+                        }
+
+                        let invalid_json = [
+                            "123",
+                            r#"["native","a","format_check"]"#,
+                            r#"{"label":"a","operation":"format_check"}"#,
+                            r#"{"kind":0,"label":"a","operation":"format_check"}"#,
+                            r#"{"kind":1,"label":"a","capability":"fixup"}"#,
+                            r#"{"kind":"native","kind":"native","label":"a","operation":"format_check"}"#,
+                            r#"{"kind":"unknown","label":"a","operation":"format_check"}"#,
+                            r#"{"kind":"native","operation":"format_check"}"#,
+                            r#"{"kind":"native","label":"a","label":"b","operation":"format_check"}"#,
+                            r#"{"kind":"native","label":"bad label","operation":"format_check"}"#,
+                            r#"{"kind":"native","label":"a"}"#,
+                            r#"{"kind":"native","label":"a","operation":"format_check","operation":"lint_check"}"#,
+                            r#"{"kind":"native","label":"a","operation":"bogus"}"#,
+                            r#"{"kind":"native","label":"a","operation":"format_check","capability":"plan"}"#,
+                            r#"{"kind":"native","label":"a","operation":"format_check","model":"gpt-5"}"#,
+                            r#"{"kind":"llm","label":"a"}"#,
+                            r#"{"kind":"llm","label":"a","capability":"plan","capability":"review"}"#,
+                            r#"{"kind":"llm","label":"a","capability":"bogus"}"#,
+                            r#"{"kind":"llm","label":"a","capability":"plan","operation":"format_check"}"#,
+                            r#"{"kind":"llm","label":"a","capability":"plan","token_budget":1000}"#,
+                        ];
+                        for payload in invalid_json {
+                            assert!(serde_json::from_str::<WorkflowAction>(payload).is_err());
+                        }
+                        let oversized = "x".repeat(256);
+                        let oversized_key_json = alloc::format!(
+                            r#"{{"kind":"native","label":"a","operation":"format_check","{oversized}":1}}"#
+                        );
+                        assert!(
+                            serde_json::from_str::<WorkflowAction>(&oversized_key_json)
+                                .err()
+                                .map(|e| e.to_string())
+                                .as_deref()
+                                .is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        let oversized_kind_json = alloc::format!(
+                            r#"{{"kind":"{oversized}","label":"a","operation":"format_check"}}"#
+                        );
+                        assert!(
+                            serde_json::from_str::<WorkflowAction>(&oversized_kind_json)
+                                .err()
+                                .map(|e| e.to_string())
+                                .as_deref()
+                                .is_some_and(|m| m.contains("<oversized>"))
+                        );
+                        let non_string_key =
+                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                                core::iter::once((1u32, 2u32)),
+                            );
+                        assert!(
+                            <WorkflowAction as serde::Deserialize>::deserialize(non_string_key)
+                                .is_err()
+                        );
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
     }
 }
 
@@ -1797,6 +2106,190 @@ mod proptests {
                     prop_assert!(built.is_some());
                     if let Some((expected, action)) = built {
                         prop_assert_eq!(action.as_llm(), expected.as_ref());
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod serialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <WorkflowAction as Serialize>::serialize as serialize::serialize"
+            )]
+            mod serialize {
+                use super::super::*;
+                use crate::compact_codec::{BinToken, encode_tokens};
+
+                proptest! {
+                    #[test]
+                    fn emits_expected_json_and_compact_tokens_across_variants(
+                        raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                        is_native in any::<bool>(),
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        hr_fail in 0usize..=6usize,
+                        compact_fail in 0usize..=3usize,
+                    ) {
+                        let label = StepLabel::try_new(raw_label).ok();
+                        prop_assert!(label.is_some());
+                        if let Some(label) = label {
+                            let label_str = label.as_str().to_owned();
+                            if is_native {
+                                let op = NativeOperation::members()[op_idx];
+                                let action = WorkflowAction::native(label, op);
+                                let json = serde_json::to_string(&action);
+                                prop_assert_eq!(
+                                    json.ok(),
+                                    Some(alloc::format!(
+                                        r#"{{"kind":"native","label":"{label_str}","operation":"{}"}}"#,
+                                        op.as_str()
+                                    ))
+                                );
+                                prop_assert_eq!(
+                                    encode_tokens(&action, false, None),
+                                    Ok(alloc::vec![
+                                        BinToken::U32(0),
+                                        BinToken::Str(label_str),
+                                        BinToken::Str(op.as_str().to_owned()),
+                                    ])
+                                );
+                                prop_assert!(encode_tokens(&action, true, Some(hr_fail)).is_err());
+                                prop_assert!(encode_tokens(&action, false, Some(compact_fail)).is_err());
+                            } else {
+                                let cap = CapabilityClass::members()[cap_idx];
+                                let action = WorkflowAction::llm(label, cap);
+                                let json = serde_json::to_string(&action);
+                                prop_assert_eq!(
+                                    json.ok(),
+                                    Some(alloc::format!(
+                                        r#"{{"kind":"llm","label":"{label_str}","capability":"{}"}}"#,
+                                        cap.as_str()
+                                    ))
+                                );
+                                prop_assert_eq!(
+                                    encode_tokens(&action, false, None),
+                                    Ok(alloc::vec![
+                                        BinToken::U32(1),
+                                        BinToken::Str(label_str),
+                                        BinToken::Str(cap.as_str().to_owned()),
+                                    ])
+                                );
+                                prop_assert!(encode_tokens(&action, true, Some(hr_fail)).is_err());
+                                prop_assert!(encode_tokens(&action, false, Some(compact_fail)).is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        mod deserialize {
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI mirrors <WorkflowAction as Deserialize>::deserialize as deserialize::deserialize"
+            )]
+            mod deserialize {
+                use super::super::*;
+                use crate::compact_codec::{
+                    BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
+                };
+
+                proptest! {
+                    #[test]
+                    fn round_trips_json_and_compact_and_rejects_invalid_discriminators(
+                        raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                        is_native in any::<bool>(),
+                        op_idx in 0usize..NativeOperation::members().len(),
+                        cap_idx in 0usize..CapabilityClass::members().len(),
+                        bad_variant in 2u32..=100u32,
+                    ) {
+                        let label = StepLabel::try_new(raw_label).ok();
+                        prop_assert!(label.is_some());
+                        if let Some(label) = label {
+                            let label_str = label.as_str().to_owned();
+                            let op = NativeOperation::members()[op_idx];
+                            let cap = CapabilityClass::members()[cap_idx];
+                            let action = if is_native {
+                                WorkflowAction::native(label, op)
+                            } else {
+                                WorkflowAction::llm(label, cap)
+                            };
+
+                            let json = serde_json::to_string(&action).ok();
+                            prop_assert_eq!(
+                                json.and_then(|raw| serde_json::from_str::<WorkflowAction>(&raw).ok()),
+                                Some(action.clone())
+                            );
+                            let tokens = encode_tokens(&action, false, None).ok();
+                            prop_assert_eq!(
+                                tokens.and_then(|t| decode_tokens::<WorkflowAction>(t).ok()),
+                                Some(action.clone())
+                            );
+
+                            // String variant name in compact mode round-trips too.
+                            let variant_str = if is_native { "native" } else { "llm" };
+                            let tail = if is_native { op.as_str() } else { cap.as_str() };
+                            prop_assert_eq!(
+                                decode_tokens::<WorkflowAction>(alloc::vec![
+                                    BinToken::Str(variant_str.to_owned()),
+                                    BinToken::Str(label_str.clone()),
+                                    BinToken::Str(tail.to_owned()),
+                                ]),
+                                Ok(action)
+                            );
+
+                            // Out-of-range numeric variant index on complete payload fails.
+                            prop_assert!(
+                                decode_tokens::<WorkflowAction>(alloc::vec![
+                                    BinToken::U32(bad_variant),
+                                    BinToken::Str(label_str.clone()),
+                                    BinToken::Str(tail.to_owned()),
+                                ])
+                                .is_err()
+                            );
+                            // Numeric discriminator on complete JSON payload fails.
+                            let bad_json = if is_native {
+                                alloc::format!(
+                                    r#"{{"kind":0,"label":"{label_str}","operation":"{}"}}"#,
+                                    op.as_str()
+                                )
+                            } else {
+                                alloc::format!(
+                                    r#"{{"kind":1,"label":"{label_str}","capability":"{}"}}"#,
+                                    cap.as_str()
+                                )
+                            };
+                            prop_assert!(serde_json::from_str::<WorkflowAction>(&bad_json).is_err());
+                            prop_assert!(
+                                decode_tokens::<WorkflowAction>(alloc::vec![BinToken::NotEnum])
+                                    .is_err()
+                            );
+                            prop_assert!(
+                                decode_tokens_with_mode::<WorkflowAction>(
+                                    alloc::vec![BinToken::U32(0)],
+                                    true,
+                                )
+                                .is_err()
+                            );
+                            prop_assert!(
+                                decode_tokens::<WorkflowAction>(alloc::vec![
+                                    BinToken::U16(0),
+                                    BinToken::Str(label_str.clone()),
+                                    BinToken::Str(tail.to_owned()),
+                                ])
+                                .is_err()
+                            );
+                            prop_assert!(
+                                decode_tokens::<WorkflowAction>(alloc::vec![
+                                    BinToken::Str("bogus".to_owned()),
+                                    BinToken::Str(label_str),
+                                    BinToken::Str(tail.to_owned()),
+                                ])
+                                .is_err()
+                            );
+                        }
                     }
                 }
             }

@@ -12,6 +12,8 @@ extern crate alloc;
 mod action;
 mod catalog;
 mod combinators;
+#[cfg(all(test, feature = "serde"))]
+mod compact_codec;
 mod id;
 mod pattern;
 mod routing;
