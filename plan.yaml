@@ -30,6 +30,13 @@ tasks:
   git_branch: dkubb/fix/child-env-passthrough
   git_base_revision: a17b65867b36790f45b761279083eb47401e8826
   git_head_revision: 355895fcae42503643336facaa93f133306029cd
+- id: T-BUG-CHILD-ENV-PASS70
+  title: Harden ChildEnvPolicy Verus postconditions, streaming serde bounds, RTI ownership, and DST oracle
+  description: 'Follow-up from Codex Pass 70 on T-BUG-CHILD-ENV-PASSTHROUGH (P2/P3 polish; P1 CLI wrapper forwarding fixed separately): (1) P2: align per-provider secret isolation theorem with full admitted secret-name domain and prove allows_env_var equivalence to spec_policy_allows_name, strengthen ChildEnvPolicy Verus postconditions (exact membership/order/dedup/overflow), fix RTI module ownership for StdProcessRunner/provider/env_policy tests, and add @DST simulation oracle for child env isolation; (2) P3: tighten assertion strength in env_policy/provider/runner tests and enforce 3/32/16 collection bounds during streaming deserialization.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-CHILD-ENV-PASSTHROUGH
 - id: T-BUG-MADO-CI-CONFIG
   title: Fix .mado.toml respect-gitignore incompatibility between mado 0.3.1 and CI mado 0.4.0
   description: Remove the explicit respect-gitignore boolean override from .mado.toml so both local mado 0.3.1 and CI-pinned mado 0.4.0 respect .gitignore via their compatible default.
@@ -218,16 +225,19 @@ tasks:
 - id: T-SEAM-CLOCK-AND-PROCESS-CONTROL
   title: Inject ClockPort through plan_runner and expose typed process-control seam in adapter-cli
   description: 'Maturity: publishable. Prevention-map Cluster 5 (typed process boundary) + product seams for DST-WEAKNESS-059 (gap 1), DST-WEAKNESS-076, BUG-008, and PROOF-CANDIDATE-007: (1) DST-WEAKNESS-059 gap 1: thread ClockPort through apps/symbiote/src/plan_runner.rs (execute_plan_with_spawner and worker construction) so SystemClock is constructed only at the top-level CLI composition root and symbiote-sim can drive run-plan per-job timeouts and durable deadline crash recovery with SimClock/ManualClock; (2) DST-WEAKNESS-076: expose a minimal, strictly typed process-control injection seam (replacing private-only ManagedChild coverage) in crates/symbiote-adapter-cli so symbiote-sim can deterministically fault send_kill failures, macOS EPERM group-kill branches, inconclusive group probes, reap_after_group_kill errors, confirm_managed_abort retry exhaustion, and thread-spawn init-cleanup failures across Coordinator/ConcurrentCliWorkerPort/ClockPort interleavings; (3) Cluster-5 shared typed process-boundary invariants: represent process outcomes as a closed type separating exit status, closed stdin-delivery state (BUG-008), and a confirmed-termination witness so an outcome cannot report stopped without proof that group termination completed; relate MAX_PROMPT_BYTES and MAX_COMMAND_STDIN_BYTES by type (PROOF-CANDIDATE-007); (4) classify the new seam cleanly in xtask verify''s closed port manifest with a matching symbiote-sim implementation. Acceptance: cargo xtask ci, cargo xtask verus, cargo xtask coverage, and cargo xtask verify (including port-parity and composition-root checks) pass.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/seam-clock-and-process-control
+  git_base_revision: d8f408b79f481f3820ddf71a12f2955e7fc1f73e
+  git_head_revision: 9d279a447024c031b99ece1f156838972d61e5db
 - id: T-BUG-SETSID-BOUNDARY
   title: Evaluate race-free setsid containment and codify process-group boundary contract
   description: 'Maturity: publishable. Prevention-map Cluster 5 (containment tier) + resolution for remaining partial DST Ledger BUG-006: kill_process_group in crates/symbiote-adapter-cli/src/runner.rs signals only the direct child PGID (process_group(0)), so a descendant that calls setsid() escapes cancellation. Platform-honest, race-free design under #![forbid(unsafe_code)] in workspace crates: (1) Linux containment: evaluate and design race-free containment without workspace unsafe (delegated cgroup v2 via cgroup.procs + cgroup.kill, or Linux PR_SET_CHILD_SUBREAPER via a safe wrapper such as rustix/nix with explicit per-job orphan attribution design so process-wide subreaper adoption never misattributes orphans across concurrent jobs), strictly rejecting racy PID-walking heuristics; (2) Cluster-5 closed containment tier on the shared process-outcome type (building on T-SEAM-CLOCK-AND-PROCESS-CONTROL): neither cgroup v2 nor PR_SET_CHILD_SUBREAPER exists on macOS, so carry an explicit closed containment-tier enum (FullContainment vs. ProcessGroupOnly) on the process-control/outcome types, fail closed so stopped can never claim guaranteed full-tree containment on macOS (reporting detected escapes and surfacing the exact containment tier), and codify the Linux-contained vs. macOS-process-group-only boundary in spec/features/adapter-cli.feature (@ACLI/@DST) and Rust docstrings (pointing untrusted daemon-spawning macOS workloads to OS sandboxing or T-EFF-NATIVE-PROVIDERS); (3) DST verification via T-SEAM-CLOCK-AND-PROCESS-CONTROL: model a setsid()-escaping child through the process-control seam in symbiote-sim to verify both Linux containment behavior and macOS explicit-boundary / escape-reporting behavior so BUG-006 has an executable oracle that closes the ledger entry. Acceptance: cargo xtask ci, cargo xtask verus, and cargo xtask verify pass.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-SEAM-CLOCK-AND-PROCESS-CONTROL
+  git_branch: dkubb/fix/setsid-boundary
 - id: T-SIM
   title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
   description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
