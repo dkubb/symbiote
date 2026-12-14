@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       VERUS_Z3_PATH: ${{ github.workspace }}/.tools/verus-x86-linux/z3
+      NEXTEST_PROFILE: ci
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,6 +76,10 @@ jobs:
               unzip -q "${tmp}/verus.zip" -d .tools
           fi
           printf '%s\n' "${PWD}/.tools/verus-x86-linux" >> "${GITHUB_PATH:?}"
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
       - name: Run cargo xtask ci
         run: cargo xtask ci
 
@@ -102,6 +107,8 @@ jobs:
   coverage:
     name: Coverage Gate (4-axis nightly llvm-cov)
     runs-on: ubuntu-24.04
+    env:
+      NEXTEST_PROFILE: ci
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,6 +131,10 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov@0.8.7
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
       # Enforces non-vacuous 4-axis (regions, functions, lines, branches) coverage on CI;
       # switch to strict `cargo xtask coverage` once baseline 4-axis gaps close.
       - name: Run cargo xtask coverage (--report-only)
