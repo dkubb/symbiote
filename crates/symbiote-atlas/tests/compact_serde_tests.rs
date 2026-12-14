@@ -9,7 +9,7 @@ use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use symbiote_atlas::{
     CapabilityClass, LlmTransition, ModelName, ModelRoute, NativeOperation, NativeTransition,
-    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowCostSummary,
+    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction, WorkflowCostSummary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +403,99 @@ fn native_and_llm_transitions_round_trip_compact_serde() -> Result<(), Box<dyn s
     if let Value::Seq(mut extra) = encoded_llm {
         extra.push(Value::Str("trailing".to_owned()));
         assert!(from_value::<LlmTransition>(Value::Seq(extra), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_actions_round_trip_compact_serde() -> Result<(), Box<dyn std::error::Error>> {
+    let native_action = WorkflowAction::native(
+        StepLabel::try_new("verify-gate".to_owned())?,
+        NativeOperation::VerifyGate,
+    );
+    let _hr_native = to_value(&native_action, true, None)?;
+    for fail_step in 0..=6 {
+        assert!(to_value(&native_action, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=3 {
+        assert!(to_value(&native_action, false, Some(fail_step)).is_err());
+    }
+    let encoded_native = to_value(&native_action, false, None)?;
+    assert_eq!(from_value::<WorkflowAction>(encoded_native.clone(), false)?, native_action);
+    assert!(from_value::<WorkflowAction>(encoded_native.clone(), true).is_err());
+    assert!(from_value::<WorkflowAction>(Value::Seq(vec![]), false).is_err());
+    assert!(from_value::<WorkflowAction>(Value::Seq(vec![Value::U32(1)]), false).is_err());
+    assert!(
+        from_value::<WorkflowAction>(Value::Seq(vec![Value::Str("native".to_owned())]), false)
+            .is_err()
+    );
+    assert!(
+        from_value::<WorkflowAction>(
+            Value::Seq(vec![Value::Str("native".to_owned()), Value::Str(String::new())]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<WorkflowAction>(
+            Value::Seq(
+                vec![Value::Str("native".to_owned()), Value::Str("verify-gate".to_owned()),]
+            ),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<WorkflowAction>(
+            Value::Seq(vec![
+                Value::Str("native".to_owned()),
+                Value::Str("verify-gate".to_owned()),
+                Value::Str("bogus".to_owned()),
+            ]),
+            false
+        )
+        .is_err()
+    );
+    if let Value::Seq(mut extra) = encoded_native {
+        extra.push(Value::Str("trailing".to_owned()));
+        assert!(from_value::<WorkflowAction>(Value::Seq(extra), false).is_err());
+    }
+
+    let llm_action = WorkflowAction::llm(
+        StepLabel::try_new("implement".to_owned())?,
+        CapabilityClass::Implement,
+    );
+    let _hr_llm = to_value(&llm_action, true, None)?;
+    for fail_step in 0..=6 {
+        assert!(to_value(&llm_action, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=3 {
+        assert!(to_value(&llm_action, false, Some(fail_step)).is_err());
+    }
+    let encoded_llm = to_value(&llm_action, false, None)?;
+    assert_eq!(from_value::<WorkflowAction>(encoded_llm.clone(), false)?, llm_action);
+    assert!(from_value::<WorkflowAction>(encoded_llm.clone(), true).is_err());
+    assert!(
+        from_value::<WorkflowAction>(
+            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("implement".to_owned())]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<WorkflowAction>(
+            Value::Seq(vec![
+                Value::Str("llm".to_owned()),
+                Value::Str("implement".to_owned()),
+                Value::Str("bogus".to_owned()),
+            ]),
+            false
+        )
+        .is_err()
+    );
+    if let Value::Seq(mut extra) = encoded_llm {
+        extra.push(Value::Str("trailing".to_owned()));
+        assert!(from_value::<WorkflowAction>(Value::Seq(extra), false).is_err());
     }
     Ok(())
 }

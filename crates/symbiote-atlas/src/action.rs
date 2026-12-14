@@ -295,24 +295,44 @@ impl schemars::JsonSchema for WorkflowAction {
 }
 
 #[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum WorkflowActionWire<'a> {
-    Native(&'a NativeTransition),
-    Llm(&'a LlmTransition),
-}
-
-#[cfg(feature = "serde")]
 impl serde::Serialize for WorkflowAction {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let wire = match self {
-            Self::Native(tr) => WorkflowActionWire::Native(tr),
-            Self::Llm(tr) => WorkflowActionWire::Llm(tr),
-        };
-        wire.serialize(serializer)
+        use serde::ser::{SerializeMap, SerializeStruct};
+
+        if serializer.is_human_readable() {
+            let mut map = serializer.serialize_map(Some(3))?;
+            match self {
+                Self::Native(tr) => {
+                    map.serialize_entry("kind", "native")?;
+                    map.serialize_entry("label", tr.label())?;
+                    map.serialize_entry("operation", tr.operation())?;
+                }
+                Self::Llm(tr) => {
+                    map.serialize_entry("kind", "llm")?;
+                    map.serialize_entry("label", tr.label())?;
+                    map.serialize_entry("capability", tr.capability())?;
+                }
+            }
+            map.end()
+        } else {
+            let mut state = serializer.serialize_struct("WorkflowAction", 3)?;
+            match self {
+                Self::Native(tr) => {
+                    state.serialize_field("kind", "native")?;
+                    state.serialize_field("label", tr.label())?;
+                    state.serialize_field("operation", tr.operation())?;
+                }
+                Self::Llm(tr) => {
+                    state.serialize_field("kind", "llm")?;
+                    state.serialize_field("label", tr.label())?;
+                    state.serialize_field("capability", tr.capability())?;
+                }
+            }
+            state.end()
+        }
     }
 }
 
@@ -416,14 +436,49 @@ impl<'de> serde::Deserialize<'de> for ActionKind {
 }
 
 #[cfg(feature = "serde")]
-struct WorkflowActionVisitor;
+struct WorkflowActionVisitor {
+    human_readable: bool,
+}
 
 #[cfg(feature = "serde")]
 impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
     type Value = WorkflowAction;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a tagged WorkflowAction JSON object with kind `native` or `llm`")
+        f.write_str("a tagged WorkflowAction with kind `native` or `llm`")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        if self.human_readable {
+            return Err(serde::de::Error::invalid_type(serde::de::Unexpected::Seq, &self));
+        }
+        let kind = seq
+            .next_element::<ActionKind>()?
+            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let label = seq
+            .next_element::<StepLabel>()?
+            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        let action = match kind {
+            ActionKind::Native => {
+                let operation = seq
+                    .next_element::<NativeOperation>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                WorkflowAction::native(label, operation)
+            }
+            ActionKind::Llm => {
+                let capability = seq
+                    .next_element::<CapabilityClass>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                WorkflowAction::llm(label, capability)
+            }
+        };
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(4, &self));
+        }
+        Ok(action)
     }
 
     fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
@@ -499,7 +554,12 @@ impl<'de> serde::Deserialize<'de> for WorkflowAction {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_map(WorkflowActionVisitor)
+        let human_readable = deserializer.is_human_readable();
+        deserializer.deserialize_struct(
+            "WorkflowAction",
+            WORKFLOW_ACTION_FIELDS,
+            WorkflowActionVisitor { human_readable },
+        )
     }
 }
 
@@ -1020,6 +1080,7 @@ mod tests {
 
                 let invalid_payloads = [
                     "123",
+                    r#"["native","a","format_check"]"#,
                     r#"{"label":"a","operation":"format_check"}"#,
                     r#"{"kind":"native","kind":"native","label":"a","operation":"format_check"}"#,
                     r#"{"kind":123,"label":"a","operation":"format_check"}"#,
