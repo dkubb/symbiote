@@ -19,8 +19,8 @@ use symbiote_scheduler::{
 };
 
 use crate::domain::{
-    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, WorkerReportDigest,
-    WorkerSessionError,
+    JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind,
+    WorkerReportDigest, WorkerSessionError,
 };
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
@@ -741,6 +741,7 @@ where
             &empty_digests,
             &mut worker,
         );
+        restore_worker_report_cursors(persisted.view(), &mut worker);
         Ok(Self {
             persisted,
             catalog,
@@ -1234,6 +1235,7 @@ where
             &self.persisted_report_digests,
             &mut self.worker,
         ));
+        restore_worker_report_cursors(self.persisted.view(), &mut self.worker);
         for job in collect_cancel_observed_jobs(self.persisted.view()) {
             let _ = self.recovered_jobs.insert(job);
         }
@@ -1593,6 +1595,52 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
 ) {
     for (job, cancel_event) in collect_outstanding_cancel_jobs(view) {
         worker.send_cancel_with_token(job, cancel_event);
+    }
+}
+
+const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
+    match fact {
+        Fact::JobRunning { job, .. }
+        | Fact::JobInDoubt { job, .. }
+        | Fact::RetryEvidenceRecorded { job, .. }
+        | Fact::CancelAcknowledged { job, .. }
+        | Fact::JobSucceeded { job, .. }
+        | Fact::JobFailed { job, .. }
+        | Fact::JobCancelled { job, .. }
+        | Fact::LateNotificationRecorded { job, .. } => Some(*job),
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. } => None,
+    }
+}
+
+fn restore_worker_report_cursors<Item, W: WorkerPort<Item>>(
+    view: ExecutionView<'_>,
+    worker: &mut W,
+) {
+    let mut counts: BTreeMap<JobId, u64> = BTreeMap::new();
+    for accepted in view.event_log().accepted() {
+        if let Fact::JobSubmitted { job, .. } = accepted.payload() {
+            let _ = counts.entry(*job).or_insert(0);
+        }
+        if accepted.id().producer() == WORKER_PRODUCER.as_inner()
+            && let Some(job) = fact_worker_report_job(accepted.payload())
+            && let Some(count) = counts.get_mut(&job)
+        {
+            *count = count.saturating_add(1);
+        }
+    }
+    for (job, persisted_reports) in counts {
+        let next_expected =
+            JobReportSeq::try_new(persisted_reports.saturating_add(1)).unwrap_or(JobReportSeq::MAX);
+        worker.restore_job_report_cursor(job, next_expected);
     }
 }
 

@@ -5107,3 +5107,78 @@ fn ordered_worker_port_rejects_premature_report_for_undispatched_created_job() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn ordered_worker_port_restores_sequence_cursor_on_fresh_recovery_and_blocks_inner_bypass() {
+    use symbiote_runtime::{JobReportSeq, OrderedWorkerPort, SequencedWorkerReport};
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        before.start_session(SessionId::const_new::<424>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        // Unsequenced inner report MUST NOT bypass OrderedWorkerPort's authoritative orderer.
+        before.worker_mut().inner_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+        // Persist and acknowledge legitimate Started(seq=1).
+        before
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j1 },
+            })
+            .ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(
+            before.worker().orderer().last_acknowledged_seq(j1),
+            Some(JobReportSeq::const_new::<1>())
+        );
+
+        // Recover with a FRESH OrderedWorkerPort::new(...) and deliver outstanding Succeeded(seq=2).
+        let mut after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(
+            after.worker().orderer().next_expected_seq(j1),
+            Some(JobReportSeq::const_new::<2>())
+        );
+        after
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["recovered-seq-2".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(after.view().event_log().rejected().len(), 0);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

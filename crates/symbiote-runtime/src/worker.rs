@@ -342,6 +342,14 @@ pub trait WorkerPort<Item> {
     fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
         Ok(())
     }
+
+    /// Restore the next expected per-job [`JobReportSeq`] cursor during recovery
+    /// for a previously dispatched `Job`.
+    ///
+    /// Defaults to a no-op for unsequenced workers; [`OrderedWorkerPort`] overrides
+    /// this so fresh wrappers reconstructed on recovery track dispatched jobs and
+    /// advance past already-persisted worker reports.
+    fn restore_job_report_cursor(&mut self, _job: JobId, _next_expected: JobReportSeq) {}
 }
 
 /// Maximum out-of-order future [`SequencedWorkerReport`]s buffered per `Job` while
@@ -433,12 +441,17 @@ impl core::error::Error for ReportOrderError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobOrderState<Item> {
     next_expected: Option<JobReportSeq>,
+    last_acknowledged: Option<JobReportSeq>,
     buffered: BTreeMap<JobReportSeq, WorkerReport<Item>>,
 }
 
 impl<Item> Default for JobOrderState<Item> {
     fn default() -> Self {
-        Self { next_expected: Some(JobReportSeq::INITIAL), buffered: BTreeMap::new() }
+        Self {
+            next_expected: Some(JobReportSeq::INITIAL),
+            last_acknowledged: None,
+            buffered: BTreeMap::new(),
+        }
     }
 }
 
@@ -451,8 +464,8 @@ impl<Item> Default for JobOrderState<Item> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerJobReportOrderer<Item> {
     per_job: BTreeMap<JobId, JobOrderState<Item>>,
-    ready: VecDeque<WorkerReport<Item>>,
-    unacknowledged: Option<WorkerReport<Item>>,
+    ready: VecDeque<SequencedWorkerReport<Item>>,
+    unacknowledged: Option<SequencedWorkerReport<Item>>,
 }
 
 impl<Item> Default for PerJobReportOrderer<Item> {
@@ -476,6 +489,34 @@ impl<Item> PerJobReportOrderer<Item> {
         let _ = self.per_job.entry(job).or_default();
     }
 
+    /// Restore a previously dispatched `JobId` and monotonically advance its next
+    /// expected sequence cursor to at least `next_expected`.
+    ///
+    /// Never rewinds an orderer whose cursor is already ahead of `next_expected`.
+    /// Any out-of-order buffered reports now contiguous with `next_expected` are
+    /// released into the durable ready queue in ascending sequence order.
+    pub fn restore_job(&mut self, job: JobId, next_expected: JobReportSeq) {
+        let state = self.per_job.entry(job).or_default();
+        let Some(current) = state.next_expected else {
+            return;
+        };
+        if next_expected <= current {
+            return;
+        }
+        state.buffered.retain(|&seq, _| seq >= next_expected);
+        let mut cursor = Some(next_expected);
+        while let Some(next_seq) = cursor {
+            if let Some(buffered_report) = state.buffered.remove(&next_seq) {
+                self.ready
+                    .push_back(SequencedWorkerReport { seq: next_seq, report: buffered_report });
+                cursor = next_seq.next();
+            } else {
+                break;
+            }
+        }
+        state.next_expected = cursor;
+    }
+
     /// Return `true` when `job` has been registered via dispatch or recovery restoration.
     #[must_use]
     pub fn is_job_tracked(&self, job: JobId) -> bool {
@@ -486,6 +527,12 @@ impl<Item> PerJobReportOrderer<Item> {
     #[must_use]
     pub fn has_tracked_jobs(&self) -> bool {
         !self.per_job.is_empty()
+    }
+
+    /// Return the highest [`JobReportSeq`] acknowledged for `job`, if any.
+    #[must_use]
+    pub fn last_acknowledged_seq(&self, job: JobId) -> Option<JobReportSeq> {
+        self.per_job.get(&job).and_then(|state| state.last_acknowledged)
     }
 
     /// Enqueue one [`SequencedWorkerReport`], releasing it (and any newly contiguous
@@ -509,11 +556,14 @@ impl<Item> PerJobReportOrderer<Item> {
         };
         match check_report_seq(expected, sequenced.seq) {
             ReportSeqDisposition::InOrder => {
-                self.ready.push_back(sequenced.report);
+                self.ready.push_back(sequenced);
                 let mut cursor = expected.next();
                 while let Some(next_seq) = cursor {
                     if let Some(buffered_report) = state.buffered.remove(&next_seq) {
-                        self.ready.push_back(buffered_report);
+                        self.ready.push_back(SequencedWorkerReport {
+                            seq: next_seq,
+                            report: buffered_report,
+                        });
                         cursor = next_seq.next();
                     } else {
                         break;
@@ -548,17 +598,21 @@ impl<Item> PerJobReportOrderer<Item> {
         Item: Clone,
     {
         if let Some(existing) = &self.unacknowledged {
-            return Some(existing.clone());
+            return Some(existing.report.clone());
         }
         let next = self.ready.pop_front()?;
-        self.unacknowledged = Some(next.clone());
-        Some(next)
+        let out = next.report.clone();
+        self.unacknowledged = Some(next);
+        Some(out)
     }
 
     /// Acknowledge and retire the currently delivered report when it belongs to `job`.
     pub fn acknowledge(&mut self, job: JobId) {
-        if self.unacknowledged.as_ref().is_some_and(|report| report.job_id() == job) {
-            self.unacknowledged = None;
+        if self.unacknowledged.as_ref().is_some_and(|entry| entry.report.job_id() == job)
+            && let Some(retired) = self.unacknowledged.take()
+            && let Some(state) = self.per_job.get_mut(&job)
+        {
+            state.last_acknowledged = Some(retired.seq);
         }
     }
 
@@ -568,7 +622,7 @@ impl<Item> PerJobReportOrderer<Item> {
     where
         Item: Clone,
     {
-        self.unacknowledged.clone()
+        self.unacknowledged.as_ref().map(|entry| entry.report.clone())
     }
 
     /// Return the next expected [`JobReportSeq`] for `job`, or `None` if `job` is
@@ -587,8 +641,8 @@ impl<Item> PerJobReportOrderer<Item> {
     /// Return `true` when any unacknowledged, ready, or out-of-order report is held for `job`.
     #[must_use]
     pub fn has_pending_for_job(&self, job: JobId) -> bool {
-        self.unacknowledged.as_ref().is_some_and(|r| r.job_id() == job)
-            || self.ready.iter().any(|r| r.job_id() == job)
+        self.unacknowledged.as_ref().is_some_and(|entry| entry.report.job_id() == job)
+            || self.ready.iter().any(|entry| entry.report.job_id() == job)
             || self.per_job.get(&job).is_some_and(|state| !state.buffered.is_empty())
     }
 
@@ -656,6 +710,12 @@ impl<W, Item> OrderedWorkerPort<W, Item> {
     ) -> Result<(), ReportOrderError> {
         self.orderer.enqueue(sequenced)
     }
+
+    /// Restore a previously dispatched `JobId` and advance its next expected sequence
+    /// cursor to at least `next_expected`.
+    pub fn restore_job_seq(&mut self, job: JobId, next_expected: JobReportSeq) {
+        self.orderer.restore_job(job, next_expected);
+    }
 }
 
 impl<W, Item> WorkerPort<Item> for OrderedWorkerPort<W, Item>
@@ -683,31 +743,22 @@ where
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<Item>> {
-        if let Some(report) = self.orderer.poll_durable() {
-            let job = report.job_id();
-            self.orderer.acknowledge(job);
-            return Some(report);
-        }
-        self.inner.poll_report()
+        let report = self.orderer.poll_durable()?;
+        let job = report.job_id();
+        self.orderer.acknowledge(job);
+        Some(report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
-        if let Some(report) = self.orderer.poll_durable() {
-            return Some(report);
-        }
-        self.inner.poll_durable_report()
+        self.orderer.poll_durable()
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
-        if self.orderer.unacknowledged_report().is_some_and(|r| r.job_id() == job) {
-            self.orderer.acknowledge(job);
-        } else {
-            self.inner.acknowledge_report(job);
-        }
+        self.orderer.acknowledge(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
-        self.orderer.unacknowledged_report().or_else(|| self.inner.unacknowledged_report())
+        self.orderer.unacknowledged_report()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -757,6 +808,10 @@ where
         }
         self.inner.bind_session(binding)?;
         self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
+    }
+
+    fn restore_job_report_cursor(&mut self, job: JobId, next_expected: JobReportSeq) {
+        self.orderer.restore_job(job, next_expected);
     }
 }
 
