@@ -6029,6 +6029,36 @@ mod tests {
             );
             assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Unknown);
             assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+
+            // Non-expired UnconfirmedTermination (e.g., init cleanup failure) reports CapabilityError.
+            let state_init = Arc::new(AtomicU8::new(0));
+            let clock_init = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                symbiote_kernel::EpochMillis::from_millis(1_000),
+            ));
+            let mut init_port = CliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                UnconfirmedSyncRunner {
+                    clock: Arc::clone(&clock_init),
+                    advance_ms: 0,
+                    state: Arc::clone(&state_init),
+                    retained: None,
+                },
+                Arc::clone(&clock_init),
+                Vec::new(),
+            );
+            let job2 = JobId::const_new::<2>();
+            let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
+            dispatched2.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(3_000));
+            assert_eq!(init_port.dispatch(dispatched2), Ok(()));
+            assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
+            assert_eq!(init_port.poll_report(), None);
+            state_init.store(2, Ordering::Release);
+            assert_eq!(
+                init_port.poll_report(),
+                Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
         }
 
         #[test]
@@ -6379,6 +6409,70 @@ mod tests {
                 })
             );
             assert_eq!(port.runner().recorded(), []);
+        }
+
+        #[test]
+        fn cancelled_cli_job_exiting_with_output_past_deadline_reports_timed_out() {
+            use crate::runner::ProcessStopStatus;
+
+            struct LateExitOnStopHandle {
+                output: Option<ProcessOutput>,
+            }
+
+            impl SpawnedProcess for LateExitOnStopHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+
+                fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                    self.output.take().map_or(
+                        ProcessStopStatus::StillRunning,
+                        ProcessStopStatus::ConfirmedWithOutput,
+                    )
+                }
+            }
+
+            struct LateExitOnStopSpawner(Option<LateExitOnStopHandle>);
+
+            impl ProcessSpawner for LateExitOnStopSpawner {
+                type Handle = LateExitOnStopHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let clock = Arc::new(ManualClock::new());
+            let mut port = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+                LateExitOnStopSpawner(Some(LateExitOnStopHandle {
+                    output: Some(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: r#"{"status":"SUCCESS","conversation_id":"c1","structured_output":{"outcome":1,"context_delta":[]}}"#.to_owned(),
+                        stderr: String::new(),
+                    }),
+                })),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(clock.advance_millis(500), MonotonicInstant::from_millis(500));
+            port.send_cancel(job);
+            assert_eq!(clock.advance_millis(600), MonotonicInstant::from_millis(1_100));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.poll_report(), None);
         }
     }
 }
