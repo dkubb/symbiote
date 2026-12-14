@@ -712,6 +712,34 @@ fn parse_emulated_libtest_arg(
     }
 }
 
+fn append_dst_coverage_post_sep_args(
+    post_sep: Option<&[String]>,
+    trailing_literal_filters: &mut Vec<String>,
+    run_args: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(post_args) = post_sep {
+        let mut post_iter = post_args.iter();
+        while let Some(arg) = post_iter.next() {
+            if arg == "--" {
+                run_args.push(arg.clone());
+                run_args.append(trailing_literal_filters);
+                run_args.extend(post_iter.cloned());
+                break;
+            }
+            if !parse_emulated_libtest_arg(arg, &mut post_iter, run_args)? {
+                run_args.push(arg.clone());
+            }
+        }
+    }
+
+    if !trailing_literal_filters.is_empty() {
+        run_args.push("--".to_owned());
+        run_args.append(trailing_literal_filters);
+    }
+
+    Ok(())
+}
+
 fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, String> {
     let mut run_args = vec![
         "llvm-cov".to_owned(),
@@ -787,9 +815,13 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
     run_args.extend(native_args);
 
     let needs_separator = post_sep.is_some() || !pre_emulated.is_empty();
+    let mut trailing_literal_filters = Vec::new();
     if has_pre_exact {
         run_args.push("--".to_owned());
-        run_args.extend(pre_positionals);
+        let (hyphens, normal_positionals): (Vec<String>, Vec<String>) =
+            pre_positionals.into_iter().partition(|arg| arg == "-");
+        trailing_literal_filters = hyphens;
+        run_args.extend(normal_positionals);
         run_args.extend(pre_emulated);
     } else {
         run_args.extend(pre_positionals);
@@ -799,19 +831,7 @@ fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<String>, Stri
         }
     }
 
-    if let Some(post_args) = post_sep {
-        let mut post_iter = post_args.iter();
-        while let Some(arg) = post_iter.next() {
-            if arg == "--" {
-                run_args.push(arg.clone());
-                run_args.extend(post_iter.cloned());
-                break;
-            }
-            if !parse_emulated_libtest_arg(arg, &mut post_iter, &mut run_args)? {
-                run_args.push(arg.clone());
-            }
-        }
-    }
+    append_dst_coverage_post_sep_args(post_sep, &mut trailing_literal_filters, &mut run_args)?;
 
     Ok(run_args)
 }
@@ -3157,11 +3177,77 @@ TOTAL                                         600                70    88.33%   
         );
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["-", "--exact"])),
-            Ok(dst_cov_base(&["--", "-", "--exact"]))
+            Ok(dst_cov_base(&["--", "--exact", "--", "-"]))
         );
         assert_eq!(
             plan_dst_coverage_run_args(&owned_args(&["-", "--test-threads=1"])),
             Ok(dst_cov_base(&["--test-threads=1", "-"]))
+        );
+    }
+
+    #[test]
+    fn routes_lone_hyphen_after_second_separator_when_exact_applies() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["--exact", "-"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["sim_01", "-", "--exact"])),
+            Ok(dst_cov_base(&["--", "sim_01", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "-", "--exact"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--test-threads=1", "--exact"])),
+            Ok(dst_cov_base(&["--test-threads=1", "--", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "--ignored"])),
+            Ok(dst_cov_base(&["--", "--exact", "--ignored", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "sim_01"])),
+            Ok(dst_cov_base(&["--", "--exact", "sim_01", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "--", "foo"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "--", "-"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--exact", "--", "--"])),
+            Ok(dst_cov_base(&["--", "--exact", "--", "-"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-",
+                "--exact",
+                "--",
+                "--ignored",
+                "--",
+                "--skip=foo",
+            ])),
+            Ok(dst_cov_base(&["--", "--exact", "--ignored", "--", "-", "--skip=foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&[
+                "-",
+                "--exact",
+                "--",
+                "--skip=sim_02",
+                "--",
+                "foo",
+            ])),
+            Ok(dst_cov_base(&["--", "--exact", "--skip", "sim_02", "--", "-", "foo"]))
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&owned_args(&["-", "--include-ignored", "--", "--exact"])),
+            Ok(dst_cov_base(&["-", "--", "--include-ignored", "--exact"]))
         );
     }
 
