@@ -1,0 +1,427 @@
+use serde_json::Value;
+use symbiote_context::Context;
+use symbiote_kernel::{
+    ROOT_SCOPE_ID, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, ScopeRollup,
+};
+use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
+
+use super::{
+    format_demo_report, format_dst_reports, format_provider_schema, format_session_summary,
+};
+use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
+use crate::session::{EventCount, ScopeRollupList, SessionSummary};
+
+mod format_demo_report {
+    use super::*;
+
+    #[test]
+    fn formats_human_readable_and_json_with_all_fields() {
+        let report = run_hierarchical_splice_demo(1, FaultProfile::clean());
+        assert!(report.is_ok());
+        if let Ok(rep) = report {
+            let text = format_demo_report(&rep, OutputFormat::Text);
+            assert!(text.contains("seed: 1"));
+            assert!(text.contains("splices_admitted: 2"));
+            assert!(text.contains("splices_rejected: 0"));
+            assert!(text.contains("store_faults_recovered: 0"));
+            assert!(text.contains("confluence_trials_passed: 12"));
+            assert!(text.contains("scope=1 parent=root"));
+            assert!(text.contains("scope=2 parent=1"));
+            assert!(text.contains("final_context: [goal, plan, remediate"));
+
+            let json_str = format_demo_report(&rep, OutputFormat::Json);
+            let parsed = serde_json::from_str::<Value>(&json_str);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["seed"], 1);
+                assert_eq!(val["splices_admitted"], 2);
+                assert_eq!(val["splices_rejected"], 0);
+                assert_eq!(val["crashes_recovered"], 0);
+                assert_eq!(val["store_faults_recovered"], 0);
+                assert_eq!(val["retries_executed"], 0);
+                assert_eq!(val["confluence_trials_passed"], 12);
+                assert_eq!(val["scope_rollup"].as_array().map(Vec::len), Some(2));
+                assert_eq!(val["final_context"].as_array().map(Vec::len), Some(10));
+            }
+        }
+    }
+}
+
+mod format_dst_reports {
+    use super::*;
+
+    #[test]
+    fn formats_aggregated_sweep_summary_in_text_and_json() {
+        let sweep = run_seed_sweep(1, 3, FaultProfile::chaos());
+        assert!(sweep.is_ok());
+        if let Ok(reports) = sweep {
+            let text = format_dst_reports(SimSeed::new(1), &reports, OutputFormat::Text);
+            assert!(text.contains("start_seed: 1"));
+            assert!(text.contains("seeds_executed: 3"));
+            assert!(text.contains("oracle_failures: 0"));
+            assert!(text.contains("total_splices_admitted: 6"));
+            assert!(text.contains("total_splices_rejected:"));
+            assert!(text.contains("total_store_faults_recovered:"));
+
+            let json_str = format_dst_reports(SimSeed::new(1), &reports, OutputFormat::Json);
+            let parsed = serde_json::from_str::<Value>(&json_str);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["start_seed"], 1);
+                assert_eq!(val["seeds_executed"], 3);
+                assert_eq!(val["oracle_failures"], 0);
+                assert_eq!(val["total_splices_admitted"], 6);
+                assert!(val["total_splices_rejected"].is_u64());
+                assert!(val["total_store_faults_recovered"].is_u64());
+                assert_eq!(val["reports"].as_array().map(Vec::len), Some(3));
+            }
+        }
+    }
+}
+
+mod format_session_summary {
+    use super::*;
+
+    #[test]
+    fn formats_provider_session_summary_in_text_and_json() {
+        let final_context =
+            Context::try_new(vec!["goal".to_owned(), "plan".to_owned(), "verify".to_owned()]);
+        let scope_rollup = ScopeRollupList::try_new(vec![
+            ScopeRollup {
+                scope_id: ROOT_SCOPE_ID,
+                parent: None,
+                revision: RevisionId::const_new::<2>(),
+                open_jobs: 0,
+                completed_jobs: 2,
+                output_state: ScopeOutputState::Returned,
+                drain_state: ScopeDrainState::Drained,
+            },
+            ScopeRollup {
+                scope_id: ScopeInstanceId::const_new::<2>(),
+                parent: Some(ROOT_SCOPE_ID),
+                revision: RevisionId::const_new::<1>(),
+                open_jobs: 0,
+                completed_jobs: 1,
+                output_state: ScopeOutputState::Returned,
+                drain_state: ScopeDrainState::Drained,
+            },
+        ]);
+        assert!(final_context.is_ok());
+        assert!(scope_rollup.is_ok());
+        if let (Ok(final_context), Ok(scope_rollup)) = (final_context, scope_rollup) {
+            let summary = SessionSummary {
+                provider: ProviderChoice::OpenResponses,
+                ticks: MaxTicks::const_new::<9>(),
+                accepted_events: EventCount::const_new::<11>(),
+                rejected_events: EventCount::const_new::<1>(),
+                splices_admitted: EventCount::const_new::<1>(),
+                final_context,
+                scope_rollup,
+            };
+
+            let text = format_session_summary(&summary, OutputFormat::Text);
+            assert!(text.contains("provider: openresponses"));
+            assert!(text.contains("ticks: 9"));
+            assert!(text.contains("splices_admitted: 1"));
+            assert!(text.contains("scope=1 parent=root"));
+            assert!(text.contains("scope=2 parent=1"));
+            assert!(text.contains("final_context: [goal, plan, verify]"));
+
+            let json_str = format_session_summary(&summary, OutputFormat::Json);
+            let parsed = serde_json::from_str::<Value>(&json_str);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["provider"], "openresponses");
+                assert_eq!(val["ticks"], 9);
+                assert_eq!(val["accepted_events"], 11);
+                assert_eq!(val["rejected_events"], 1);
+                assert_eq!(val["splices_admitted"], 1);
+                assert_eq!(val["scope_rollup"].as_array().map(Vec::len), Some(2));
+            }
+        }
+    }
+}
+
+mod format_provider_schema {
+    use super::*;
+
+    #[test]
+    fn emits_pretty_json_object_schema_with_workflow_definitions() {
+        let rendered = format_provider_schema();
+        assert!(rendered.contains('\n'));
+        let parsed = serde_json::from_str::<Value>(&rendered);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["type"], "object");
+            assert!(val["properties"]["outcome"].is_object());
+            assert!(val["properties"]["context_delta"].is_object());
+            assert!(val["$defs"].is_object());
+        }
+    }
+}
+
+mod format_plan_output {
+    use core::str::FromStr;
+
+    use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+    use symbiote_kernel::{CapabilityId, SessionId};
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{
+        BoundTask, JoinedLeaves, PlanTask, TaskBranch, TaskId, TaskStatus, TaskTitle,
+    };
+    use symbiote_scheduler::Capacity;
+
+    use super::*;
+    use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
+    use crate::plan_runner::{
+        CompiledStepList, CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput,
+        PlanRunSummary, SyntheticStepPresence,
+    };
+
+    fn sample_compiled_steps() -> Option<CompiledStepList> {
+        let t_id1 = TaskId::from_str("T-1").ok()?;
+        let t_id2 = TaskId::from_str("T-2").ok()?;
+        let t_title1 = TaskTitle::from_str("Build feature").ok()?;
+        let t_title2 = TaskTitle::from_str("Verify feature").ok()?;
+        let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
+        let wdir = WorkingDir::from_str(".").ok()?;
+        let join_leaves = JoinedLeaves::try_new(vec![t_id1.clone(), t_id2.clone()]).ok()?;
+        let task1 = BoundTask::try_from_plan_task(
+            CapabilityId::const_new::<1001>(),
+            &PlanTask::new(t_id1, t_title1, TaskStatus::Pending).with_git_branch(t_branch),
+        )
+        .ok()?;
+        let task2 = BoundTask::try_from_plan_task(
+            CapabilityId::const_new::<1002>(),
+            &PlanTask::new(t_id2, t_title2, TaskStatus::Pending),
+        )
+        .ok()?;
+        CompiledStepList::try_new(vec![
+            CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() },
+            CompiledStepSummary::Task {
+                transition_id: TransitionId::const_new::<2>(),
+                task: task1,
+                working_dir: wdir.clone(),
+            },
+            CompiledStepSummary::Task {
+                transition_id: TransitionId::const_new::<3>(),
+                task: task2,
+                working_dir: wdir,
+            },
+            CompiledStepSummary::PlanJoin {
+                transition_id: TransitionId::const_new::<4>(),
+                leaves: join_leaves,
+            },
+        ])
+        .ok()
+    }
+
+    #[test]
+    fn formats_dry_run_plan_output_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let plan_path = PlanPath::from_str("plan.yaml").ok()?;
+            let steps = sample_compiled_steps()?;
+
+            let dry = PlanExecutionOutput::DryRun(PlanDryRunSummary {
+                plan_path,
+                filter: PlanFilterMode::Runnable,
+                provider: CliProviderChoice::Agy,
+                worker_mode: CliExecutionMode::ReadOnly,
+                capacity: Capacity::const_new::<2>(),
+                task_count: EventCount::const_new::<2>(),
+                transition_count: EventCount::const_new::<4>(),
+                place_count: EventCount::const_new::<6>(),
+                has_plan_fork: SyntheticStepPresence::Present,
+                has_plan_join: SyntheticStepPresence::Present,
+                steps,
+            });
+
+            let dry_text = super::super::format_plan_execution_output(&dry, OutputFormat::Text);
+            assert!(dry_text.contains("Symbiote Compiled Plan (Dry Run)"));
+            assert!(dry_text.contains("worker_mode: read-only"));
+            assert!(dry_text.contains("task_count: 2"));
+            assert!(dry_text.contains("transition_count: 4"));
+            assert!(dry_text.contains("place_count: 6"));
+            assert!(dry_text.contains("label=T-1"));
+            assert!(dry_text.contains("label=T-2"));
+            let dry_json = super::super::format_plan_execution_output(&dry, OutputFormat::Json);
+            let dry_val = serde_json::from_str::<Value>(&dry_json).ok()?;
+            assert_eq!(dry_val["mode"], "dry-run");
+            assert_eq!(dry_val["worker_mode"], "read-only");
+            assert_eq!(dry_val["task_count"], 2);
+            assert_eq!(dry_val["transition_count"], 4);
+            assert_eq!(dry_val["place_count"], 6);
+            assert_eq!(dry_val["has_plan_fork"], true);
+            assert_eq!(dry_val["has_plan_join"], true);
+            assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(4));
+            assert_eq!(
+                (&dry_val["steps"][0]["kind"], dry_val["steps"][0].get("task_id")),
+                (&Value::String("plan_fork".to_owned()), None)
+            );
+            assert_eq!(
+                (&dry_val["steps"][1]["kind"], &dry_val["steps"][1]["task_id"]),
+                (&Value::String("task".to_owned()), &Value::String("T-1".to_owned()))
+            );
+            assert_eq!(
+                (&dry_val["steps"][2]["kind"], &dry_val["steps"][2]["task_id"]),
+                (&Value::String("task".to_owned()), &Value::String("T-2".to_owned()))
+            );
+            assert_eq!(
+                (
+                    &dry_val["steps"][3]["kind"],
+                    dry_val["steps"][3].get("task_id"),
+                    &dry_val["steps"][3]["depends_on"]
+                ),
+                (&Value::String("plan_join".to_owned()), None, &serde_json::json!(["T-1", "T-2"]))
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn formats_executed_plan_output_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let plan_path = PlanPath::from_str("plan.yaml").ok()?;
+            let state_dir = StateDirPath::from_str(".symbiote/s1").ok()?;
+            let final_context = Context::try_new(vec!["done".to_owned()]).ok()?;
+            let scope_rollup = ScopeRollupList::try_new(vec![ScopeRollup {
+                scope_id: ROOT_SCOPE_ID,
+                parent: None,
+                revision: RevisionId::const_new::<1>(),
+                open_jobs: 0,
+                completed_jobs: 1,
+                output_state: ScopeOutputState::Returned,
+                drain_state: ScopeDrainState::Drained,
+            }])
+            .ok()?;
+            let executed = PlanExecutionOutput::Executed(PlanRunSummary {
+                plan_path,
+                provider: CliProviderChoice::Codex,
+                worker_mode: CliExecutionMode::WorkspaceWrite,
+                filter: PlanFilterMode::All,
+                capacity: Capacity::const_new::<4>(),
+                resume: ResumeMode::Resume,
+                state_dir: Some(state_dir),
+                session_id: SessionId::const_new::<1>(),
+                ticks: EventCount::const_new::<6>(),
+                blocked_polls: crate::plan_runner::BlockedPollCount::const_new::<2>(),
+                accepted_events: EventCount::const_new::<7>(),
+                rejected_events: EventCount::const_new::<0>(),
+                splices_admitted: EventCount::const_new::<0>(),
+                task_count: EventCount::const_new::<1>(),
+                final_context,
+                scope_rollup,
+            });
+
+            let exec_text =
+                super::super::format_plan_execution_output(&executed, OutputFormat::Text);
+            assert!(exec_text.contains("Symbiote Plan Execution Summary"));
+            assert!(exec_text.contains("worker_mode: workspace-write"));
+            assert!(exec_text.contains("state_dir: .symbiote/s1"));
+            let exec_json =
+                super::super::format_plan_execution_output(&executed, OutputFormat::Json);
+            let exec_val = serde_json::from_str::<Value>(&exec_json).ok()?;
+            assert_eq!(exec_val["mode"], "execute");
+            assert_eq!(exec_val["worker_mode"], "workspace-write");
+            assert_eq!(exec_val["resume"], "resume");
+            assert_eq!(exec_val["blocked_polls"], 2);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_session_status {
+    use core::str::FromStr;
+
+    use symbiote_kernel::{CapabilityId, JobId, JobPhase, SessionId};
+    use symbiote_petri::TransitionId;
+
+    use super::*;
+    use crate::cli::StateDirPath;
+    use crate::status::{
+        CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary,
+        SessionStatusSummary, StatusDiagnostic, StatusDisposition,
+    };
+
+    #[test]
+    fn formats_completed_and_warning_status_summaries_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let state_dir = StateDirPath::from_str(".symbiote/live").ok()?;
+            let jobs = JobStatusList::try_new(vec![JobStatusSummary {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1001>(),
+                phase: JobPhase::Succeeded,
+                cancel_state: CancelRequestState::None,
+            }])
+            .ok()?;
+            let rollup = ScopeRollupList::try_new(vec![ScopeRollup {
+                scope_id: ROOT_SCOPE_ID,
+                parent: None,
+                revision: RevisionId::const_new::<1>(),
+                open_jobs: 0,
+                completed_jobs: 1,
+                output_state: ScopeOutputState::Returned,
+                drain_state: ScopeDrainState::Drained,
+            }])
+            .ok()?;
+            let completed = SessionStatusSummary {
+                state_dir: state_dir.clone(),
+                session_id: Some(SessionId::const_new::<1>()),
+                disposition: StatusDisposition::Completed,
+                context_status: ContextRecoveryStatus::Verified,
+                context_warning: None,
+                event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                accepted_events: EventCount::const_new::<5>(),
+                rejected_events: EventCount::const_new::<0>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: rollup.clone(),
+                jobs: jobs.clone(),
+                final_context: Context::try_new(vec!["done".to_owned()]).ok(),
+            };
+            let text = super::super::format_session_status(&completed, OutputFormat::Text);
+            assert!(text.contains("disposition: completed"));
+            assert!(text.contains("event_log_tail_health: clean"));
+            assert!(text.contains("context_log_tail_health: clean"));
+            assert!(text.contains("job=1 scope=1 transition=1 capability=1001 phase=succeeded"));
+            assert!(text.contains("final_context: [done]"));
+
+            let json_str = super::super::format_session_status(&completed, OutputFormat::Json);
+            let val = serde_json::from_str::<Value>(&json_str).ok()?;
+            assert_eq!(val["disposition"], "completed");
+            assert_eq!(val["event_log_tail_health"], "clean");
+            assert_eq!(val["context_log_tail_health"], "clean");
+            assert_eq!(val["jobs"][0]["cancel_requested"], false);
+            assert_eq!(val["final_context"], serde_json::json!(["done"]));
+
+            let degraded = SessionStatusSummary {
+                state_dir,
+                session_id: None,
+                disposition: StatusDisposition::Corrupt,
+                context_status: ContextRecoveryStatus::Unavailable,
+                context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
+                event_log_tail_health: symbiote_runtime::LogTailHealth::TornTrailingLine,
+                context_log_tail_health: crate::status::ContextLogTailHealth::Missing,
+                accepted_events: EventCount::const_new::<0>(),
+                rejected_events: EventCount::const_new::<0>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: rollup,
+                jobs,
+                final_context: None,
+            };
+            let deg_text = super::super::format_session_status(&degraded, OutputFormat::Text);
+            assert!(deg_text.contains("session_id: none"));
+            assert!(deg_text.contains("disposition: corrupt"));
+            assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
+            assert!(deg_text.contains("context_log_tail_health: missing"));
+            assert!(deg_text.contains("context_warning: missing context 1"));
+            assert!(deg_text.contains("final_context: <unavailable>"));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

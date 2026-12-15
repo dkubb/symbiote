@@ -20,6 +20,14 @@ path = "src/main.rs"
 name = "symbiote"
 path = "src/bin/symbiote.rs"
 
+[[test]]
+name = "app_scenarios"
+path = "tests/integration/app_scenarios.rs"
+
+[[test]]
+name = "resume_base_path"
+path = "tests/integration/resume_base_path.rs"
+
 [dependencies]
 clap                 = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde                = { version = "1.0", default-features = false, features = ["alloc", "derive"] }

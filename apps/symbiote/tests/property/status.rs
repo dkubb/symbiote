@@ -1,0 +1,254 @@
+use proptest::prelude::*;
+
+use super::{CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, StatusDisposition};
+
+mod status_closed_sets {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn disposition_and_recovery_closed_sets_round_trip(
+            disp_idx in 0usize..7,
+            cancel_idx in 0usize..2,
+            ctx_idx in 0usize..2,
+            tail_idx in 0usize..4,
+        ) {
+            let disp = StatusDisposition::members()[disp_idx];
+            prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
+            let cancel = CancelRequestState::members()[cancel_idx];
+            prop_assert_eq!(CancelRequestState::parse(cancel.as_str()), Ok(cancel));
+            let ctx = ContextRecoveryStatus::members()[ctx_idx];
+            prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
+            let tail = ContextLogTailHealth::members()[tail_idx];
+            prop_assert_eq!(ContextLogTailHealth::parse(tail.as_str()), Ok(tail));
+        }
+    }
+}
+
+mod inspect_session_status {
+    use symbiote_atlas::InMemoryPatternCatalog;
+    use symbiote_context::Context;
+    use symbiote_kernel::{FailureKind, JobId, SessionId};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{Coordinator, DeterministicEnv, SessionPersistence, WorkerReport};
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::super::inspect_session_status;
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn classifies_live_crashed_and_terminal_sessions_accurately(
+            session_raw in 1u64..=16,
+            scenario in 0u8..=5,
+            drop_writer in any::<bool>(),
+            goal_item in "[a-z]{1,8}",
+        ) {
+            let Ok(session_id) = SessionId::try_new(session_raw) else {
+                return Err(TestCaseError::fail("invalid SessionId"));
+            };
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status") else {
+                return Err(TestCaseError::fail("failed to create TempStatusDir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("failed to construct StateDirPath"));
+            };
+            let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                return Err(TestCaseError::fail("failed to open SessionPersistence"));
+            };
+            let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                return Err(TestCaseError::fail("failed to open session logs"));
+            };
+            let Ok(init_ctx) = Context::try_new(vec![goal_item.clone()]) else {
+                return Err(TestCaseError::fail("failed to construct initial Context"));
+            };
+            let guard = if scenario == 5 { Some(GuardTag::const_new::<2>()) } else { None };
+            let Some(wf) = super::super::tests::one_step_workflow(guard) else {
+                return Err(TestCaseError::fail("failed to construct one-step workflow"));
+            };
+
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
+                super::super::tests::ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            prop_assert!(coord.start_session(session_id, wf, init_ctx, tag).is_ok());
+
+            if scenario != 5 {
+                prop_assert!(coord.tick().is_ok());
+                prop_assert!(coord.tick().is_ok());
+                prop_assert!(coord.tick().is_ok());
+            }
+            match scenario {
+                1 => prop_assert!(coord.mark_in_doubt(j1).is_ok()),
+                2 => {
+                    prop_assert!(coord.request_cancel(j1).is_ok());
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    prop_assert!(coord.tick().is_ok());
+                }
+                3 => {
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["done".to_owned()],
+                        expansion: None,
+                    });
+                    prop_assert!(coord.tick().is_ok());
+                }
+                4 => {
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j1,
+                        reason: FailureKind::CapabilityError,
+                    });
+                    prop_assert!(coord.tick().is_ok());
+                }
+                _ => {}
+            }
+            #[cfg(windows)]
+            let drop_writer = {
+                let _ = drop_writer;
+                true
+            };
+            let holder = if drop_writer {
+                drop(coord);
+                None
+            } else {
+                Some(coord)
+            };
+
+            let Ok(summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("inspect_session_status failed"));
+            };
+            let expected = match scenario {
+                0 if drop_writer => StatusDisposition::InDoubt,
+                0 | 2 => StatusDisposition::Active,
+                1 => StatusDisposition::InDoubt,
+                3 => StatusDisposition::Completed,
+                4 => StatusDisposition::Idle,
+                _ => StatusDisposition::Stuck,
+            };
+            prop_assert_eq!(summary.session_id, Some(session_id));
+            prop_assert_eq!(summary.disposition, expected);
+            prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Verified);
+            if scenario == 3 {
+                prop_assert_eq!(
+                    summary.final_context.as_ref().map(Context::items),
+                    Some(&[goal_item, "done".to_owned()][..])
+                );
+            } else {
+                prop_assert_eq!(summary.final_context, None);
+            }
+            drop(holder);
+        }
+
+        #[test]
+        fn classifies_two_in_doubt_plus_one_created_by_persisted_capacity(
+            cap in 1usize..=6,
+        ) {
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-cap-status") else {
+                return Err(TestCaseError::fail("failed to create TempStatusDir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("failed to construct StateDirPath"));
+            };
+            if super::super::tests::build_two_in_doubt_one_created_session(&state_dir)
+                .is_none()
+            {
+                return Err(TestCaseError::fail("failed to seed session"));
+            }
+            let json = format!(r#"{{"filter":"runnable","capacity":{cap},"bindings":[]}}"#);
+            prop_assert!(
+                std::fs::write(
+                    std::path::Path::new(state_dir.as_str()).join("plan_bindings.json"),
+                    json,
+                )
+                .is_ok()
+            );
+            let Ok(summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("inspect_session_status failed"));
+            };
+            let expected = if cap > 2 {
+                StatusDisposition::Active
+            } else {
+                StatusDisposition::InDoubt
+            };
+            prop_assert_eq!(summary.disposition, expected);
+        }
+
+        #[test]
+        fn never_reports_active_when_context_log_is_missing_or_truncated(
+            mode in 0u8..=2,
+        ) {
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-corrupt-ctx") else {
+                return Err(TestCaseError::fail("failed to create TempStatusDir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("failed to construct StateDirPath"));
+            };
+            let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                return Err(TestCaseError::fail("failed to open SessionPersistence"));
+            };
+            let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                return Err(TestCaseError::fail("failed to open session logs"));
+            };
+            let Some(wf) = super::super::tests::one_step_workflow(None) else {
+                return Err(TestCaseError::fail("failed to build workflow"));
+            };
+            let Ok(init_ctx) = Context::try_new(vec!["goal".to_owned()]) else {
+                return Err(TestCaseError::fail("failed to build context"));
+            };
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
+                super::super::tests::ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            prop_assert!(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        init_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            drop(coord);
+
+            let ctx_path = persistence.context_log_path();
+            let Ok(raw) = std::fs::read_to_string(&ctx_path) else {
+                return Err(TestCaseError::fail("failed to read contexts.jsonl"));
+            };
+            match mode {
+                0 => prop_assert!(std::fs::remove_file(&ctx_path).is_ok()),
+                1 => prop_assert!(std::fs::write(&ctx_path, "").is_ok()),
+                _ => prop_assert!(std::fs::write(&ctx_path, &raw[..raw.len() / 2]).is_ok()),
+            }
+            let Ok(summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("inspect_session_status failed"));
+            };
+            prop_assert_eq!(summary.disposition, StatusDisposition::Corrupt);
+            prop_assert_eq!(summary.context_status, ContextRecoveryStatus::Unavailable);
+            let expected_tail = match mode {
+                0 => ContextLogTailHealth::Missing,
+                1 => ContextLogTailHealth::Clean,
+                _ => ContextLogTailHealth::TornTrailingLine,
+            };
+            prop_assert_eq!(summary.context_log_tail_health, expected_tail);
+        }
+    }
+}

@@ -1,0 +1,171 @@
+use proptest::prelude::*;
+use symbiote_sim::SimSeed;
+
+use super::{CliCommand, CliParseError, DemoMode, OutputFormat, ProviderChoice, parse_cli_args};
+
+mod parse_cli_args {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn parses_any_valid_demo_and_dst_flag_combinations(
+            seed in any::<u64>(),
+            chaos in any::<bool>(),
+            json in any::<bool>(),
+            count in 1u64..=100_000,
+        ) {
+            let expected_mode = if chaos { DemoMode::Chaos } else { DemoMode::Clean };
+            let expected_format = if json { OutputFormat::Json } else { OutputFormat::Text };
+            let seed_str = seed.to_string();
+            let mut demo_args = vec!["demo".to_owned(), "--seed".to_owned(), seed_str.clone()];
+            if chaos {
+                demo_args.push("--chaos".to_owned());
+            }
+            if json {
+                demo_args.push("--json".to_owned());
+            }
+            let parsed_demo = parse_cli_args(&demo_args);
+            prop_assert!(matches!(
+                parsed_demo,
+                Ok(CliCommand::Demo(opts))
+                    if opts.seed == SimSeed::new(seed)
+                        && opts.mode == expected_mode
+                        && opts.format == expected_format
+            ));
+
+            let mut dst_args = vec![
+                "dst".to_owned(),
+                "--start-seed".to_owned(),
+                seed_str,
+                "--seeds".to_owned(),
+                count.to_string(),
+            ];
+            if json {
+                dst_args.push("--json".to_owned());
+            }
+            let parsed_dst = parse_cli_args(&dst_args);
+            prop_assert!(matches!(
+                parsed_dst,
+                Ok(CliCommand::Dst(opts))
+                    if opts.start_seed == SimSeed::new(seed)
+                        && opts.seeds.into_inner() == count
+                        && opts.format == expected_format
+            ));
+        }
+
+        #[test]
+        fn rejects_any_secret_flag_value_combination(
+            prefix in prop_oneof![
+                Just("--api-key"),
+                Just("--bearer-token"),
+                Just("--token"),
+                Just("--secret"),
+            ],
+            val in "[a-zA-Z0-9_-]{4,24}",
+            inline_eq in any::<bool>(),
+        ) {
+            let baseline = CliParseError::SecretFlagForbidden(prefix);
+            let res = if inline_eq {
+                let flag = format!("{prefix}={val}");
+                parse_cli_args([
+                    "run",
+                    "--provider",
+                    "openresponses",
+                    "--goal",
+                    "ship",
+                    flag.as_str(),
+                ])
+            } else {
+                parse_cli_args([
+                    "run",
+                    "--provider",
+                    "openresponses",
+                    "--goal",
+                    "ship",
+                    prefix,
+                    val.as_str(),
+                ])
+            };
+            prop_assert_eq!(res.as_ref().err(), Some(&baseline));
+            if let Err(err) = res {
+                // Compare byte-for-byte against the value-free baseline so secret
+                // payloads can never leak even when `val` shares letters with prose.
+                prop_assert_eq!(err.to_string(), baseline.to_string());
+                prop_assert_eq!(format!("{err:?}"), format!("{baseline:?}"));
+            }
+        }
+
+        #[test]
+        fn parses_valid_run_invocations_across_all_providers(
+            provider_idx in 0usize..3,
+            goal in "[a-zA-Z0-9 _.-]{1,64}",
+            max_ticks in 1usize..=10_000,
+            json in any::<bool>(),
+        ) {
+            prop_assume!(!goal.trim().is_empty() && !goal.starts_with('-'));
+            let provider = ProviderChoice::members()[provider_idx];
+            let expected_format = if json { OutputFormat::Json } else { OutputFormat::Text };
+            let mut args = vec![
+                "run".to_owned(),
+                "--provider".to_owned(),
+                provider.as_str().to_owned(),
+                "--goal".to_owned(),
+                goal.clone(),
+                "--max-ticks".to_owned(),
+                max_ticks.to_string(),
+            ];
+            if json {
+                args.push("--json".to_owned());
+            }
+            let parsed = parse_cli_args(&args);
+            prop_assert!(matches!(
+                parsed,
+                Ok(CliCommand::Run(opts))
+                    if opts.provider == provider
+                        && opts.goal.as_str() == goal.trim()
+                        && opts.max_ticks.into_inner() == max_ticks
+                        && opts.format == expected_format
+            ));
+        }
+
+        #[test]
+        fn rejects_flag_like_values_instead_of_consuming_next_flag(
+            flag_idx in 0usize..9,
+            next_flag in "-[a-zA-Z0-9-]{1,16}",
+        ) {
+            const RUN_PLAN_VALUE_FLAGS: [&str; 9] = [
+                "--provider",
+                "--worker-mode",
+                "--model",
+                "--capacity",
+                "--filter",
+                "--state-dir",
+                "--max-ticks",
+                "--poll-ms",
+                "--max-blocked-polls",
+            ];
+            let flag = RUN_PLAN_VALUE_FLAGS[flag_idx];
+            let res = parse_cli_args(["run-plan", "plan.yaml", flag, next_flag.as_str()]);
+            prop_assert_eq!(res, Err(CliParseError::MissingFlagValue(flag)));
+        }
+
+        #[test]
+        fn parses_run_plan_default_and_custom_max_blocked_polls(
+            override_polls in prop::option::of(1usize..=crate::cli::MAX_BLOCKED_POLLS),
+        ) {
+            let mut args = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
+            if let Some(polls) = override_polls {
+                args.push("--max-blocked-polls".to_owned());
+                args.push(polls.to_string());
+            }
+            let parsed = parse_cli_args(&args);
+            let expected = override_polls.unwrap_or(crate::cli::DEFAULT_MAX_BLOCKED_POLLS);
+            let matched = matches!(
+                parsed,
+                Ok(CliCommand::RunPlan(opts))
+                    if opts.max_blocked_polls.into_inner() == expected
+            );
+            prop_assert!(matched);
+        }
+    }
+}
