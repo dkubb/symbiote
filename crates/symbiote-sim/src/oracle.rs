@@ -4,7 +4,7 @@ use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
-use symbiote_context::{ContextItemBytes, ContextStore};
+use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId,
@@ -153,12 +153,11 @@ impl StateFingerprint {
         let mut scope_continuations = BTreeMap::new();
         let mut scope_continuation_markings = BTreeMap::new();
         for rollup in &scope_rollup {
-            if let Some(marking) = view.scope_marking(rollup.scope_id) {
-                drop(scope_markings.insert(rollup.scope_id, marking.clone()));
-            }
-            if let Some(workflow) = view.scope_workflow(rollup.scope_id) {
-                drop(scope_workflows.insert(rollup.scope_id, workflow.clone()));
-            }
+            scope_markings
+                .extend(view.scope_marking(rollup.scope_id).cloned().map(|m| (rollup.scope_id, m)));
+            scope_workflows.extend(
+                view.scope_workflow(rollup.scope_id).cloned().map(|w| (rollup.scope_id, w)),
+            );
             let raw_conts = view.scope_continuations(rollup.scope_id);
             if !raw_conts.is_empty() {
                 let cont_workflows: Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)> =
@@ -188,9 +187,7 @@ impl StateFingerprint {
         for event in view.event_log().accepted() {
             match event.payload() {
                 Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
-                    if let Some(record) = view.job(*job) {
-                        drop(jobs.insert(*job, record.clone()));
-                    }
+                    jobs.extend(view.job(*job).cloned().map(|record| (*job, record)));
                 }
                 Fact::LateNotificationRecorded { job, .. } => {
                     drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
@@ -450,16 +447,12 @@ pub fn check_fingerprint_match(
     Ok(())
 }
 
-/// Check that no `Fact::JobRetried` supersedes a `Job` with an active
-/// `Fact::CancelRequested`.
-///
-/// # Errors
-///
-/// Returns [`OracleError::StateMismatch`] with field `cancel_lineage_retry`.
-pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> {
+fn check_cancel_lineage_facts<'a>(
+    facts: impl IntoIterator<Item = &'a Fact>,
+) -> Result<(), OracleError> {
     let mut cancel_requested = BTreeSet::new();
-    for ev in view.event_log().accepted() {
-        match ev.payload() {
+    for fact in facts {
+        match fact {
             Fact::CancelRequested { job, .. } => {
                 let _ = cancel_requested.insert(*job);
             }
@@ -468,6 +461,25 @@ pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> 
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Check that no `Fact::JobRetried` supersedes a `Job` with an active
+/// `Fact::CancelRequested`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] with field `cancel_lineage_retry`.
+pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    check_cancel_lineage_facts(view.event_log().accepted().iter().map(Accepted::payload))
+}
+
+fn verify_context_entries_bijection<Item: Clone + Eq + Hash + ContextItemBytes>(
+    entries: Vec<(ContextId, Context<Item>)>,
+) -> Result<(), OracleError> {
+    if ContextStore::from_entries(entries).is_err() {
+        return Err(OracleError::StateMismatch { field: "context_store_bijection" });
     }
     Ok(())
 }
@@ -483,24 +495,27 @@ pub fn check_step_invariants(
     view: &ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view)?;
-    let admitted = view.admission_count();
-    if admitted > capacity.as_usize() {
-        return Err(OracleError::CapacityExceeded { admitted, capacity });
-    }
+    check_cancel_lineage(*view).and_then(|()| {
+        let admitted = view.admission_count();
+        if admitted > capacity.as_usize() {
+            return Err(OracleError::CapacityExceeded { admitted, capacity });
+        }
 
-    let accepted_ids: Vec<EventId> = view.event_log().accepted().iter().map(Accepted::id).collect();
-    let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
-    let live_fp = StateFingerprint::from_view(view);
+        let accepted_ids: Vec<EventId> =
+            view.event_log().accepted().iter().map(Accepted::id).collect();
+        let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
+        let live_fp = StateFingerprint::from_view(view);
 
-    check_disjoint_event_ids(&accepted_ids, &rejected_ids)
-        .and_then(|()| {
-            ExecutionState::replay(view.event_log().accepted()).map_err(OracleError::ReplayFailed)
-        })
-        .and_then(|replayed| {
-            let replayed_fp = StateFingerprint::from_view(&replayed.view());
-            check_fingerprint_match(&live_fp, &replayed_fp)
-        })
+        check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+            .and_then(|()| {
+                ExecutionState::replay(view.event_log().accepted())
+                    .map_err(OracleError::ReplayFailed)
+            })
+            .and_then(|replayed| {
+                let replayed_fp = StateFingerprint::from_view(&replayed.view());
+                check_fingerprint_match(&live_fp, &replayed_fp)
+            })
+    })
 }
 
 /// Check admission capacity, accepted/rejected `EventId` disjointness, bijective
@@ -517,28 +532,28 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItem
     contexts: &ContextStore<Item>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view)?;
-    let admitted = view.admission_count();
-    if admitted > capacity.as_usize() {
-        return Err(OracleError::CapacityExceeded { admitted, capacity });
-    }
-    if ContextStore::from_entries(contexts.entries()).is_err() {
-        return Err(OracleError::StateMismatch { field: "context_store_bijection" });
-    }
+    check_cancel_lineage(*view).and_then(|()| {
+        let admitted = view.admission_count();
+        if admitted > capacity.as_usize() {
+            return Err(OracleError::CapacityExceeded { admitted, capacity });
+        }
+        verify_context_entries_bijection(contexts.entries()).and_then(|()| {
+            let accepted_ids: Vec<EventId> =
+                view.event_log().accepted().iter().map(Accepted::id).collect();
+            let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
+            let live_fp = StateFingerprint::from_view(view);
 
-    let accepted_ids: Vec<EventId> = view.event_log().accepted().iter().map(Accepted::id).collect();
-    let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
-    let live_fp = StateFingerprint::from_view(view);
-
-    check_disjoint_event_ids(&accepted_ids, &rejected_ids)
-        .and_then(|()| {
-            ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
-                .map_err(OracleError::ReplayFailed)
+            check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+                .and_then(|()| {
+                    ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
+                        .map_err(OracleError::ReplayFailed)
+                })
+                .and_then(|replayed| {
+                    let replayed_fp = StateFingerprint::from_view(&replayed.view());
+                    check_fingerprint_match(&live_fp, &replayed_fp)
+                })
         })
-        .and_then(|replayed| {
-            let replayed_fp = StateFingerprint::from_view(&replayed.view());
-            check_fingerprint_match(&live_fp, &replayed_fp)
-        })
+    })
 }
 
 /// Verify that `store.load_snapshot()` succeeds and matches the live `view`
@@ -606,8 +621,9 @@ pub fn check_last_submission_ranked_prefix<R: Ranker>(
     let Fact::JobSubmitted { job, .. } = last.payload() else {
         return Ok(());
     };
-    let pre_state = ExecutionState::replay(prefix).map_err(OracleError::ReplayFailed)?;
-    check_ranked_prefix(&pre_state.view(), policy, &[*job])
+    ExecutionState::replay(prefix)
+        .map_err(OracleError::ReplayFailed)
+        .and_then(|pre_state| check_ranked_prefix(&pre_state.view(), policy, &[*job]))
 }
 
 /// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
@@ -707,6 +723,26 @@ pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash + ContextI
         })
 }
 
+fn verify_submitted_record(
+    job: JobId,
+    expected: Option<&ArtifactDigest>,
+    record: Option<&JobRecord>,
+) -> Result<(), OracleError> {
+    let Some(record) = record else {
+        return Err(OracleError::ProducerProvenanceMismatch {
+            job,
+            detail: "submitted job missing from ExecutionView".to_owned(),
+        });
+    };
+    if record.producer_descriptor_id.as_ref() != expected {
+        return Err(OracleError::ProducerProvenanceMismatch {
+            job,
+            detail: "JobRecord.producer_descriptor_id diverged from Fact::JobSubmitted".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Independently verify every `Fact::JobSubmitted.producer_descriptor_id` in `view`
 /// matches its derived `JobRecord` and resolves cleanly with intact content digest
 /// from `artifacts`, returning the count of resolved descriptors.
@@ -725,23 +761,17 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
         let Fact::JobSubmitted { job, producer_descriptor_id, .. } = accepted.payload() else {
             continue;
         };
-        let Some(record) = view.job(*job) else {
-            return Err(OracleError::ProducerProvenanceMismatch {
-                job: *job,
-                detail: "submitted job missing from ExecutionView".to_owned(),
-            });
-        };
-        if record.producer_descriptor_id != *producer_descriptor_id {
-            return Err(OracleError::ProducerProvenanceMismatch {
-                job: *job,
-                detail: "JobRecord.producer_descriptor_id diverged from Fact::JobSubmitted"
-                    .to_owned(),
-            });
-        }
-        if let Some(digest) = producer_descriptor_id {
-            verify_producer_artifact(*job, digest, artifacts)?;
-            resolved += 1;
-        }
+        verify_submitted_record(*job, producer_descriptor_id.as_ref(), view.job(*job)).and_then(
+            |()| {
+                if let Some(digest) = producer_descriptor_id {
+                    verify_producer_artifact(*job, digest, artifacts).map(|()| {
+                        resolved += 1;
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
     }
     Ok(resolved)
 }

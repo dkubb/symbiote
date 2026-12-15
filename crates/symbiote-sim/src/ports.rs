@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "adapters")]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 #[cfg(feature = "adapters")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "adapters")]
 use symbiote_adapter_cli::{
@@ -877,45 +877,47 @@ impl SimCgroupV2Fs {
         }
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, SimCgroupV2FsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Record an additional descendant PID (such as a `setsid()` grandchild)
     /// inside an existing simulated leaf cgroup directory.
     ///
     /// Returns `true` when `leaf_dir` existed and `pid` was added.
     #[must_use]
     pub fn add_descendant_pid(&self, leaf_dir: &Path, pid: NonZeroU32) -> bool {
-        self.state.lock().is_ok_and(|mut guard| {
-            let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
-                return false;
-            };
-            entries.push(pid);
-            true
-        })
+        let mut guard = self.lock_state();
+        let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
+            return false;
+        };
+        entries.push(pid);
+        true
     }
 
     /// Return the total number of atomic `cgroup.kill` writes executed.
     #[must_use]
     pub fn kill_writes(&self) -> usize {
-        self.state.lock().map_or(0, |guard| guard.kill_writes)
+        self.lock_state().kill_writes
     }
 
     /// Return the number of active leaf cgroup directories still present.
     #[must_use]
     pub fn leaf_count(&self) -> usize {
-        self.state.lock().map_or(0, |guard| guard.leaves.len())
+        self.lock_state().leaves.len()
     }
 
     /// Return the total number of live PIDs across all simulated leaf cgroups.
     #[must_use]
     pub fn total_live_pids(&self) -> usize {
-        self.state.lock().map_or(0, |guard| guard.leaves.values().map(Vec::len).sum())
+        self.lock_state().leaves.values().map(Vec::len).sum()
     }
 }
 
 #[cfg(feature = "adapters")]
 impl CgroupV2Fs for SimCgroupV2Fs {
     fn create_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
-        let mut guard =
-            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let mut guard = self.lock_state();
         if guard.leaves.contains_key(leaf_dir) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "leaf dir already exists"));
         }
@@ -924,8 +926,7 @@ impl CgroupV2Fs for SimCgroupV2Fs {
     }
 
     fn remove_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
-        let mut guard =
-            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let mut guard = self.lock_state();
         let Some(entries) = guard.leaves.get(leaf_dir) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "leaf dir absent"));
         };
@@ -940,10 +941,11 @@ impl CgroupV2Fs for SimCgroupV2Fs {
     }
 
     fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
-        self.state.lock().is_ok_and(|guard| match file {
+        let guard = self.lock_state();
+        match file {
             CgroupControlFile::Procs => true,
             CgroupControlFile::Kill => guard.kill_control_supported,
-        })
+        }
     }
 
     fn write_control_file(
@@ -952,8 +954,7 @@ impl CgroupV2Fs for SimCgroupV2Fs {
         file: CgroupControlFile,
         bytes: &[u8],
     ) -> io::Result<()> {
-        let mut guard =
-            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let mut guard = self.lock_state();
         let kill_supported = guard.kill_control_supported;
         let Some(entries) = guard.leaves.get_mut(leaf_dir) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "leaf dir absent"));
@@ -984,8 +985,7 @@ impl CgroupV2Fs for SimCgroupV2Fs {
     }
 
     fn read_control_file(&self, leaf_dir: &Path, file: CgroupControlFile) -> io::Result<String> {
-        let guard =
-            self.state.lock().map_err(|_| io::Error::other("simulated cgroup fs lock poisoned"))?;
+        let guard = self.lock_state();
         match file {
             CgroupControlFile::Procs => {
                 let Some(entries) = guard.leaves.get(leaf_dir) else {

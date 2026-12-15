@@ -81,6 +81,26 @@ mod fault_profile {
         assert!(oversized_only.has_any_fault());
         assert_eq!(oversized_only.oversized_splice_pct, Percent::const_new::<30>());
 
+        let single_axis_profiles = [
+            FaultProfile { reorder_pct: Percent::const_new::<1>(), ..FaultProfile::clean() },
+            FaultProfile { in_doubt_pct: Percent::const_new::<1>(), ..FaultProfile::clean() },
+            FaultProfile { cancel_race_pct: Percent::const_new::<1>(), ..FaultProfile::clean() },
+            FaultProfile {
+                malformed_splice_pct: Percent::const_new::<1>(),
+                ..FaultProfile::clean()
+            },
+            FaultProfile { crash_recover_pct: Percent::const_new::<1>(), ..FaultProfile::clean() },
+            FaultProfile { store_fault_pct: Percent::const_new::<1>(), ..FaultProfile::clean() },
+            FaultProfile {
+                oversized_splice_pct: Percent::const_new::<1>(),
+                ..FaultProfile::clean()
+            },
+        ];
+        for profile in single_axis_profiles {
+            assert!(!profile.is_clean());
+            assert!(profile.has_any_fault());
+        }
+
         let store_corner = FaultProfile::extreme_store_faults();
         assert_eq!(store_corner.store_fault_pct, Percent::HUNDRED);
         assert_eq!(store_corner.reorder_pct, Percent::HUNDRED);

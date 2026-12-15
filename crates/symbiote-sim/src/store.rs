@@ -71,15 +71,15 @@ where
             coord,
             |c| c.start_session(session, workflow.clone(), initial_context.clone(), entry_outcome),
             |c| {
-                check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                check_store_parity(&c.view(), c.store())
+                check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)
+                    .and_then(|()| check_store_parity(&c.view(), c.store()))
             },
             store_faults_recovered,
         )?);
     }
     check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-        .map_err(SimError::Oracle)?;
-    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)
+        .and_then(|()| check_store_parity(&coord.view(), coord.store()))
+        .map_err(SimError::Oracle)
 }
 
 /// Step `coord.tick()` once, handling transient `RuntimeError::Store` faults by

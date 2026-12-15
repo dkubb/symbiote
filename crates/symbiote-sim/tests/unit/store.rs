@@ -40,7 +40,20 @@ fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
 }
 
 mod faulty_event_log_store {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use symbiote_atlas::fan_out_join;
+    use symbiote_kernel::CreatedJobSummary;
+    use symbiote_runtime::EventLogSnapshot;
+    use symbiote_scheduler::Ranker;
+
     use super::*;
+    use crate::oracle::OracleError;
+    use crate::scenario::SimError;
+    use crate::store::{
+        retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    };
 
     #[test]
     fn persist_accepted_with_metadata_only_records_metadata_after_fault_clears() {
@@ -480,6 +493,455 @@ mod faulty_event_log_store {
             assert!(verify_replay_confluence(&fresh_snap, 202, 8).is_ok());
             Some(())
         })();
+        assert_eq!(checked, Some(()));
+    }
+
+    struct DivergentLoadStore {
+        inner: InMemoryEventLogStore,
+        fail_next_persist: Arc<AtomicBool>,
+    }
+
+    impl EventLogStore for DivergentLoadStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            Ok(EventLogSnapshot::default())
+        }
+
+        fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+            if self.fail_next_persist.swap(false, Ordering::AcqRel) {
+                return Err(StoreError::Backend("transient".to_owned()));
+            }
+            self.inner.persist_accepted(event)
+        }
+
+        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+    }
+
+    struct ParityFailOnceStore {
+        inner: InMemoryEventLogStore,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    impl EventLogStore for ParityFailOnceStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            self.inner.load_snapshot()
+        }
+
+        fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(StoreError::Backend("transient".to_owned()));
+            }
+            self.inner.persist_accepted(event)
+        }
+
+        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+    }
+
+    struct FlipRanker {
+        calls: AtomicUsize,
+    }
+
+    impl Ranker for FlipRanker {
+        type Key = u64;
+
+        fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
+            let phase = (self.calls.fetch_add(1, Ordering::AcqRel) / 2) % 2;
+            if phase == 1 { u64::MAX - job.job_id.as_u64() } else { job.job_id.as_u64() }
+        }
+    }
+
+    #[test]
+    fn retry_store_write_surfaces_verify_oracle_and_non_store_runtime_errors() {
+        let mut state = 0usize;
+        let mut recovered = 0usize;
+        let oracle_err = retry_store_write(
+            &mut state,
+            |_| Err::<(), _>(RuntimeError::Store(StoreError::Backend("io".to_owned()))),
+            |_| Err(OracleError::StateMismatch { field: "parity" }),
+            &mut recovered,
+        );
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            oracle_err,
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "parity" }))
+        );
+
+        let runtime_err = retry_store_write(
+            &mut state,
+            |_| Err::<(), _>(RuntimeError::Kernel(symbiote_kernel::KernelError::SessionNotStarted)),
+            |_| Ok(()),
+            &mut recovered,
+        );
+        assert_eq!(
+            runtime_err,
+            Err(SimError::Runtime(RuntimeError::Kernel(
+                symbiote_kernel::KernelError::SessionNotStarted,
+            )))
+        );
+    }
+
+    #[test]
+    fn start_session_with_retries_surfaces_runtime_and_oracle_errors_for_clean_and_faulty_stores() {
+        let checked = sequence(vec![CapabilityId::const_new::<1>()])
+            .ok()
+            .zip(Context::try_new(vec!["goal".to_owned()]).ok())
+            .map(|(wf, ctx)| {
+                let cap = Capacity::const_new::<2>();
+                let mut clean_coord = Coordinator::new(
+                    FaultyEventLogStore::new(SimSeed(1), Percent::ZERO),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(cap, CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                let mut recovered = 0usize;
+                assert_eq!(
+                    start_session_with_retries(
+                        &mut clean_coord,
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                        cap,
+                        &mut recovered,
+                    ),
+                    Ok(())
+                );
+                assert!(matches!(
+                    start_session_with_retries(
+                        &mut clean_coord,
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                        cap,
+                        &mut recovered,
+                    ),
+                    Err(SimError::Runtime(_))
+                ));
+
+                let mut faulty_coord = Coordinator::new(
+                    FaultyEventLogStore::new(SimSeed(2), Percent::HUNDRED)
+                        .with_max_consecutive_faults(1),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    SimWorker::new(SimSeed(2), FaultProfile::clean()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(cap, CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                assert_eq!(
+                    start_session_with_retries(
+                        &mut faulty_coord,
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                        cap,
+                        &mut recovered,
+                    ),
+                    Ok(())
+                );
+                assert!(matches!(
+                    start_session_with_retries(
+                        &mut faulty_coord,
+                        SessionId::const_new::<1>(),
+                        wf,
+                        ctx,
+                        GuardTag::const_new::<1>(),
+                        cap,
+                        &mut recovered,
+                    ),
+                    Err(SimError::Runtime(_))
+                ));
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    fn fan_out_wf_and_ctx()
+    -> Option<(symbiote_petri::WorkflowNet<CapabilityId, GuardTag>, Context<String>)> {
+        fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()
+        .zip(Context::try_new(vec!["goal".to_owned()]).ok())
+    }
+
+    #[test]
+    fn step_tick_with_store_parity_surfaces_runtime_and_snapshot_mismatch_errors() {
+        let checked = fan_out_wf_and_ctx().map(|(wf, ctx)| {
+            let mut art_fail_coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            )
+            .with_artifact_store(crate::ports::SimArtifactStore::new(SimSeed(1), Percent::HUNDRED));
+            assert!(
+                art_fail_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            let mut ticks = 0usize;
+            let mut recovered = 0usize;
+            assert!(
+                step_tick_with_store_parity(
+                    &mut art_fail_coord,
+                    Capacity::const_new::<2>(),
+                    &mut ticks,
+                    &mut recovered,
+                )
+                .is_ok()
+            );
+            assert!(matches!(
+                step_tick_with_store_parity(
+                    &mut art_fail_coord,
+                    Capacity::const_new::<2>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Runtime(RuntimeError::Artifact(_)))
+            ));
+
+            let mut divergent = Coordinator::new(
+                DivergentLoadStore {
+                    inner: InMemoryEventLogStore::new(),
+                    fail_next_persist: Arc::new(AtomicBool::new(false)),
+                },
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            assert!(
+                divergent
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            assert!(matches!(
+                step_tick_with_store_parity(
+                    &mut divergent,
+                    Capacity::const_new::<2>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { .. }))
+            ));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn step_tick_with_store_parity_surfaces_snapshot_mismatch_on_transient_fault() {
+        let checked = fan_out_wf_and_ctx().map(|(wf, ctx)| {
+            let mut ticks = 0usize;
+            let mut recovered = 0usize;
+            let divergent_flag = Arc::new(AtomicBool::new(false));
+            let mut divergent_fault = Coordinator::new(
+                DivergentLoadStore {
+                    inner: InMemoryEventLogStore::new(),
+                    fail_next_persist: Arc::clone(&divergent_flag),
+                },
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            assert!(
+                divergent_fault
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            divergent_flag.store(true, Ordering::Release);
+            assert!(matches!(
+                step_tick_with_store_parity(
+                    &mut divergent_fault,
+                    Capacity::const_new::<2>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { .. }))
+            ));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn step_tick_with_store_parity_surfaces_capacity_errors() {
+        let checked = fan_out_wf_and_ctx().map(|(wf, ctx)| {
+            let mut ticks = 0usize;
+            let mut recovered = 0usize;
+            let mut cap_coord = Coordinator::new(
+                FaultyEventLogStore::new(SimSeed(5), Percent::ZERO),
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(5), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            assert!(
+                cap_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        ctx.clone(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            for _ in 0..16 {
+                if cap_coord.view().admission_count() >= 2 {
+                    break;
+                }
+                match cap_coord.tick() {
+                    Ok(TickOutcome::Blocked(_)) => {
+                        let _ = cap_coord.worker_mut().step_delivery();
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            assert!(cap_coord.view().admission_count() >= 2);
+            assert!(matches!(
+                step_tick_with_store_parity(
+                    &mut cap_coord,
+                    Capacity::const_new::<1>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Oracle(OracleError::CapacityExceeded { .. }))
+            ));
+
+            let parity_flag = Arc::new(AtomicBool::new(false));
+            let mut parity_coord = Coordinator::new(
+                ParityFailOnceStore {
+                    inner: InMemoryEventLogStore::new(),
+                    fail_next: Arc::clone(&parity_flag),
+                },
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(8), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            assert!(
+                parity_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            for _ in 0..16 {
+                if parity_coord.view().admission_count() >= 2 {
+                    break;
+                }
+                match parity_coord.tick() {
+                    Ok(TickOutcome::Blocked(_)) => {
+                        let _ = parity_coord.worker_mut().step_delivery();
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = parity_coord.worker_mut().step_delivery();
+            parity_flag.store(true, Ordering::Release);
+            assert_eq!(
+                step_tick_with_store_parity(
+                    &mut parity_coord,
+                    Capacity::const_new::<4>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Ok(None)
+            );
+            parity_flag.store(true, Ordering::Release);
+            assert!(matches!(
+                step_tick_with_store_parity(
+                    &mut parity_coord,
+                    Capacity::const_new::<1>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Oracle(OracleError::CapacityExceeded { .. }))
+            ));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn step_tick_with_store_parity_surfaces_ranked_prefix_violation() {
+        let checked = fan_out_wf_and_ctx().map(|(wf, ctx)| {
+            let mut ticks = 0usize;
+            let mut recovered = 0usize;
+            let mut flip_coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(9), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(
+                    Capacity::const_new::<1>(),
+                    FlipRanker { calls: AtomicUsize::new(0) },
+                ),
+                ContextStore::new(),
+            );
+            assert!(
+                flip_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            let mut saw_ranked_violation = false;
+            for _ in 0..24 {
+                match step_tick_with_store_parity(
+                    &mut flip_coord,
+                    Capacity::const_new::<1>(),
+                    &mut ticks,
+                    &mut recovered,
+                ) {
+                    Ok(Some(TickOutcome::Blocked(_))) => {
+                        let _ = flip_coord.worker_mut().step_delivery();
+                    }
+                    Err(SimError::Oracle(OracleError::RankedPrefixViolation { .. })) => {
+                        saw_ranked_violation = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            assert!(saw_ranked_violation);
+        });
         assert_eq!(checked, Some(()));
     }
 }

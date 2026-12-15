@@ -1054,5 +1054,27 @@ mod sim_worker {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod retention_state {
+            use symbiote_runtime::WorkerRetentionState;
+
+            use super::*;
+
+            #[test]
+            fn reports_retaining_work_for_pending_report_or_cancel_without_dispatch() {
+                let mut pending_worker = SimWorker::new(SimSeed(31), FaultProfile::clean());
+                assert_eq!(pending_worker.retention_state(), WorkerRetentionState::Clean);
+                pending_worker.notify_job_retried(JobId::const_new::<1>());
+                assert_eq!(pending_worker.dispatched_count(), 0);
+                assert_eq!(pending_worker.retention_state(), WorkerRetentionState::RetainingWork);
+
+                let mut cancel_worker = SimWorker::new(SimSeed(32), FaultProfile::clean());
+                assert_eq!(cancel_worker.retention_state(), WorkerRetentionState::Clean);
+                cancel_worker.send_cancel(JobId::const_new::<1>());
+                assert_eq!(cancel_worker.dispatched_count(), 0);
+                assert!(!cancel_worker.has_pending_work());
+                assert_eq!(cancel_worker.retention_state(), WorkerRetentionState::RetainingWork);
+            }
+        }
     }
 }

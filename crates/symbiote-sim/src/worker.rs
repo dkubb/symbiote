@@ -410,13 +410,6 @@ impl SimWorker {
                 Some(batch)
             }
             InFlightPhase::InDoubt { will_retry: true } => {
-                if self.cancel_requested_jobs.contains(&job_id) {
-                    let mut batch = self.hostile_probes_for_in_doubt(job_id);
-                    batch.push(WorkerReport::Reconciled { job: job_id });
-                    entry.phase = self.running_or_cancel_phase(&entry.job);
-                    next_in_flight.push(entry);
-                    return Some(batch);
-                }
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
                 let witness_id = RetryWitnessId::try_new(job_id.as_u64())
                     .unwrap_or(RetryWitnessId::const_new::<1>());
@@ -567,10 +560,9 @@ impl SimWorker {
             return Vec::new();
         }
         self.hostile_reports_injected += 1;
-        let can_probe_unsolicited_cancel = !self.cancel_requested_jobs.contains(&job_id);
         let probe = match self.rng.next_usize_below(6) {
-            0 if can_probe_unsolicited_cancel => WorkerReport::CancelAcknowledged { job: job_id },
-            0 | 1 => WorkerReport::Started { job: job_id },
+            0 => WorkerReport::CancelAcknowledged { job: job_id },
+            1 => WorkerReport::Started { job: job_id },
             2 => WorkerReport::Reconciled { job: job_id },
             3 => WorkerReport::RetryEvidence {
                 job: job_id,
@@ -794,37 +786,36 @@ impl WorkerPort<String> for SimWorker {
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        let Ok(provider) = ProviderName::try_new("sim".to_owned()) else {
-            return ProducerProvenance::Synthetic;
-        };
-        let model = ModelName::try_new("sim-model-v1".to_owned()).ok();
-        let cap = *job.input.capability();
-        let instruction_bytes =
-            format!("sim-policy-v1:capability={}", cap.into_inner()).into_bytes();
+        ProviderName::try_new("sim".to_owned()).map_or(ProducerProvenance::Synthetic, |provider| {
+            let model = ModelName::try_new("sim-model-v1".to_owned()).ok();
+            let cap = *job.input.capability();
+            let instruction_bytes =
+                format!("sim-policy-v1:capability={}", cap.into_inner()).into_bytes();
 
-        let items = job.input.context().items();
-        let mut prompt_bytes = Vec::with_capacity(64 + items.len() * 16);
-        prompt_bytes.extend_from_slice(b"sim-prompt-v1\0");
-        prompt_bytes.extend_from_slice(&job.scope.into_inner().to_be_bytes());
-        prompt_bytes.extend_from_slice(&job.transition.into_inner().to_be_bytes());
-        prompt_bytes.extend_from_slice(&cap.into_inner().to_be_bytes());
-        let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
-        prompt_bytes.extend_from_slice(&item_count.to_be_bytes());
-        for item in items {
-            let bytes = item.as_bytes();
-            let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            prompt_bytes.extend_from_slice(&byte_len.to_be_bytes());
-            prompt_bytes.extend_from_slice(bytes);
-        }
+            let items = job.input.context().items();
+            let mut prompt_bytes = Vec::with_capacity(64 + items.len() * 16);
+            prompt_bytes.extend_from_slice(b"sim-prompt-v1\0");
+            prompt_bytes.extend_from_slice(&job.scope.into_inner().to_be_bytes());
+            prompt_bytes.extend_from_slice(&job.transition.into_inner().to_be_bytes());
+            prompt_bytes.extend_from_slice(&cap.into_inner().to_be_bytes());
+            let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            prompt_bytes.extend_from_slice(&item_count.to_be_bytes());
+            for item in items {
+                let bytes = item.as_bytes();
+                let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                prompt_bytes.extend_from_slice(&byte_len.to_be_bytes());
+                prompt_bytes.extend_from_slice(bytes);
+            }
 
-        let mut recorded =
-            RecordedProducer::new(provider, model, Some(instruction_bytes), Some(prompt_bytes));
-        if let Some(ExpansionProposal::PatternRef { id, version: Some(version) }) =
-            self.behaviors.get(&cap).and_then(|behavior| behavior.expansion.as_ref())
-        {
-            recorded = recorded.with_pattern(ProducerPatternRef::new(id.clone(), *version));
-        }
-        ProducerProvenance::Recorded(recorded)
+            let mut recorded =
+                RecordedProducer::new(provider, model, Some(instruction_bytes), Some(prompt_bytes));
+            if let Some(ExpansionProposal::PatternRef { id, version: Some(version) }) =
+                self.behaviors.get(&cap).and_then(|behavior| behavior.expansion.as_ref())
+            {
+                recorded = recorded.with_pattern(ProducerPatternRef::new(id.clone(), *version));
+            }
+            ProducerProvenance::Recorded(recorded)
+        })
     }
 }
 

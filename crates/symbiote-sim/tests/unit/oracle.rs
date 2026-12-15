@@ -428,7 +428,14 @@ mod check_ranked_prefix {
                 check_ranked_prefix(&state.view(), &cap_prio, &[JobId::const_new::<2>()]).is_err()
             );
 
-            // Before any submission, check_last_submission_ranked_prefix is a no-op.
+            // On an empty state or before any submission, check_last_submission_ranked_prefix is a no-op.
+            assert_eq!(
+                InvariantOracle::check_last_submission_ranked_prefix(
+                    &ExecutionState::new().view(),
+                    &fifo,
+                ),
+                Ok(())
+            );
             assert_eq!(
                 InvariantOracle::check_last_submission_ranked_prefix(&state.view(), &fifo),
                 Ok(())
@@ -781,6 +788,19 @@ mod check_step_invariants {
             );
             assert_eq!(
                 check_step_invariants(&st.view(), Capacity::const_new::<1>()),
+                Err(OracleError::CapacityExceeded {
+                    admitted: 2,
+                    capacity: Capacity::const_new::<1>(),
+                })
+            );
+            let mut valid_contexts = ContextStore::<String>::new();
+            let _ = valid_contexts.intern(Context::empty());
+            assert_eq!(
+                InvariantOracle::check_step_invariants_with_contexts(
+                    &st.view(),
+                    &valid_contexts,
+                    Capacity::const_new::<1>(),
+                ),
                 Err(OracleError::CapacityExceeded {
                     admitted: 2,
                     capacity: Capacity::const_new::<1>(),
@@ -2838,5 +2858,170 @@ mod verify_producer_provenance {
             Some(())
         });
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn negative_controls_cover_lineage_bijection_and_submitted_record_failures() {
+        use symbiote_event_log::CausalDepth;
+        use symbiote_kernel::{ArtifactDigest, JobPhase, JobRecord};
+
+        use super::super::{
+            check_cancel_lineage_facts, verify_context_entries_bijection, verify_submitted_record,
+        };
+
+        let checked =
+            EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 3).ok()).map(|(ev1, ev3)| {
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let violating = vec![
+                    Fact::CancelRequested { job: j1, causes: vec![ev1] },
+                    Fact::JobRetried {
+                        superseded: j1,
+                        replacement: j2,
+                        evidence_event: ev3,
+                        causes: vec![ev1, ev3],
+                    },
+                ];
+                assert_eq!(
+                    check_cancel_lineage_facts(&violating),
+                    Err(OracleError::StateMismatch { field: "cancel_lineage_retry" })
+                );
+
+                let dup_entries = vec![
+                    (ContextId::const_new::<1>(), Context::<String>::empty()),
+                    (ContextId::const_new::<2>(), Context::<String>::empty()),
+                ];
+                assert_eq!(
+                    verify_context_entries_bijection(dup_entries),
+                    Err(OracleError::StateMismatch { field: "context_store_bijection" })
+                );
+
+                let digest_a = ArtifactDigest::from_bytes(b"payload-a").ok();
+                assert!(matches!(
+                    verify_submitted_record(j1, digest_a.as_ref(), None),
+                    Err(OracleError::ProducerProvenanceMismatch { job, .. }) if job == j1
+                ));
+                let mismatched_rec = JobRecord {
+                    job_id: j1,
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                    phase: JobPhase::Submitted,
+                    cancel_requested: false,
+                    input_tokens: Vec::new(),
+                    causal_depth: CausalDepth::ZERO,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                };
+                assert!(matches!(
+                    verify_submitted_record(j1, digest_a.as_ref(), Some(&mismatched_rec)),
+                    Err(OracleError::ProducerProvenanceMismatch { job, .. }) if job == j1
+                ));
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(feature = "file-store")]
+    #[test]
+    fn negative_controls_cover_artifact_integrity_and_descriptor_decode_failures() {
+        use std::collections::BTreeMap;
+
+        use symbiote_kernel::ArtifactDigest;
+        use symbiote_runtime::{ArtifactLookup, ArtifactStore};
+
+        struct MapArtifactStore(BTreeMap<ArtifactDigest, Vec<u8>>);
+        impl ArtifactStore for MapArtifactStore {
+            fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+                let d = ArtifactDigest::from_bytes(bytes)
+                    .map_err(|_| ArtifactStoreError::Backend("oversized".to_owned()))?;
+                drop(self.0.insert(d.clone(), bytes.to_vec()));
+                Ok(d)
+            }
+            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+                self.0.get(digest).cloned().map_or(
+                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+                    ArtifactLookup::Available,
+                )
+            }
+        }
+
+        let job = JobId::const_new::<1>();
+
+        let invalid_json_bytes = b"{not-json".to_vec();
+        if let Ok(bad_json_digest) = ArtifactDigest::from_bytes(&invalid_json_bytes) {
+            let mut bad_json = MapArtifactStore(BTreeMap::new());
+            drop(bad_json.0.insert(bad_json_digest.clone(), invalid_json_bytes));
+            assert!(matches!(
+                super::super::verify_producer_artifact(job, &bad_json_digest, &bad_json),
+                Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
+            ));
+        }
+
+        let bad_ver_bytes = br#"{"format_version":999}"#.to_vec();
+        if let Ok(bad_ver_digest) = ArtifactDigest::from_bytes(&bad_ver_bytes) {
+            let mut bad_ver = MapArtifactStore(BTreeMap::new());
+            drop(bad_ver.0.insert(bad_ver_digest.clone(), bad_ver_bytes));
+            assert!(matches!(
+                super::super::verify_producer_artifact(job, &bad_ver_digest, &bad_ver),
+                Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
+            ));
+        }
+
+        if let Ok(provider) = symbiote_runtime::ProviderName::try_new("other".to_owned()) {
+            let alt_desc = symbiote_runtime::ProducerDescriptor::new(provider, None, None, None);
+            let alt_bytes = alt_desc.encode_canonical_json();
+            let mut non_canon_bytes = b" ".to_vec();
+            non_canon_bytes.extend_from_slice(&alt_bytes);
+            if let Ok(non_canon_digest) = ArtifactDigest::from_bytes(&non_canon_bytes) {
+                let mut wrong_canon = MapArtifactStore(BTreeMap::new());
+                drop(wrong_canon.0.insert(non_canon_digest.clone(), non_canon_bytes));
+                assert!(matches!(
+                    super::super::verify_producer_artifact(job, &non_canon_digest, &wrong_canon),
+                    Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
+                        if j == job && detail.contains("canonical digest")
+                ));
+            }
+            if let Ok(alt_digest) = alt_desc.content_digest() {
+                let mut bare_store = MapArtifactStore(BTreeMap::new());
+                drop(bare_store.0.insert(alt_digest.clone(), alt_bytes));
+                assert_eq!(
+                    super::super::verify_producer_artifact(job, &alt_digest, &bare_store),
+                    Ok(())
+                );
+            }
+        }
+
+        if let Some(st) = build_fork_join_state() {
+            assert_eq!(
+                verify_producer_provenance(
+                    &st.view(),
+                    &SimArtifactStore::new(SimSeed(1), Percent::ZERO),
+                ),
+                Ok(0)
+            );
+        }
+
+        if let Ok(instr_digest) = ArtifactDigest::from_bytes(b"real-instruction")
+            && let Ok(provider) = symbiote_runtime::ProviderName::try_new("sim".to_owned())
+        {
+            let desc = symbiote_runtime::ProducerDescriptor::new(
+                provider,
+                None,
+                Some(instr_digest.clone()),
+                None,
+            );
+            let desc_bytes = desc.encode_canonical_json();
+            if let Ok(desc_digest) = desc.content_digest() {
+                let mut tampered = MapArtifactStore(BTreeMap::new());
+                drop(tampered.0.insert(desc_digest.clone(), desc_bytes));
+                drop(tampered.0.insert(instr_digest, b"tampered-bytes".to_vec()));
+                assert!(matches!(
+                    super::super::verify_producer_artifact(job, &desc_digest, &tampered),
+                    Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
+                        if j == job && detail.contains("digest verification")
+                ));
+            }
+        }
     }
 }
