@@ -404,6 +404,7 @@ fn restrict_targets_by_not_cfg(targets: &mut Vec<ImportTarget>, shadow_cfg: &Cfg
 #[derive(Debug, Clone)]
 pub(super) struct ImportScope {
     crate_ident: String,
+    mod_path: Vec<String>,
     parent: Option<Box<Self>>,
     aliases: BTreeMap<String, Vec<ImportTarget>>,
     local_defs: BTreeMap<String, Vec<ImportTarget>>,
@@ -414,6 +415,7 @@ pub(super) struct ImportScope {
 impl ImportScope {
     pub(super) fn from_items(
         crate_ident: &str,
+        mod_path: &[String],
         parent: Option<&Self>,
         inherit_all_from_parent: bool,
         inherited_cfg: &CfgExpr,
@@ -424,6 +426,7 @@ impl ImportScope {
         } else {
             Self {
                 crate_ident: crate_ident.to_owned(),
+                mod_path: mod_path.to_vec(),
                 parent: parent.cloned().map(Box::new),
                 aliases: BTreeMap::new(),
                 local_defs: BTreeMap::new(),
@@ -516,11 +519,11 @@ impl ImportScope {
                 if shadow_inherited {
                     self.shadow_inherited_name(&name, &item_cfg);
                 }
-                let target = ImportTarget {
-                    path: vec![self.crate_ident.clone(), name.clone()],
-                    absolute: true,
-                    cfg: item_cfg.clone(),
-                };
+                let mut path = Vec::with_capacity(2 + self.mod_path.len());
+                path.push(self.crate_ident.clone());
+                path.extend(self.mod_path.iter().cloned());
+                path.push(name.clone());
+                let target = ImportTarget { path, absolute: true, cfg: item_cfg.clone() };
                 push_unique_target(self.local_defs.entry(name).or_default(), target)?;
             }
             for binding in collect_item_use_bindings(std::iter::once(item)) {

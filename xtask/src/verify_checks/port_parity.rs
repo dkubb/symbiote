@@ -800,6 +800,7 @@ fn collect_sim_implemented_ports(
         collect_sim_impls_in_file(
             sim_dir,
             &entry,
+            &[],
             true,
             None,
             &CfgExpr::True,
@@ -813,11 +814,12 @@ fn collect_sim_implemented_ports(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file, path-attr, parent scope, cfg, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file, module path, path-attr, parent scope, cfg, and cycle-guard state"
 )]
 fn collect_sim_impls_in_file(
     sim_dir: &Path,
     file: &Path,
+    mod_path: &[String],
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherited_cfg: &CfgExpr,
@@ -840,8 +842,14 @@ fn collect_sim_impls_in_file(
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
-        let mut scope =
-            ImportScope::from_items("symbiote_sim", parent_scope, false, &file_cfg, &parsed.items)?;
+        let mut scope = ImportScope::from_items(
+            "symbiote_sim",
+            mod_path,
+            parent_scope,
+            false,
+            &file_cfg,
+            &parsed.items,
+        )?;
         let mut include_cycle = BTreeSet::from([canonical.clone()]);
         scope.absorb_included_items(
             sim_dir,
@@ -859,6 +867,7 @@ fn collect_sim_impls_in_file(
             file_dir,
             &path_attr_dir,
             &submod_dir,
+            mod_path,
             &file_cfg,
             &parsed.items,
             &scope,
@@ -873,7 +882,7 @@ fn collect_sim_impls_in_file(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file/module directories, cfg, scope, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file/module directories, module path, cfg, scope, and cycle-guard state"
 )]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
@@ -881,6 +890,7 @@ fn collect_sim_impls_in_items(
     file_dir: &Path,
     path_attr_dir: &Path,
     submod_dir: &Path,
+    mod_path: &[String],
     inherited_cfg: &CfgExpr,
     items: &[syn::Item],
     scope: &ImportScope,
@@ -911,6 +921,7 @@ fn collect_sim_impls_in_items(
                     file_dir,
                     path_attr_dir,
                     submod_dir,
+                    mod_path,
                     &item_cfg,
                     item_mod,
                     scope,
@@ -929,6 +940,7 @@ fn collect_sim_impls_in_items(
                     collect_sim_impls_in_included_file(
                         sim_dir,
                         &inc_file,
+                        mod_path,
                         &item_cfg,
                         scope,
                         expected_port_paths,
@@ -945,7 +957,7 @@ fn collect_sim_impls_in_items(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file/module directories, cfg, scope, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file/module directories, module path, cfg, scope, and cycle-guard state"
 )]
 fn collect_sim_impls_in_mod(
     sim_dir: &Path,
@@ -953,6 +965,7 @@ fn collect_sim_impls_in_mod(
     file_dir: &Path,
     path_attr_dir: &Path,
     submod_dir: &Path,
+    mod_path: &[String],
     item_cfg: &CfgExpr,
     item_mod: &syn::ItemMod,
     scope: &ImportScope,
@@ -960,6 +973,8 @@ fn collect_sim_impls_in_mod(
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
+    let mut child_mod_path = mod_path.to_vec();
+    child_mod_path.push(unraw_ident(&item_mod.ident));
     if let Some((_, mod_items)) = &item_mod.content {
         for (inner_dir, branch_cfg) in
             resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file, item_cfg)?
@@ -969,6 +984,7 @@ fn collect_sim_impls_in_mod(
             }
             let mut child_scope = ImportScope::from_items(
                 "symbiote_sim",
+                &child_mod_path,
                 Some(scope),
                 false,
                 &branch_cfg,
@@ -991,6 +1007,7 @@ fn collect_sim_impls_in_mod(
                 file_dir,
                 &inner_dir,
                 &inner_dir,
+                &child_mod_path,
                 &branch_cfg,
                 mod_items,
                 &child_scope,
@@ -1013,6 +1030,7 @@ fn collect_sim_impls_in_mod(
             collect_sim_impls_in_file(
                 sim_dir,
                 &mod_file,
+                &child_mod_path,
                 is_path_attr,
                 Some(scope),
                 &branch_cfg,
@@ -1025,9 +1043,14 @@ fn collect_sim_impls_in_mod(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "included-file traversal threads sim dir, include path, module path, cfg, scope, and cycle-guard state"
+)]
 fn collect_sim_impls_in_included_file(
     sim_dir: &Path,
     inc_file: &Path,
+    mod_path: &[String],
     inherited_cfg: &CfgExpr,
     scope: &ImportScope,
     expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
@@ -1053,6 +1076,7 @@ fn collect_sim_impls_in_included_file(
             inc_dir,
             inc_dir,
             inc_dir,
+            mod_path,
             &inc_cfg,
             &parsed.items,
             scope,

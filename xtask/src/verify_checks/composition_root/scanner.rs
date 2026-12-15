@@ -28,6 +28,7 @@ pub(super) fn scan_file_for_concrete_ports(
     crate_ident: &str,
     file: &Path,
     rel_file: &str,
+    mod_path: &[String],
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherited_cfg: &CfgExpr,
@@ -51,8 +52,14 @@ pub(super) fn scan_file_for_concrete_ports(
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
-        let mut scope =
-            ImportScope::from_items(crate_ident, parent_scope, false, &file_cfg, &parsed.items)?;
+        let mut scope = ImportScope::from_items(
+            crate_ident,
+            mod_path,
+            parent_scope,
+            false,
+            &file_cfg,
+            &parsed.items,
+        )?;
         let mut extra_aliases = Vec::new();
         let mut include_cycle = BTreeSet::from([canonical.clone()]);
         scope.absorb_included_items(
@@ -75,6 +82,7 @@ pub(super) fn scan_file_for_concrete_ports(
             submod_dir: &submod_dir,
             crate_ident,
             rel_file,
+            mod_path,
             catalog,
             allowed_pairs,
             active_stack,
@@ -100,6 +108,7 @@ struct ConcretePortScanCtx<'a> {
     submod_dir: &'a Path,
     crate_ident: &'a str,
     rel_file: &'a str,
+    mod_path: &'a [String],
     catalog: &'a ConcretePortCatalog,
     allowed_pairs: &'a BTreeSet<(&'a str, &'a str)>,
     active_stack: &'a mut BTreeSet<PathBuf>,
@@ -337,6 +346,8 @@ fn scan_mod_for_concrete_ports(
     mod_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
+    let mut child_mod_path = ctx.mod_path.to_vec();
+    child_mod_path.push(unraw_ident(&item_mod.ident));
     if let Some((_, mod_items)) = &item_mod.content {
         for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
             item_mod,
@@ -347,6 +358,7 @@ fn scan_mod_for_concrete_ports(
         )? {
             let mut child_scope = ImportScope::from_items(
                 ctx.crate_ident,
+                &child_mod_path,
                 Some(scope),
                 false,
                 &branch_cfg,
@@ -379,6 +391,7 @@ fn scan_mod_for_concrete_ports(
                 submod_dir: &inner_dir,
                 crate_ident: ctx.crate_ident,
                 rel_file: ctx.rel_file,
+                mod_path: &child_mod_path,
                 catalog: ctx.catalog,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,
@@ -413,6 +426,7 @@ fn scan_mod_for_concrete_ports(
             ctx.crate_ident,
             &mod_file,
             &mod_rel,
+            &child_mod_path,
             is_path_attr,
             Some(scope),
             &branch_cfg,
@@ -449,6 +463,7 @@ fn scan_block_for_concrete_ports(
     } else {
         let mut s = ImportScope::from_items(
             ctx.crate_ident,
+            ctx.mod_path,
             Some(enclosing),
             true,
             inherited_cfg,
@@ -821,6 +836,7 @@ fn scan_macro_tokens_for_concrete_ports(
     if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
         let mut child = ImportScope::from_items(
             ctx.crate_ident,
+            ctx.mod_path,
             Some(scope),
             true,
             inherited_cfg,
@@ -929,6 +945,7 @@ fn scan_macro_for_concrete_ports(
                 submod_dir: inc_dir,
                 crate_ident: ctx.crate_ident,
                 rel_file: &inc_rel,
+                mod_path: ctx.mod_path,
                 catalog: ctx.catalog,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,

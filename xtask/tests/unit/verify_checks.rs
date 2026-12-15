@@ -3610,6 +3610,94 @@ fn composition_root_isolation_rejects_non_root_construction_and_allows_roots_and
 }
 
 #[test]
+fn composition_root_isolation_rejects_file_artifact_store_construction_outside_roots()
+-> Result<(), String> {
+    let dir = TempDir::new("composition-root-file-artifact-store")?;
+    dir.write("crates/symbiote-runtime/Cargo.toml", "[package]\nname = \"symbiote-runtime\"\n")?;
+    dir.write(
+        "crates/symbiote-runtime/src/lib.rs",
+        "pub mod artifact_store;\npub mod file_store;\npub use artifact_store::ArtifactStore;\npub use file_store::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/artifact_store.rs",
+        "pub trait ArtifactStore { fn put(&self); }\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store.rs",
+        concat!(
+            "mod artifact;\n",
+            "pub use self::artifact::FileArtifactStore;\n",
+            "pub struct SessionPersistence;\n",
+            "impl SessionPersistence {\n",
+            "    pub fn open_artifact_store(&self) -> FileArtifactStore { FileArtifactStore::open(\"x\") }\n",
+            "    pub fn open_readonly_artifact_store(&self) -> FileArtifactStore { FileArtifactStore::open_readonly(\"x\") }\n",
+            "}\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        concat!(
+            "use crate::artifact_store::ArtifactStore;\n",
+            "pub struct FileArtifactStore;\n",
+            "impl FileArtifactStore {\n",
+            "    pub fn open(_dir: &str) -> Self { Self }\n",
+            "    pub fn open_readonly(_dir: &str) -> Self { Self }\n",
+            "}\n",
+            "impl ArtifactStore for FileArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write("crates/demo-consumer/src/lib.rs", "pub fn noop() {}\n")?;
+
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+    }];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "crates/symbiote-runtime/src/file_store.rs",
+        allowed_ports: &["FileArtifactStore"],
+    }];
+
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    for (label, snippet) in [
+        (
+            "FileArtifactStore::open",
+            "use symbiote_runtime::FileArtifactStore;\npub fn bad() { let _ = FileArtifactStore::open(\"x\"); }\n",
+        ),
+        (
+            "FileArtifactStore::open_readonly",
+            "pub fn bad() { let _ = symbiote_runtime::FileArtifactStore::open_readonly(\"x\"); }\n",
+        ),
+    ] {
+        dir.write("crates/demo-consumer/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` outside composition roots to fail"))?;
+        assert!(
+            err.contains("crates/demo-consumer/src/lib.rs")
+                && err.contains("symbiote-runtime::FileArtifactStore"),
+            "case `{label}` unexpected error: {err}"
+        );
+    }
+
+    assert!(
+        super::CONCRETE_REAL_WORLD_PORTS.iter().any(|entry| {
+            entry.crate_name == "symbiote-runtime"
+                && entry.type_name == "FileArtifactStore"
+                && entry.defining_file == "crates/symbiote-runtime/src/file_store/artifact.rs"
+        }),
+        "FileArtifactStore must be registered in CONCRETE_REAL_WORLD_PORTS"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn composition_root_isolation_enforces_shrinking_allowlist_and_valid_definitions()
 -> Result<(), String> {
     let dir = setup_composition_root_fixture("composition-root-stale")?;

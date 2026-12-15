@@ -97,6 +97,11 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
         type_name: "FileContextLog",
         defining_file: "crates/symbiote-runtime/src/file_store.rs",
     },
@@ -161,6 +166,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-llm/src/worker.rs",
         allowed_ports: &["SystemClock", "ThreadedHttpTransportSpawner"],
+    },
+    // `SessionPersistence::open_artifact_store` / `open_readonly_artifact_store` facade methods.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-runtime/src/file_store.rs",
+        allowed_ports: &["FileArtifactStore"],
     },
     // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
     CompositionRootAllowance {
@@ -253,6 +263,7 @@ pub(in crate::verify_checks) fn check_composition_root_isolation_with(
                 &crate_ident,
                 &entry,
                 &rel_file,
+                &[],
                 true,
                 None,
                 &CfgExpr::True,
