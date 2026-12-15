@@ -2,7 +2,10 @@
 
 This file records Dan's ratified engineering preferences for `symbiote`.
 Preferences migrate upward into automated Clippy, `dylint`, `xtask verify`, or
-Verus gates over time.
+Verus gates over time. Every ratified entry carries structured provenance
+(`origin_task`, `enforcement_owner` with explicit `active` or
+`planned (<TASK-ID>)` status, and `Revisit when:`), enforced mechanically by
+`cargo xtask verify`.
 
 ## 1. Domain Modeling and Verification
 
@@ -10,6 +13,11 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+    - `origin_task`: `T-PETRI` (initial preferences ratification `20f0b849`).
+    - `enforcement_owner`: `xtask verify` (`check_verin_crates_enable_verus`,
+      `check_verus_feature_forwarding`) and `cargo xtask verus` (`active`).
+    - `Revisit when:` `verin` is retired or a stronger proof-carrying domain
+      modeling framework replaces Verus.
 - **Tightest integer and `NonZero*` backing for `#[verin::domain]`:** Always
     pick the smallest integer width that covers the declared `min..=max` range
     (for example, `u16` for `0..=65_535` such as `CausalDepth`, `u32` for
@@ -18,6 +26,13 @@ Verus gates over time.
     `NonZeroU32`, `NonZeroU64`, etc.), which `verin` supports natively across
     Verus, `const_new`, and `proptest`, minimizing representable state space and
     eliminating `Option<T>` size overhead.
+    - `origin_task`: `T-MODEL-NONZERO-DOMAINS` (ratified in `04711006`,
+      `6ba08e88`).
+    - `enforcement_owner`: `prose/rubric` (`active`); `xtask verify` domain
+      backing width check (`planned (T-MODEL-NONZERO-DOMAINS)`).
+    - `Revisit when:` `verin` automatically infers minimal integer and
+      `NonZero*` backing types from declared bounds or the active AST check
+      supersedes manual review.
 - **Zero primitive obsession inside the inner system:** Confine raw primitives
     (`String`, bare integers, raw booleans, raw paths/bytes) to outer system
     boundaries (ingress/egress wire DTOs, CLI parsing, and syscall/FFI
@@ -28,7 +43,15 @@ Verus gates over time.
     (report mode); blocking enforcement via
     `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
     explicit boundary modules is planned
-    (`T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP`).
+    (`T-MODEL-CLOSED-STORE-AND-TICK-OUTCOMES`).
+    - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
+      `T-SDLC-RATCHET-W2`).
+    - `enforcement_owner`: `cargo xtask primitive-audit` report mode (`active`);
+      blocking `--strict` enforcement
+      (`planned (T-MODEL-CLOSED-STORE-AND-TICK-OUTCOMES)`).
+    - `Revisit when:` all inner crates reach zero findings under
+      `cargo xtask primitive-audit --strict` or a typed compiler lint replaces
+      `ast-grep` scanning.
 - **Verus constraint completeness (`state-space-minimization`):** Apply
     `state-space-minimization` and `state-space-minimization-formal` to every
     data model and function signature. Always specify `requires` when a
@@ -40,6 +63,11 @@ Verus gates over time.
     invariant. Always declare a `#[verifier::type_invariant]` whenever a smart
     constructor constrains inner values more tightly than the raw inner types
     permit.
+    - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `55324492`,
+      `79dda6d2`).
+    - `enforcement_owner`: `prose/rubric` and `cargo xtask verus` (`active`).
+    - `Revisit when:` Verus or a custom `dylint` pass mechanically detects
+      missing `requires`/`ensures` clauses and omitted type invariants.
 - **Proof-preserving unwrappers and accessors:** Verus verifies `exec`
     functions modularly and never inherits callee `ensures` through thin
     wrapper functions. Verus carries a return type's own
@@ -54,20 +82,48 @@ Verus gates over time.
     and declare `ensures` clauses matching the full set of constraints known
     from the type's provenance (exact view/value relation and every carried
     invariant, never a weakened subset).
+    - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `0f53a1b8`,
+      `c9b301e1`).
+    - `enforcement_owner`: `prose/rubric` and `cargo xtask verus` (`active`).
+    - `Revisit when:` Verus automatically propagates `Self`'s
+      `#[verifier::type_invariant]` across thin wrapper methods onto raw return
+      types.
 - **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the
     compiler across declared feature combinations in `cargo xtask verus`.
+    - `origin_task`: `T-BUG-CONTEXT-VERUS-SERDE` (ratified in `6fce561c`).
+    - `enforcement_owner`: `cargo xtask verus` and `cargo xtask check`
+      (`active`).
+    - `Revisit when:` `verus_keep_ghost` splits are removed across the
+      workspace or Verus no longer requires duplicate trait impls.
 - **Sparing Lean at the edges:** Reserve Lean for subtle cross-cutting edge
     laws that outgrow local Verus proofs.
+    - `origin_task`: `T-PETRI` (initial preferences ratification `20f0b849`).
+    - `enforcement_owner`: `prose/rubric` (`active`).
+    - `Revisit when:` cross-cutting protocol laws routinely outgrow Verus and
+      justify a mandatory Lean verification gate.
 - **Gherkin first:** Write behavioral `.feature` scenarios before
     implementation code, cross-check and iterate until code and spec agree at
     each medium's level of specificity, and bind 100% of `@TAG` scenarios to
     executable tests.
+    - `origin_task`: `T-BACKFILL-GHERKIN-PARITY` (ratified in `421a89bb`,
+      hardened in `T-VERIFY-GATE-AND-DOC-HONESTY` and
+      `T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING`).
+    - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`,
+      `check_gherkin_no_implementation_leakage`) (`active`).
+    - `Revisit when:` behavioral contracts migrate to another executable
+      specification format that preserves 100% scenario-to-test binding.
 - **Oracle honesty:** Replay-confluence oracles and fingerprints must compare
     raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
     normalization that masks arrival-order divergence, and must cover every
     arrival-order-invariant `ExecutionView` accessor.
+    - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `53e41ae9`).
+    - `enforcement_owner`: `xtask verify` (`check_no_oracle_fingerprint_sort`)
+      (`active`); full oracle independence audit
+      (`planned (T-VERIFY-SIM-ORACLE-INDEPENDENCE)`).
+    - `Revisit when:` `ExecutionView` outputs are canonically ordered by type
+      invariant and proven arrival-order invariant directly in Verus.
 - **Exhaustive enum matching in `symbiote-sim` — planned
     (`T-VERIFY-SIM-EXHAUSTIVE-MATCH`):** Enforce
     `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
@@ -77,6 +133,11 @@ Verus gates over time.
     updated. Permit explicit Rust 2024
     `#[expect(clippy::wildcard_enum_match_arm, reason = "...")]` strictly for
     genuinely non-exhaustive external enums (such as `std::io::ErrorKind`).
+    - `origin_task`: `T-VERIFY-SIM-EXHAUSTIVE-MATCH` (ratified in `0e6ece44`).
+    - `enforcement_owner`: `clippy` (`clippy::wildcard_enum_match_arm` in
+      `crates/symbiote-sim`) (`planned (T-VERIFY-SIM-EXHAUSTIVE-MATCH)`).
+    - `Revisit when:` `crates/symbiote-sim` enables the lint as active or
+      replaces hand-written dispatch matches with generated exhaustive tables.
 - **Mechanical `@DST` contract tags — planned (`T-VERIFY-DST-FEATURE-TAGS`):**
     Tag observable contract scenarios governed by DST oracles (exit codes,
     refusal semantics, status or disposition classification, caps and limits,
@@ -84,25 +145,57 @@ Verus gates over time.
     `spec/features/*.feature`. Once active, any change to a `@DST`-tagged
     scenario requires updating and verifying the bound `crates/symbiote-sim`
     oracle in the same task, enforced mechanically by `cargo xtask verify`.
+    - `origin_task`: `T-VERIFY-DST-FEATURE-TAGS` (ratified in `0e6ece44`).
+    - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`
+      `@DST` linkage) (`planned (T-VERIFY-DST-FEATURE-TAGS)`).
+    - `Revisit when:` DST oracles are generated directly from Gherkin
+      `.feature` scenarios rather than bound via explicit `@DST` tags.
 - **Shared constructive and bimodal generators:** Place constructive and
     bimodal `proptest` generators behind each owning crate's `proptest` feature
     surface so crate proptests, RTI, and DST share and continuously strengthen
     the same generators instead of duplicating static test topologies.
+    - `origin_task`: `T-DST-GEN-VARIANCE` (ratified in `74305db9`).
+    - `enforcement_owner`: `prose/rubric` and `test/proof` (`active`).
+    - `Revisit when:` a workspace-wide generator registry or custom lint
+      mechanically rejects duplicated domain generators outside owning crates.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
     mechanical checks avoid false positives on external adapter boundaries).
+    - `origin_task`: `T-VERIFY-RATCHET` (ratified in `20f0b849`, layer-scoped
+      in `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
+    - `enforcement_owner`: `xtask verify` (`check_glossary_forbidden_synonyms`)
+      (`active`).
+    - `Revisit when:` a sentence-level STE and glossary linter replaces
+      token-level synonym checking or domain boundaries are restructured.
 
 ## 2. Architecture and Modularity
 
 - **Framework of deep libraries:** Design the harness as independently useful
     deep modules assembled into a thin application binary.
+    - `origin_task`: `T-APP` (initial preferences ratification `20f0b849`).
+    - `enforcement_owner`: `xtask verify` (`check_architecture_doc_parity`,
+      `check_crate_tier_dependencies`) and `prose/rubric` (`active`).
+    - `Revisit when:` Symbiote stops targeting independently reusable library
+      crates or intentionally consolidates its crate DAG.
 - **Strict layer isolation:** Keep Tier 0 libraries (`symbiote-petri`,
     `symbiote-event-log`, `symbiote-context`) mutually independent and free of
     harness vocabulary.
+    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`
+      and `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
+    - `enforcement_owner`: `xtask verify` (`check_tier0_isolation`,
+      `check_crate_tier_dependencies`) (`active`).
+    - `Revisit when:` Tier 0 crates merge or the layered architecture in
+      `docs/architecture.md` is formally revised.
 - **Injectable I/O and DST seams:** Keep Tiers 0 and 1 pure and Sans-I/O so
     Deterministic Simulation Testing runs the exact production kernel and
     scheduler under seeded faults.
+    - `origin_task`: `T-RUNTIME` (ratified in `20f0b849`, enforced in
+      `T-VERIFY-PORT-PARITY`).
+    - `enforcement_owner`: `xtask verify` (`check_port_parity`,
+      `check_composition_root_isolation`) and `test/proof` (`active`).
+    - `Revisit when:` deterministic simulation runs inside a deterministic OS
+      hypervisor that removes the need for injectable port traits.
 - **Composition-root isolation for concrete ports:** Maintain a canonical closed
     manifest of injectable port traits (`RuntimeEnv`, `ClockPort`, `WorkerPort`,
     `ProcessRunner`, `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
@@ -114,38 +207,91 @@ Verus gates over time.
     explicit allowlist of composition roots. Non-root library and application
     code must accept injected port traits, enforced mechanically by
     `cargo xtask verify`.
+    - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`).
+    - `enforcement_owner`: `xtask verify` (`check_port_parity`,
+      `check_composition_root_isolation`) (`active`).
+    - `Revisit when:` Rust module visibility or sealed composition-root tokens
+      make concrete port construction outside composition roots a compile error.
 
 ## 3. Code Quality and Tooling
 
 - **Zero `unsafe`:** Enforce `#![forbid(unsafe_code)]` everywhere.
+    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
+    - `enforcement_owner`: `type` (`#![forbid(unsafe_code)]`) and `xtask verify`
+      (`check_rust_hygiene`, `check_tcb_manifest`) (`active`).
+    - `Revisit when:` a verified FFI or SIMD path proves impossible in safe Rust
+      and receives explicit ratification plus TCB manifest coverage.
 - **Zero Python:** Implement all repo checks and helpers in Rust (`xtask`) or
     strict POSIX/bash wrappers.
+    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
+    - `enforcement_owner`: `xtask verify` (`check_no_python`) (`active`).
+    - `Revisit when:` an indispensable verification tool exists only in Python
+      with no viable Rust or POSIX/bash substitute.
 - **Mirror `vs-next` repo baseline:** Use `cargo xtask` router, `mado`
     Markdown linting, strict Clippy (`all`, `pedantic`, no `unwrap`/`expect`/
     `panic`/`todo`/`unimplemented`/`unreachable`), and tiered verification.
+    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
+    - `enforcement_owner`: `clippy`, `cargo xtask docs`, and `cargo xtask ci`
+      (`active`).
+    - `Revisit when:` Symbiote intentionally diverges from `vs-next` repo
+      conventions and ratifies a standalone baseline.
 - **Automate preferences via `dylint`:** Candidate custom rules observed during
     execution are logged in task handoffs and promoted into `dylint` lints with
     auto-fixes wherever safe.
+    - `origin_task`: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`
+      (ratified in `20f0b849`).
+    - `enforcement_owner`: `prose/rubric` (`active`); workspace `dylint` harness
+      (`planned (T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE)`).
+    - `Revisit when:` `dylint` is either adopted in CI or formally retired in
+      favor of `xtask verify` and built-in Clippy lints.
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
     Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
     fail automatically once the underlying issue is removed.
+    - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `421a89bb`).
+    - `enforcement_owner`: `clippy` (`clippy::allow_attributes_without_reason`)
+      and `prose/rubric` (`active`).
+    - `Revisit when:` `clippy::allow_attributes` is enabled as `deny` across all
+      workspace crates and `xtask` with zero exemptions.
 - **No silent fallback or error swallowing:** Never swallow a fallible `Result`
     (such as `EventLogStore::load_snapshot()` or domain `try_new` constructors)
     with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
     in production code or tests to bypass `clippy::unwrap_used` or mask invalid
     state. Propagate errors with `?` or fail loudly.
+    - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `421a89bb`, generalized in
+      `c3b3eec4`).
+    - `enforcement_owner`: `xtask verify`
+      (`check_no_load_snapshot_unwrap_or_default`) and `prose/rubric`
+      (`active`).
+    - `Revisit when:` a custom `dylint` or Clippy lint mechanically bans
+      fallible `Result` fallback swallowing across the entire workspace.
 - **Typed errors with `thiserror` (no `anyhow`) — planned
     (`T-REFACTOR-THISERROR`):** Model errors as explicit, exhaustive enums using
     `thiserror` across library and application crates; never introduce `anyhow`
     (enforcement via `.cargo/deny.toml` is planned (`T-REFACTOR-THISERROR`)).
+    - `origin_task`: `T-REFACTOR-THISERROR` (ratified in `07a941f3`).
+    - `enforcement_owner`: `prose/rubric` (`active`); `.cargo/deny.toml` ban on
+      `anyhow` (`planned (T-REFACTOR-THISERROR)`).
+    - `Revisit when:` all workspace crates adopt `thiserror` and
+      `.cargo/deny.toml` blocks `anyhow` mechanically.
 - **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
     and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
     `verin` typed value parsers instead of hand-rolled argument loops.
+    - `origin_task`: `T-APP` (ratified in `07a941f3`).
+    - `enforcement_owner`: `type` (`apps/symbiote` `clap` parser) and
+      `prose/rubric` (`active`).
+    - `Revisit when:` `apps/symbiote` outgrows `clap` derive ergonomics or
+      migrates to an alternative typed CLI parser.
 - **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
     primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
     `symbiote` (`[[bin]] name = "symbiote"`) as an alias from the same
     `apps/symbiote` package.
+    - `origin_task`: `T-APP` (ratified in `39161d02`, alias added in
+      `6ba08e88`).
+    - `enforcement_owner`: `test/proof` (`apps/symbiote` manifest and `@APP`
+      CLI tests) (`active`).
+    - `Revisit when:` the `symbiote` alias is retired after deprecation or
+      package distribution renames the primary executable.
 
 ## 4. Planning and Task Prioritization
 
@@ -169,17 +315,35 @@ Verus gates over time.
     1. **Refactoring and cleanup** (behavior-preserving structural
        improvements).
     1. **New features and system extensions.**
+    - `origin_task`: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` (ratified in
+      `52d90ba9`, `ba457165`, `b5c86507`).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
+      pre-context planning) (`active`).
+    - `Revisit when:` Symbiote reaches steady-state production where new
+      capability delivery outweighs foundational verification hardening.
 - **Task prioritization tie-breaker (`atomic-changes` verb order):** Within any
     priority tier, when dependencies, severity, blocking impact, and risk are
     equal, break ties using the canonical `atomic-changes`
     transformation-priority verb order: `Remove`, `Fix`, `Move`, `Rename`,
     `Refactor`, `Change`, `Add`, `Upgrade`, `Downgrade`.
+    - `origin_task`: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` (ratified in
+      `52d90ba9`).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
+      pre-context planning) (`active`).
+    - `Revisit when:` `dag-chart` adds an automated priority ranker or
+      `atomic-changes` revises its canonical verb order.
 - **Preferred bug-fix shape (tighter type over runtime check):** Prefer fixing
     a bug by tightening the type, closed enum, typestate, or Verus invariant so
     the buggy state fails to compile rather than layering a runtime guard onto
     a loose representation. When a tighter representation causes an existing
     bug to fail compilation, land the representation change and the fix
     together in one atomic commit.
+    - `origin_task`: `T-BUG-BUDGET-STATUS-AND-FLOOD` (ratified in `ba457165`,
+      `b5c86507`).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
+      pre-context and post-context review) (`active`).
+    - `Revisit when:` core domain transitions are exhaustively encoded in types
+      and remaining defects are strictly external I/O failures.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into
@@ -187,3 +351,8 @@ Verus gates over time.
     construction-time witness in the DST as the graduation exit check, and
     delete the runtime oracle assertion only once mutation testing proves the
     type or proof makes it redundant.
+    - `origin_task`: `T-DST-GEN-AND-ORACLE-HARDENING` (ratified in `b5c86507`).
+    - `enforcement_owner`: `prose/rubric` and `test/proof` (`crates/symbiote-sim`
+      DST and Verus) (`active`).
+    - `Revisit when:` DST oracles are synthesized automatically from formal
+      specs rather than discovered empirically.
