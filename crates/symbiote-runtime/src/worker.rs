@@ -315,11 +315,7 @@ pub trait WorkerPort<Item> {
     /// `EventLogStore` or binding a fresh `Session`.
     #[must_use]
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacknowledged_report().is_some() {
-            WorkerRetentionState::RetainingWork
-        } else {
-            WorkerRetentionState::Clean
-        }
+        retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
     }
 
     /// Verify without mutating state whether this worker is compatible with `expected`.
@@ -422,6 +418,14 @@ pub enum ReportOrderError {
         /// Target `JobId`.
         job: JobId,
     },
+}
+
+const fn retention_state_from_unacknowledged(has_unacknowledged: bool) -> WorkerRetentionState {
+    if has_unacknowledged {
+        WorkerRetentionState::RetainingWork
+    } else {
+        WorkerRetentionState::Clean
+    }
 }
 
 impl fmt::Display for ReportOrderError {
@@ -641,11 +645,11 @@ impl<Item> PerJobReportOrderer<Item> {
 
     /// Acknowledge and retire the currently delivered report when it belongs to `job`.
     pub fn acknowledge(&mut self, job: JobId) {
-        if self.unacknowledged.as_ref().is_some_and(|entry| entry.report.job_id() == job)
-            && let Some(retired) = self.unacknowledged.take()
-            && let Some(state) = self.per_job.get_mut(&job)
-        {
-            state.last_acknowledged = Some(retired.seq);
+        if let Some(retired) = self.unacknowledged.take_if(|entry| entry.report.job_id() == job) {
+            let _ = self
+                .per_job
+                .entry(job)
+                .and_modify(|state| state.last_acknowledged = Some(retired.seq));
         }
     }
 

@@ -521,7 +521,14 @@ impl ProducerDescriptor {
         artifacts: &A,
         digest: &ArtifactDigest,
     ) -> ProducerDescriptorLookup {
-        let bytes = match artifacts.get(digest) {
+        Self::decode_checked_lookup(artifacts.get(digest), digest)
+    }
+
+    fn decode_checked_lookup(
+        lookup: ArtifactLookup,
+        digest: &ArtifactDigest,
+    ) -> ProducerDescriptorLookup {
+        let bytes = match lookup {
             ArtifactLookup::Available(bytes) => bytes,
             ArtifactLookup::Unavailable(status) => {
                 return ProducerDescriptorLookup::Unavailable(status);
