@@ -201,7 +201,7 @@ fn petri_04_rejects_structural_bounds_and_declarations() -> TestResult {
     assert!(PetriNetError::EmptyPlaces.to_string().contains("at least one place"));
 
     let too_many_places_vec: Vec<PlaceId> =
-        (1..=u16::try_from(MAX_PLACES + 1).unwrap_or(257)).map(p).collect();
+        (1..=u16::try_from(MAX_PLACES + 1).unwrap_or(u16::MAX)).map(p).collect();
     let too_many_places: Result<PetriNet<&str>, PetriNetError> =
         PetriNet::try_new(too_many_places_vec, vec![]);
     assert_eq!(
@@ -213,11 +213,11 @@ fn petri_04_rejects_structural_bounds_and_declarations() -> TestResult {
     }
 
     let too_many_transitions_vec: Vec<Transition<&str>> = (1..=u16::try_from(MAX_TRANSITIONS + 1)
-        .unwrap_or(257))
+        .unwrap_or(u16::MAX))
         .filter_map(|i| {
             Transition::try_atomic(
                 t(i),
-                vec![InputPort::dependency(p(1), Some(g(i)))],
+                vec![InputPort::dependency(p(1), Some(g(((i - 1) % 1024) + 1)))],
                 vec![p(2)],
                 "x",
             )
@@ -1034,16 +1034,17 @@ fn petri_12_splice_rejects_bound_overflows() -> TestResult {
         .contains("output count 80")
     );
 
-    // PlaceLimitExceeded: build a chain with MAX_PLACES (256) places and splice a 2-place child.
+    // PlaceLimitExceeded: build a chain with MAX_PLACES places and splice a 2-place child.
     let chain_places: Vec<PlaceId> =
-        (1..=u16::try_from(MAX_PLACES).unwrap_or(256)).map(p).collect();
-    let chain_transitions: Vec<Transition<&str>> = (1..u16::try_from(MAX_PLACES).unwrap_or(256))
+        (1..=u16::try_from(MAX_PLACES).unwrap_or(u16::MAX)).map(p).collect();
+    let chain_transitions: Vec<Transition<&str>> = (1..u16::try_from(MAX_PLACES)
+        .unwrap_or(u16::MAX))
         .filter_map(|i| Transition::try_atomic(t(i), vec![dep_un(p(i))], vec![p(i + 1)], "s").ok())
         .collect();
     let max_place_wf = WorkflowNet::try_new(
         PetriNet::try_new(chain_places, chain_transitions)?,
         p(1),
-        p(u16::try_from(MAX_PLACES).unwrap_or(256)),
+        p(u16::try_from(MAX_PLACES).unwrap_or(u16::MAX)),
         vec![],
     )?;
     let err_places = max_place_wf.splice(t(1), &simple_wf()?);
@@ -1058,7 +1059,7 @@ fn petri_12_splice_rejects_bound_overflows() -> TestResult {
     );
 
     // TransitionLimitExceeded: 2 places with MAX_TRANSITIONS guarded branches, splice 1-transition child.
-    let many_tr: Vec<Transition<&str>> = (1..=u16::try_from(MAX_TRANSITIONS).unwrap_or(256))
+    let many_tr: Vec<Transition<&str>> = (1..=u16::try_from(MAX_TRANSITIONS).unwrap_or(u16::MAX))
         .filter_map(|i| {
             Transition::try_atomic(
                 t(i),

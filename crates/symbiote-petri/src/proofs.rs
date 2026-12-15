@@ -1189,7 +1189,7 @@ verin::verus! {
         }
     }
 
-    /// Prove that scope-wide logical place and transition budgets (`<= 256`) bound the actual
+    /// Prove that scope-wide logical place and transition budgets (`<= 1024`) bound the actual
     /// reserved place and transition identifier slices so `allocate_fresh_place_ids` and
     /// `allocate_fresh_transition_ids` always satisfy their exact-cardinality postconditions.
     pub proof fn isolated_splice_fresh_ids_fit(
@@ -1204,13 +1204,13 @@ verin::verus! {
     )
         requires
             forall|i: int| 0 <= i < cont_places.len() ==> (#[trigger] cont_places[i]).len() >= 2,
-            active_places.len() + spec_sum_logical_places(cont_places) <= 256,
-            child_places <= 256,
+            active_places.len() + spec_sum_logical_places(cont_places) <= 1024,
+            child_places <= 1024,
             existing_places_raw.len() <= active_places.len() + spec_sum_physical_places(cont_places),
             existing_transitions_raw.len() <= active_transitions + cont_transitions,
-            active_transitions + cont_transitions + child_transitions <= 256,
+            active_transitions + cont_transitions + child_transitions <= 1024,
         ensures
-            cont_places.len() <= 256,
+            cont_places.len() <= 1024,
             existing_places_raw.len() + child_places <= 4096,
             spec_fresh_count_in_range(existing_places_raw, 1, 4096) >= child_places,
             existing_transitions_raw.len() + child_transitions <= 4096,

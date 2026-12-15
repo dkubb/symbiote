@@ -69,11 +69,11 @@ pub struct PlanTopology {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledBudget {
-    /// Exact `Place` count in `2..=256`.
-    #[verin(2..=256)]
+    /// Exact `Place` count in `2..=1024`.
+    #[verin(2..=1024)]
     places: usize,
-    /// Exact `Transition` count in `1..=256`.
-    #[verin(1..=256)]
+    /// Exact `Transition` count in `1..=1024`.
+    #[verin(1..=1024)]
     transitions: usize,
     /// Synthetic `PlanFork` `Transition` count (`0` or `1`).
     #[verin(0..=1)]
@@ -85,10 +85,10 @@ pub struct CompiledBudget {
 
 verin::verus! {
     /// Local mirror of `symbiote_petri::MAX_PLACES` verified at compile time.
-    pub const PETRI_MAX_PLACES: usize = 256;
+    pub const PETRI_MAX_PLACES: usize = 1024;
 
     /// Local mirror of `symbiote_petri::MAX_TRANSITIONS` verified at compile time.
-    pub const PETRI_MAX_TRANSITIONS: usize = 256;
+    pub const PETRI_MAX_TRANSITIONS: usize = 1024;
 
     /// Local mirror of `symbiote_petri::MAX_INPUT_PORTS` verified at compile time.
     pub const PETRI_MAX_INPUT_PORTS: usize = 64;
@@ -105,8 +105,8 @@ verin::verus! {
     /// Local mirror of `FIRST_TASK_CAPABILITY_ID` (`1001`).
     pub const PLAN_FIRST_TASK_CAP: u16 = 1001;
 
-    /// Local mirror of `LAST_TASK_CAPABILITY_ID` (`1256`).
-    pub const PLAN_LAST_TASK_CAP: u16 = 1256;
+    /// Local mirror of `LAST_TASK_CAPABILITY_ID` (`2024`).
+    pub const PLAN_LAST_TASK_CAP: u16 = 2024;
 
     impl PlanTopology {
         /// Specification predicate enforcing finite simple DAG structural invariants:
@@ -476,7 +476,6 @@ verin::verus! {
         let max_out_degree = *topology.max_out_degree();
 
         if tasks == 0
-            || tasks > PETRI_MAX_TRANSITIONS
             || edges > PETRI_MAX_PLACES
             || max_in_degree > PETRI_MAX_INPUT_PORTS
             || max_out_degree > PETRI_MAX_OUTPUT_PLACES
@@ -610,7 +609,7 @@ verin::verus! {
     }
 
     /// Map a canonical topological task index (`0..PETRI_MAX_TRANSITIONS`) to its
-    /// raw `CapabilityId` value (`1001..=1256`), guaranteed disjoint from
+    /// raw `CapabilityId` value (`1001..=2024`), guaranteed disjoint from
     /// `CAP_PLAN_FORK` (`1`) and `CAP_PLAN_JOIN` (`2`).
     #[inline]
     #[must_use]
@@ -1513,7 +1512,7 @@ mod tests {
                     (6, 4, 1, 1),
                     (8, 5, 1, 1),
                     (10, 6, 1, 1),
-                    (256, 254, 1, 1),
+                    (1024, 1022, 1, 1),
                 ] {
                     let budget = CompiledBudget::try_new(places, transitions, fork, join);
                     assert_eq!(
@@ -1567,9 +1566,9 @@ mod tests {
                 }
 
                 assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
-                assert!(CompiledBudget::try_new(257, 1, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(1025, 1, 0, 0).is_err());
                 assert!(CompiledBudget::try_new(2, 0, 0, 0).is_err());
-                assert!(CompiledBudget::try_new(2, 257, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(2, 1025, 0, 0).is_err());
                 assert!(CompiledBudget::try_new(2, 4, 2, 0).is_err());
                 assert!(CompiledBudget::try_new(2, 4, 0, 2).is_err());
             }
@@ -1673,17 +1672,8 @@ mod tests {
             let valid_but_uncompilable = [
                 // Empty DAG.
                 (0, 0, 0, 0, 0, 0),
-                // Tasks exceed PETRI_MAX_TRANSITIONS.
-                (
-                    PETRI_MAX_TRANSITIONS + 1,
-                    0,
-                    PETRI_MAX_TRANSITIONS + 1,
-                    PETRI_MAX_TRANSITIONS + 1,
-                    0,
-                    0,
-                ),
-                // Edges exceed PETRI_MAX_PLACES.
-                (25, PETRI_MAX_PLACES + 1, 1, 1, 24, 24),
+                // Edges exceed PETRI_MAX_PLACES (47 * 46 / 2 = 1081 >= 1025).
+                (47, PETRI_MAX_PLACES + 1, 1, 1, 46, 46),
                 // max_in_degree exceeds PETRI_MAX_INPUT_PORTS.
                 (
                     PETRI_MAX_INPUT_PORTS + 2,
@@ -1722,8 +1712,8 @@ mod tests {
                 ),
                 // Tasks + synthetic fork/join transitions exceed PETRI_MAX_TRANSITIONS.
                 (PETRI_MAX_TRANSITIONS, PETRI_MAX_TRANSITIONS - 2, 2, 2, 1, 1),
-                // 2 + edges exceeds PETRI_MAX_PLACES (24 * 23 / 2 = 276 >= 255).
-                (24, PETRI_MAX_PLACES - 1, 1, 1, 23, 23),
+                // 2 + edges exceeds PETRI_MAX_PLACES (46 * 45 / 2 = 1035 >= 1023).
+                (46, PETRI_MAX_PLACES - 1, 1, 1, 45, 45),
             ];
             for (tasks, edges, roots, leaves, max_in, max_out) in valid_but_uncompilable {
                 let topo = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out);
@@ -1744,7 +1734,7 @@ mod tests {
             assert_eq!(task_capability_raw(0), Some(PLAN_FIRST_TASK_CAP));
             assert_eq!(
                 task_capability_raw(PETRI_MAX_TRANSITIONS - 1),
-                Some(PLAN_FIRST_TASK_CAP + 255)
+                Some(PLAN_FIRST_TASK_CAP + 1023)
             );
             assert_eq!(task_capability_raw(PETRI_MAX_TRANSITIONS), None);
             assert_eq!(task_capability_raw(usize::MAX), None);
@@ -1868,13 +1858,13 @@ mod proptests {
             proptest! {
                 #[test]
                 fn matches_bounds_and_requires_task_transition(
-                    places in 0usize..=260,
-                    transitions in prop_oneof![0usize..=8, 9usize..=260],
+                    places in prop_oneof![0usize..=16, (PETRI_MAX_PLACES - 8)..=(PETRI_MAX_PLACES + 4)],
+                    transitions in prop_oneof![0usize..=8, (PETRI_MAX_TRANSITIONS - 8)..=(PETRI_MAX_TRANSITIONS + 4)],
                     fork in 0usize..=3,
                     join in 0usize..=3,
                 ) {
-                    let fields_ok = (2..=256).contains(&places)
-                        && (1..=256).contains(&transitions)
+                    let fields_ok = (2..=PETRI_MAX_PLACES).contains(&places)
+                        && (1..=PETRI_MAX_TRANSITIONS).contains(&transitions)
                         && fork <= 1
                         && join <= 1;
                     let has_task = fork + join < transitions;
@@ -1891,7 +1881,7 @@ mod proptests {
 
                 #[test]
                 fn enforces_missing_task_boundary_around_fork_plus_join(
-                    places in 2usize..=256,
+                    places in 2usize..=PETRI_MAX_PLACES,
                     fork in 0usize..=1,
                     join in 0usize..=1,
                     delta in 0usize..=6,
@@ -1922,8 +1912,8 @@ mod proptests {
     proptest! {
         #[test]
         fn budget_never_exceeds_petri_limits(
-            tasks in 0usize..=270,
-            edges in 0usize..=270,
+            tasks in prop_oneof![0usize..=64, (PETRI_MAX_TRANSITIONS - 16)..=PETRI_MAX_TRANSITIONS],
+            edges in prop_oneof![0usize..=64, (PETRI_MAX_PLACES - 16)..=(PETRI_MAX_PLACES + 16)],
             roots in 0usize..=70,
             leaves in 0usize..=70,
             max_in in 0usize..=70,
@@ -1954,7 +1944,10 @@ mod proptests {
         }
 
         #[test]
-        fn capability_mapping_is_strictly_increasing(i in 0usize..255, delta in 1usize..=255) {
+        fn capability_mapping_is_strictly_increasing(
+            i in 0usize..(PETRI_MAX_TRANSITIONS - 1),
+            delta in 1usize..=PETRI_MAX_TRANSITIONS,
+        ) {
             let j = i + delta;
             if j < PETRI_MAX_TRANSITIONS {
                 let ci = task_capability_raw(i);

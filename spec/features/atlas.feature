@@ -46,12 +46,12 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
 
     @ATLAS-07
     Scenario: Sequence combinator builds a linear WorkflowNet and rejects empty or oversized inputs
-      Given action lists of length 0, 3, 255, and 256
+      Given action lists of length 0, 3, 1023, and 1024
       When the sequence combinator runs on each action list
       Then length 3 produces a linear WorkflowNet with 4 places and 3 transitions
-      And length 255 succeeds at the maximum Place limit
+      And length 1023 succeeds at the maximum Place limit
       And length 0 fails with an empty-steps rejection
-      And length 256 fails with a place-limit-exceeded rejection
+      And length 1024 fails with a place-limit-exceeded rejection
 
     @ATLAS-08
     Scenario: Fan-out-join combinator forks parallel branches and rejoins in declared branch order

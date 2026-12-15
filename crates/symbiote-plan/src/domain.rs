@@ -23,8 +23,8 @@ pub const CAP_PLAN_JOIN: CapabilityId = CapabilityId::const_new::<2>();
 /// First `CapabilityId` value assigned to compiled `PlanTask` transitions (`1001`).
 pub const FIRST_TASK_CAPABILITY_ID: u16 = 1001;
 
-/// Last `CapabilityId` value assignable to compiled `PlanTask` transitions (`1256`).
-pub const LAST_TASK_CAPABILITY_ID: u16 = 1256;
+/// Last `CapabilityId` value assignable to compiled `PlanTask` transitions (`2024`).
+pub const LAST_TASK_CAPABILITY_ID: u16 = 2024;
 
 /// Bounded UTF-8 YAML document representing a `dag-chart` task plan (`1..=1_048_576` bytes).
 ///
@@ -461,7 +461,7 @@ mod tests {
             assert_eq!(CAP_PLAN_FORK.as_u16(), 1);
             assert_eq!(CAP_PLAN_JOIN.as_u16(), 2);
             assert_eq!(FIRST_TASK_CAPABILITY_ID, 1001);
-            assert_eq!(LAST_TASK_CAPABILITY_ID, 1256);
+            assert_eq!(LAST_TASK_CAPABILITY_ID, 2024);
             assert_eq!(MAX_PLAN_YAML_BYTES, 1_048_576);
             assert_eq!(MAX_PLAN_TASKS, 1024);
             assert_eq!(MAX_DEPENDS_PER_TASK, 64);

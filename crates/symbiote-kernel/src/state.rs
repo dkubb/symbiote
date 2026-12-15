@@ -7287,7 +7287,8 @@ mod tests {
             fn classifies_admissible_inadmissible_and_missing_pending_splices() {
                 let root_wf = linear_workflow(1, CapabilityId::const_new::<1>());
                 let small_wf = linear_workflow(1, CapabilityId::const_new::<2>());
-                let oversized_wf = linear_workflow(255, CapabilityId::const_new::<3>());
+                let oversized_wf =
+                    linear_workflow(symbiote_petri::MAX_PLACES - 1, CapabilityId::const_new::<3>());
                 let checked = root_wf
                     .and_then(state_with_running_job)
                     .zip(small_wf.zip(oversized_wf))

@@ -183,7 +183,7 @@ impl core::error::Error for BoundedListError {}
 /// Role determines field presence by construction: `PlanFork` carries zero
 /// task metadata or prerequisites, `PlanJoin` carries its validated
 /// [`JoinedLeaves`] (`2..=MAX_INPUT_PORTS` distinct leaves), and `Task`
-/// carries a validated [`BoundTask`] (`capability_id` in `1001..=1256`,
+/// carries a validated [`BoundTask`] (`capability_id` in `1001..=2024`,
 /// unique non-self prerequisites) paired with its resolved [`WorkingDir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledStepSummary {
@@ -196,7 +196,7 @@ pub enum CompiledStepSummary {
     Task {
         /// `TransitionId` inside the compiled `WorkflowNet`.
         transition_id: TransitionId,
-        /// Validated task binding payload (`1001..=1256`, unique non-self prerequisites).
+        /// Validated task binding payload (`1001..=2024`, unique non-self prerequisites).
         task: BoundTask,
         /// Resolved [`WorkingDir`] for executing this `PlanTask`.
         working_dir: WorkingDir,

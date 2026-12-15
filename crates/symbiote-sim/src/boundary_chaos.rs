@@ -1887,70 +1887,91 @@ fn build_live_splice_transitions() -> Option<Vec<Transition<CapabilityId, GuardT
 
 const PLACE_CEILING_HEADROOM: usize = 36;
 const TRANSITION_CEILING_HEADROOM: usize = 14;
+const LIVE_SPLICE_PLACES: usize = 9;
 const LIVE_SPLICE_TRANSITIONS: usize = 6;
 const MAX_GUARD_TAG_RAW: usize = 1024;
+const PLACE_PAD_FANOUT: usize = 64;
 
 const _: () = {
     assert!(MAX_PLACES >= 64 && MAX_PLACES <= 4096);
     assert!(MAX_TRANSITIONS >= 64 && MAX_TRANSITIONS <= 4096);
     assert!(MAX_PLACES <= MAX_TRANSITIONS);
     assert!(
+        (MAX_PLACES - PLACE_CEILING_HEADROOM - LIVE_SPLICE_PLACES).div_ceil(PLACE_PAD_FANOUT + 1)
+            <= PLACE_PAD_FANOUT
+    );
+    assert!(
         MAX_TRANSITIONS - TRANSITION_CEILING_HEADROOM - LIVE_SPLICE_TRANSITIONS < MAX_GUARD_TAG_RAW
     );
 };
 
 fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    // 10 live places + dead-branch padding places = `MAX_PLACES - 36` total places.
+    // 9 live places + 2-level fan-out dead-branch terminal padding = `MAX_PLACES - 36` places
+    // with only O(MAX_PLACES / 64) transitions so replay and splice validation stay fast.
     let p_entry = PlaceId::const_new::<1>();
     let p_a = PlaceId::const_new::<2>();
     let p_exit = PlaceId::const_new::<7>();
     let p_term_a = PlaceId::const_new::<8>();
     let p_term_b = PlaceId::const_new::<9>();
-    let p_pad_start = PlaceId::const_new::<10>();
 
     let total_places_usize = MAX_PLACES - PLACE_CEILING_HEADROOM;
     let total_places = u16::try_from(total_places_usize).ok()?;
+    let pad_places = total_places_usize - LIVE_SPLICE_PLACES;
+    let hub_count = pad_places.div_ceil(PLACE_PAD_FANOUT + 1);
+    let term_pad_count = pad_places - hub_count;
+
     let mut places = Vec::with_capacity(total_places_usize);
     for raw in 1u16..=total_places {
         places.push(PlaceId::try_new(raw).ok()?);
     }
 
     let mut transitions = build_live_splice_transitions()?;
+    let mut terminals = Vec::with_capacity(2 + term_pad_count);
+    terminals.push(p_term_a);
+    terminals.push(p_term_b);
+
+    let hub_start = u16::try_from(LIVE_SPLICE_PLACES + 1).ok()?;
+    let mut hub_places = Vec::with_capacity(hub_count);
+    for offset in 0..hub_count {
+        let raw = hub_start + u16::try_from(offset).ok()?;
+        hub_places.push(PlaceId::try_new(raw).ok()?);
+    }
     transitions.push(
         Transition::try_atomic(
             TransitionId::const_new::<7>(),
             vec![InputPort::dependency(p_a, Some(GuardTag::const_new::<99>()))],
-            vec![p_pad_start],
-            CAP_BND_SPLICE_PAD,
-        )
-        .ok()?,
-    );
-    for idx in 10u16..total_places {
-        let pin = PlaceId::try_new(idx).ok()?;
-        let pout = PlaceId::try_new(idx + 1).ok()?;
-        let tid = TransitionId::try_new(idx - 2).ok()?;
-        transitions.push(
-            Transition::try_atomic(
-                tid,
-                vec![InputPort::dependency(pin, None)],
-                vec![pout],
-                CAP_BND_SPLICE_PAD,
-            )
-            .ok()?,
-        );
-    }
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::try_new(total_places - 2).ok()?,
-            vec![InputPort::dependency(PlaceId::try_new(total_places).ok()?, None)],
-            vec![p_exit],
+            hub_places.clone(),
             CAP_BND_SPLICE_PAD,
         )
         .ok()?,
     );
 
+    let mut next_term_raw = hub_start + u16::try_from(hub_count).ok()?;
+    let base_per_hub = term_pad_count / hub_count;
+    let extra_hubs = term_pad_count % hub_count;
+    for (idx, &hub) in hub_places.iter().enumerate() {
+        let count = base_per_hub + usize::from(idx < extra_hubs);
+        let mut outs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let term = PlaceId::try_new(next_term_raw).ok()?;
+            next_term_raw += 1;
+            outs.push(term);
+            terminals.push(term);
+        }
+        let tid = TransitionId::try_new(8 + u16::try_from(idx).ok()?).ok()?;
+        transitions.push(
+            Transition::try_atomic(
+                tid,
+                vec![InputPort::dependency(hub, None)],
+                outs,
+                CAP_BND_SPLICE_PAD,
+            )
+            .ok()?,
+        );
+    }
+
     let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term_a, p_term_b]).ok()
+    WorkflowNet::try_new(net, p_entry, p_exit, terminals).ok()
 }
 
 fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -2050,7 +2071,7 @@ fn build_splice_race_worker(
 ) -> Result<SimWorker, SimError> {
     let (a_len, b_len, c_len) = match ceiling {
         // Base `MAX_PLACES - 36`: +25 = MAX_PLACES - 11 <= MAX_PLACES; +20 would be MAX_PLACES + 9 (PlaceLimitExceeded); +8 = MAX_PLACES - 3 <= MAX_PLACES.
-        // Transitions: `MAX_PLACES - 38` + 25 + 8 = MAX_PLACES - 5 <= MAX_TRANSITIONS.
+        // Transitions: 6 live + 1 fan-out root + hub_count + 25 + 8 << MAX_TRANSITIONS.
         SpliceCeilingKind::MaxPlaces => (25usize, 20usize, 8usize),
         // Base `MAX_TRANSITIONS - 14`: +12 = MAX_TRANSITIONS - 2 <= MAX_TRANSITIONS; +12 would be MAX_TRANSITIONS + 10 (TransitionLimitExceeded); +2 == MAX_TRANSITIONS.
         SpliceCeilingKind::MaxTransitions => (12usize, 12usize, 2usize),
@@ -2433,7 +2454,7 @@ mod tests {
                             vec![SpliceRejectionReason::PlaceLimitExceeded]
                         );
                         assert!(rep.final_place_count <= MAX_PLACES);
-                        assert!(rep.final_place_count >= 248);
+                        assert!(rep.final_place_count >= MAX_PLACES - 8);
                         assert_eq!(
                             rep.final_context_items,
                             vec![
@@ -2452,7 +2473,7 @@ mod tests {
         }
 
         #[test]
-        fn max_transitions_race_rejects_overflow_and_hits_exact_256_transition_ceiling() {
+        fn max_transitions_race_rejects_overflow_and_hits_exact_transition_ceiling() {
             let mut total_crashes = 0usize;
             let mut total_store_faults = 0usize;
             for seed in 1u64..=12 {

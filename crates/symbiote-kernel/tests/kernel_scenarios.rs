@@ -2472,9 +2472,10 @@ fn kernel_13_reject_splice_clears_inadmissible_expansion_and_enforces_at_most_on
     let ctx1 = ContextId::const_new::<1>();
     let tag = GuardTag::const_new::<1>();
 
-    // 1. Oversized inline expansion exceeding MAX_PLACES (2 + 255 = 257 > 256).
+    // 1. Oversized inline expansion exceeding MAX_PLACES (2 + (MAX_PLACES - 1) > MAX_PLACES).
     let root_wf = linear_chain_workflow(1, CapabilityId::const_new::<1>())?;
-    let oversized_wf = linear_chain_workflow(255, CapabilityId::const_new::<2>())?;
+    let oversized_wf =
+        linear_chain_workflow(symbiote_petri::MAX_PLACES - 1, CapabilityId::const_new::<2>())?;
     let mut d = Driver::new();
     let start_ev = d.start(1, root_wf.clone(), ctx1, tag)?.id();
     let j1 = JobId::const_new::<1>();
@@ -2562,11 +2563,12 @@ fn kernel_13_reject_splice_forbids_admissible_and_handles_concurrent_overflow() 
     let ctx1 = ContextId::const_new::<1>();
     let tag = GuardTag::const_new::<1>();
 
-    // Parallel fork/join with two 130-step expansions: each fits alone (6 + 130 = 136 <= 256),
-    // but admitting the first makes the second overflow (136 + 130 = 266 > 256).
+    // Parallel fork/join with two half-capacity-plus expansions: each fits alone,
+    // but admitting the first makes the second overflow MAX_PLACES.
     let wf = parallel_two_branch_workflow()?;
-    let exp_a = linear_chain_workflow(130, CapabilityId::const_new::<20>())?;
-    let exp_b = linear_chain_workflow(130, CapabilityId::const_new::<21>())?;
+    let half_plus = (symbiote_petri::MAX_PLACES / 2) + 2;
+    let exp_a = linear_chain_workflow(half_plus, CapabilityId::const_new::<20>())?;
+    let exp_b = linear_chain_workflow(half_plus, CapabilityId::const_new::<21>())?;
     let mut d = Driver::new();
     d.start(2, wf, ctx1, tag)?;
     d.run_atomic(
@@ -2717,7 +2719,8 @@ fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() 
     let ctx1 = ContextId::const_new::<1>();
     let tag = GuardTag::const_new::<1>();
     let parent_wf = composite_with_terminal_branch_workflow()?;
-    let oversized_wf = linear_chain_workflow(255, CapabilityId::const_new::<9>())?;
+    let oversized_wf =
+        linear_chain_workflow(symbiote_petri::MAX_PLACES - 1, CapabilityId::const_new::<9>())?;
 
     let mut d = Driver::new();
     d.start(3, parent_wf, ctx1, tag)?;

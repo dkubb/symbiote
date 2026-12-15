@@ -809,7 +809,7 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
     assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(single_place_no_tr).is_ok());
 
     let too_many_places = json!({
-        "places": (1..=u16::try_from(MAX_PLACES + 1).unwrap_or(257)).collect::<Vec<u16>>(),
+        "places": (1..=u16::try_from(MAX_PLACES + 1).unwrap_or(u16::MAX)).collect::<Vec<u16>>(),
         "transitions": []
     });
     assert!(!validate_schema(&net_schema, &too_many_places));
@@ -818,10 +818,10 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
 
     let too_many_transitions = json!({
         "places": [1, 2],
-        "transitions": (1..=u16::try_from(MAX_TRANSITIONS + 1).unwrap_or(257))
+        "transitions": (1..=u16::try_from(MAX_TRANSITIONS + 1).unwrap_or(u16::MAX))
             .map(|id| json!({
                 "id": id,
-                "inputs": [{"place": 1, "kind": "dependency", "guard": id}],
+                "inputs": [{"place": 1, "kind": "dependency", "guard": ((id - 1) % 1024) + 1}],
                 "outputs": [2],
                 "body": {"Atomic": "work"}
             }))

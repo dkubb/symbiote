@@ -505,24 +505,37 @@ fn plan_07_compilation_rejects_empty_and_oversized_subgraphs() -> TestResult {
         Err(CompileError::EmptySubgraph { filter: PlanFilter::Runnable })
     );
 
-    let mut chain_tasks = vec![PlanTask::new(
-        TaskId::from_str("N-000")?,
-        TaskTitle::from_str("Node 0")?,
-        TaskStatus::Pending,
-    )];
-    for i in 1..=MAX_TRANSITIONS {
-        let prev = TaskId::from_str(&format!("N-{:03}", i - 1))?;
-        chain_tasks.push(
+    // (MAX_TRANSITIONS - 1) tasks across two roots and two leaves add synthetic
+    // PlanFork + PlanJoin -> MAX_TRANSITIONS + 1 transitions.
+    let half = MAX_TRANSITIONS / 2;
+    let mut split_tasks = vec![
+        PlanTask::new(TaskId::from_str("A-000")?, TaskTitle::from_str("A0")?, TaskStatus::Pending),
+        PlanTask::new(TaskId::from_str("B-000")?, TaskTitle::from_str("B0")?, TaskStatus::Pending),
+    ];
+    for i in 1..half {
+        let prev = TaskId::from_str(&format!("A-{:03}", i - 1))?;
+        split_tasks.push(
             PlanTask::new(
-                TaskId::from_str(&format!("N-{i:03}"))?,
-                TaskTitle::from_str(&format!("Node {i}"))?,
+                TaskId::from_str(&format!("A-{i:03}"))?,
+                TaskTitle::from_str(&format!("A {i}"))?,
+                TaskStatus::Pending,
+            )
+            .with_depends_on(vec![prev]),
+        );
+    }
+    for i in 1..(MAX_TRANSITIONS - 1 - half) {
+        let prev = TaskId::from_str(&format!("B-{:03}", i - 1))?;
+        split_tasks.push(
+            PlanTask::new(
+                TaskId::from_str(&format!("B-{i:03}"))?,
+                TaskTitle::from_str(&format!("B {i}"))?,
                 TaskStatus::Pending,
             )
             .with_depends_on(vec![prev]),
         );
     }
     assert_eq!(
-        TaskGraph::try_new(chain_tasks)?.compile(PlanFilter::All),
+        TaskGraph::try_new(split_tasks)?.compile(PlanFilter::All),
         Err(CompileError::TransitionLimitExceeded {
             required: MAX_TRANSITIONS + 1,
             max: MAX_TRANSITIONS,
@@ -752,15 +765,15 @@ tasks:
 
 /// Bound to `spec/features/plan.feature` (`@PLAN-11`).
 #[test]
-fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_1256() -> TestResult {
+fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_2024() -> TestResult {
     assert_eq!(FIRST_TASK_CAPABILITY_ID, 1001);
-    assert_eq!(LAST_TASK_CAPABILITY_ID, 1256);
+    assert_eq!(LAST_TASK_CAPABILITY_ID, 2024);
     assert_eq!(PLAN_FIRST_TASK_CAP, FIRST_TASK_CAPABILITY_ID);
     assert_eq!(PLAN_LAST_TASK_CAP, LAST_TASK_CAPABILITY_ID);
 
     assert_eq!(task_capability_raw(0), Some(1001));
-    assert_eq!(task_capability_raw(255), Some(1256));
-    assert_eq!(task_capability_raw(256), None);
+    assert_eq!(task_capability_raw(1023), Some(2024));
+    assert_eq!(task_capability_raw(1024), None);
 
     let task = PlanTask::new(
         TaskId::from_str("T-BOUND")?,
@@ -770,8 +783,8 @@ fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_1256() -> T
 
     let below = CapabilityId::const_new::<1000>();
     let first = CapabilityId::const_new::<1001>();
-    let last = CapabilityId::const_new::<1256>();
-    let above = CapabilityId::const_new::<1257>();
+    let last = CapabilityId::const_new::<2024>();
+    let above = CapabilityId::const_new::<2025>();
 
     assert_eq!(
         BoundTask::try_from_plan_task(below, &task),
@@ -800,7 +813,7 @@ fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_1256() -> T
         assert_eq!(serde_json::from_str::<TaskBinding>(&last_json)?, binding_last);
 
         let below_json = first_json.replace("\"capability_id\":1001", "\"capability_id\":1000");
-        let above_json = last_json.replace("\"capability_id\":1256", "\"capability_id\":1257");
+        let above_json = last_json.replace("\"capability_id\":2024", "\"capability_id\":2025");
         assert!(serde_json::from_str::<TaskBinding>(&below_json).is_err());
         assert!(serde_json::from_str::<TaskBinding>(&above_json).is_err());
     }

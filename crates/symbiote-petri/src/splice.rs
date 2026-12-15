@@ -968,8 +968,20 @@ mod tests {
                                 SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()),
                                 "7",
                             ),
-                            (SpliceError::PlaceLimitExceeded { total: 257, max: 256 }, "257"),
-                            (SpliceError::TransitionLimitExceeded { total: 258, max: 256 }, "258"),
+                            (
+                                SpliceError::PlaceLimitExceeded {
+                                    total: MAX_PLACES + 1,
+                                    max: MAX_PLACES,
+                                },
+                                "1025",
+                            ),
+                            (
+                                SpliceError::TransitionLimitExceeded {
+                                    total: MAX_TRANSITIONS + 2,
+                                    max: MAX_TRANSITIONS,
+                                },
+                                "1026",
+                            ),
                             (
                                 SpliceError::OutputPortLimitExceeded {
                                     transition: TransitionId::const_new::<3>(),
@@ -1915,8 +1927,14 @@ mod proptests {
                             if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
                                 let variants = [
                                     SpliceError::UnknownTargetTransition(tr),
-                                    SpliceError::PlaceLimitExceeded { total: count, max: 256 },
-                                    SpliceError::TransitionLimitExceeded { total: count, max: 256 },
+                                    SpliceError::PlaceLimitExceeded {
+                                        total: count,
+                                        max: MAX_PLACES,
+                                    },
+                                    SpliceError::TransitionLimitExceeded {
+                                        total: count,
+                                        max: MAX_TRANSITIONS,
+                                    },
                                     SpliceError::OutputPortLimitExceeded {
                                         transition: tr,
                                         count,

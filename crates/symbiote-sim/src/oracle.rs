@@ -2304,8 +2304,9 @@ mod tests {
                 CapabilityId::const_new::<4>(),
             )
             .ok();
-            let exp_a = sequence(vec![CapabilityId::const_new::<10>(); 130]).ok();
-            let exp_b = sequence(vec![CapabilityId::const_new::<11>(); 130]).ok();
+            let half_plus = (symbiote_petri::MAX_PLACES / 2) + 2;
+            let exp_a = sequence(vec![CapabilityId::const_new::<10>(); half_plus]).ok();
+            let exp_b = sequence(vec![CapabilityId::const_new::<11>(); half_plus]).ok();
             let ctx = ContextId::const_new::<1>();
             let tag = GuardTag::const_new::<1>();
             let j1 = JobId::const_new::<1>();
@@ -2384,8 +2385,12 @@ mod tests {
                 CapabilityId::const_new::<5>(),
             )
             .ok();
-            let oversized_1 = sequence(vec![CapabilityId::const_new::<10>(); 255]).ok();
-            let oversized_2 = sequence(vec![CapabilityId::const_new::<11>(); 255]).ok();
+            let oversized_1 =
+                sequence(vec![CapabilityId::const_new::<10>(); symbiote_petri::MAX_PLACES - 1])
+                    .ok();
+            let oversized_2 =
+                sequence(vec![CapabilityId::const_new::<11>(); symbiote_petri::MAX_PLACES - 1])
+                    .ok();
             let small = sequence(vec![CapabilityId::const_new::<12>()]).ok();
             let ctx = ContextId::const_new::<1>();
             let tag = GuardTag::const_new::<1>();

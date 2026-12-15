@@ -918,7 +918,7 @@ fn rt_10_nested_composite_executes_terminal_side_branch_identically_to_root() {
 #[test]
 fn rt_11_oversized_inline_splice_rejects_once_and_halts_cleanly() {
     let parent = sequence(vec![CapabilityId::const_new::<1>()]).ok();
-    let child = sequence(vec![CapabilityId::const_new::<2>(); 255]).ok();
+    let child = sequence(vec![CapabilityId::const_new::<2>(); symbiote_petri::MAX_PLACES - 1]).ok();
     let init = Context::try_new(vec!["goal".to_owned()]).ok();
     let checked = parent.zip(child).zip(init).map(|((parent, child), init_ctx)| {
         let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
@@ -978,8 +978,9 @@ fn rt_11_concurrent_splice_overflow_admits_first_and_rejects_second_cleanly() {
         CapabilityId::const_new::<4>(),
     )
     .ok();
-    let exp_a = sequence(vec![CapabilityId::const_new::<10>(); 130]).ok();
-    let exp_b = sequence(vec![CapabilityId::const_new::<11>(); 130]).ok();
+    let half_plus = (symbiote_petri::MAX_PLACES / 2) + 2;
+    let exp_a = sequence(vec![CapabilityId::const_new::<10>(); half_plus]).ok();
+    let exp_b = sequence(vec![CapabilityId::const_new::<11>(); half_plus]).ok();
     let init = Context::try_new(vec!["goal".to_owned()]).ok();
     let checked = wf.zip(exp_a.zip(exp_b)).zip(init).map(|((wf, (exp_a, exp_b)), init_ctx)| {
         let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 4);
@@ -1060,7 +1061,8 @@ fn rt_11_concurrent_splice_overflow_admits_first_and_rejects_second_cleanly() {
 fn rt_11_oversized_terminal_side_branch_splice_rejects_and_completes_session() {
     let wf =
         with_terminal_branch(CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()).ok();
-    let oversized = sequence(vec![CapabilityId::const_new::<9>(); 255]).ok();
+    let oversized =
+        sequence(vec![CapabilityId::const_new::<9>(); symbiote_petri::MAX_PLACES - 1]).ok();
     let init = Context::try_new(vec!["goal".to_owned()]).ok();
     let checked = wf.zip(oversized).zip(init).map(|((wf, oversized), init_ctx)| {
         let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);

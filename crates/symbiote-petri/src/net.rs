@@ -11,10 +11,10 @@ use crate::proofs::{RawInputArc, find_conflict_arc_pair};
 use crate::workflow::WorkflowNet;
 
 /// Maximum number of `Place` entries permitted in one `PetriNet`.
-pub const MAX_PLACES: usize = 256;
+pub const MAX_PLACES: usize = 1024;
 
 /// Maximum number of `Transition` entries permitted in one `PetriNet`.
-pub const MAX_TRANSITIONS: usize = 256;
+pub const MAX_TRANSITIONS: usize = 1024;
 
 /// Maximum number of input ports permitted on one `Transition`.
 pub const MAX_INPUT_PORTS: usize = 64;
@@ -480,8 +480,8 @@ fn validate_conflicts_resolved<A, G: Eq>(
 const _: () = {
     assert!(MAX_INPUT_PORTS == 64);
     assert!(MAX_OUTPUT_PLACES == 64);
-    assert!(MAX_PLACES == 256);
-    assert!(MAX_TRANSITIONS == 256);
+    assert!(MAX_PLACES == 1024);
+    assert!(MAX_TRANSITIONS == 1024);
 };
 
 #[cfg(feature = "schemars")]
@@ -605,9 +605,9 @@ where
 #[schemars(deny_unknown_fields)]
 #[expect(dead_code, reason = "fields exist to derive JsonSchema for PetriNet")]
 struct RawPetriNet<A, G = GuardTag> {
-    #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 256)))]
+    #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 1024)))]
     places: Vec<PlaceId>,
-    #[cfg_attr(feature = "schemars", schemars(length(max = 256)))]
+    #[cfg_attr(feature = "schemars", schemars(length(max = 1024)))]
     transitions: Vec<Transition<A, G>>,
 }
 

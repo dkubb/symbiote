@@ -263,7 +263,7 @@ impl BoundTask {
     /// # Errors
     ///
     /// Returns [`TaskBindingError`] when `capability_id` falls outside
-    /// `FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID` (`1001..=1256`)
+    /// `FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID` (`1001..=2024`)
     /// or `task.depends_on()` violates bound, self-dependency, or uniqueness invariants.
     pub fn try_from_plan_task(
         capability_id: CapabilityId,
@@ -1164,8 +1164,11 @@ mod tests {
             let p1 = PlaceId::const_new::<1>();
             let variants = [
                 CompileError::EmptySubgraph { filter: PlanFilter::Runnable },
-                CompileError::PlaceLimitExceeded { required: 257, max: MAX_PLACES },
-                CompileError::TransitionLimitExceeded { required: 257, max: MAX_TRANSITIONS },
+                CompileError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES },
+                CompileError::TransitionLimitExceeded {
+                    required: MAX_TRANSITIONS + 1,
+                    max: MAX_TRANSITIONS,
+                },
                 CompileError::InputPortLimitExceeded { count: 65, max: MAX_INPUT_PORTS },
                 CompileError::OutputPortLimitExceeded {
                     task_id: Some(t1),
@@ -1387,13 +1390,22 @@ mod tests {
                 })
             );
 
-            // 257-node linear chain overflows MAX_TRANSITIONS.
-            let mut chain = vec![make_task("N-000", TaskStatus::Pending, &[])?];
-            for i in 1..=MAX_TRANSITIONS {
-                let prev = format!("N-{:03}", i - 1);
-                chain.push(make_task(&format!("N-{i:03}"), TaskStatus::Pending, &[&prev])?);
+            // (MAX_TRANSITIONS - 1) tasks split across two roots and two leaves add synthetic
+            // PlanFork + PlanJoin -> MAX_TRANSITIONS + 1 transitions (overflows MAX_TRANSITIONS).
+            let half = MAX_TRANSITIONS / 2;
+            let mut split_chains = vec![
+                make_task("A-000", TaskStatus::Pending, &[])?,
+                make_task("B-000", TaskStatus::Pending, &[])?,
+            ];
+            for i in 1..half {
+                let prev = format!("A-{:03}", i - 1);
+                split_chains.push(make_task(&format!("A-{i:03}"), TaskStatus::Pending, &[&prev])?);
             }
-            let g_chain = TaskGraph::try_new(chain)?;
+            for i in 1..(MAX_TRANSITIONS - 1 - half) {
+                let prev = format!("B-{:03}", i - 1);
+                split_chains.push(make_task(&format!("B-{i:03}"), TaskStatus::Pending, &[&prev])?);
+            }
+            let g_chain = TaskGraph::try_new(split_chains)?;
             assert_eq!(
                 g_chain.compile(PlanFilter::All),
                 Err(CompileError::TransitionLimitExceeded {
@@ -1402,15 +1414,15 @@ mod tests {
                 })
             );
 
-            // 256-node linear chain has 256 transitions (ok) but 257 places -> overflows MAX_PLACES.
-            let mut chain256 = vec![make_task("N-000", TaskStatus::Pending, &[])?];
-            for i in 1..MAX_TRANSITIONS {
+            // MAX_PLACES-node linear chain has MAX_PLACES transitions (ok) but MAX_PLACES + 1 places.
+            let mut linear_chain = vec![make_task("N-000", TaskStatus::Pending, &[])?];
+            for i in 1..MAX_PLACES {
                 let prev = format!("N-{:03}", i - 1);
-                chain256.push(make_task(&format!("N-{i:03}"), TaskStatus::Pending, &[&prev])?);
+                linear_chain.push(make_task(&format!("N-{i:03}"), TaskStatus::Pending, &[&prev])?);
             }
-            let g_chain256 = TaskGraph::try_new(chain256)?;
+            let g_linear = TaskGraph::try_new(linear_chain)?;
             assert_eq!(
-                g_chain256.compile(PlanFilter::All),
+                g_linear.compile(PlanFilter::All),
                 Err(CompileError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES })
             );
             Ok(())
@@ -1565,12 +1577,12 @@ mod tests {
                 Err(TaskBindingError::ReservedTaskCapability(CapabilityId::const_new::<1000>()))
             );
             assert!(
-                BoundTask::try_from_plan_task(CapabilityId::const_new::<1256>(), &plan_task)
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<2024>(), &plan_task)
                     .is_ok()
             );
             assert_eq!(
-                BoundTask::try_from_plan_task(CapabilityId::const_new::<1257>(), &plan_task),
-                Err(TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<1257>()))
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<2025>(), &plan_task),
+                Err(TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<2025>()))
             );
             let self_dep =
                 PlanTask::new(t1.clone(), TaskTitle::from_str("Self")?, TaskStatus::Pending)
@@ -1609,7 +1621,7 @@ mod tests {
                     actual: CAP_PLAN_JOIN,
                 },
                 TaskBindingError::ReservedTaskCapability(CAP_PLAN_FORK),
-                TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<1257>()),
+                TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<2025>()),
                 TaskBindingError::TooManyDependencies { task_id: t1.clone(), count: 65, max: 64 },
                 TaskBindingError::SelfDependency(t1),
                 TaskBindingError::DuplicateDependency(t2),
@@ -1648,7 +1660,7 @@ mod tests {
                 r#"{"kind":"task","capability_id":1001,"transition_id":2,"task_id":null,"title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"task","capability_id":1,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"task","capability_id":1000,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
-                r#"{"kind":"task","capability_id":1257,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"task","capability_id":2025,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":[]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1"]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1","T-1"]}"#,
@@ -1822,7 +1834,11 @@ mod proptests {
         proptest! {
             #[test]
             fn try_from_plan_task_enforces_compiler_capability_range(
-                raw_cap in prop_oneof![1u16..=1005, 1250u16..=1270, 65_000u16..=u16::MAX]
+                raw_cap in prop_oneof![
+                    1u16..=1005,
+                    (LAST_TASK_CAPABILITY_ID - 6)..=(LAST_TASK_CAPABILITY_ID + 14),
+                    65_000u16..=u16::MAX
+                ]
             ) {
                 if let (Ok(cap), Ok(tid), Ok(title)) = (
                     CapabilityId::try_new(raw_cap),

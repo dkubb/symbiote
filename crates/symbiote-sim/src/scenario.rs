@@ -608,7 +608,10 @@ pub fn run_seed_sweep(
 /// `Fact::SpliceAdmitted` and `Fact::SpliceRejected` under chaos.
 fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     const TOTAL_PLACES_USIZE: usize = (MAX_PLACES / 2) + 3;
+    const PAD_FANOUT: usize = 64;
     let total_places = u16::try_from(TOTAL_PLACES_USIZE).ok()?;
+    let pad_places = TOTAL_PLACES_USIZE - 3;
+    let pad_transitions = pad_places.div_ceil(PAD_FANOUT);
     let p_entry = PlaceId::const_new::<1>();
     let p_decision = PlaceId::const_new::<2>();
     let p_exit = PlaceId::const_new::<3>();
@@ -618,7 +621,7 @@ fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, Gua
     places.push(p_decision);
     places.push(p_exit);
 
-    let mut transitions = Vec::with_capacity(TOTAL_PLACES_USIZE - 1);
+    let mut transitions = Vec::with_capacity(2 + pad_transitions);
     transitions.push(
         Transition::try_atomic(
             TransitionId::const_new::<1>(),
@@ -638,18 +641,26 @@ fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, Gua
         .ok()?,
     );
 
-    let mut terminals = Vec::with_capacity(TOTAL_PLACES_USIZE - 3);
-    for place_raw in 4..=total_places {
-        let place = PlaceId::try_new(place_raw).ok()?;
-        let tr_id = TransitionId::try_new(place_raw - 1).ok()?;
-        let guard = GuardTag::try_new(place_raw - 2).ok()?;
-        places.push(place);
-        terminals.push(place);
+    let mut terminals = Vec::with_capacity(pad_places);
+    let mut next_place_raw = 4u16;
+    for chunk_idx in 0..pad_transitions {
+        let remaining = usize::from(total_places - next_place_raw + 1);
+        let chunk_len = remaining.min(PAD_FANOUT);
+        let mut outs = Vec::with_capacity(chunk_len);
+        for _ in 0..chunk_len {
+            let place = PlaceId::try_new(next_place_raw).ok()?;
+            next_place_raw += 1;
+            places.push(place);
+            terminals.push(place);
+            outs.push(place);
+        }
+        let tr_id = TransitionId::try_new(3 + u16::try_from(chunk_idx).ok()?).ok()?;
+        let guard = GuardTag::try_new(2 + u16::try_from(chunk_idx).ok()?).ok()?;
         transitions.push(
             Transition::try_atomic(
                 tr_id,
                 vec![InputPort::dependency(p_decision, Some(guard))],
-                vec![place],
+                outs,
                 CAP_AUDIT,
             )
             .ok()?,

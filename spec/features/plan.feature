@@ -91,13 +91,13 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       And dependency-port classification identifies the transitively redundant edge as a Control PortKind
       And firing the compiled WorkflowNet preserves declared "depends_on" order and causal blocking across all declared dependencies
 
-  Rule: TaskBinding constrains PlanTask CapabilityIds to 1001..=1256
+  Rule: TaskBinding constrains PlanTask CapabilityIds to 1001..=2024
 
     @PLAN-11
-    Scenario: TaskBinding accepts 1001..=1256 and rejects out-of-range task IDs
-      Given a valid PlanTask and CapabilityIds 1000, 1001, 1256, and 1257
+    Scenario: TaskBinding accepts 1001..=2024 and rejects out-of-range task IDs
+      Given a valid PlanTask and CapabilityIds 1000, 1001, 2024, and 2025
       When bound-task construction and TaskBinding decoding run
-      Then CapabilityIds 1001 and 1256 succeed within 1001..=1256
+      Then CapabilityIds 1001 and 2024 succeed within 1001..=2024
       And CapabilityId 1000 fails closed with a reserved-task-capability rejection
-      And CapabilityId 1257 fails closed with an out-of-range task-capability rejection
-      And raw task capability indexing maps 0..=255 to 1001..=1256 and rejects 256
+      And CapabilityId 2025 fails closed with an out-of-range task-capability rejection
+      And raw task capability indexing maps 0..=1023 to 1001..=2024 and rejects 1024

@@ -1314,13 +1314,16 @@ mod tests {
             SpliceRejectionReason::UnknownTargetTransition
         );
         assert_eq!(
-            SpliceRejectionReason::from(SpliceError::PlaceLimitExceeded { total: 257, max: 256 }),
+            SpliceRejectionReason::from(SpliceError::PlaceLimitExceeded {
+                total: symbiote_petri::MAX_PLACES + 1,
+                max: symbiote_petri::MAX_PLACES,
+            }),
             SpliceRejectionReason::PlaceLimitExceeded
         );
         assert_eq!(
             SpliceRejectionReason::from(SpliceError::TransitionLimitExceeded {
-                total: 257,
-                max: 256,
+                total: symbiote_petri::MAX_TRANSITIONS + 1,
+                max: symbiote_petri::MAX_TRANSITIONS,
             }),
             SpliceRejectionReason::TransitionLimitExceeded
         );
@@ -1640,14 +1643,17 @@ mod tests {
                 );
                 assert_eq!(
                     SpliceRejectionReason::from_splice_error(SpliceError::PlaceLimitExceeded {
-                        total: 257,
-                        max: 256,
+                        total: symbiote_petri::MAX_PLACES + 1,
+                        max: symbiote_petri::MAX_PLACES,
                     }),
                     SpliceRejectionReason::PlaceLimitExceeded
                 );
                 assert_eq!(
                     SpliceRejectionReason::from_splice_error(
-                        SpliceError::TransitionLimitExceeded { total: 257, max: 256 }
+                        SpliceError::TransitionLimitExceeded {
+                            total: symbiote_petri::MAX_TRANSITIONS + 1,
+                            max: symbiote_petri::MAX_TRANSITIONS,
+                        }
                     ),
                     SpliceRejectionReason::TransitionLimitExceeded
                 );
@@ -1999,11 +2005,17 @@ mod proptests {
                                 SpliceRejectionReason::UnknownTargetTransition,
                             ),
                             1 => (
-                                SpliceError::PlaceLimitExceeded { total: count, max: 256 },
+                                SpliceError::PlaceLimitExceeded {
+                                    total: count,
+                                    max: symbiote_petri::MAX_PLACES,
+                                },
                                 SpliceRejectionReason::PlaceLimitExceeded,
                             ),
                             2 => (
-                                SpliceError::TransitionLimitExceeded { total: count, max: 256 },
+                                SpliceError::TransitionLimitExceeded {
+                                    total: count,
+                                    max: symbiote_petri::MAX_TRANSITIONS,
+                                },
                                 SpliceRejectionReason::TransitionLimitExceeded,
                             ),
                             3 => (

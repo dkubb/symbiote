@@ -31,10 +31,10 @@ pub enum JoinerMode {
 
 verin::verus! {
     /// Local mirror of `symbiote_petri::MAX_PLACES` verified against it at compile time.
-    pub const PETRI_MAX_PLACES: usize = 256;
+    pub const PETRI_MAX_PLACES: usize = 1024;
 
     /// Local mirror of `symbiote_petri::MAX_TRANSITIONS` verified against it at compile time.
-    pub const PETRI_MAX_TRANSITIONS: usize = 256;
+    pub const PETRI_MAX_TRANSITIONS: usize = 1024;
 
     /// Local mirror of `symbiote_petri::MAX_INPUT_PORTS` verified against it at compile time.
     pub const PETRI_MAX_INPUT_PORTS: usize = 64;
@@ -555,9 +555,9 @@ mod tests {
             assert!(CombinatorError::EmptySteps.to_string().contains("at least one"));
             assert!(CombinatorError::EmptyBranches.to_string().contains("at least one branch"));
             assert!(
-                CombinatorError::PlaceLimitExceeded { required: 257, max: MAX_PLACES }
+                CombinatorError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES }
                     .to_string()
-                    .contains("257")
+                    .contains("1025")
             );
             assert!(
                 CombinatorError::BranchLimitExceeded { count: 65, max: MAX_FAN_OUT_BRANCHES }
@@ -899,7 +899,7 @@ mod tests {
         }
 
         #[test]
-        fn accepts_253_and_254_branches_with_joiner_and_rejects_255() {
+        fn accepts_max_minus_three_and_max_minus_two_branches_with_joiner_and_rejects_overflow() {
             let make_branches = |count: usize| -> Vec<(GuardTag, usize)> {
                 (1..=count)
                     .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
@@ -908,16 +908,22 @@ mod tests {
                     .collect()
             };
 
-            let wf_253 = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 3), Some(999usize));
+            let wf_near_max =
+                guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 3), Some(999usize));
             assert_eq!(
-                wf_253.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                wf_near_max.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
                 Ok((4, MAX_TRANSITIONS - 1))
             );
 
-            let wf_254 = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 2), Some(999usize));
+            let wf_at_max =
+                guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 2), Some(999usize));
             assert_eq!(
-                wf_254.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
-                Ok((4, MAX_TRANSITIONS))
+                wf_at_max.as_ref().map(|wf| (
+                    wf.net().places().len(),
+                    wf.net().transitions().len(),
+                    wf.net().transitions().last().map(|t| *t.id().as_inner()),
+                )),
+                Ok((4, MAX_TRANSITIONS, u16::try_from(MAX_TRANSITIONS).ok()))
             );
 
             assert_eq!(
@@ -928,9 +934,9 @@ mod tests {
                 })
             );
 
-            let wf_255_direct = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), None);
+            let wf_direct_max = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), None);
             assert_eq!(
-                wf_255_direct.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                wf_direct_max.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
                 Ok((3, MAX_TRANSITIONS))
             );
         }
@@ -1035,7 +1041,9 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn matches_exact_capacity_bounds(count in 0usize..=300) {
+            fn matches_exact_capacity_bounds(
+                count in prop_oneof![0usize..=32, (MAX_PLACES - 8)..=(MAX_PLACES + 16)]
+            ) {
                 let expected = (1..MAX_PLACES).contains(&count).then_some(count + 1);
                 prop_assert_eq!(sequence_place_count(count), expected);
             }
@@ -1048,7 +1056,12 @@ mod proptests {
         proptest! {
             #[test]
             fn preserves_step_order_and_place_transition_counts(
-                len in prop_oneof![Just(0usize), 1usize..MAX_PLACES, MAX_PLACES..=270usize]
+                len in prop_oneof![
+                    Just(0usize),
+                    1usize..=32,
+                    Just(MAX_PLACES - 1),
+                    MAX_PLACES..=(MAX_PLACES + 14)
+                ]
             ) {
                 let steps: Vec<usize> = (0..len).collect();
                 let result = sequence(steps);
@@ -1137,7 +1150,10 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn matches_exact_transition_limits(count in 0usize..=270, mode_idx in 0usize..2) {
+            fn matches_exact_transition_limits(
+                count in prop_oneof![0usize..=32, (MAX_TRANSITIONS - 8)..=(MAX_TRANSITIONS + 16)],
+                mode_idx in 0usize..2,
+            ) {
                 let joiner_mode = JoinerMode::members()[mode_idx];
                 let (expected_places, max) = match joiner_mode {
                     JoinerMode::DirectExit => (3, MAX_TRANSITIONS - 1),
@@ -1161,12 +1177,16 @@ mod proptests {
                     Just(MAX_TRANSITIONS - 3),
                     Just(MAX_TRANSITIONS - 2),
                     Just(MAX_TRANSITIONS - 1),
-                    MAX_TRANSITIONS..=260usize,
+                    MAX_TRANSITIONS..=(MAX_TRANSITIONS + 4),
                 ],
                 has_joiner in any::<bool>(),
             ) {
                 let branches: Vec<(GuardTag, usize)> = (1..=len)
-                    .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                    .filter_map(|n| {
+                        u16::try_from(((n - 1) % 1024) + 1)
+                            .ok()
+                            .and_then(|v| GuardTag::try_new(v).ok())
+                    })
                     .enumerate()
                     .map(|(idx, tag)| (tag, idx))
                     .collect();
@@ -1183,6 +1203,18 @@ mod proptests {
                     let summary =
                         result.map(|wf| (wf.net().places().len(), wf.net().transitions().len()));
                     prop_assert_eq!(summary, Ok((expected_places, expected_transitions)));
+                }
+            }
+
+            #[test]
+            fn rejects_duplicate_guard_tags_with_or_without_joiner(
+                raw_tag in 1u16..=1024,
+                has_joiner in any::<bool>(),
+            ) {
+                if let Ok(tag) = GuardTag::try_new(raw_tag) {
+                    let joiner = has_joiner.then_some(usize::MAX);
+                    let result = guarded_branch(0usize, alloc::vec![(tag, 1usize), (tag, 2usize)], joiner);
+                    prop_assert_eq!(result, Err(CombinatorError::DuplicateGuard(tag)));
                 }
             }
         }
