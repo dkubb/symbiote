@@ -413,3 +413,74 @@ mod format_reconcile_summary {
         }
     }
 }
+
+mod format_plan_execution_output {
+    use super::*;
+    use crate::plan_runner::PlanExecutionOutput;
+
+    proptest! {
+        #[test]
+        fn dispatches_dry_run_and_executed_variants_faithfully(
+            is_dry_run in any::<bool>(),
+            is_json in any::<bool>(),
+            ticks in 1usize..64,
+        ) {
+            let format = if is_json { OutputFormat::Json } else { OutputFormat::Text };
+            if is_dry_run {
+                if let (Ok(plan_path), Ok(steps)) = (
+                    PlanPath::from_str("plan.yaml"),
+                    CompiledStepList::try_new(Vec::new()),
+                ) {
+                    let summary = PlanDryRunSummary {
+                        plan_path,
+                        filter: PlanFilterMode::Runnable,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: CliExecutionMode::ReadOnly,
+                        capacity: Capacity::const_new::<2>(),
+                        task_count: EventCount::const_new::<1>(),
+                        transition_count: EventCount::const_new::<1>(),
+                        place_count: EventCount::const_new::<2>(),
+                        has_plan_fork: SyntheticStepPresence::Absent,
+                        has_plan_join: SyntheticStepPresence::Absent,
+                        steps,
+                    };
+                    let expected = format_plan_dry_run(&summary, format);
+                    let actual = super::super::format_plan_execution_output(
+                        &PlanExecutionOutput::DryRun(summary),
+                        format,
+                    );
+                    prop_assert_eq!(actual, expected);
+                }
+            } else if let (Ok(plan_path), Ok(ticks_dom), Ok(final_context)) = (
+                PlanPath::from_str("plan.yaml"),
+                EventCount::try_new(ticks),
+                Context::try_new(vec!["done".to_owned()]),
+            ) {
+                let summary = PlanRunSummary {
+                    plan_path,
+                    provider: CliProviderChoice::Agy,
+                    worker_mode: CliExecutionMode::ReadOnly,
+                    filter: PlanFilterMode::Runnable,
+                    capacity: Capacity::const_new::<2>(),
+                    resume: ResumeMode::Fresh,
+                    state_dir: None,
+                    session_id: SessionId::const_new::<1>(),
+                    ticks: ticks_dom,
+                    blocked_polls: BlockedPollCount::const_new::<0>(),
+                    accepted_events: EventCount::const_new::<1>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    splices_admitted: EventCount::const_new::<0>(),
+                    task_count: EventCount::const_new::<1>(),
+                    final_context,
+                    scope_rollup: ScopeRollupList::empty(),
+                };
+                let expected = format_plan_run_summary(&summary, format);
+                let actual = super::super::format_plan_execution_output(
+                    &PlanExecutionOutput::Executed(summary),
+                    format,
+                );
+                prop_assert_eq!(actual, expected);
+            }
+        }
+    }
+}

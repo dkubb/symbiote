@@ -205,7 +205,7 @@ mod format_provider_schema {
     }
 }
 
-mod format_plan_output {
+mod format_plan_execution_output {
     use core::str::FromStr;
 
     use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
