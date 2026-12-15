@@ -6429,6 +6429,109 @@ fn constraint_provenance_rejects_missing_stale_and_empty_allowlist_descriptors()
 }
 
 #[test]
+fn constraint_provenance_scans_split_verify_checks_directory_tree() -> Result<(), String> {
+    let dir = TempDir::new("constraint-provenance-split-dir")?;
+    dir.write(
+        "spec/PREFERENCES.md",
+        concat!(
+            "# Preferences\n\n",
+            "## 1. Rules\n\n",
+            "- **Active rule:** Keep invariants tight.\n",
+            "    - `origin_task`: `T-EXAMPLE-1`.\n",
+            "    - `enforcement_owner`: `xtask verify` (`active`).\n",
+            "    - `Revisit when:` compiler types subsume the check.\n",
+        ),
+    )?;
+    dir.write(
+        "xtask/src/verify_checks/mod.rs",
+        concat!(
+            "pub(crate) fn run_all(repo_root: &std::path::Path) -> Result<(), String> {\n",
+            "    check_alpha(repo_root)?;\n",
+            "    check_beta(repo_root)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    )?;
+    dir.write("xtask/src/verify_checks/submod.rs", "const SUBMOD_ALLOWLIST: &[&str] = &[];\n")?;
+    dir.write("xtask/src/verify_checks/nested/mod.rs", "const NESTED_ALLOWLIST: &[&str] = &[];\n")?;
+    dir.write(
+        "xtask/src/main.rs",
+        concat!(
+            "fn run_verify(repo_root: &std::path::Path) -> Result<(), String> {\n",
+            "    check_top(repo_root)?;\n",
+            "    verify_checks::run_all(repo_root)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    )?;
+    dir.write("xtask/src/primitive_audit.rs", "pub fn run() {}\n")?;
+    dir.write("rules/ast-grep/primitive-obsession.yml", "id: demo\n")?;
+
+    let valid_allowlists = [
+        super::AllowlistProvenanceDescriptor {
+            name: "SUBMOD_ALLOWLIST",
+            source_file: "xtask/src/verify_checks/submod.rs",
+            origin_task: "T-EXAMPLE-1",
+            enforcement_owner: "xtask verify (active)",
+            revisit_when: "submod debt reaches zero",
+        },
+        super::AllowlistProvenanceDescriptor {
+            name: "NESTED_ALLOWLIST",
+            source_file: "xtask/src/verify_checks/nested/mod.rs",
+            origin_task: "T-EXAMPLE-2",
+            enforcement_owner: "xtask verify (active)",
+            revisit_when: "nested debt reaches zero",
+        },
+    ];
+    assert_eq!(
+        super::check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            &valid_allowlists,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        ),
+        Ok(())
+    );
+
+    // Omitting a nested submodule allowlist must fail loudly.
+    let missing_nested_err = super::check_constraint_provenance_with(
+        &dir.path,
+        SAMPLE_VERIFY_DESCRIPTORS,
+        SAMPLE_TOP_DESCRIPTORS,
+        &valid_allowlists[..1],
+        SAMPLE_PRIMITIVE_DESCRIPTORS,
+    )
+    .err()
+    .ok_or("expected missing nested submodule allowlist failure")?;
+    assert!(
+        missing_nested_err.contains("NESTED_ALLOWLIST")
+            && missing_nested_err.contains("xtask/src/verify_checks/nested/mod.rs"),
+        "unexpected error: {missing_nested_err}"
+    );
+
+    // Pointing `source_file` at mod.rs instead of the declaring submodule must fail.
+    let mut wrong_source_file = valid_allowlists;
+    wrong_source_file[0].source_file = "xtask/src/verify_checks/mod.rs";
+    let wrong_file_err = super::check_constraint_provenance_with(
+        &dir.path,
+        SAMPLE_VERIFY_DESCRIPTORS,
+        SAMPLE_TOP_DESCRIPTORS,
+        &wrong_source_file,
+        SAMPLE_PRIMITIVE_DESCRIPTORS,
+    )
+    .err()
+    .ok_or("expected wrong source_file failure")?;
+    assert!(
+        wrong_file_err.contains("SUBMOD_ALLOWLIST")
+            && wrong_file_err.contains("xtask/src/verify_checks/submod.rs"),
+        "unexpected error: {wrong_file_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn repository_constraint_provenance_passes_end_to_end() -> Result<(), String> {
     let repo_root = crate::resolve_repo_root()?;
     super::check_constraint_provenance(&repo_root)
