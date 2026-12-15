@@ -1,0 +1,358 @@
+use proptest::prelude::*;
+
+use super::{
+    CapabilityId, CompositeEntryRejectionReason, ExpansionState, JobId, RetrySafetyEvidence,
+    RetrySafetyKind, RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+};
+
+const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
+
+proptest! {
+    #[test]
+    fn u64_domain_ids_match_positive_i64_range(raw in any::<u64>()) {
+        let expected = (1..=MAX_I64_U64).contains(&raw);
+        prop_assert_eq!(SessionId::try_new(raw).is_ok(), expected);
+        let rev = RevisionId::try_new(raw);
+        prop_assert_eq!(rev.is_ok(), expected);
+        if let Ok(r) = rev {
+            prop_assert_eq!(r.next().map(RevisionId::as_u64), (raw < MAX_I64_U64).then_some(raw + 1));
+        }
+        prop_assert_eq!(JobId::try_new(raw).is_ok(), expected);
+        prop_assert_eq!(ScopeInstanceId::try_new(raw).is_ok(), expected);
+    }
+
+    #[test]
+    fn capability_id_matches_nonzero_u16(raw in any::<u16>()) {
+        prop_assert_eq!(CapabilityId::try_new(raw).is_ok(), raw >= 1);
+    }
+
+    #[test]
+    fn retry_safety_evidence_preserves_kind_and_id(raw in any::<u64>()) {
+        let expected = (1..=MAX_I64_U64).contains(&raw);
+        let parsed = RetryWitnessId::try_new(raw);
+        prop_assert_eq!(parsed.is_ok(), expected);
+        if let Ok(id) = parsed {
+            prop_assert_eq!(id.as_u64(), raw);
+            let typed = RetrySafetyEvidence::typed_semantics(id);
+            prop_assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
+            prop_assert_eq!(typed.witness_id(), id);
+
+            let policy = RetrySafetyEvidence::explicit_policy(id);
+            prop_assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
+            prop_assert_eq!(policy.witness_id(), id);
+        }
+    }
+
+    #[test]
+    fn scope_output_state_index_and_predicate_match(idx in 0usize..=4) {
+        let parsed = ScopeOutputState::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 2);
+        if let Some(state) = parsed {
+            prop_assert_eq!(state.is_returned(), state == ScopeOutputState::Returned);
+        }
+    }
+
+    #[test]
+    fn scope_drain_state_index_and_predicate_match(idx in 0usize..=4) {
+        let parsed = ScopeDrainState::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 2);
+        if let Some(state) = parsed {
+            prop_assert_eq!(state.is_drained(), state == ScopeDrainState::Drained);
+        }
+    }
+
+    #[test]
+    fn expansion_state_index_and_predicates_match(idx in 0usize..=5) {
+        let parsed = ExpansionState::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 3);
+        if let Some(state) = parsed {
+            let resolved = matches!(state, ExpansionState::Admitted | ExpansionState::Rejected);
+            prop_assert_eq!(state.is_resolved(), resolved);
+            prop_assert_eq!(state.is_pending(), !resolved);
+        }
+    }
+
+    #[test]
+    fn splice_admissibility_index_and_predicate_match(idx in 0usize..=4) {
+        let parsed = SpliceAdmissibility::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 2);
+        if let Some(admissibility) = parsed {
+            prop_assert_eq!(
+                admissibility.is_admissible(),
+                admissibility == SpliceAdmissibility::Admissible
+            );
+        }
+    }
+
+    #[test]
+    fn splice_rejection_reason_index_round_trips(idx in 0usize..=9) {
+        let parsed = SpliceRejectionReason::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 7);
+        if let Some(reason) = parsed {
+            prop_assert_eq!(
+                SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                Some(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn composite_entry_rejection_reason_index_round_trips(idx in 0usize..=5) {
+        let parsed = CompositeEntryRejectionReason::verus_from_index(idx);
+        prop_assert_eq!(parsed.is_some(), idx < 3);
+        if let Some(reason) = parsed {
+            prop_assert_eq!(
+                CompositeEntryRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                Some(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn late_notification_count_respects_bound_and_increment(raw in any::<u8>()) {
+        let parsed = super::LateNotificationCount::try_new(raw);
+        prop_assert_eq!(parsed.is_ok(), raw <= 64);
+        if let Ok(count) = parsed {
+            prop_assert_eq!(count.as_u8(), raw);
+            prop_assert_eq!(count.as_usize(), usize::from(raw));
+            prop_assert_eq!(count.can_record(), raw < 64);
+            prop_assert_eq!(count.increment().map(super::LateNotificationCount::as_u8), (raw < 64).then_some(raw + 1));
+        }
+    }
+}
+
+mod session_run_salt {
+    use core::num::NonZeroU64;
+
+    use proptest::prelude::*;
+
+    use super::super::SessionRunSalt;
+
+    proptest! {
+        #[test]
+        fn try_new_matches_bounded_positive_range(raw in 1u64..=u64::MAX) {
+            if let Some(nz) = NonZeroU64::new(raw) {
+                let expected_ok = raw <= 9_223_372_036_854_775_807;
+                let parsed = SessionRunSalt::try_new(nz);
+                prop_assert_eq!(parsed.is_ok(), expected_ok);
+                if let Ok(salt) = parsed {
+                    prop_assert_eq!(salt.as_inner().get(), raw);
+                    #[cfg(feature = "serde")]
+                    {
+                        let encoded = serde_json::to_string(&salt);
+                        prop_assert!(encoded.is_ok());
+                        if let Ok(json) = encoded {
+                            prop_assert_eq!(
+                                serde_json::from_str::<SessionRunSalt>(&json).ok(),
+                                Some(salt)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod retry_evidence_count {
+    use proptest::prelude::*;
+
+    use super::super::RetryEvidenceCount;
+
+    proptest! {
+        #[test]
+        fn try_new_and_increment_match_bound(raw in any::<u8>()) {
+            let parsed = RetryEvidenceCount::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), raw <= 16);
+            if let Ok(count) = parsed {
+                prop_assert_eq!(count.as_u8(), raw);
+                prop_assert_eq!(count.as_usize(), usize::from(raw));
+                prop_assert_eq!(count.can_record(), raw < 16);
+                prop_assert_eq!(
+                    count.increment().map(RetryEvidenceCount::as_u8),
+                    (raw < 16).then_some(raw + 1)
+                );
+            }
+        }
+    }
+}
+
+mod session_late_notification_count {
+    use proptest::prelude::*;
+
+    use super::super::SessionLateNotificationCount;
+
+    proptest! {
+        #[test]
+        fn try_new_and_increment_match_bound(raw in 0u16..=600) {
+            let parsed = SessionLateNotificationCount::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), raw <= 512);
+            if let Ok(count) = parsed {
+                prop_assert_eq!(count.as_u16(), raw);
+                prop_assert_eq!(count.as_usize(), usize::from(raw));
+                prop_assert_eq!(count.can_record(), raw < 512);
+                prop_assert_eq!(
+                    count.increment().map(SessionLateNotificationCount::as_u16),
+                    (raw < 512).then_some(raw + 1)
+                );
+            }
+        }
+    }
+}
+
+mod epoch_millis {
+    use proptest::prelude::*;
+
+    use super::super::EpochMillis;
+
+    mod from_millis {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_arbitrary_millisecond_values_and_order(
+                lhs in any::<u64>(),
+                rhs in any::<u64>(),
+            ) {
+                let a = EpochMillis::from_millis(lhs);
+                let b = EpochMillis::from_millis(rhs);
+                prop_assert_eq!(a.as_millis(), lhs);
+                prop_assert_eq!(a == EpochMillis::ZERO, lhs == 0);
+                prop_assert_eq!(a.cmp(&b), lhs.cmp(&rhs));
+            }
+        }
+    }
+
+    mod as_millis {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_raw_millisecond_count(raw in any::<u64>()) {
+                let ts = EpochMillis::from_millis(raw);
+                prop_assert_eq!(ts.as_millis(), raw);
+                prop_assert_eq!(EpochMillis::from_millis(ts.as_millis()), ts);
+            }
+        }
+    }
+
+    mod saturating_add_millis {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_u64_saturating_add(base in any::<u64>(), delta in any::<u64>()) {
+                let ts = EpochMillis::from_millis(base);
+                let out = ts.saturating_add_millis(delta);
+                prop_assert_eq!(out.as_millis(), base.saturating_add(delta));
+                prop_assert!(out.has_reached(ts));
+            }
+        }
+    }
+
+    mod has_reached {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_total_order_on_millis(lhs in any::<u64>(), rhs in any::<u64>()) {
+                let a = EpochMillis::from_millis(lhs);
+                let b = EpochMillis::from_millis(rhs);
+                prop_assert_eq!(a.has_reached(b), lhs >= rhs);
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn roundtrips_any_u64_epoch_millis(raw in any::<u64>()) {
+                let ts = EpochMillis::from_millis(raw);
+                let expected = raw.to_string();
+                let encoded = serde_json::to_string(&ts).ok();
+                prop_assert_eq!(encoded.as_deref(), Some(expected.as_str()));
+                if let Some(json) = encoded {
+                    let decoded: Result<EpochMillis, _> = serde_json::from_str(&json);
+                    prop_assert_eq!(decoded.ok(), Some(ts));
+                }
+            }
+        }
+    }
+}
+
+mod splice_rejection_reason {
+    use proptest::prelude::*;
+    use symbiote_petri::{PlaceId, SpliceError, TransitionId};
+
+    use super::super::SpliceRejectionReason;
+
+    mod from_splice_error {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn classifies_every_splice_error_variant_deterministically(
+                variant in 0u8..=7u8,
+                id_raw in 1u16..=4096u16,
+                count in 2usize..=512usize,
+            ) {
+                let place = PlaceId::try_new(id_raw);
+                let tr = TransitionId::try_new(id_raw);
+                prop_assert!(place.is_ok());
+                prop_assert!(tr.is_ok());
+                if let (Ok(place), Ok(tr)) = (place, tr) {
+                    let (err, expected) = match variant {
+                        0 => (
+                            SpliceError::UnknownTargetTransition(tr),
+                            SpliceRejectionReason::UnknownTargetTransition,
+                        ),
+                        1 => (
+                            SpliceError::PlaceLimitExceeded {
+                                total: count,
+                                max: symbiote_petri::MAX_PLACES,
+                            },
+                            SpliceRejectionReason::PlaceLimitExceeded,
+                        ),
+                        2 => (
+                            SpliceError::TransitionLimitExceeded {
+                                total: count,
+                                max: symbiote_petri::MAX_TRANSITIONS,
+                            },
+                            SpliceRejectionReason::TransitionLimitExceeded,
+                        ),
+                        3 => (
+                            SpliceError::OutputPortLimitExceeded {
+                                transition: tr,
+                                count,
+                                max: 64,
+                            },
+                            SpliceRejectionReason::OutputPortLimitExceeded,
+                        ),
+                        4 => (
+                            SpliceError::TerminalInDegreeExceeded { place, in_degree: count },
+                            SpliceRejectionReason::TerminalInDegreeExceeded,
+                        ),
+                        5 => (
+                            SpliceError::EmptyTargetOutputs,
+                            SpliceRejectionReason::InvalidTargetOutputs,
+                        ),
+                        6 => (
+                            SpliceError::UnknownTargetOutputPlace(place),
+                            SpliceRejectionReason::InvalidTargetOutputs,
+                        ),
+                        _ => (
+                            SpliceError::TargetOutputTargetsEntry(place),
+                            SpliceRejectionReason::InvalidTargetOutputs,
+                        ),
+                    };
+                    prop_assert_eq!(SpliceRejectionReason::from_splice_error(err), expected);
+                    prop_assert_eq!(SpliceRejectionReason::from(err), expected);
+                }
+            }
+        }
+    }
+}
