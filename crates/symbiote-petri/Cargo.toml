@@ -34,3 +34,11 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "petri_scenarios"
+path = "tests/integration/petri_scenarios.rs"
+
+[[test]]
+name = "schema_tests"
+path = "tests/integration/schema_tests.rs"
