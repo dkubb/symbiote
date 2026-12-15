@@ -13,18 +13,29 @@ use crate::verify_checks::cfg_resolver::{
     resolve_out_of_line_mod_files_all,
 };
 use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_aliases};
+use crate::verify_checks::port_parity::PortTraitCatalog;
 use crate::verify_checks::syn_helpers::{
     is_inert_macro_path, is_macro_rules_path, item_attrs, module_search_dirs_for_known_root,
     unraw_ident,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ObservedPortImpl {
+    pub(super) crate_name: String,
+    pub(super) type_name: String,
+    pub(super) port_trait: String,
+    pub(super) rel_file: String,
+    pub(super) line: usize,
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "AST scan threads explicit repository, package, scope, cfg, and allowlist state without hidden globals"
+    reason = "AST scan threads explicit repository, package, scope, cfg, catalog, and allowlist state without hidden globals"
 )]
 pub(super) fn scan_file_for_concrete_ports(
     repo_root: &Path,
     pkg_dir: &Path,
+    pkg_name: &str,
     crate_ident: &str,
     file: &Path,
     rel_file: &str,
@@ -33,9 +44,12 @@ pub(super) fn scan_file_for_concrete_ports(
     parent_scope: Option<&ImportScope>,
     inherited_cfg: &CfgExpr,
     catalog: &ConcretePortCatalog,
+    port_traits: &PortTraitCatalog,
+    record_port_impls: bool,
     allowed_pairs: &BTreeSet<(&str, &str)>,
     active_stack: &mut BTreeSet<PathBuf>,
     observed_allowances: &mut BTreeSet<(String, String)>,
+    observed_port_impls: &mut Vec<ObservedPortImpl>,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     if !active_stack.insert(canonical.clone()) {
@@ -76,6 +90,7 @@ pub(super) fn scan_file_for_concrete_ports(
         let mut ctx = ConcretePortScanCtx {
             repo_root,
             pkg_dir,
+            pkg_name,
             source_file: file,
             file_dir,
             path_attr_dir: &path_attr_dir,
@@ -84,9 +99,12 @@ pub(super) fn scan_file_for_concrete_ports(
             rel_file,
             mod_path,
             catalog,
+            port_traits,
+            record_port_impls,
             allowed_pairs,
             active_stack,
             observed_allowances,
+            observed_port_impls,
             violation: None,
         };
         scan_items_for_concrete_ports(&parsed.items, &scope, None, &file_cfg, &mut ctx)?;
@@ -102,6 +120,7 @@ pub(super) fn scan_file_for_concrete_ports(
 struct ConcretePortScanCtx<'a> {
     repo_root: &'a Path,
     pkg_dir: &'a Path,
+    pkg_name: &'a str,
     source_file: &'a Path,
     file_dir: &'a Path,
     path_attr_dir: &'a Path,
@@ -110,9 +129,12 @@ struct ConcretePortScanCtx<'a> {
     rel_file: &'a str,
     mod_path: &'a [String],
     catalog: &'a ConcretePortCatalog,
+    port_traits: &'a PortTraitCatalog,
+    record_port_impls: bool,
     allowed_pairs: &'a BTreeSet<(&'a str, &'a str)>,
     active_stack: &'a mut BTreeSet<PathBuf>,
     observed_allowances: &'a mut BTreeSet<(String, String)>,
+    observed_port_impls: &'a mut Vec<ObservedPortImpl>,
     violation: Option<String>,
 }
 
@@ -258,6 +280,45 @@ fn scan_items_for_concrete_ports(
     Ok(())
 }
 
+fn format_non_path_self_ty(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Tuple(t) if t.elems.is_empty() => "()".to_owned(),
+        syn::Type::Tuple(_) => "(...)".to_owned(),
+        syn::Type::Slice(_) => "[_]".to_owned(),
+        syn::Type::Array(_) => "[_; _]".to_owned(),
+        syn::Type::TraitObject(_) => "dyn _".to_owned(),
+        syn::Type::Ptr(_) => "*_".to_owned(),
+        _ => "<non-path>".to_owned(),
+    }
+}
+
+fn extract_impl_self_type_name(item_impl: &syn::ItemImpl) -> Option<String> {
+    let type_params: BTreeSet<String> =
+        item_impl.generics.type_params().map(|param| unraw_ident(&param.ident)).collect();
+    let mut cur = item_impl.self_ty.as_ref();
+    loop {
+        match cur {
+            syn::Type::Reference(tr) => cur = tr.elem.as_ref(),
+            syn::Type::Group(tg) => cur = tg.elem.as_ref(),
+            syn::Type::Paren(tp) => cur = tp.elem.as_ref(),
+            _ => break,
+        }
+    }
+    match cur {
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            if tp.path.leading_colon.is_none()
+                && tp.path.segments.len() == 1
+                && let Some(only) = tp.path.segments.first()
+                && type_params.contains(&unraw_ident(&only.ident))
+            {
+                return None;
+            }
+            tp.path.segments.last().map(|seg| unraw_ident(&seg.ident))
+        }
+        other => Some(format_non_path_self_ty(other)),
+    }
+}
+
 fn scan_impl_items_for_concrete_ports(
     item_impl: &syn::ItemImpl,
     scope: &ImportScope,
@@ -265,6 +326,28 @@ fn scan_impl_items_for_concrete_ports(
     item_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
+    if ctx.record_port_impls
+        && let Some((trait_path, _)) = &item_impl.trait_
+    {
+        for (candidate, _) in scope.resolve_path(trait_path, item_cfg)? {
+            if let Some((_, port_trait_name)) =
+                ctx.port_traits.match_resolved_trait(ctx.crate_ident, &candidate)
+            {
+                if let Some(type_name) = extract_impl_self_type_name(item_impl) {
+                    let line =
+                        trait_path.segments.first().map_or(1, |s| s.ident.span().start().line);
+                    ctx.observed_port_impls.push(ObservedPortImpl {
+                        crate_name: ctx.pkg_name.to_owned(),
+                        type_name,
+                        port_trait: port_trait_name.clone(),
+                        rel_file: ctx.rel_file.to_owned(),
+                        line,
+                    });
+                }
+                break;
+            }
+        }
+    }
     let impl_self_port = match item_impl.self_ty.as_ref() {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             ctx.match_type_path(&tp.path, scope, self_port, item_cfg)?
@@ -385,6 +468,7 @@ fn scan_mod_for_concrete_ports(
             let mut child_ctx = ConcretePortScanCtx {
                 repo_root: ctx.repo_root,
                 pkg_dir: ctx.pkg_dir,
+                pkg_name: ctx.pkg_name,
                 source_file: ctx.source_file,
                 file_dir: ctx.file_dir,
                 path_attr_dir: &inner_dir,
@@ -393,9 +477,12 @@ fn scan_mod_for_concrete_ports(
                 rel_file: ctx.rel_file,
                 mod_path: &child_mod_path,
                 catalog: ctx.catalog,
+                port_traits: ctx.port_traits,
+                record_port_impls: ctx.record_port_impls,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,
                 observed_allowances: ctx.observed_allowances,
+                observed_port_impls: ctx.observed_port_impls,
                 violation: None,
             };
             scan_items_for_concrete_ports(
@@ -423,6 +510,7 @@ fn scan_mod_for_concrete_ports(
         scan_file_for_concrete_ports(
             ctx.repo_root,
             ctx.pkg_dir,
+            ctx.pkg_name,
             ctx.crate_ident,
             &mod_file,
             &mod_rel,
@@ -431,9 +519,12 @@ fn scan_mod_for_concrete_ports(
             Some(scope),
             &branch_cfg,
             ctx.catalog,
+            ctx.port_traits,
+            ctx.record_port_impls,
             ctx.allowed_pairs,
             ctx.active_stack,
             ctx.observed_allowances,
+            ctx.observed_port_impls,
         )?;
     }
     Ok(())
@@ -939,6 +1030,7 @@ fn scan_macro_for_concrete_ports(
             let mut inc_ctx = ConcretePortScanCtx {
                 repo_root: ctx.repo_root,
                 pkg_dir: ctx.pkg_dir,
+                pkg_name: ctx.pkg_name,
                 source_file: &inc_file,
                 file_dir: inc_dir,
                 path_attr_dir: inc_dir,
@@ -947,9 +1039,12 @@ fn scan_macro_for_concrete_ports(
                 rel_file: &inc_rel,
                 mod_path: ctx.mod_path,
                 catalog: ctx.catalog,
+                port_traits: ctx.port_traits,
+                record_port_impls: ctx.record_port_impls,
                 allowed_pairs: ctx.allowed_pairs,
                 active_stack: ctx.active_stack,
                 observed_allowances: ctx.observed_allowances,
+                observed_port_impls: ctx.observed_port_impls,
                 violation: None,
             };
             scan_items_for_concrete_ports(&parsed.items, scope, self_port, &inc_cfg, &mut inc_ctx)?;

@@ -3405,6 +3405,23 @@ fn concrete_port_manifests_are_sorted_and_unique() {
         let b = (pair[1].crate_name, pair[1].type_name);
         assert!(a < b, "CONCRETE_REAL_WORLD_PORTS unsorted or duplicate: `{a:?}` >= `{b:?}`");
     }
+    for entry in super::CONCRETE_REAL_WORLD_PORTS {
+        for pair in entry.implemented_ports.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "implemented_ports for `{}::{}` unsorted: `{}` >= `{}`",
+                entry.crate_name,
+                entry.type_name,
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    for pair in super::EXEMPT_PORT_IMPLEMENTATIONS.windows(2) {
+        let a = (pair[0].crate_name, pair[0].type_name, pair[0].port_trait);
+        let b = (pair[1].crate_name, pair[1].type_name, pair[1].port_trait);
+        assert!(a < b, "EXEMPT_PORT_IMPLEMENTATIONS unsorted or duplicate: `{a:?}` >= `{b:?}`");
+    }
     for pair in super::COMPOSITION_ROOT_ALLOWLIST.windows(2) {
         assert!(
             pair[0].rel_file < pair[1].rel_file,
@@ -3512,11 +3529,13 @@ fn composition_root_isolation_rejects_non_root_construction_and_allows_roots_and
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -3653,6 +3672,7 @@ fn composition_root_isolation_rejects_file_artifact_store_construction_outside_r
         crate_name: "symbiote-runtime",
         type_name: "FileArtifactStore",
         defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
     }];
     let allowlist = [super::CompositionRootAllowance {
         rel_file: "crates/symbiote-runtime/src/file_store.rs",
@@ -3690,10 +3710,205 @@ fn composition_root_isolation_rejects_file_artifact_store_construction_outside_r
             entry.crate_name == "symbiote-runtime"
                 && entry.type_name == "FileArtifactStore"
                 && entry.defining_file == "crates/symbiote-runtime/src/file_store/artifact.rs"
+                && entry.implemented_ports == ["ArtifactStore"]
         }),
         "FileArtifactStore must be registered in CONCRETE_REAL_WORLD_PORTS"
     );
 
+    Ok(())
+}
+
+fn setup_port_classification_fixture(label: &str) -> Result<TempDir, String> {
+    let dir = TempDir::new(label)?;
+    dir.write("crates/symbiote-runtime/Cargo.toml", "[package]\nname = \"symbiote-runtime\"\n")?;
+    dir.write(
+        "crates/symbiote-runtime/src/lib.rs",
+        "pub mod artifact_store;\npub mod file_store;\npub use artifact_store::{ArtifactStore, InMemoryArtifactStore};\npub use file_store::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/artifact_store.rs",
+        concat!(
+            "pub trait ArtifactStore { fn put(&self); }\n",
+            "pub struct InMemoryArtifactStore;\n",
+            "impl ArtifactStore for InMemoryArtifactStore { fn put(&self) {} }\n",
+            "impl<A: ArtifactStore + ?Sized> ArtifactStore for &A { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store.rs",
+        "mod artifact;\npub use self::artifact::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        concat!(
+            "use crate::artifact_store::ArtifactStore;\n",
+            "pub struct FileArtifactStore;\n",
+            "impl FileArtifactStore { pub fn open(_dir: &str) -> Self { Self } }\n",
+            "impl ArtifactStore for FileArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    // Simulator implementations in `symbiote-sim` are excluded from non-sim classification.
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "use symbiote_runtime::ArtifactStore;\n",
+            "pub struct SimArtifactStore;\n",
+            "impl ArtifactStore for SimArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write("crates/demo-consumer/src/lib.rs", "pub fn ok() {}\n")?;
+    Ok(dir)
+}
+
+#[test]
+fn composition_root_isolation_rejects_unclassified_non_sim_port_impl() -> Result<(), String> {
+    let dir = setup_port_classification_fixture("composition-root-unclassified-port")?;
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ArtifactStore",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
+    }];
+    let exempt = [super::ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "InMemoryArtifactStore",
+        port_trait: "ArtifactStore",
+        rationale: "in-memory store with no disk I/O",
+    }];
+
+    assert_eq!(
+        super::check_composition_root_isolation_with_classification(
+            &dir.path,
+            &concrete,
+            &[],
+            &port_manifest,
+            &exempt,
+        ),
+        Ok(())
+    );
+
+    dir.write(
+        "crates/demo-consumer/src/lib.rs",
+        concat!(
+            "use symbiote_runtime::ArtifactStore;\n",
+            "pub struct UnclassifiedStore;\n",
+            "impl ArtifactStore for UnclassifiedStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    let unclassified_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected unclassified port impl to fail".to_owned())?;
+    assert!(
+        unclassified_err.contains("unclassified concrete port implementation")
+            && unclassified_err.contains("demo-consumer::UnclassifiedStore")
+            && unclassified_err.contains("ArtifactStore"),
+        "unexpected error for unclassified impl: {unclassified_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_rejects_stale_and_conflicting_port_classifications()
+-> Result<(), String> {
+    let dir = setup_port_classification_fixture("composition-root-stale-port")?;
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ArtifactStore",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
+    }];
+    let exempt = [super::ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "InMemoryArtifactStore",
+        port_trait: "ArtifactStore",
+        rationale: "in-memory store with no disk I/O",
+    }];
+
+    let stale_exempt = [
+        exempt[0],
+        super::ExemptPortImplementation {
+            crate_name: "symbiote-runtime",
+            type_name: "GhostArtifactStore",
+            port_trait: "ArtifactStore",
+            rationale: "stale test entry",
+        },
+    ];
+    let stale_exempt_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &stale_exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected stale EXEMPT_PORT_IMPLEMENTATIONS entry to fail".to_owned())?;
+    assert!(
+        stale_exempt_err.contains("stale `EXEMPT_PORT_IMPLEMENTATIONS`")
+            && stale_exempt_err.contains("GhostArtifactStore"),
+        "unexpected error for stale exempt entry: {stale_exempt_err}"
+    );
+
+    let conflicting_exempt = [
+        exempt[0],
+        super::ExemptPortImplementation {
+            crate_name: "symbiote-runtime",
+            type_name: "FileArtifactStore",
+            port_trait: "ArtifactStore",
+            rationale: "conflicting entry",
+        },
+    ];
+    let conflict_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &conflicting_exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected conflicting port classification to fail".to_owned())?;
+    assert!(
+        conflict_err.contains("conflicting port classification")
+            && conflict_err.contains("FileArtifactStore"),
+        "unexpected error for conflicting entry: {conflict_err}"
+    );
+
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        "pub struct FileArtifactStore;\nimpl FileArtifactStore { pub fn open(_dir: &str) -> Self { Self } }\n",
+    )?;
+    let stale_concrete_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected stale CONCRETE_REAL_WORLD_PORTS impl entry to fail".to_owned())?;
+    assert!(
+        stale_concrete_err.contains("stale `CONCRETE_REAL_WORLD_PORTS`")
+            && stale_concrete_err.contains("FileArtifactStore")
+            && stale_concrete_err.contains("ArtifactStore"),
+        "unexpected error for stale concrete port impl: {stale_concrete_err}"
+    );
     Ok(())
 }
 
@@ -3706,11 +3921,13 @@ fn composition_root_isolation_enforces_shrinking_allowlist_and_valid_definitions
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -3754,11 +3971,13 @@ fn composition_root_isolation_inherits_parent_scope_into_out_of_line_child_and_s
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -3814,11 +4033,13 @@ fn composition_root_isolation_scans_nested_constructors_inside_exempt_struct_lit
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -3924,11 +4145,13 @@ fn custom_cargo_roots_resolve_child_modules_relative_to_root_parent() -> Result<
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4033,11 +4256,13 @@ fn autolib_and_autobins_false_exclude_orphan_default_targets() -> Result<(), Str
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4191,11 +4416,13 @@ fn contradictory_inherited_cfg_and_complementary_cfg_attr_paths_are_excluded() -
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4269,11 +4496,13 @@ fn included_local_declarations_and_imports_update_containing_module_scope() -> R
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4422,11 +4651,13 @@ fn composition_root_preserves_multi_segment_glob_candidates_through_type_aliases
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4465,11 +4696,13 @@ fn recursive_super_imports_preserve_all_parent_glob_candidates() -> Result<(), S
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4649,11 +4882,13 @@ fn constructor_scan_resolves_type_aliases_in_return_types() -> Result<(), String
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4713,11 +4948,13 @@ fn constructor_scan_classifies_derived_non_constructors_and_unresolved_calls() -
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -4944,11 +5181,13 @@ fn custom_bin_root_resolves_nested_submodules_without_bin_dir_heuristic() -> Res
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5039,11 +5278,13 @@ fn included_files_resolve_child_modules_relative_to_included_directory() -> Resu
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5104,11 +5345,13 @@ fn function_local_super_imports_preserve_enclosing_module_ancestry() -> Result<(
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5321,11 +5564,13 @@ fn import_candidate_retention_does_not_truncate_at_64_and_fails_closed_on_overfl
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5456,11 +5701,13 @@ fn speculative_glob_candidates_validate_intermediate_module_paths() -> Result<()
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5610,11 +5857,13 @@ fn constructor_scan_resolves_namespace_qualified_return_type_aliases() -> Result
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {
@@ -5694,11 +5943,13 @@ fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(
             crate_name: "demo-cli",
             type_name: "StdProcessRunner",
             defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
         },
         super::ConcreteRealWorldPort {
             crate_name: "demo-rt",
             type_name: "SystemClock",
             defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
         },
     ];
     let allowlist = [super::CompositionRootAllowance {

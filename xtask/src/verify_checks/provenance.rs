@@ -514,7 +514,9 @@ fn validate_allowlist_provenance_descriptors(
                 if name.ends_with("_ALLOWLIST")
                     || matches!(
                         name.as_str(),
-                        "CONTEXT_SENSITIVE_SYNONYMS" | "ALLOWED_INTRA_TIER_DESIGN_EDGES"
+                        "CONTEXT_SENSITIVE_SYNONYMS"
+                            | "ALLOWED_INTRA_TIER_DESIGN_EDGES"
+                            | "EXEMPT_PORT_IMPLEMENTATIONS"
                     )
                 {
                     discovered.insert(name, rel_path.to_owned());

@@ -252,6 +252,83 @@ pub(super) fn check_port_parity_with(
     Ok(())
 }
 
+/// Resolved lookup tables for all [`PublicTraitKind::Port`] traits across the
+/// workspace, supporting both external (`public_paths`) and crate-internal
+/// (`internal_paths`) path resolution.
+#[derive(Debug, Default)]
+pub(super) struct PortTraitCatalog {
+    pub(super) public_paths: BTreeMap<Vec<String>, (String, String)>,
+    pub(super) internal_paths: BTreeMap<Vec<String>, (String, String)>,
+}
+
+impl PortTraitCatalog {
+    pub(super) fn match_resolved_trait(
+        &self,
+        current_crate_ident: &str,
+        resolved: &[String],
+    ) -> Option<&(String, String)> {
+        if let Some(key) = self.public_paths.get(resolved) {
+            return Some(key);
+        }
+        if resolved.first().map(String::as_str) == Some(current_crate_ident) {
+            return self.internal_paths.get(resolved);
+        }
+        None
+    }
+}
+
+/// Build a [`PortTraitCatalog`] covering every [`PublicTraitKind::Port`] entry
+/// in `manifest` across `all_packages`.
+pub(super) fn build_port_trait_catalog(
+    all_packages: &[(String, PathBuf)],
+    manifest: &[PublicTraitManifestEntry],
+) -> Result<PortTraitCatalog, String> {
+    let mut wanted_by_crate: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in manifest {
+        if entry.kind.requires_sim_impl() {
+            wanted_by_crate.entry(entry.crate_name).or_default().insert(entry.trait_name);
+        }
+    }
+    if wanted_by_crate.is_empty() {
+        return Ok(PortTraitCatalog::default());
+    }
+
+    let mut public_paths = BTreeMap::new();
+    let mut internal_paths = BTreeMap::new();
+    for (pkg_name, pkg_dir) in all_packages {
+        let Some(wanted_traits) = wanted_by_crate.get(pkg_name.as_str()) else {
+            continue;
+        };
+        let crate_ident = pkg_name.replace('-', "_");
+        let mut crate_traits = Vec::new();
+        let mut reexports = CrateExportGraph::default();
+        collect_crate_pub_traits(pkg_dir, &mut crate_traits, &mut reexports)?;
+        for trait_info in crate_traits {
+            if !wanted_traits.contains(trait_info.trait_name.as_str()) {
+                continue;
+            }
+            let key = (crate_ident.clone(), trait_info.trait_name.clone());
+            let mut defining_path = Vec::with_capacity(2 + trait_info.mod_path.len());
+            defining_path.push(crate_ident.clone());
+            defining_path.extend(trait_info.mod_path.iter().cloned());
+            defining_path.push(trait_info.trait_name.clone());
+            public_paths.insert(defining_path.clone(), key.clone());
+            internal_paths.insert(defining_path, key.clone());
+
+            let mut rel_target = trait_info.mod_path;
+            rel_target.push(trait_info.trait_name);
+            for exported_path in reexports.public_export_paths_for(&crate_ident, &rel_target) {
+                public_paths.insert(exported_path, key.clone());
+            }
+            for internal_path in reexports.export_paths_for(&crate_ident, &rel_target, true) {
+                internal_paths.insert(internal_path, key.clone());
+            }
+        }
+    }
+
+    Ok(PortTraitCatalog { public_paths, internal_paths })
+}
+
 fn build_expected_port_paths(
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,

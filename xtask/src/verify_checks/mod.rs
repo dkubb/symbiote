@@ -34,7 +34,8 @@ pub(crate) use composition_root::check_composition_root_isolation;
 #[cfg(test)]
 use composition_root::{
     AssocCallKind, COMPOSITION_ROOT_ALLOWLIST, CONCRETE_REAL_WORLD_PORTS, CompositionRootAllowance,
-    ConcreteRealWorldPort, check_composition_root_isolation_with,
+    ConcreteRealWorldPort, EXEMPT_PORT_IMPLEMENTATIONS, ExemptPortImplementation,
+    check_composition_root_isolation_with, check_composition_root_isolation_with_classification,
     verify_concrete_port_definition_exists,
 };
 pub(crate) use gherkin::{
@@ -273,9 +274,16 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
     AllowlistProvenanceDescriptor {
         name: "COMPOSITION_ROOT_ALLOWLIST",
         source_file: "xtask/src/verify_checks/composition_root/mod.rs",
-        origin_task: "T-VERIFY-PORT-PARITY (updated in T-SEAM-CLOCK-AND-PROCESS-CONTROL)",
+        origin_task: "T-VERIFY-PORT-PARITY (updated in T-SEAM-CLOCK-AND-PROCESS-CONTROL and T-VERIFY-COMPOSITION-ROOT-AND-COVERAGE-FLOOR)",
         enforcement_owner: "xtask verify (check_composition_root_isolation) (active)",
         revisit_when: "convenience constructors (StdProcessRunner::new, CliWorkerPort::new, OpenResponsesWorkerPort::new) are removed or sealed behind composition-root capability tokens",
+    },
+    AllowlistProvenanceDescriptor {
+        name: "EXEMPT_PORT_IMPLEMENTATIONS",
+        source_file: "xtask/src/verify_checks/composition_root/mod.rs",
+        origin_task: "T-VERIFY-COMPOSITION-ROOT-AND-COVERAGE-FLOOR",
+        enforcement_owner: "xtask verify (check_composition_root_isolation) (active)",
+        revisit_when: "compiler-enforced port markers or sealed capability tokens distinguish pure/in-memory port implementations from real-world I/O ports without a manual classification table",
     },
     AllowlistProvenanceDescriptor {
         name: "PLAN_BROKEN_OID_ALLOWLIST",
