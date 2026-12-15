@@ -993,8 +993,7 @@ verin::verus! {
     }
 
     /// Ghost view of a [`ChildEnvPolicy`] used by formal policy theorems.
-    #[cfg(verus_keep_ghost)]
-    pub struct ChildEnvPolicyView {
+    pub ghost struct ChildEnvPolicyView {
         /// Bitmask of enabled [`OperationalEnvProfile`] entries (`0..=7`).
         pub profile_mask: u8,
         /// Explicit non-secret operational environment variable names.
