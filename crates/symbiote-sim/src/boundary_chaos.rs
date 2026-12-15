@@ -148,7 +148,7 @@ pub struct SpliceRaceReport {
 }
 
 /// Scenario hammering concurrent `SpliceAdmitted` + `SpliceRejected` races near
-/// `MAX_PLACES = 256` and `MAX_TRANSITIONS = 256`, followed by a smaller admissible splice.
+/// `MAX_PLACES` and `MAX_TRANSITIONS`, followed by a smaller admissible splice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundarySpliceRaceScenario {
     capacity: Capacity,
@@ -179,7 +179,7 @@ impl BoundarySpliceRaceScenario {
         self
     }
 
-    /// Build the near-`MAX_PLACES` (220 places) or near-`MAX_TRANSITIONS` (242 transitions) workflow.
+    /// Build the near-`MAX_PLACES` or near-`MAX_TRANSITIONS` workflow.
     #[must_use]
     pub fn build_workflow(
         ceiling: SpliceCeilingKind,
@@ -1885,8 +1885,22 @@ fn build_live_splice_transitions() -> Option<Vec<Transition<CapabilityId, GuardT
     ])
 }
 
+const PLACE_CEILING_HEADROOM: usize = 36;
+const TRANSITION_CEILING_HEADROOM: usize = 14;
+const LIVE_SPLICE_TRANSITIONS: usize = 6;
+const MAX_GUARD_TAG_RAW: usize = 1024;
+
+const _: () = {
+    assert!(MAX_PLACES >= 64 && MAX_PLACES <= 4096);
+    assert!(MAX_TRANSITIONS >= 64 && MAX_TRANSITIONS <= 4096);
+    assert!(MAX_PLACES <= MAX_TRANSITIONS);
+    assert!(
+        MAX_TRANSITIONS - TRANSITION_CEILING_HEADROOM - LIVE_SPLICE_TRANSITIONS < MAX_GUARD_TAG_RAW
+    );
+};
+
 fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    // 10 live places + 210 guarded dead-branch padding places = 220 places total (< MAX_PLACES=256).
+    // 10 live places + dead-branch padding places = `MAX_PLACES - 36` total places.
     let p_entry = PlaceId::const_new::<1>();
     let p_a = PlaceId::const_new::<2>();
     let p_exit = PlaceId::const_new::<7>();
@@ -1894,8 +1908,10 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
     let p_term_b = PlaceId::const_new::<9>();
     let p_pad_start = PlaceId::const_new::<10>();
 
-    let mut places = Vec::with_capacity(220);
-    for raw in 1u16..=220 {
+    let total_places_usize = MAX_PLACES - PLACE_CEILING_HEADROOM;
+    let total_places = u16::try_from(total_places_usize).ok()?;
+    let mut places = Vec::with_capacity(total_places_usize);
+    for raw in 1u16..=total_places {
         places.push(PlaceId::try_new(raw).ok()?);
     }
 
@@ -1909,7 +1925,7 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
         )
         .ok()?,
     );
-    for idx in 10u16..220 {
+    for idx in 10u16..total_places {
         let pin = PlaceId::try_new(idx).ok()?;
         let pout = PlaceId::try_new(idx + 1).ok()?;
         let tid = TransitionId::try_new(idx - 2).ok()?;
@@ -1925,8 +1941,8 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
     }
     transitions.push(
         Transition::try_atomic(
-            TransitionId::const_new::<218>(),
-            vec![InputPort::dependency(PlaceId::const_new::<220>(), None)],
+            TransitionId::try_new(total_places - 2).ok()?,
+            vec![InputPort::dependency(PlaceId::try_new(total_places).ok()?, None)],
             vec![p_exit],
             CAP_BND_SPLICE_PAD,
         )
@@ -1938,7 +1954,7 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
 }
 
 fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    // 9 places + 242 transitions (6 live + 236 distinct-guard parallel padding transitions p_a -> p_exit).
+    // 9 places + `MAX_TRANSITIONS - 14` transitions (6 live + distinct-guard parallel padding transitions p_a -> p_exit).
     let p_entry = PlaceId::const_new::<1>();
     let p_a = PlaceId::const_new::<2>();
     let p_b = PlaceId::const_new::<3>();
@@ -1949,8 +1965,11 @@ fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, Guard
     let p_term_a = PlaceId::const_new::<8>();
     let p_term_b = PlaceId::const_new::<9>();
 
+    let total_transitions = MAX_TRANSITIONS - TRANSITION_CEILING_HEADROOM;
+    let padding_count = u16::try_from(total_transitions - LIVE_SPLICE_TRANSITIONS).ok()?;
+
     let places = vec![p_entry, p_a, p_b, p_c0, p_c1, p_c2, p_exit, p_term_a, p_term_b];
-    let mut transitions = Vec::with_capacity(242);
+    let mut transitions = Vec::with_capacity(total_transitions);
     transitions.push(
         Transition::try_atomic(
             TransitionId::const_new::<1>(),
@@ -2006,9 +2025,9 @@ fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, Guard
         .ok()?,
     );
 
-    for idx in 0u16..236 {
+    for idx in 0u16..padding_count {
         let tid = TransitionId::try_new(7 + idx).ok()?;
-        let guard = GuardTag::try_new(100 + idx).ok()?;
+        let guard = GuardTag::try_new(2 + idx).ok()?;
         transitions.push(
             Transition::try_atomic(
                 tid,
@@ -2030,10 +2049,10 @@ fn build_splice_race_worker(
     profile: FaultProfile,
 ) -> Result<SimWorker, SimError> {
     let (a_len, b_len, c_len) = match ceiling {
-        // 220 places + 25 = 245 <= 256; +20 would be 265 > 256 (PlaceLimitExceeded); +8 = 253 <= 256.
-        // Transitions: 218 + 25 = 243; +8 = 251 <= 256.
+        // Base `MAX_PLACES - 36`: +25 = MAX_PLACES - 11 <= MAX_PLACES; +20 would be MAX_PLACES + 9 (PlaceLimitExceeded); +8 = MAX_PLACES - 3 <= MAX_PLACES.
+        // Transitions: `MAX_PLACES - 38` + 25 + 8 = MAX_PLACES - 5 <= MAX_TRANSITIONS.
         SpliceCeilingKind::MaxPlaces => (25usize, 20usize, 8usize),
-        // 242 transitions + 12 = 254 <= 256; +12 would be 266 > 256 (TransitionLimitExceeded); +2 = 256 == MAX_TRANSITIONS.
+        // Base `MAX_TRANSITIONS - 14`: +12 = MAX_TRANSITIONS - 2 <= MAX_TRANSITIONS; +12 would be MAX_TRANSITIONS + 10 (TransitionLimitExceeded); +2 == MAX_TRANSITIONS.
         SpliceCeilingKind::MaxTransitions => (12usize, 12usize, 2usize),
     };
     let wf_a = sequence(vec![CAP_BND_SPLICE_BIG_STEP; a_len])

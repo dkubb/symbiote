@@ -11,7 +11,7 @@ use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, JobPhase, ScopeRollup, SessionId};
 use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
@@ -602,22 +602,23 @@ pub fn run_seed_sweep(
     Ok(reports)
 }
 
-/// Build a 131-place, 130-transition valid inline `WorkflowNet` that executes
-/// only two atomic transitions on the happy path (`GuardTag(1)`), so two
-/// concurrent inline proposals overflow `MAX_PLACES` (`256`) and exercise both
+/// Build a valid inline `WorkflowNet` with `(MAX_PLACES / 2) + 3` places that
+/// executes only two atomic transitions on the happy path (`GuardTag(1)`), so
+/// two concurrent inline proposals overflow `MAX_PLACES` and exercise both
 /// `Fact::SpliceAdmitted` and `Fact::SpliceRejected` under chaos.
 fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    const TOTAL_PLACES: u16 = 131;
+    const TOTAL_PLACES_USIZE: usize = (MAX_PLACES / 2) + 3;
+    let total_places = u16::try_from(TOTAL_PLACES_USIZE).ok()?;
     let p_entry = PlaceId::const_new::<1>();
     let p_decision = PlaceId::const_new::<2>();
     let p_exit = PlaceId::const_new::<3>();
 
-    let mut places = Vec::with_capacity(usize::from(TOTAL_PLACES));
+    let mut places = Vec::with_capacity(TOTAL_PLACES_USIZE);
     places.push(p_entry);
     places.push(p_decision);
     places.push(p_exit);
 
-    let mut transitions = Vec::with_capacity(usize::from(TOTAL_PLACES) - 1);
+    let mut transitions = Vec::with_capacity(TOTAL_PLACES_USIZE - 1);
     transitions.push(
         Transition::try_atomic(
             TransitionId::const_new::<1>(),
@@ -637,8 +638,8 @@ fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, Gua
         .ok()?,
     );
 
-    let mut terminals = Vec::with_capacity(usize::from(TOTAL_PLACES) - 3);
-    for place_raw in 4..=TOTAL_PLACES {
+    let mut terminals = Vec::with_capacity(TOTAL_PLACES_USIZE - 3);
+    for place_raw in 4..=total_places {
         let place = PlaceId::try_new(place_raw).ok()?;
         let tr_id = TransitionId::try_new(place_raw - 1).ok()?;
         let guard = GuardTag::try_new(place_raw - 2).ok()?;
