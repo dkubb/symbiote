@@ -249,7 +249,9 @@ fn discover_isolated_schemars_test_packages(repo_root: &Path) -> Result<Vec<Stri
             let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
             let pkg_dir = entry.path();
             let manifest_path = pkg_dir.join("Cargo.toml");
-            if !manifest_path.is_file() || !pkg_dir.join("tests/schema_tests.rs").is_file() {
+            let has_schema_tests = pkg_dir.join("tests/integration/schema_tests.rs").is_file()
+                || pkg_dir.join("tests/schema_tests.rs").is_file();
+            if !manifest_path.is_file() || !has_schema_tests {
                 continue;
             }
             let content = fs::read_to_string(&manifest_path)

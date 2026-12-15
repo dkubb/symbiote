@@ -1374,6 +1374,36 @@ fn discovers_isolated_lib_and_schema_tests_under_apps_and_crates() -> Result<(),
 }
 
 #[test]
+fn discovers_isolated_schemars_tests_in_integration_and_legacy_paths() -> Result<(), String> {
+    let dir = TestTempDir::new("discover-schema-paths")?;
+    dir.write(
+        "crates/layered-pkg/Cargo.toml",
+        "[package]\nname = \"layered-pkg\"\n[features]\nschemars = []\n",
+    )?;
+    dir.write("crates/layered-pkg/tests/integration/schema_tests.rs", "")?;
+
+    dir.write(
+        "crates/legacy-pkg/Cargo.toml",
+        "[package]\nname = \"legacy-pkg\"\n[features]\nschemars = []\n",
+    )?;
+    dir.write("crates/legacy-pkg/tests/schema_tests.rs", "")?;
+
+    dir.write(
+        "crates/no-test-pkg/Cargo.toml",
+        "[package]\nname = \"no-test-pkg\"\n[features]\nschemars = []\n",
+    )?;
+
+    dir.write("crates/no-feature-pkg/Cargo.toml", "[package]\nname = \"no-feature-pkg\"\n")?;
+    dir.write("crates/no-feature-pkg/tests/integration/schema_tests.rs", "")?;
+
+    assert_eq!(
+        discover_isolated_schemars_test_packages(&dir.path),
+        Ok(vec!["layered-pkg".to_owned(), "legacy-pkg".to_owned()])
+    );
+    Ok(())
+}
+
+#[test]
 fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
     let with_features = plan_test_invocations(
         &["symbiote-petri/proptest".to_owned(), "symbiote-petri/serde".to_owned()],
