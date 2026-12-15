@@ -3,6 +3,7 @@
 mod architecture;
 mod cfg_resolver;
 mod composition_root;
+mod doc_refs;
 mod gherkin;
 mod glossary;
 mod import_resolver;
@@ -38,6 +39,7 @@ use composition_root::{
     check_composition_root_isolation_with, check_composition_root_isolation_with_classification,
     verify_concrete_port_definition_exists,
 };
+pub(crate) use doc_refs::check_doc_repo_path_references;
 pub(crate) use gherkin::{
     check_gherkin_no_implementation_leakage, check_gherkin_scenario_tag_parity,
 };
@@ -251,6 +253,12 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         enforcement_owner: "xtask verify (xtask/src/verify_checks/provenance.rs::check_constraint_provenance) (active)",
         revisit_when: "all preferences, checks, and allowlists are stored in a single schema-validated constraint manifest",
     },
+    VerifyCheckDescriptor {
+        name: "check_doc_repo_path_references",
+        origin_task: "T-DOC-POST-WAVE5-SYNC-AND-REF-CHECK",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/doc_refs.rs::check_doc_repo_path_references) (active)",
+        revisit_when: "documentation path citations are generated mechanically or validated by a workspace-wide link and symbol checker",
+    },
 ];
 
 /// Structured provenance manifest covering every allowlist and exemption
@@ -313,6 +321,13 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
         revisit_when: "T-EFF-NATIVE-PROVIDERS replaces CurlHttpTransport with native HTTP so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
     },
+    AllowlistProvenanceDescriptor {
+        name: "DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST",
+        source_file: "xtask/src/verify_checks/doc_refs.rs",
+        origin_task: "T-DOC-POST-WAVE5-SYNC-AND-REF-CHECK",
+        enforcement_owner: "xtask verify (check_doc_repo_path_references) (active)",
+        revisit_when: "docs/primitive-obsession-audit.md is retired or regenerated against current workspace paths",
+    },
 ];
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
@@ -338,6 +353,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_xtask_command_doc_parity(repo_root)?;
     check_plan_yaml_provenance(repo_root)?;
     check_constraint_provenance(repo_root)?;
+    check_doc_repo_path_references(repo_root)?;
     Ok(())
 }
 
