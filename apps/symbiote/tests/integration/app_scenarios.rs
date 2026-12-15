@@ -3078,7 +3078,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
 ) -> Option<()> {
     let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
     for (raw, expected) in [
-        (include_bytes!("../fixtures/plan_bindings_v2_unsupported.json").as_slice(), 2u64),
+        (include_bytes!("../fixtures/plan_bindings_v3_unsupported.json").as_slice(), 3u64),
         (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
     ] {
         fs::write(&bindings_path, raw).ok()?;
@@ -3148,7 +3148,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
     let saved_ctx_log = fs::read(&ctx_log_path).ok()?;
     fs::write(
         &ctx_log_path,
-        b"{\"kind\":\"entry\",\"format_version\":2,\"id\":1,\"context\":[\"future\"]}\n",
+        b"{\"kind\":\"entry\",\"format_version\":3,\"id\":1,\"context\":[\"future\"]}\n",
     )
     .ok()?;
     assert!(matches!(
@@ -3156,7 +3156,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
         Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
             symbiote_runtime::StoreError::UnsupportedFormatVersion(err)
         ))) if err.artifact() == symbiote_runtime::PersistedArtifactKind::ContextLog
-            && err.found() == 2
+            && err.found() == 3
     ));
     fs::write(&ctx_log_path, &saved_ctx_log).ok()?;
     Some(())
@@ -3206,12 +3206,19 @@ fn verify_v0_and_v1_plan_bindings_resume_and_status(
     v1_fixture["bindings"][0]["working_dir"] = json!(task_dir_str);
     fs::write(&bindings_path, serde_json::to_vec(&v1_fixture).ok()?).ok()?;
     assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Completed);
+
+    let mut v2_fixture: Value =
+        serde_json::from_slice(include_bytes!("../fixtures/plan_bindings_v2.json")).ok()?;
+    v2_fixture["base_dir"] = json!(task_dir_str);
+    v2_fixture["bindings"][0]["working_dir"] = json!(task_dir_str);
+    fs::write(&bindings_path, serde_json::to_vec(&v2_fixture).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Completed);
     Some(())
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-23`).
 #[test]
-fn app_23_plan_bindings_writes_v1_loads_v0_and_v1_fixtures_and_fails_closed_on_future_versions() {
+fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_future_versions() {
     let checked = (|| -> Option<()> {
         let dir = ScenarioTempDir::new("app23-format-version").ok()?;
         let plan_file = dir.0.join("plan.yaml");
@@ -3266,8 +3273,8 @@ fn app_23_plan_bindings_writes_v1_loads_v0_and_v1_fixtures_and_fails_closed_on_f
             ),
             Ok(symbiote_runtime::FormatVersion::CURRENT)
         );
-        let parsed_v1: Value = serde_json::from_slice(&persisted_v1).ok()?;
-        assert_eq!(parsed_v1["format_version"], 1);
+        let parsed_v2: Value = serde_json::from_slice(&persisted_v1).ok()?;
+        assert_eq!(parsed_v2["format_version"], 2);
 
         let resume_opts = RunPlanOptions {
             resume: ResumeMode::Resume,
@@ -3507,7 +3514,7 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
         ));
 
         // 3. Unsupported future FormatVersion artifact referenced by event_log fails closed.
-        let future_bytes = br#"{"format_version":2,"provider":"agy","instruction_digest":"343e1662793c64bf6f0d3597ba446f18"}"#;
+        let future_bytes = br#"{"format_version":3,"provider":"agy","instruction_digest":"343e1662793c64bf6f0d3597ba446f18"}"#;
         let future_digest = symbiote_kernel::ArtifactDigest::from_bytes(future_bytes).ok()?;
         fs::write(
             state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(future_digest.as_str()),
@@ -3523,7 +3530,7 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
             future_err,
             Err(AppError::UnsupportedFormatVersion(err))
                 if err.artifact() == symbiote_runtime::PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 2
+                    && err.found() == 3
                     && err.max_supported() == symbiote_runtime::FormatVersion::CURRENT
         ));
         Some(())

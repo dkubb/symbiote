@@ -4578,7 +4578,7 @@ tasks:
             let bindings_path = state_path.join("plan_bindings.json");
             let mut raw_val =
                 serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?).ok()?;
-            assert_eq!(raw_val["format_version"], 1);
+            assert_eq!(raw_val["format_version"], 2);
             assert_eq!(raw_val["capacity"], 4);
 
             // Omitting capacity (legacy file) defaults to Capacity(1).
@@ -4746,7 +4746,7 @@ mod decode_plan_bindings_bytes {
     use crate::session::AppError;
 
     #[test]
-    fn decodes_v0_and_v1_fixtures_and_fails_closed_on_future_and_invalid_versions() {
+    fn decodes_v0_v1_and_v2_fixtures_and_fails_closed_on_future_and_invalid_versions() {
         let p = Path::new("plan_bindings.json");
         let v0 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v0.json"), p);
         assert!(v0.is_ok());
@@ -4758,12 +4758,19 @@ mod decode_plan_bindings_bytes {
         let v1 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v1.json"), p);
         assert!(v1.is_ok());
         if let Ok(b) = v1 {
+            assert_eq!(b.format_version, FormatVersion::V1);
+            assert_eq!(b.capacity, symbiote_scheduler::Capacity::const_new::<2>());
+        }
+
+        let v2 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v2.json"), p);
+        assert!(v2.is_ok());
+        if let Ok(b) = v2 {
             assert_eq!(b.format_version, FormatVersion::CURRENT);
             assert_eq!(b.capacity, symbiote_scheduler::Capacity::const_new::<2>());
         }
 
         for (raw, expected) in [
-            (include_bytes!("../fixtures/plan_bindings_v2_unsupported.json").as_slice(), 2u64),
+            (include_bytes!("../fixtures/plan_bindings_v3_unsupported.json").as_slice(), 3u64),
             (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
         ] {
             assert!(matches!(
@@ -4819,13 +4826,13 @@ mod load_persisted_plan_capacity {
 
             // Unsupported future versions fail closed instead of silently downgrading.
             let path = dir.join("plan_bindings.json");
-            fs::write(&path, include_bytes!("../fixtures/plan_bindings_v2_unsupported.json"))
+            fs::write(&path, include_bytes!("../fixtures/plan_bindings_v3_unsupported.json"))
                 .ok()?;
             assert!(matches!(
                 load_persisted_plan_capacity(&dir),
                 Err(AppError::UnsupportedFormatVersion(err))
                     if err.artifact() == PersistedArtifactKind::PlanBindings
-                        && err.found() == 2
+                        && err.found() == 3
                         && err.max_supported() == FormatVersion::CURRENT
             ));
 

@@ -100,7 +100,7 @@ mod producer_descriptor {
                 assert_eq!(minimal.pattern(), None);
                 let min_json = String::from_utf8(minimal.encode_canonical_json()).ok()?;
                 assert!(min_json.starts_with(
-                    r#"{"format_version":1,"provider":"codex","instruction_digest":""#
+                    r#"{"format_version":2,"provider":"codex","instruction_digest":""#
                 ));
                 assert!(!min_json.contains("\"model\""));
                 assert!(!min_json.contains("\"pattern\""));
@@ -179,7 +179,7 @@ mod producer_descriptor {
         use super::*;
 
         #[test]
-        fn decodes_v0_v1_and_rejects_future_versions_unknown_fields_and_malformed_json() {
+        fn decodes_v0_v1_v2_and_rejects_future_versions_unknown_fields_and_malformed_json() {
             let checked = (|| -> Option<()> {
                 let expected = sample_descriptor(true, true)?;
                 let instr = expected.instruction_digest().as_str().to_owned();
@@ -188,18 +188,23 @@ mod producer_descriptor {
                 );
                 assert_eq!(ProducerDescriptor::decode_json(v0.as_bytes()), Ok(expected.clone()));
 
-                let v1 = expected.encode_canonical_json();
-                assert_eq!(ProducerDescriptor::decode_json(&v1), Ok(expected));
+                let v1 = format!(
+                    r#"{{"format_version":1,"provider":"codex","model":"gpt-5","instruction_digest":"{instr}","pattern":{{"id":"remediation","version":2}}}}"#
+                );
+                assert_eq!(ProducerDescriptor::decode_json(v1.as_bytes()), Ok(expected.clone()));
+
+                let v2 = expected.encode_canonical_json();
+                assert_eq!(ProducerDescriptor::decode_json(&v2), Ok(expected));
 
                 let future = format!(
-                    r#"{{"format_version":2,"provider":"codex","instruction_digest":"{instr}","future_field":true}}"#
+                    r#"{{"format_version":3,"provider":"codex","instruction_digest":"{instr}","future_field":true}}"#
                 );
                 let future_err = ProducerDescriptor::decode_json(future.as_bytes());
                 assert!(matches!(
                     future_err,
                     Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
                         if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                            && err.found() == 2
+                            && err.found() == 3
                             && err.max_supported() == FormatVersion::CURRENT
                 ));
                 if let Err(err) = future_err {
@@ -295,19 +300,19 @@ mod producer_descriptor {
                 assert_eq!(tampered_lookup.status(), ArtifactStatus::Invalid);
 
                 // Validly content-addressed blob with unsupported future format_version fails closed.
-                let future_bytes = br#"{"format_version":2,"provider":"codex"}"#;
+                let future_bytes = br#"{"format_version":3,"provider":"codex"}"#;
                 let future_digest = store.put(future_bytes).ok()?;
                 let future_lookup = ProducerDescriptor::load_from(&store, &future_digest);
                 assert!(matches!(
                     future_lookup,
                     ProducerDescriptorLookup::UnsupportedFormatVersion(err)
                         if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                            && err.found() == 2
+                            && err.found() == 3
                 ));
                 assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
 
                 // Validly content-addressed non-descriptor JSON returns InvalidPayload.
-                let bad_digest = store.put(br#"{"format_version":1,"not":"descriptor"}"#).ok()?;
+                let bad_digest = store.put(br#"{"format_version":2,"not":"descriptor"}"#).ok()?;
                 let bad_lookup = ProducerDescriptor::load_from(&store, &bad_digest);
                 assert!(matches!(bad_lookup, ProducerDescriptorLookup::InvalidPayload(_)));
                 assert_eq!(bad_lookup.status(), ArtifactStatus::Invalid);

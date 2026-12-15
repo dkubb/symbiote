@@ -1,0 +1,1 @@
+{"kind":"accepted","format_version":3,"future_v3_field":true,"event":{"id":{"producer":1,"seq":1},"payload":{"SessionStarted":{"session":42,"workflow":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":1}}]},"entry":1,"exit":2,"terminals":[]},"initial_context_id":1,"entry_outcome":1,"causes":[]}},"depth":0}}

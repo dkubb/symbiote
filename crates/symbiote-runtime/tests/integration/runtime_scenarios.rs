@@ -6392,7 +6392,7 @@ fn verify_fresh_runtime_files_write_format_version_v1(base: &std::path::Path) ->
     Some(())
 }
 
-fn verify_runtime_golden_v0_and_v1_parity(base: &std::path::Path) -> Option<()> {
+fn verify_runtime_golden_v0_v1_and_v2_parity(base: &std::path::Path) -> Option<()> {
     use std::fs;
 
     use symbiote_runtime::{
@@ -6403,27 +6403,37 @@ fn verify_runtime_golden_v0_and_v1_parity(base: &std::path::Path) -> Option<()> 
 
     const EVENT_LOG_V0: &str = include_str!("../fixtures/event_log_v0.jsonl");
     const EVENT_LOG_V1: &str = include_str!("../fixtures/event_log_v1.jsonl");
+    const EVENT_LOG_V2: &str = include_str!("../fixtures/event_log_v2.jsonl");
     const CONTEXTS_V0: &str = include_str!("../fixtures/contexts_v0.jsonl");
     const CONTEXTS_V1: &str = include_str!("../fixtures/contexts_v1.jsonl");
+    const CONTEXTS_V2: &str = include_str!("../fixtures/contexts_v2.jsonl");
     const SNAPSHOT_V0: &str = include_str!("../fixtures/contexts_snapshot_v0.json");
     const SNAPSHOT_V1: &str = include_str!("../fixtures/contexts_snapshot_v1.json");
+    const SNAPSHOT_V2: &str = include_str!("../fixtures/contexts_snapshot_v2.json");
 
     let v0_dir = base.join("v0");
     let v1_dir = base.join("v1");
+    let v2_dir = base.join("v2");
     fs::create_dir_all(&v0_dir).ok()?;
     fs::create_dir_all(&v1_dir).ok()?;
+    fs::create_dir_all(&v2_dir).ok()?;
     fs::write(v0_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V0).ok()?;
     fs::write(v0_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V0).ok()?;
     fs::write(v0_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V0).ok()?;
     fs::write(v1_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V1).ok()?;
     fs::write(v1_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V1).ok()?;
     fs::write(v1_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V1).ok()?;
+    fs::write(v2_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V2).ok()?;
+    fs::write(v2_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V2).ok()?;
+    fs::write(v2_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V2).ok()?;
 
     for (raw, artifact, expected) in [
         (EVENT_LOG_V0, PersistedArtifactKind::EventLog, FormatVersion::LEGACY_V0),
-        (EVENT_LOG_V1, PersistedArtifactKind::EventLog, FormatVersion::CURRENT),
+        (EVENT_LOG_V1, PersistedArtifactKind::EventLog, FormatVersion::V1),
+        (EVENT_LOG_V2, PersistedArtifactKind::EventLog, FormatVersion::CURRENT),
         (CONTEXTS_V0, PersistedArtifactKind::ContextLog, FormatVersion::LEGACY_V0),
-        (CONTEXTS_V1, PersistedArtifactKind::ContextLog, FormatVersion::CURRENT),
+        (CONTEXTS_V1, PersistedArtifactKind::ContextLog, FormatVersion::V1),
+        (CONTEXTS_V2, PersistedArtifactKind::ContextLog, FormatVersion::CURRENT),
     ] {
         for line in raw.lines() {
             assert_eq!(probe_json_format_version(line.as_bytes(), artifact), Ok(expected));
@@ -6434,24 +6444,34 @@ fn verify_runtime_golden_v0_and_v1_parity(base: &std::path::Path) -> Option<()> 
         SessionPersistence::open_readonly(&v0_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
     let snap_v1 =
         SessionPersistence::open_readonly(&v1_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
+    let snap_v2 =
+        SessionPersistence::open_readonly(&v2_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
     assert_eq!(snap_v0, snap_v1);
+    assert_eq!(snap_v1, snap_v2);
     assert_eq!(snap_v0.accepted.len(), 2);
     assert_eq!(snap_v0.rejected.len(), 1);
 
     let ctx_log_v0 = FileContextLog::<String>::load_readonly(&v0_dir).ok()?;
     let ctx_log_v1 = FileContextLog::<String>::load_readonly(&v1_dir).ok()?;
+    let ctx_log_v2 = FileContextLog::<String>::load_readonly(&v2_dir).ok()?;
     assert_eq!(ctx_log_v0.entries(), ctx_log_v1.entries());
+    assert_eq!(ctx_log_v1.entries(), ctx_log_v2.entries());
     assert_eq!(ctx_log_v0.next_id(), ctx_log_v1.next_id());
+    assert_eq!(ctx_log_v1.next_id(), ctx_log_v2.next_id());
 
     let ctx_snap_v0 = load_context_store::<String>(v0_dir.join(CONTEXTS_FILE_NAME)).ok()?;
     let ctx_snap_v1 = load_context_store::<String>(v1_dir.join(CONTEXTS_FILE_NAME)).ok()?;
+    let ctx_snap_v2 = load_context_store::<String>(v2_dir.join(CONTEXTS_FILE_NAME)).ok()?;
     assert_eq!(ctx_snap_v0.entries(), ctx_snap_v1.entries());
+    assert_eq!(ctx_snap_v1.entries(), ctx_snap_v2.entries());
     assert_eq!(ctx_snap_v0.entries(), ctx_log_v0.entries());
 
     let replayed_v0 = ExecutionState::replay_with_contexts(&snap_v0.accepted, &ctx_log_v0).ok()?;
     let replayed_v1 = ExecutionState::replay_with_contexts(&snap_v1.accepted, &ctx_log_v1).ok()?;
+    let replayed_v2 = ExecutionState::replay_with_contexts(&snap_v2.accepted, &ctx_log_v2).ok()?;
     assert_eq!(replayed_v0.view().session_id(), Some(SessionId::const_new::<42>()));
     assert_eq!(replayed_v0.view().session_id(), replayed_v1.view().session_id());
+    assert_eq!(replayed_v1.view().session_id(), replayed_v2.view().session_id());
     Some(())
 }
 
@@ -6463,14 +6483,14 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
         FormatVersion, PersistedArtifactKind, SessionPersistence, StoreError, load_context_store,
     };
 
-    const EVENT_LOG_V2: &str = include_str!("../fixtures/event_log_v2_unsupported.jsonl");
+    const EVENT_LOG_V3: &str = include_str!("../fixtures/event_log_v3_unsupported.jsonl");
     const EVENT_LOG_V99: &str = include_str!("../fixtures/event_log_v99_unsupported.jsonl");
-    const CONTEXTS_V2: &str = include_str!("../fixtures/contexts_v2_unsupported.jsonl");
+    const CONTEXTS_V3: &str = include_str!("../fixtures/contexts_v3_unsupported.jsonl");
     const CONTEXTS_V99: &str = include_str!("../fixtures/contexts_v99_unsupported.jsonl");
-    const SNAPSHOT_V2: &str = include_str!("../fixtures/contexts_snapshot_v2_unsupported.json");
+    const SNAPSHOT_V3: &str = include_str!("../fixtures/contexts_snapshot_v3_unsupported.json");
 
     for (name, ev_body, expected_found) in
-        [("ev-v2", EVENT_LOG_V2, 2u64), ("ev-v99", EVENT_LOG_V99, 99u64)]
+        [("ev-v3", EVENT_LOG_V3, 3u64), ("ev-v99", EVENT_LOG_V99, 99u64)]
     {
         let dir = base.join(name);
         fs::create_dir_all(&dir).ok()?;
@@ -6492,7 +6512,7 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
     }
 
     for (name, ctx_body, expected_found) in
-        [("ctx-v2", CONTEXTS_V2, 2u64), ("ctx-v99", CONTEXTS_V99, 99u64)]
+        [("ctx-v3", CONTEXTS_V3, 3u64), ("ctx-v99", CONTEXTS_V99, 99u64)]
     {
         let dir = base.join(name);
         fs::create_dir_all(&dir).ok()?;
@@ -6512,13 +6532,13 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
         ));
     }
 
-    let bad_snap_path = base.join("snapshot-v2.json");
-    fs::write(&bad_snap_path, SNAPSHOT_V2).ok()?;
+    let bad_snap_path = base.join("snapshot-v3.json");
+    fs::write(&bad_snap_path, SNAPSHOT_V3).ok()?;
     assert!(matches!(
         load_context_store::<String>(&bad_snap_path),
         Err(StoreError::UnsupportedFormatVersion(err))
             if err.artifact() == PersistedArtifactKind::ContextSnapshot
-                && err.found() == 2
+                && err.found() == 3
                 && err.max_supported() == FormatVersion::CURRENT
     ));
     Some(())
@@ -6526,7 +6546,7 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
 
 /// Bound to `spec/features/runtime.feature` (`@RT-28`).
 #[test]
-fn rt_28_durable_runtime_files_write_v1_load_v0_and_v1_fixtures_and_reject_future_versions() {
+fn rt_28_durable_runtime_files_write_v2_load_v0_v1_v2_fixtures_and_reject_future_versions() {
     let checked = (|| -> Option<()> {
         let base = std::env::temp_dir()
             .join(format!("symbiote-rt28-format-version-{}", std::process::id()));
@@ -6534,7 +6554,7 @@ fn rt_28_durable_runtime_files_write_v1_load_v0_and_v1_fixtures_and_reject_futur
         std::fs::create_dir_all(&base).ok()?;
 
         verify_fresh_runtime_files_write_format_version_v1(&base)?;
-        verify_runtime_golden_v0_and_v1_parity(&base)?;
+        verify_runtime_golden_v0_v1_and_v2_parity(&base)?;
         verify_runtime_unsupported_future_fixtures(&base)?;
 
         drop(std::fs::remove_dir_all(&base));
@@ -6689,7 +6709,7 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
         include_str!("../fixtures/event_log_v1_producer_provenance.jsonl");
     const PRODUCER_V0: &str = include_str!("../fixtures/producer_descriptor_v0.json");
     const PRODUCER_V1: &str = include_str!("../fixtures/producer_descriptor_v1.json");
-    const PRODUCER_V2: &str = include_str!("../fixtures/producer_descriptor_v2_unsupported.json");
+    const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3_unsupported.json");
 
     let checked = (|| -> Option<()> {
         let base = std::env::temp_dir()
@@ -6731,12 +6751,11 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
             ProducerDescriptor::decode_json(PRODUCER_V1.as_bytes()),
             Ok(expected_desc.clone())
         );
-        assert_eq!(PRODUCER_V1.as_bytes(), expected_desc.encode_canonical_json().as_slice());
         assert!(matches!(
-            ProducerDescriptor::decode_json(PRODUCER_V2.as_bytes()),
+            ProducerDescriptor::decode_json(PRODUCER_V3.as_bytes()),
             Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
                 if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 2
+                    && err.found() == 3
                     && err.max_supported() == FormatVersion::CURRENT
         ));
 
@@ -6767,12 +6786,12 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
         );
 
         // 5. Unsupported future ProducerDescriptor stored on disk fails closed with UnsupportedFormatVersion.
-        let future_digest = artifact_store.put(PRODUCER_V2.as_bytes()).ok()?;
+        let future_digest = artifact_store.put(PRODUCER_V3.as_bytes()).ok()?;
         assert!(matches!(
             ProducerDescriptor::load_from(&ro_artifacts, &future_digest),
             ProducerDescriptorLookup::UnsupportedFormatVersion(err)
                 if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 2
+                    && err.found() == 3
                     && err.max_supported() == FormatVersion::CURRENT
         ));
 

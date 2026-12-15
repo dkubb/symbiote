@@ -4291,7 +4291,7 @@ mod format_version_wire_decoding {
     #[test]
     fn direct_wire_decoders_enforce_format_version_bounds_and_reject_duplicates() {
         // ContextLogLine direct deserialization: omitted -> v0, explicit 0 -> v0, explicit 1 -> v1,
-        // duplicate format_version -> err, future 2 -> err, invalid type -> err.
+        // explicit 2 -> v2, duplicate format_version -> err, future 3 -> err, invalid type -> err.
         let omitted = serde_json::from_str::<ContextLogLine<String>>(
             r#"{"kind":"entry","id":1,"context":["a"]}"#,
         );
@@ -4306,17 +4306,25 @@ mod format_version_wire_decoding {
         assert!(matches!(
             explicit_v1,
             Ok(ContextLogLine::Watermark { format_version, .. })
+                if format_version == FormatVersion::V1
+        ));
+        let explicit_v2 = serde_json::from_str::<ContextLogLine<String>>(
+            r#"{"format_version":2,"kind":"watermark","next_id":2}"#,
+        );
+        assert!(matches!(
+            explicit_v2,
+            Ok(ContextLogLine::Watermark { format_version, .. })
                 if format_version == FormatVersion::CURRENT
         ));
         assert!(
             serde_json::from_str::<ContextLogLine<String>>(
-                r#"{"format_version":1,"format_version":1,"kind":"watermark","next_id":2}"#,
+                r#"{"format_version":2,"format_version":2,"kind":"watermark","next_id":2}"#,
             )
             .is_err()
         );
         assert!(
             serde_json::from_str::<ContextLogLine<String>>(
-                r#"{"format_version":2,"kind":"watermark","next_id":2}"#,
+                r#"{"format_version":3,"kind":"watermark","next_id":2}"#,
             )
             .is_err()
         );
@@ -4327,7 +4335,7 @@ mod format_version_wire_decoding {
             .is_err()
         );
 
-        // EventLogLine and ContextStoreSnapshotWire direct deserialization enforce FormatVersion(0..=1).
+        // EventLogLine and ContextStoreSnapshotWire direct deserialization enforce FormatVersion(0..=2).
         assert!(matches!(
             serde_json::from_str::<EventLogLine>(
                 r#"{"kind":"report_cursor","job":1,"next_expected":1}"#,
@@ -4340,11 +4348,18 @@ mod format_version_wire_decoding {
                 r#"{"format_version":1,"kind":"report_cursor","job":1,"next_expected":1}"#,
             ),
             Ok(EventLogLine::ReportCursor { format_version, .. })
+                if format_version == FormatVersion::V1
+        ));
+        assert!(matches!(
+            serde_json::from_str::<EventLogLine>(
+                r#"{"format_version":2,"kind":"report_cursor","job":1,"next_expected":1}"#,
+            ),
+            Ok(EventLogLine::ReportCursor { format_version, .. })
                 if format_version == FormatVersion::CURRENT
         ));
         assert!(
             serde_json::from_str::<EventLogLine>(
-                r#"{"format_version":2,"kind":"report_cursor","job":1,"next_expected":1}"#,
+                r#"{"format_version":3,"kind":"report_cursor","job":1,"next_expected":1}"#,
             )
             .is_err()
         );
@@ -4355,9 +4370,16 @@ mod format_version_wire_decoding {
             Ok(ContextStoreSnapshotWire { format_version, .. })
                 if format_version == FormatVersion::LEGACY_V0
         ));
-        assert!(
+        assert!(matches!(
             serde_json::from_str::<ContextStoreSnapshotWire<String>>(
                 r#"{"format_version":2,"next_id":1,"entries":[]}"#,
+            ),
+            Ok(ContextStoreSnapshotWire { format_version, .. })
+                if format_version == FormatVersion::CURRENT
+        ));
+        assert!(
+            serde_json::from_str::<ContextStoreSnapshotWire<String>>(
+                r#"{"format_version":3,"next_id":1,"entries":[]}"#,
             )
             .is_err()
         );

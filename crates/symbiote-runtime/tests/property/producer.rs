@@ -58,7 +58,7 @@ mod producer_descriptor {
                     }
 
                     let canonical = desc.encode_canonical_json();
-                    let starts_ok = canonical.starts_with(br#"{"format_version":1,"provider":""#);
+                    let starts_ok = canonical.starts_with(br#"{"format_version":2,"provider":""#);
                     let ends_ok = canonical.ends_with(b"}");
                     prop_assert!(starts_ok);
                     prop_assert!(ends_ok);
@@ -107,7 +107,7 @@ mod producer_descriptor {
                 model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
                 prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
-                future_ver in 2u16..=20u16,
+                future_ver in 3u16..=20u16,
             ) {
                 if let (Ok(provider), Ok(instr_digest)) = (
                     ProviderName::try_new(provider_raw),
@@ -158,7 +158,7 @@ mod producer_descriptor {
                         prop_assert!(is_future);
                     }
 
-                    if let Ok(bad_digest) = store.put(br#"{"format_version":1,"bad":true}"#) {
+                    if let Ok(bad_digest) = store.put(br#"{"format_version":2,"bad":true}"#) {
                         let is_invalid = matches!(
                             ProducerDescriptor::load_from(&store, &bad_digest),
                             ProducerDescriptorLookup::InvalidPayload(_)

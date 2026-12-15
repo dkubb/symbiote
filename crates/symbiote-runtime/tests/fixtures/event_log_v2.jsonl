@@ -1,0 +1,4 @@
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":1},"payload":{"SessionStarted":{"session":42,"workflow":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":1}}]},"entry":1,"exit":2,"terminals":[]},"initial_context_id":1,"entry_outcome":1,"causes":[]}},"depth":0}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":2},"payload":{"JobCreated":{"scope":1,"revision":1,"job":1,"transition":1,"input_tokens":[["dependency",{"origin":{"producer":1,"seq":1},"data":1,"tag":1}]],"causes":[{"producer":1,"seq":1}]}},"depth":1}}
+{"kind":"rejected","format_version":2,"id":{"producer":2,"seq":1},"reason":"legacy-v0-stale-report"}
+{"kind":"report_cursor","format_version":2,"job":1,"next_expected":2}

@@ -849,12 +849,13 @@ mod format_version {
     use super::*;
 
     #[test]
-    fn accepts_v0_and_v1_and_rejects_future_versions() {
+    fn accepts_v0_v1_v2_and_rejects_future_versions() {
         assert_eq!(FormatVersion::LEGACY_V0, FormatVersion::legacy_v0());
         assert_eq!(FormatVersion::CURRENT, FormatVersion::current());
         assert_eq!(FormatVersion::try_new(0), Ok(FormatVersion::LEGACY_V0));
-        assert_eq!(FormatVersion::try_new(1), Ok(FormatVersion::CURRENT));
-        assert!(FormatVersion::try_new(2).is_err());
+        assert_eq!(FormatVersion::try_new(1), Ok(FormatVersion::V1));
+        assert_eq!(FormatVersion::try_new(2), Ok(FormatVersion::CURRENT));
+        assert!(FormatVersion::try_new(3).is_err());
         assert!(FormatVersion::try_new(99).is_err());
         assert!(FormatVersion::try_new(u16::MAX).is_err());
         let _schema = FormatVersion::schema();
@@ -873,8 +874,8 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn returns_one_version() {
-            assert_eq!(FormatVersion::current().as_u16(), 1);
+        fn returns_two_version() {
+            assert_eq!(FormatVersion::current().as_u16(), 2);
         }
     }
 
@@ -884,7 +885,8 @@ mod format_version {
         #[test]
         fn returns_underlying_numeric_version() {
             assert_eq!(FormatVersion::LEGACY_V0.as_u16(), 0);
-            assert_eq!(FormatVersion::CURRENT.as_u16(), 1);
+            assert_eq!(FormatVersion::V1.as_u16(), 1);
+            assert_eq!(FormatVersion::CURRENT.as_u16(), 2);
         }
     }
 
@@ -894,6 +896,7 @@ mod format_version {
         #[test]
         fn identifies_v0_exclusively() {
             assert!(FormatVersion::LEGACY_V0.is_legacy());
+            assert!(!FormatVersion::V1.is_legacy());
             assert!(!FormatVersion::CURRENT.is_legacy());
         }
     }
@@ -902,8 +905,9 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn identifies_v1_exclusively() {
+        fn identifies_v2_exclusively() {
             assert!(!FormatVersion::LEGACY_V0.is_current());
+            assert!(!FormatVersion::V1.is_current());
             assert!(FormatVersion::CURRENT.is_current());
         }
     }
@@ -912,7 +916,7 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn decodes_omitted_v0_v1_and_rejects_future_versions() {
+        fn decodes_omitted_v0_v1_v2_and_rejects_future_versions() {
             for &artifact in PersistedArtifactKind::members() {
                 assert_eq!(
                     FormatVersion::decode_optional(artifact, None),
@@ -924,9 +928,13 @@ mod format_version {
                 );
                 assert_eq!(
                     FormatVersion::decode_optional(artifact, Some(1)),
+                    Ok(FormatVersion::V1)
+                );
+                assert_eq!(
+                    FormatVersion::decode_optional(artifact, Some(2)),
                     Ok(FormatVersion::CURRENT)
                 );
-                for future in [2u64, 99, u64::MAX] {
+                for future in [3u64, 99, u64::MAX] {
                     let err = FormatVersion::decode_optional(artifact, Some(future));
                     assert!(err.is_err());
                     if let Err(unsupported) = err {
@@ -936,7 +944,7 @@ mod format_version {
                         let rendered = unsupported.to_string();
                         assert!(rendered.contains(&future.to_string()));
                         assert!(rendered.contains(artifact.as_str()));
-                        assert!(rendered.contains("maximum supported: 1"));
+                        assert!(rendered.contains("maximum supported: 2"));
                     }
                 }
             }
@@ -947,13 +955,15 @@ mod format_version {
     #[test]
     fn round_trips_json_and_rejects_future_and_non_integer_values() {
         assert_eq!(serde_json::to_string(&FormatVersion::LEGACY_V0).ok().as_deref(), Some("0"));
-        assert_eq!(serde_json::to_string(&FormatVersion::CURRENT).ok().as_deref(), Some("1"));
+        assert_eq!(serde_json::to_string(&FormatVersion::V1).ok().as_deref(), Some("1"));
+        assert_eq!(serde_json::to_string(&FormatVersion::CURRENT).ok().as_deref(), Some("2"));
         assert_eq!(serde_json::from_str::<FormatVersion>("0").ok(), Some(FormatVersion::LEGACY_V0));
-        assert_eq!(serde_json::from_str::<FormatVersion>("1").ok(), Some(FormatVersion::CURRENT));
-        assert!(serde_json::from_str::<FormatVersion>("2").is_err());
+        assert_eq!(serde_json::from_str::<FormatVersion>("1").ok(), Some(FormatVersion::V1));
+        assert_eq!(serde_json::from_str::<FormatVersion>("2").ok(), Some(FormatVersion::CURRENT));
+        assert!(serde_json::from_str::<FormatVersion>("3").is_err());
         assert!(serde_json::from_str::<FormatVersion>("-1").is_err());
         assert!(serde_json::from_str::<FormatVersion>("null").is_err());
-        assert!(serde_json::from_str::<FormatVersion>("\"1\"").is_err());
+        assert!(serde_json::from_str::<FormatVersion>("\"2\"").is_err());
     }
 }
 
@@ -965,7 +975,7 @@ mod unsupported_format_version {
 
         #[test]
         fn returns_rejected_artifact_kind() {
-            let err = FormatVersion::decode_optional(PersistedArtifactKind::PlanBindings, Some(2));
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::PlanBindings, Some(3));
             assert_eq!(
                 err.err().map(UnsupportedFormatVersion::artifact),
                 Some(PersistedArtifactKind::PlanBindings)
@@ -988,7 +998,7 @@ mod unsupported_format_version {
 
         #[test]
         fn returns_current_supported_version() {
-            let err = FormatVersion::decode_optional(PersistedArtifactKind::ContextLog, Some(2));
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::ContextLog, Some(3));
             assert_eq!(
                 err.err().map(UnsupportedFormatVersion::max_supported),
                 Some(FormatVersion::CURRENT)

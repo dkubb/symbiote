@@ -6,7 +6,7 @@ mod probe_json_format_version {
 
     proptest! {
         #[test]
-        fn decodes_omitted_zero_one_and_rejects_every_future_version(
+        fn decodes_omitted_zero_one_two_and_rejects_every_future_version(
             artifact_idx in 0usize..5,
             raw in prop::option::of(any::<u64>()),
         ) {
@@ -18,7 +18,8 @@ mod probe_json_format_version {
             let res = probe_json_format_version(json.as_bytes(), artifact);
             match raw {
                 None | Some(0) => prop_assert_eq!(res, Ok(FormatVersion::LEGACY_V0)),
-                Some(1) => prop_assert_eq!(res, Ok(FormatVersion::CURRENT)),
+                Some(1) => prop_assert_eq!(res, Ok(FormatVersion::V1)),
+                Some(2) => prop_assert_eq!(res, Ok(FormatVersion::CURRENT)),
                 Some(future) => prop_assert!(matches!(
                     res,
                     Err(FormatVersionProbeError::Unsupported(err))

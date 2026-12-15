@@ -156,7 +156,7 @@ impl ProducerDescriptor {
     }
 
     /// Encode this [`ProducerDescriptor`] into deterministic canonical JSON bytes
-    /// carrying explicit `"format_version":1`.
+    /// carrying explicit `"format_version":2`.
     ///
     /// Every field is bounded by `verin` to strict ASCII tokens containing zero
     /// JSON escape characters, so this canonical representation is identical with
@@ -164,7 +164,7 @@ impl ProducerDescriptor {
     #[must_use]
     pub fn encode_canonical_json(&self) -> Vec<u8> {
         let mut out = String::with_capacity(192);
-        let _ = write!(out, r#"{{"format_version":1,"provider":"{}""#, self.provider.as_str());
+        let _ = write!(out, r#"{{"format_version":2,"provider":"{}""#, self.provider.as_str());
         if let Some(model) = &self.model {
             let _ = write!(out, r#","model":"{}""#, model.as_str());
         }
@@ -318,13 +318,13 @@ impl ProducerDescriptorLookup {
 #[cfg(feature = "serde")]
 impl ProducerDescriptor {
     /// Decode a [`ProducerDescriptor`] from JSON bytes after validating its explicit
-    /// `format_version` discriminator (`0` or `1`) and failing closed on unsupported future
+    /// `format_version` discriminator (`0`, `1`, or `2`) and failing closed on unsupported future
     /// versions or unknown fields.
     ///
     /// # Errors
     ///
     /// Returns [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for future
-    /// `format_version > 1` or [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed
+    /// `format_version > 2` or [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed
     /// JSON, unknown fields, or invalid domain values.
     pub fn decode_json(bytes: &[u8]) -> Result<Self, ProducerDescriptorDecodeError> {
         let _format_version =

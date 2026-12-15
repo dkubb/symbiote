@@ -106,16 +106,17 @@ pub enum LogTailHealth {
     TornTrailingLine,
 }
 
-/// Bounded persisted on-disk artifact [`FormatVersion`] discriminator (`0..=1`).
+/// Bounded persisted on-disk artifact [`FormatVersion`] discriminator (`0..=2`).
 ///
 /// - `0` ([`Self::LEGACY_V0`]): legacy pre-versioning artifact written before
 ///   explicit `format_version` discriminators existed (decoded from an omitted
 ///   `format_version` field or explicit `0`).
-/// - `1` ([`Self::CURRENT`]): current explicitly versioned on-disk format.
+/// - `1` ([`Self::V1`]): initial explicitly versioned on-disk format.
+/// - `2` ([`Self::CURRENT`]): current explicitly versioned on-disk format.
 ///
 /// Any integer strictly greater than [`Self::CURRENT`] is unrepresentable in
 /// [`FormatVersion`] and fails closed during decoding.
-#[verin::domain(0..=1)]
+#[verin::domain(0..=2)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FormatVersion(u16);
 
@@ -124,8 +125,11 @@ impl FormatVersion {
     /// omits `format_version` or explicitly records `0`.
     pub const LEGACY_V0: Self = Self::const_new::<0>();
 
-    /// Current explicitly versioned format (`1`) emitted on all newly written artifacts.
-    pub const CURRENT: Self = Self::const_new::<1>();
+    /// Previous explicitly versioned format (`1`), retained for read compatibility.
+    pub const V1: Self = Self::const_new::<1>();
+
+    /// Current explicitly versioned format (`2`) emitted on all newly written artifacts.
+    pub const CURRENT: Self = Self::const_new::<2>();
 }
 
 /// Closed five-state classification of versioned durable on-disk `Session` artifacts.
@@ -1018,7 +1022,7 @@ verin::verus! {
     pub open spec fn spec_decode_format_version(raw: Option<u64>) -> Option<int> {
         match raw {
             None => Some(0int),
-            Some(v) => if v <= 1u64 {
+            Some(v) => if v <= 2u64 {
                 Some(v as int)
             } else {
                 None
@@ -1037,14 +1041,14 @@ verin::verus! {
             Self::const_new::<0>()
         }
 
-        /// Return the current [`FormatVersion`] (`1`) emitted on all newly written artifacts.
+        /// Return the current [`FormatVersion`] (`2`) emitted on all newly written artifacts.
         #[inline]
         #[must_use]
         pub const fn current() -> (out: Self)
             ensures
-                out@ == 1int,
+                out@ == 2int,
         {
-            Self::const_new::<1>()
+            Self::const_new::<2>()
         }
 
         /// Return the numeric `u16` value of this [`FormatVersion`].
@@ -1053,7 +1057,7 @@ verin::verus! {
         pub const fn as_u16(self) -> (out: u16)
             ensures
                 out as int == self@,
-                out <= 1u16,
+                out <= 2u16,
         {
             *self.as_inner()
         }
@@ -1068,22 +1072,23 @@ verin::verus! {
             self.as_u16() == 0
         }
 
-        /// Return `true` when this [`FormatVersion`] is the current format (`1`).
+        /// Return `true` when this [`FormatVersion`] is the current format (`2`).
         #[inline]
         #[must_use]
         pub const fn is_current(self) -> (out: bool)
             ensures
-                out <==> self@ == 1int,
+                out <==> self@ == 2int,
         {
-            self.as_u16() == 1
+            self.as_u16() == 2
         }
 
         /// Decode an optional raw `format_version` discriminator for `artifact`.
         ///
         /// - `None` decodes explicitly as [`Self::LEGACY_V0`] (`0`).
         /// - `Some(0)` decodes as [`Self::LEGACY_V0`] (`0`).
-        /// - `Some(1)` decodes as [`Self::CURRENT`] (`1`).
-        /// - Any `Some(found)` strictly greater than `1` fails closed with
+        /// - `Some(1)` decodes as [`Self::V1`] (`1`).
+        /// - `Some(2)` decodes as [`Self::CURRENT`] (`2`).
+        /// - Any `Some(found)` strictly greater than `2` fails closed with
         ///   [`UnsupportedFormatVersion`].
         #[inline]
         pub const fn decode_optional(
@@ -1097,14 +1102,15 @@ verin::verus! {
                         spec_decode_format_version(raw) is None
                             && err.spec_artifact() == artifact
                             && raw == Some(err.spec_found())
-                            && err.spec_found() > 1u64
-                            && err.spec_max_supported()@ == 1int
+                            && err.spec_found() > 2u64
+                            && err.spec_max_supported()@ == 2int
                     }
                 },
         {
             match raw {
                 None | Some(0) => Ok(Self::legacy_v0()),
-                Some(1) => Ok(Self::current()),
+                Some(1) => Ok(Self::const_new::<1>()),
+                Some(2) => Ok(Self::current()),
                 Some(found) => Err(UnsupportedFormatVersion {
                     artifact,
                     found,
@@ -1114,19 +1120,20 @@ verin::verus! {
         }
     }
 
-    /// Prove every [`FormatVersion`] is either legacy (`0`) or current (`1`) and
-    /// `spec_decode_format_version` accepts omitted/`0`/`1` while failing closed on `future > 1`.
+    /// Prove every [`FormatVersion`] is in `{0, 1, 2}` and `spec_decode_format_version`
+    /// accepts omitted/`0`/`1`/`2` while failing closed on `future > 2`.
     pub proof fn format_version_partition_and_fail_closed(
         tracked ver: FormatVersion,
         future: u64,
     )
         requires
-            future > 1u64,
+            future > 2u64,
         ensures
-            (ver@ == 0int) || (ver@ == 1int),
+            (ver@ == 0int) || (ver@ == 1int) || (ver@ == 2int),
             spec_decode_format_version(None) == Some(0int),
             spec_decode_format_version(Some(0u64)) == Some(0int),
             spec_decode_format_version(Some(1u64)) == Some(1int),
+            spec_decode_format_version(Some(2u64)) == Some(2int),
             spec_decode_format_version(Some(future)) is None,
     {
         vstd::prelude::use_type_invariant(&ver);

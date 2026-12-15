@@ -3,7 +3,7 @@ mod probe_json_format_version {
     use crate::{FormatVersion, PersistedArtifactKind};
 
     #[test]
-    fn classifies_omitted_v0_v1_future_invalid_and_malformed_json() {
+    fn classifies_omitted_v0_v1_v2_future_invalid_and_malformed_json() {
         for &artifact in &[
             PersistedArtifactKind::EventLog,
             PersistedArtifactKind::ContextLog,
@@ -21,10 +21,14 @@ mod probe_json_format_version {
             );
             assert_eq!(
                 probe_json_format_version(br#"{"format_version":1,"kind":"accepted"}"#, artifact),
+                Ok(FormatVersion::V1)
+            );
+            assert_eq!(
+                probe_json_format_version(br#"{"format_version":2,"kind":"accepted"}"#, artifact),
                 Ok(FormatVersion::CURRENT)
             );
 
-            for future in [2u64, 99, u64::MAX] {
+            for future in [3u64, 99, u64::MAX] {
                 let raw = format!(r#"{{"format_version":{future},"future_only":true}}"#);
                 let res = probe_json_format_version(raw.as_bytes(), artifact);
                 assert!(matches!(

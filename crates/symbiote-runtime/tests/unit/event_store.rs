@@ -127,11 +127,11 @@ mod store_error {
             assert!(invalid.to_string().contains("nesting depth exceeded"));
             if let Err(ver_err) = crate::FormatVersion::decode_optional(
                 crate::PersistedArtifactKind::EventLog,
-                Some(2),
+                Some(3),
             ) {
                 let unsupported = StoreError::UnsupportedFormatVersion(ver_err);
                 assert!(!unsupported.is_permanent_record_error());
-                assert!(unsupported.to_string().contains("unsupported format_version 2"));
+                assert!(unsupported.to_string().contains("unsupported format_version 3"));
                 assert!(unsupported.to_string().contains("event_log.jsonl"));
             }
             assert!(!StoreError::Backend("io".to_owned()).is_permanent_record_error());
