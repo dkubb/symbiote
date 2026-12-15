@@ -394,6 +394,7 @@ dependencies = [
  "symbiote-context",
  "symbiote-kernel",
  "symbiote-petri",
+ "symbiote-provider-contract",
  "symbiote-runtime",
  "symbiote-scheduler",
  "verin",

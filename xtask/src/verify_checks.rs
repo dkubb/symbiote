@@ -11443,10 +11443,12 @@ const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[(&str, &str)] = &[
 
 /// Shrinking debt allowlist of lateral same-tier workspace dependencies.
 ///
-/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`.
-/// `Revisit when:` `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE` extracts shared
-/// provider envelope primitives out of `symbiote-adapter-cli` so
-/// `symbiote-adapter-llm` drops its lateral dependency.
+/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`, narrowed by
+/// `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE` strictly to `CurlHttpTransport`'s
+/// `ProcessRunner`/`ChildEnvPolicy` seam after shared wire DTOs, `PromptText`,
+/// strict schemas, and ACL validation moved into `symbiote-provider-contract`.
+/// `Revisit when:` `T-EFF-NATIVE-PROVIDERS` replaces `CurlHttpTransport` with
+/// native HTTP and removes the remaining `symbiote-adapter-cli` dependency.
 /// This list is a shrinking ratchet: any new lateral edge fails `cargo xtask verify`,
 /// and any resolved entry fails until pruned here.
 const LATERAL_TIER_DEBT_ALLOWLIST: &[(&str, &str)] =

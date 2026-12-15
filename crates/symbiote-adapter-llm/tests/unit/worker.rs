@@ -1785,7 +1785,7 @@ mod concurrent_open_responses_worker_port {
     #[test]
     fn open_responses_workers_embed_strict_schema_matching_text_format() {
         let checked = sample_config(false).map(|cfg| {
-            let expected = symbiote_adapter_cli::provider_response_openai_strict_schema();
+            let expected = symbiote_provider_contract::provider_response_openai_strict_schema();
             let marker = "Return only one JSON object matching this schema:\n";
             let ok_body = serde_json::json!({
                 "id": "resp_schema_parity",

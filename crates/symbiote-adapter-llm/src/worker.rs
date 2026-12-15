@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use symbiote_adapter_cli::{
-    PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
-};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
+use symbiote_provider_contract::{
+    PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
+};
 use symbiote_runtime::{
     ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
     SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,

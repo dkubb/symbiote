@@ -291,8 +291,8 @@ impl EndpointUrl {
     }
 }
 
-/// Shared validated model identifier re-exported from `symbiote-adapter-cli`.
-pub use symbiote_adapter_cli::ModelName;
+/// Shared canonical validated model identifier re-exported from `symbiote-provider-contract`.
+pub use symbiote_provider_contract::ModelName;
 
 /// Bounded HTTP request timeout in seconds (`1..=600`).
 #[verin::domain(1..=600)]

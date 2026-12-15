@@ -1,7 +1,7 @@
 use core::str::FromStr;
 
 use serde_json::json;
-use symbiote_adapter_cli::PromptText;
+use symbiote_provider_contract::PromptText;
 
 use super::{
     ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,

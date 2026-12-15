@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use symbiote_adapter_cli::PromptText;
+use symbiote_provider_contract::PromptText;
 
 use super::{
     ContentPartDto, GatewayError, OutputItemDto, ResponsesRequestDto, ResponsesResponseDto,

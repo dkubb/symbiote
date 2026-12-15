@@ -536,7 +536,7 @@ mod curl_http_transport {
                     .ok()
                     .zip(crate::config::ModelName::from_str("gpt-5.4").ok())
                     .zip(crate::config::SystemInstructions::try_new(max_instructions).ok())
-                    .zip(symbiote_adapter_cli::PromptText::try_new(max_prompt).ok())
+                    .zip(symbiote_provider_contract::PromptText::try_new(max_prompt).ok())
                     .and_then(|(((url, model), instructions), prompt)| {
                         let cfg = crate::config::OpenResponsesConfig::new(url, model)
                             .with_instructions(instructions);

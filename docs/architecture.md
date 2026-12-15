@@ -92,10 +92,11 @@ flowchart TB
   acli --> kernel
   acli --> petri
   acli --> ctx
+  allm --> pcontract
   allm --> runtime
   allm --> atlas
   allm --> kernel
-  allm -. "tracked lateral debt" .-> acli
+  allm -. "narrow curl ProcessRunner debt" .-> acli
   sim --> runtime
   sim --> plan
   sim --> acli
@@ -120,9 +121,12 @@ exceptions:
     (Tier 2b shared provider wire DTOs and prompt rendering over Tier 2a
     `DispatchedJob` and `ExpansionProposal`).
 - **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
-    `symbiote-adapter-cli` (sharing `PromptText`, `ModelName`,
-    `ProviderResponseDto` schemas, and `ProcessRunner` until resolved by
-    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`).
+    `symbiote-adapter-cli` (narrowed solely to `CurlHttpTransport`'s
+    `ProcessRunner`/`ChildEnvPolicy` seam after
+    `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE` moved `PromptText`,
+    `ProviderResponseDto`, strict schema, and ACL helpers into
+    `symbiote-provider-contract`; revisit when `T-EFF-NATIVE-PROVIDERS`
+    replaces `curl` with native HTTP).
 
 ## 3. Crate Responsibilities
 
@@ -204,9 +208,10 @@ exceptions:
     `ConcurrentOpenResponsesWorkerPort`) behind injectable HTTP seams
     (`HttpTransport`, `HttpTransportSpawner`, `SpawnedHttpRequest`) with
     validated `verin` configuration, 1:1 Gateway DTOs, and fail-closed ACL
-    decoding. Temporarily depends laterally on `symbiote-adapter-cli` for shared
-    prompt/schema/process helpers until split under
-    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`.
+    decoding via `symbiote-provider-contract`. Retains only a narrow lateral
+    dependency on `symbiote-adapter-cli` for `CurlHttpTransport`'s
+    `ProcessRunner`/`ChildEnvPolicy` seam until `T-EFF-NATIVE-PROVIDERS`
+    replaces `curl` with native HTTP.
 
 ### Tier 4 — Deterministic Simulation Harness
 

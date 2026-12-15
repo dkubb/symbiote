@@ -8,7 +8,7 @@ use core::fmt;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
-use symbiote_adapter_cli::{PromptText, provider_response_openai_strict_schema};
+use symbiote_provider_contract::{PromptText, provider_response_openai_strict_schema};
 
 use crate::config::OpenResponsesConfig;
 

@@ -1245,7 +1245,7 @@ fn allm_11_workers_embed_openai_strict_schema_matching_text_format() {
     use symbiote_petri::TransitionId;
     use symbiote_runtime::{DispatchedJob, WorkerPort, WorkerReport};
 
-    let expected = symbiote_adapter_cli::provider_response_openai_strict_schema();
+    let expected = symbiote_provider_contract::provider_response_openai_strict_schema();
     let marker = "Return only one JSON object matching this schema:\n";
     let ok_body =
         completed_response_json(r#"{"outcome":1,"context_delta":["llm-ok"],"expansion":null}"#);
