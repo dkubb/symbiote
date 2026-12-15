@@ -9,6 +9,7 @@ mod probe_json_format_version {
             PersistedArtifactKind::ContextLog,
             PersistedArtifactKind::ContextSnapshot,
             PersistedArtifactKind::PlanBindings,
+            PersistedArtifactKind::ProducerDescriptor,
         ] {
             assert_eq!(
                 probe_json_format_version(br#"{"kind":"accepted"}"#, artifact),

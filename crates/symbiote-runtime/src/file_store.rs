@@ -1,5 +1,6 @@
 //! Durable on-disk persistence implementations for `Session` crash recovery.
 
+mod artifact;
 mod locking;
 mod platform;
 mod snapshot;
@@ -26,6 +27,7 @@ use crate::event_store::{
     check_rejected_bounds,
 };
 
+pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
 pub use self::snapshot::{load_context_store, save_context_store};
 
 use self::locking::{
@@ -1033,6 +1035,30 @@ impl SessionPersistence {
     #[must_use]
     pub fn context_log_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_LOG_FILE_NAME)
+    }
+
+    /// Return the path to `<dir>/artifacts`.
+    #[inline]
+    #[must_use]
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.dir.join(ARTIFACTS_DIR_NAME)
+    }
+
+    /// Open or initialize the durable writable [`FileArtifactStore`] under `<dir>/artifacts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `<dir>/artifacts` cannot be created or synced.
+    pub fn open_artifact_store(&self) -> Result<FileArtifactStore, StoreError> {
+        FileArtifactStore::open(self.artifacts_dir())
+    }
+
+    /// Open a lock-free read-only [`FileArtifactStore`] over `<dir>/artifacts` without
+    /// creating directories or mutating disk state.
+    #[inline]
+    #[must_use]
+    pub fn open_readonly_artifact_store(&self) -> FileArtifactStore {
+        FileArtifactStore::open_readonly(self.artifacts_dir())
     }
 
     /// Open and replay the session's durable [`FileEventLogStore`].

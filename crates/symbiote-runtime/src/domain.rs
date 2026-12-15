@@ -128,7 +128,7 @@ impl FormatVersion {
     pub const CURRENT: Self = Self::const_new::<1>();
 }
 
-/// Closed four-state classification of versioned durable on-disk `Session` artifacts.
+/// Closed five-state classification of versioned durable on-disk `Session` artifacts.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PersistedArtifactKind {
@@ -144,6 +144,9 @@ pub enum PersistedArtifactKind {
     /// Atomic JSON compiled plan bindings metadata (`plan_bindings.json`).
     #[verin(wire = "plan_bindings.json")]
     PlanBindings,
+    /// Content-addressed JSON `ProducerDescriptor` payload (`producer_descriptor.json`).
+    #[verin(wire = "producer_descriptor.json")]
+    ProducerDescriptor,
 }
 
 /// Bounded positive per-job worker report sequence number in `1..=9223372036854775807`.

@@ -7,7 +7,7 @@ mod probe_json_format_version {
     proptest! {
         #[test]
         fn decodes_omitted_zero_one_and_rejects_every_future_version(
-            artifact_idx in 0usize..4,
+            artifact_idx in 0usize..5,
             raw in prop::option::of(any::<u64>()),
         ) {
             let artifact = PersistedArtifactKind::members()[artifact_idx];
@@ -31,7 +31,7 @@ mod probe_json_format_version {
 
         #[test]
         fn rejects_negative_and_string_format_versions_as_invalid_field(
-            artifact_idx in 0usize..4,
+            artifact_idx in 0usize..5,
             neg in 1i64..=10_000,
             text in "[a-z0-9]{1,8}",
         ) {

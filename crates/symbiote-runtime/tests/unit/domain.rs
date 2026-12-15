@@ -817,7 +817,7 @@ mod persisted_artifact_kind {
     use super::*;
 
     #[test]
-    fn enforces_four_state_closed_set_wire_round_trip() {
+    fn enforces_five_state_closed_set_wire_round_trip() {
         assert_eq!(
             PersistedArtifactKind::members(),
             &[
@@ -825,6 +825,7 @@ mod persisted_artifact_kind {
                 PersistedArtifactKind::ContextLog,
                 PersistedArtifactKind::ContextSnapshot,
                 PersistedArtifactKind::PlanBindings,
+                PersistedArtifactKind::ProducerDescriptor,
             ]
         );
         for (idx, &kind) in PersistedArtifactKind::members().iter().enumerate() {
@@ -838,7 +839,7 @@ mod persisted_artifact_kind {
             );
             assert_eq!(kind.to_string(), kind.as_str());
         }
-        assert_eq!(PersistedArtifactKind::verus_from_index(4), None);
+        assert_eq!(PersistedArtifactKind::verus_from_index(5), None);
         assert_eq!(PersistedArtifactKind::verus_parse_bytes(b"unknown"), None);
         assert!(PersistedArtifactKind::parse("unknown").is_err());
     }

@@ -19,6 +19,7 @@ mod event_store;
 mod file_store;
 #[cfg(feature = "serde")]
 mod format_version;
+mod producer;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
@@ -49,13 +50,19 @@ pub use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 pub use crate::file_store::{
-    CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, DurableContextStore, EVENT_LOG_FILE_NAME,
-    FileContextLog, FileEventLogStore, MAX_CONTEXT_LOG_ENTRIES, MAX_CONTEXT_LOG_LINE_BYTES,
-    MAX_CONTEXT_LOG_LINES, MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES,
-    MAX_JSON_NESTING_DEPTH, SessionPersistence, load_context_store, save_context_store,
+    ARTIFACTS_DIR_NAME, CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, DurableContextStore,
+    EVENT_LOG_FILE_NAME, FileArtifactStore, FileContextLog, FileEventLogStore,
+    MAX_CONTEXT_LOG_ENTRIES, MAX_CONTEXT_LOG_LINE_BYTES, MAX_CONTEXT_LOG_LINES,
+    MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES, MAX_JSON_NESTING_DEPTH, SessionPersistence,
+    load_context_store, save_context_store,
 };
 #[cfg(feature = "serde")]
 pub use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
+pub use crate::producer::{
+    ProducerDescriptor, ProducerPatternRef, ProviderName, ProviderNameError,
+};
+#[cfg(feature = "serde")]
+pub use crate::producer::{ProducerDescriptorDecodeError, ProducerDescriptorLookup};
 pub use crate::worker::{
     DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
     OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError,

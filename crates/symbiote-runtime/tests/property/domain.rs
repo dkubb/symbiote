@@ -753,7 +753,7 @@ mod persisted_artifact_kind {
 
     proptest! {
         #[test]
-        fn index_and_wire_round_trip(idx in 0usize..4) {
+        fn index_and_wire_round_trip(idx in 0usize..5) {
             let kind = PersistedArtifactKind::members()[idx];
             prop_assert_eq!(kind.index(), idx);
             prop_assert_eq!(PersistedArtifactKind::verus_from_index(idx), Some(kind));
@@ -787,7 +787,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn always_equals_zero(artifact_idx in 0usize..4) {
+            fn always_equals_zero(artifact_idx in 0usize..5) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
                 prop_assert_eq!(FormatVersion::legacy_v0().as_u16(), 0);
                 prop_assert_eq!(
@@ -803,7 +803,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn always_equals_one(artifact_idx in 0usize..4) {
+            fn always_equals_one(artifact_idx in 0usize..5) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
                 prop_assert_eq!(FormatVersion::current().as_u16(), 1);
                 prop_assert_eq!(
@@ -859,7 +859,7 @@ mod format_version {
         proptest! {
             #[test]
             fn decodes_supported_and_rejects_every_future_version(
-                artifact_idx in 0usize..4,
+                artifact_idx in 0usize..5,
                 raw in prop::option::of(any::<u64>()),
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
@@ -890,7 +890,7 @@ mod unsupported_format_version {
         proptest! {
             #[test]
             fn preserves_artifact_for_any_future_version(
-                artifact_idx in 0usize..4,
+                artifact_idx in 0usize..5,
                 future in 2u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
@@ -906,7 +906,7 @@ mod unsupported_format_version {
         proptest! {
             #[test]
             fn preserves_observed_version(
-                artifact_idx in 0usize..4,
+                artifact_idx in 0usize..5,
                 future in 2u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
@@ -922,7 +922,7 @@ mod unsupported_format_version {
         proptest! {
             #[test]
             fn always_reports_current(
-                artifact_idx in 0usize..4,
+                artifact_idx in 0usize..5,
                 future in 2u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
