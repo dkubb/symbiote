@@ -98,7 +98,7 @@ pub(crate) const PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS:
     },
 ];
 
-/// Run `cargo xtask primitive-audit` against `crates/` and `apps/`.
+/// Run `cargo xtask primitive-audit` against `crates/`, `apps/`, and `xtask/src/`.
 ///
 /// # Errors
 ///
@@ -120,11 +120,7 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
         env::var_os("PATH").as_deref(),
     )?;
 
-    let scan_targets: Vec<&str> =
-        ["crates", "apps"].into_iter().filter(|dir| repo_root.join(dir).is_dir()).collect();
-    if scan_targets.is_empty() {
-        return Err("neither `crates/` nor `apps/` directory exists".to_owned());
-    }
+    let scan_targets = discover_scan_targets(repo_root)?;
 
     let mut command = Command::new(&binary);
     command.current_dir(repo_root).args([
@@ -201,11 +197,25 @@ fn resolve_ast_grep_bin(
         .to_owned())
 }
 
+fn discover_scan_targets(repo_root: &Path) -> Result<Vec<&'static str>, String> {
+    // Scan `xtask/src` rather than `xtask` so `xtask/tests` and `xtask/target`
+    // are never traversed by `ast-grep`.
+    let targets: Vec<&'static str> = ["crates", "apps", "xtask/src"]
+        .into_iter()
+        .filter(|dir| repo_root.join(dir).is_dir())
+        .collect();
+    if targets.is_empty() {
+        return Err("none of `crates/`, `apps/`, or `xtask/src/` directories exist".to_owned());
+    }
+    Ok(targets)
+}
+
 fn crate_name_from_path(raw_path: &str) -> &str {
     let normalized = raw_path.strip_prefix("./").unwrap_or(raw_path);
     let mut parts = normalized.split(['/', '\\']);
     match (parts.next(), parts.next()) {
         (Some("crates" | "apps"), Some(pkg)) if !pkg.is_empty() => pkg,
+        (Some("xtask"), _) => "xtask",
         (Some(first), _) if !first.is_empty() => first,
         _ => "unknown",
     }

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    AuditMode, DiagnosticSeverity, crate_name_from_path, evaluate_gate, format_report, parse_mode,
-    parse_short_report, resolve_ast_grep_bin, summarize,
+    AuditMode, DiagnosticSeverity, crate_name_from_path, discover_scan_targets, evaluate_gate,
+    format_report, parse_mode, parse_short_report, resolve_ast_grep_bin, summarize,
 };
 
 static AUDIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -135,7 +135,29 @@ fn extracts_crate_and_app_names_from_relative_paths() {
     assert_eq!(crate_name_from_path("crates/symbiote-kernel/src/protocol.rs"), "symbiote-kernel");
     assert_eq!(crate_name_from_path("./apps/symbiote/src/cli.rs"), "symbiote");
     assert_eq!(crate_name_from_path("xtask/src/main.rs"), "xtask");
+    assert_eq!(crate_name_from_path("./xtask/src/verify_checks/architecture.rs"), "xtask");
     assert_eq!(crate_name_from_path(""), "unknown");
+}
+
+#[test]
+fn discovers_crates_apps_and_xtask_src_excluding_xtask_tests_and_target() {
+    let tmp = TempAuditDir::new();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    assert!(discover_scan_targets(tmp.path()).is_err());
+
+    assert!(fs::create_dir_all(tmp.path().join("xtask/tests")).is_ok());
+    assert!(fs::create_dir_all(tmp.path().join("xtask/target")).is_ok());
+    assert!(discover_scan_targets(tmp.path()).is_err());
+
+    assert!(fs::create_dir_all(tmp.path().join("xtask/src")).is_ok());
+    assert_eq!(discover_scan_targets(tmp.path()), Ok(vec!["xtask/src"]));
+
+    assert!(fs::create_dir_all(tmp.path().join("crates")).is_ok());
+    assert!(fs::create_dir_all(tmp.path().join("apps")).is_ok());
+    assert_eq!(discover_scan_targets(tmp.path()), Ok(vec!["crates", "apps", "xtask/src"]));
 }
 
 #[test]
