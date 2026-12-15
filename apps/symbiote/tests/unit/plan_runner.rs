@@ -17,8 +17,10 @@ use super::{
     BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
     MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
     SyntheticStepPresence, build_plan_router, compiled_binding_for_job,
-    execute_plan_with_spawner_and_clock, finalize_plan_summary, format_fact_progress_ndjson,
-    format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
+    execute_plan_with_spawner_and_clock, finalize_plan_summary, format_completed_ndjson,
+    format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
+    format_in_doubt_halted_ndjson, format_report_refused_ndjson, format_session_recovered_ndjson,
+    load_and_compile_plan,
 };
 
 fn execute_plan_with_spawner<S, P, O>(
@@ -492,10 +494,44 @@ mod format_fact_progress_ndjson {
                     .ok()?;
                 let parsed: Value =
                     serde_json::from_str(&format_fact_progress_ndjson(&fact, &compiled)).ok()?;
+                assert_eq!(parsed["format_version"], 1);
                 assert_eq!(parsed["scope_id"], scope_raw);
                 assert_eq!(parsed["transition_id"], tr_raw);
                 assert_eq!(parsed.get("step_kind"), Some(&expected_kind));
                 assert_eq!(parsed.get("task_id"), Some(&expected_task));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn lifecycle_ndjson_helpers_match_checked_in_v1_golden_fixture() {
+        let checked = (|| -> Option<()> {
+            let golden_lines: Vec<&str> =
+                include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
+            assert_eq!(golden_lines.len(), 23);
+
+            let e19 = symbiote_event_log::EventId::try_new(1, 19).ok()?;
+            let in_doubt = InDoubtJobList::try_new(vec![InDoubtJobSummary {
+                job_id: symbiote_kernel::JobId::const_new::<1>(),
+                scope_id: symbiote_kernel::ROOT_SCOPE_ID,
+                transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+                task_id: Some(symbiote_plan::TaskId::from_str("T-1").ok()?),
+            }])
+            .ok()?;
+
+            let actual = [
+                format_report_refused_ndjson(e19, "duplicate event id"),
+                format_session_recovered_ndjson(symbiote_kernel::SessionId::const_new::<1>(), 6),
+                format_completed_ndjson(symbiote_kernel::SessionId::const_new::<1>(), 4, 0, 6),
+                format_halted_ndjson(crate::session::HaltKind::Stuck),
+                format_in_doubt_halted_ndjson(&in_doubt),
+            ];
+            for (rendered, expected) in actual.iter().zip(&golden_lines[18..23]) {
+                assert_eq!(rendered, expected);
+                let parsed: Value = serde_json::from_str(rendered).ok()?;
+                assert_eq!(parsed["format_version"], 1);
             }
             Some(())
         })();
@@ -541,6 +577,7 @@ mod format_fact_progress_ndjson_with_diagnostic {
                     &format_fact_progress_ndjson_with_diagnostic(&accepted, &compiled, None),
                 )
                 .ok()?;
+                assert_eq!(val["format_version"], 1);
                 assert_eq!(val["event"], "job_failed");
                 assert_eq!(val["reason"], reason.as_str());
                 assert_eq!(val["failure_class"], reason.as_str());
@@ -571,6 +608,7 @@ mod format_fact_progress_ndjson_with_diagnostic {
                 &format_fact_progress_ndjson_with_diagnostic(&failed, &compiled, Some(&exit_diag)),
             )
             .ok()?;
+            assert_eq!(exit_val["format_version"], 1);
             assert_eq!(exit_val["event"], "job_failed");
             assert_eq!(exit_val["job_id"], 9);
             assert_eq!(exit_val["reason"], "capability_error");
@@ -589,6 +627,7 @@ mod format_fact_progress_ndjson_with_diagnostic {
                 &format_fact_progress_ndjson_with_diagnostic(&failed, &compiled, Some(&sig_diag)),
             )
             .ok()?;
+            assert_eq!(sig_val["format_version"], 1);
             assert_eq!(sig_val["failure_class"], "process_exit");
             assert_eq!(sig_val["exit_code"], Value::Null);
             assert_eq!(sig_val["diagnostic"], CliFailureClass::ProcessExit.default_summary());

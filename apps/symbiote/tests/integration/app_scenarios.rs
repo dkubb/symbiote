@@ -3568,3 +3568,418 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn sorted_json_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> =
+        value.as_object().map_or_default(|map| map.keys().cloned().collect());
+    keys.sort();
+    keys
+}
+
+fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
+    let instr_digest =
+        symbiote_kernel::ArtifactDigest::try_new("11111111111111111111111111111111".to_owned())
+            .ok()?;
+    let prompt_digest =
+        symbiote_kernel::ArtifactDigest::try_new("22222222222222222222222222222222".to_owned())
+            .ok()?;
+    let resolved_digest =
+        symbiote_kernel::ArtifactDigest::try_new("33333333333333333333333333333333".to_owned())
+            .ok()?;
+    let missing_digest =
+        symbiote_kernel::ArtifactDigest::try_new("44444444444444444444444444444444".to_owned())
+            .ok()?;
+    let descriptor = symbiote_runtime::ProducerDescriptor::new(
+        symbiote_runtime::ProviderName::try_new("codex".to_owned()).ok()?,
+        Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?),
+        Some(instr_digest),
+        Some(prompt_digest),
+    )
+    .with_pattern(symbiote_runtime::ProducerPatternRef::new(
+        symbiote_atlas::PatternId::try_new("remediation".to_owned()).ok()?,
+        symbiote_atlas::PatternVersion::const_new::<1>(),
+    ));
+    let jobs = symbiote::JobStatusList::try_new(vec![
+        symbiote::JobStatusSummary {
+            job_id: JobId::const_new::<1>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            capability: CapabilityId::const_new::<1001>(),
+            phase: JobPhase::Succeeded,
+            cancel_state: symbiote::CancelRequestState::None,
+            producer: symbiote::JobProducerProvenance::Resolved {
+                descriptor_id: resolved_digest,
+                descriptor,
+            },
+        },
+        symbiote::JobStatusSummary {
+            job_id: JobId::const_new::<2>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<2>(),
+            capability: CapabilityId::const_new::<1002>(),
+            phase: JobPhase::Succeeded,
+            cancel_state: symbiote::CancelRequestState::None,
+            producer: symbiote::JobProducerProvenance::Unrecorded,
+        },
+        symbiote::JobStatusSummary {
+            job_id: JobId::const_new::<3>(),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<3>(),
+            capability: CapabilityId::const_new::<1003>(),
+            phase: JobPhase::Failed,
+            cancel_state: symbiote::CancelRequestState::Requested,
+            producer: symbiote::JobProducerProvenance::Unavailable {
+                descriptor_id: missing_digest,
+                status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                diagnostic: symbiote::StatusDiagnostic::from_str("artifact file missing").ok(),
+            },
+        },
+    ])
+    .ok()?;
+    let scope_rollup = symbiote::ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
+        scope_id: ROOT_SCOPE_ID,
+        parent: None,
+        revision: RevisionId::const_new::<1>(),
+        open_jobs: 0,
+        completed_jobs: 2,
+        output_state: symbiote_kernel::ScopeOutputState::Returned,
+        drain_state: symbiote_kernel::ScopeDrainState::Drained,
+    }])
+    .ok()?;
+    Some(symbiote::SessionStatusSummary {
+        state_dir: StateDirPath::from_str(".symbiote/golden-session").ok()?,
+        session_id: Some(symbiote_kernel::SessionId::const_new::<1>()),
+        disposition: StatusDisposition::Completed,
+        context_status: ContextRecoveryStatus::Verified,
+        context_warning: None,
+        event_log_tail_health: symbiote::LogTailHealth::Clean,
+        context_log_tail_health: symbiote::ContextLogTailHealth::Clean,
+        accepted_events: symbiote::EventCount::const_new::<6>(),
+        rejected_events: symbiote::EventCount::const_new::<0>(),
+        admission_count: symbiote::EventCount::const_new::<0>(),
+        scope_rollup,
+        jobs,
+        final_context: symbiote_context::Context::try_new(vec![
+            "goal:golden".to_owned(),
+            "done:t1".to_owned(),
+        ])
+        .ok(),
+    })
+}
+
+fn build_app_26_structural_facts(
+    e1: symbiote_event_log::EventId,
+    e2: symbiote_event_log::EventId,
+    ctx1: symbiote_context::ContextId,
+    g1: GuardTag,
+    tok: symbiote_kernel::KernelToken,
+) -> Vec<symbiote_kernel::Fact> {
+    use symbiote_kernel::Fact;
+
+    let root = ROOT_SCOPE_ID;
+    let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
+    let rev1 = symbiote_kernel::INITIAL_REVISION_ID;
+    let t1 = TransitionId::const_new::<1>();
+    vec![
+        Fact::SpliceAdmitted {
+            scope: root,
+            source_result_event: e2,
+            new_revision: RevisionId::const_new::<2>(),
+            causes: vec![e1],
+        },
+        Fact::SpliceRejected {
+            scope: root,
+            source_result_event: e2,
+            reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
+            causes: vec![e1],
+        },
+        Fact::CompositeEntered {
+            parent_scope: root,
+            parent_revision: rev1,
+            child_scope: child,
+            transition: t1,
+            consumed_tokens: vec![tok],
+            entry_context_id: ctx1,
+            entry_outcome: g1,
+            causes: vec![e1],
+        },
+        Fact::CompositeEntryRejected {
+            parent_scope: root,
+            parent_revision: rev1,
+            transition: t1,
+            consumed_tokens: vec![tok],
+            reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
+            causes: vec![e1],
+        },
+        Fact::CompositeExited {
+            parent_scope: root,
+            child_scope: child,
+            exit_token: tok,
+            causes: vec![e1],
+        },
+    ]
+}
+
+fn build_app_26_fact_ndjson_lines(compiled: &symbiote_plan::CompiledPlan) -> Option<Vec<String>> {
+    use symbiote_adapter_cli::{
+        CliFailureClass, CliFailureDiagnostic, CliFailureSummary, ExitCode,
+    };
+    use symbiote_event_log::{EventId, EventLog};
+    use symbiote_kernel::{Fact, KernelToken, RetrySafetyEvidence, RetryWitnessId, SessionId};
+
+    let e1 = EventId::try_new(1, 1).ok()?;
+    let e2 = EventId::try_new(1, 2).ok()?;
+    let ctx1 = symbiote_context::ContextId::const_new::<1>();
+    let g1 = GuardTag::const_new::<1>();
+    let tok = KernelToken::new(e1, ctx1, g1);
+    let t1 = TransitionId::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let descriptor_digest =
+        symbiote_kernel::ArtifactDigest::try_new("33333333333333333333333333333333".to_owned())
+            .ok()?;
+
+    let mut facts = vec![
+        Fact::SessionStarted {
+            session: SessionId::const_new::<1>(),
+            workflow: compiled.workflow().clone(),
+            initial_context_id: ctx1,
+            entry_outcome: g1,
+            run_salt: None,
+            causes: vec![],
+        },
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: symbiote_kernel::INITIAL_REVISION_ID,
+            job: j1,
+            transition: t1,
+            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+            causes: vec![e1],
+        },
+        Fact::JobSubmitted {
+            job: j1,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: Some(descriptor_digest),
+            causes: vec![e1],
+        },
+        Fact::JobRunning { job: j1, causes: vec![e1] },
+        Fact::JobSucceeded {
+            job: j1,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: None,
+            causes: vec![e1],
+        },
+        Fact::JobFailed { job: j1, reason: FailureKind::CapabilityError, causes: vec![e1] },
+        Fact::JobInDoubt { job: j1, causes: vec![e1] },
+        Fact::RetryEvidenceRecorded {
+            job: j1,
+            evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+            causes: vec![e1],
+        },
+        Fact::JobRetried { superseded: j1, replacement: j2, evidence_event: e2, causes: vec![e1] },
+        Fact::CancelRequested { job: j1, causes: vec![e1] },
+        Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
+        Fact::JobCancelled { job: j1, causes: vec![e1] },
+        Fact::LateNotificationRecorded { job: j1, detail: "late".to_owned(), causes: vec![e1] },
+    ];
+    facts.extend(build_app_26_structural_facts(e1, e2, ctx1, g1, tok));
+
+    let fail_diag = CliFailureDiagnostic::try_new(
+        CliFailureClass::ProcessExit,
+        Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
+        Some(CliFailureSummary::try_new("exit code 2: bad flag".to_owned()).ok()?),
+    )
+    .ok()?;
+
+    let mut log = EventLog::new();
+    let mut lines = Vec::with_capacity(facts.len());
+    for (idx, fact) in facts.into_iter().enumerate() {
+        let id = EventId::try_new(1, u64::try_from(idx + 1).ok()?).ok()?;
+        let accepted = log.restore_accepted(id, fact).ok()?;
+        let line = if idx == 5 {
+            symbiote::format_fact_progress_ndjson_with_diagnostic(
+                &accepted,
+                compiled,
+                Some(&fail_diag),
+            )
+        } else {
+            symbiote::format_fact_progress_ndjson(&accepted, compiled)
+        };
+        lines.push(line);
+    }
+    Some(lines)
+}
+
+fn verify_app_26_other_cli_json_subcommands(
+    plan_path: &PlanPath,
+    state_dir: StateDirPath,
+    expected_version: u64,
+) -> Option<()> {
+    let demo_json: Value = serde_json::from_str(&run_cli(["demo", "--json"]).ok()?).ok()?;
+    assert_eq!(demo_json["format_version"].as_u64(), Some(expected_version));
+
+    let dst_json: Value =
+        serde_json::from_str(&run_cli(["dst", "--seeds", "1", "--json"]).ok()?).ok()?;
+    assert_eq!(dst_json["format_version"].as_u64(), Some(expected_version));
+
+    let dry_json: Value = serde_json::from_str(
+        &run_cli(["run-plan", plan_path.as_str(), "--dry-run", "--json"]).ok()?,
+    )
+    .ok()?;
+    assert_eq!(dry_json["format_version"].as_u64(), Some(expected_version));
+
+    let mut run_runner = FakeProcessRunner::new();
+    for note in ["plan-ok", "verify-ok"] {
+        run_runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                }
+            })
+            .to_string(),
+        );
+    }
+    let run_cmd =
+        parse_cli_args(["run", "--provider", "codex", "--goal", "version check", "--json"]).ok()?;
+    let run_json: Value =
+        serde_json::from_str(&execute_command_with(&run_cmd, run_runner, |_| None).ok()?).ok()?;
+    assert_eq!(run_json["format_version"].as_u64(), Some(expected_version));
+
+    let reconcile_summary = symbiote::ReconcileSummary {
+        state_dir,
+        session_id: symbiote_kernel::SessionId::const_new::<1>(),
+        evidence: symbiote::ReconcileEvidence::from_str("operator verified exit").ok()?,
+        reconciled_jobs: symbiote::ReconciledJobList::try_new(vec![]).ok()?,
+        remaining_in_doubt: symbiote::EventCount::const_new::<0>(),
+        disposition: StatusDisposition::Completed,
+    };
+    let reconcile_json: Value = serde_json::from_str(&symbiote::format_reconcile_summary(
+        &reconcile_summary,
+        OutputFormat::Json,
+    ))
+    .ok()?;
+    assert_eq!(reconcile_json["format_version"].as_u64(), Some(expected_version));
+
+    let schema_json: Value = serde_json::from_str(&run_cli(["schema"]).ok()?).ok()?;
+    assert!(schema_json.get("format_version").is_none());
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-26`).
+#[test]
+fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_fixtures() {
+    let checked = (|| -> Option<()> {
+        let expected_version = u64::from(symbiote::CliOutputFormatVersion::CURRENT.as_u8());
+        assert_eq!(expected_version, 1);
+
+        // 1. Canonical status --json output matches checked-in status_output_v1.json golden fixture.
+        let status_golden_raw = include_str!("../fixtures/status_output_v1.json").trim_end();
+        let status_golden_val: Value = serde_json::from_str(status_golden_raw).ok()?;
+        assert_eq!(status_golden_val["format_version"].as_u64(), Some(expected_version));
+        let canonical_status = build_app_26_canonical_status()?;
+        let rendered_status =
+            symbiote::format_session_status(&canonical_status, OutputFormat::Json);
+        assert_eq!(rendered_status, status_golden_raw);
+
+        // 2. Checked-in run_plan_ndjson_v1.jsonl golden fixture matches every Fact NDJSON variant.
+        let ndjson_golden_lines: Vec<&str> =
+            include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
+        assert_eq!(ndjson_golden_lines.len(), 23);
+        let mut golden_keys_by_event = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for line in &ndjson_golden_lines {
+            let val: Value = serde_json::from_str(line).ok()?;
+            assert_eq!(val["format_version"].as_u64(), Some(expected_version));
+            let event_name = val["event"].as_str()?.to_owned();
+            let _ =
+                golden_keys_by_event.entry(event_name).or_insert_with(|| sorted_json_keys(&val));
+        }
+
+        let dir = ScenarioTempDir::new("app-26-cli-versioning").ok()?;
+        let plan_file = dir.0.join("plan.yaml");
+        fs::write(&plan_file, "tasks:\n- id: T-1\n  title: Golden task\n  status: pending\n")
+            .ok()?;
+        let plan_path = PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?;
+        let compiled =
+            symbiote::load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+        let actual_fact_lines = build_app_26_fact_ndjson_lines(&compiled)?;
+        assert_eq!(actual_fact_lines.len(), 18);
+        for (actual, expected) in actual_fact_lines.iter().zip(&ndjson_golden_lines[..18]) {
+            assert_eq!(actual, expected);
+        }
+
+        // 3. Live durable run-plan execution + sym status --json match v1 golden fixture schemas.
+        let state_path = dir.0.join("state");
+        let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({ "outcome": 1, "context_delta": ["done:t1"] }).to_string()
+                }
+            })
+            .to_string(),
+        );
+        let opts = RunPlanOptions {
+            plan_path: plan_path.clone(),
+            provider: CliProviderChoice::Codex,
+            model: Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?),
+            worker_mode: CliExecutionMode::ReadOnly,
+            catalog: CatalogMode::None,
+            filter: PlanFilterMode::Runnable,
+            capacity: Capacity::const_new::<1>(),
+            max_ticks: MaxTicks::const_new::<32>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            execution_mode: ExecutionMode::Execute,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            format: OutputFormat::Json,
+        };
+        let mut live_ndjson = Vec::new();
+        let output = execute_plan_with_spawner_and_clock(
+            &opts,
+            ThreadedProcessSpawner::new(runner),
+            Arc::new(ManualClock::new()),
+            std::thread::sleep,
+            |line| live_ndjson.push(line.to_owned()),
+        )
+        .ok()?;
+        assert_ne!(live_ndjson.len(), 0);
+        for line in &live_ndjson {
+            let val: Value = serde_json::from_str(line).ok()?;
+            assert_eq!(val["format_version"].as_u64(), Some(expected_version));
+            let event_name = val["event"].as_str()?;
+            assert_eq!(
+                golden_keys_by_event.get(event_name),
+                Some(&sorted_json_keys(&val)),
+                "live NDJSON event `{event_name}` schema drifted from run_plan_ndjson_v1.jsonl"
+            );
+        }
+
+        let live_plan_json: Value = serde_json::from_str(&symbiote::format_plan_execution_output(
+            &output,
+            OutputFormat::Json,
+        ))
+        .ok()?;
+        assert_eq!(live_plan_json["format_version"].as_u64(), Some(expected_version));
+
+        let live_status = inspect_session_status(&state_dir).ok()?;
+        let live_status_json: Value = serde_json::from_str(&symbiote::format_session_status(
+            &live_status,
+            OutputFormat::Json,
+        ))
+        .ok()?;
+        assert_eq!(live_status_json["format_version"].as_u64(), Some(expected_version));
+        assert_eq!(sorted_json_keys(&live_status_json), sorted_json_keys(&status_golden_val));
+
+        // 4. Other CLI JSON subcommands emit format_version 1; schema remains unversioned JSON Schema.
+        verify_app_26_other_cli_json_subcommands(&plan_path, state_dir, expected_version)?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

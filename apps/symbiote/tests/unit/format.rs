@@ -11,6 +11,48 @@ use super::{
 use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
 use crate::session::{EventCount, ScopeRollupList, SessionSummary};
 
+mod cli_output_format_version {
+    use core::num::NonZeroU8;
+
+    use super::super::CliOutputFormatVersion;
+
+    mod as_u8 {
+        use super::*;
+
+        #[test]
+        fn returns_current_version_one_and_rejects_out_of_range_values() {
+            assert_eq!(CliOutputFormatVersion::CURRENT.as_u8(), 1);
+            assert_eq!(
+                NonZeroU8::new(1).and_then(|v| CliOutputFormatVersion::try_new(v).ok()),
+                Some(CliOutputFormatVersion::CURRENT)
+            );
+            assert!(
+                NonZeroU8::new(2)
+                    .map(CliOutputFormatVersion::try_new)
+                    .is_some_and(|res| res.is_err())
+            );
+        }
+    }
+
+    mod default {
+        use super::*;
+
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method module layout mirrors Default::default"
+        )]
+        mod default {
+            use super::*;
+
+            #[test]
+            fn defaults_to_current_version_one() {
+                assert_eq!(CliOutputFormatVersion::default(), CliOutputFormatVersion::CURRENT);
+                assert_eq!(CliOutputFormatVersion::default().as_u8(), 1);
+            }
+        }
+    }
+}
+
 mod format_demo_report {
     use super::*;
 
@@ -33,6 +75,7 @@ mod format_demo_report {
             let parsed = serde_json::from_str::<Value>(&json_str);
             assert!(parsed.is_ok());
             if let Ok(val) = parsed {
+                assert_eq!(val["format_version"], 1);
                 assert_eq!(val["seed"], 1);
                 assert_eq!(val["splices_admitted"], 2);
                 assert_eq!(val["splices_rejected"], 0);
@@ -67,6 +110,7 @@ mod format_dst_reports {
             let parsed = serde_json::from_str::<Value>(&json_str);
             assert!(parsed.is_ok());
             if let Ok(val) = parsed {
+                assert_eq!(val["format_version"], 1);
                 assert_eq!(val["start_seed"], 1);
                 assert_eq!(val["seeds_executed"], 3);
                 assert_eq!(val["oracle_failures"], 0);
@@ -131,6 +175,7 @@ mod format_session_summary {
             let parsed = serde_json::from_str::<Value>(&json_str);
             assert!(parsed.is_ok());
             if let Ok(val) = parsed {
+                assert_eq!(val["format_version"], 1);
                 assert_eq!(val["provider"], "openresponses");
                 assert_eq!(val["ticks"], 9);
                 assert_eq!(val["accepted_events"], 11);
@@ -393,6 +438,7 @@ mod format_session_status {
 
             let json_str = super::super::format_session_status(&completed, OutputFormat::Json);
             let val = serde_json::from_str::<Value>(&json_str).ok()?;
+            assert_eq!(val["format_version"], 1);
             assert_eq!(val["disposition"], "completed");
             assert_eq!(val["event_log_tail_health"], "clean");
             assert_eq!(val["context_log_tail_health"], "clean");
@@ -500,6 +546,7 @@ mod format_session_status {
 
             let json_str = super::super::format_session_status(&summary, OutputFormat::Json);
             let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["format_version"], 1);
             assert_eq!(val["jobs"][0]["producer_descriptor_id"], digest.as_str());
             assert_eq!(val["jobs"][0]["producer"]["status"], "available");
             assert_eq!(val["jobs"][0]["producer"]["instruction_digest"], instr_digest.as_str());
@@ -509,6 +556,165 @@ mod format_session_status {
             assert_eq!(val["jobs"][1]["producer_descriptor_id"], missing_digest.as_str());
             assert_eq!(val["jobs"][1]["producer"]["status"], "invalid");
             assert_eq!(val["jobs"][1]["producer"]["diagnostic"], "corrupted blob");
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_plan_dry_run {
+    use core::str::FromStr;
+
+    use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{BoundTask, PlanTask, TaskId, TaskStatus, TaskTitle};
+    use symbiote_scheduler::Capacity;
+
+    use super::*;
+    use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath};
+    use crate::plan_runner::{
+        CompiledStepList, CompiledStepSummary, PlanDryRunSummary, SyntheticStepPresence,
+    };
+
+    #[test]
+    fn emits_format_version_one_in_json_and_renders_text() {
+        let checked = (|| -> Option<()> {
+            let task = BoundTask::try_from_plan_task(
+                CapabilityId::const_new::<1001>(),
+                &PlanTask::new(
+                    TaskId::from_str("T-1").ok()?,
+                    TaskTitle::from_str("Task 1").ok()?,
+                    TaskStatus::Pending,
+                ),
+            )
+            .ok()?;
+            let steps = CompiledStepList::try_new(vec![CompiledStepSummary::Task {
+                transition_id: TransitionId::const_new::<1>(),
+                task,
+                working_dir: WorkingDir::from_str(".").ok()?,
+            }])
+            .ok()?;
+            let summary = PlanDryRunSummary {
+                plan_path: PlanPath::from_str("plan.yaml").ok()?,
+                filter: PlanFilterMode::Runnable,
+                provider: CliProviderChoice::Agy,
+                worker_mode: CliExecutionMode::ReadOnly,
+                capacity: Capacity::const_new::<2>(),
+                task_count: EventCount::const_new::<1>(),
+                transition_count: EventCount::const_new::<1>(),
+                place_count: EventCount::const_new::<2>(),
+                has_plan_fork: SyntheticStepPresence::Absent,
+                has_plan_join: SyntheticStepPresence::Absent,
+                steps,
+            };
+            let text = super::super::format_plan_dry_run(&summary, OutputFormat::Text);
+            assert!(text.contains("plan_path: plan.yaml"));
+            let json_str = super::super::format_plan_dry_run(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["format_version"], 1);
+            assert_eq!(val["mode"], "dry-run");
+            assert_eq!(val["task_count"], 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_plan_run_summary {
+    use core::str::FromStr;
+
+    use symbiote_adapter_cli::CliExecutionMode;
+    use symbiote_kernel::SessionId;
+    use symbiote_scheduler::Capacity;
+
+    use super::*;
+    use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
+    use crate::plan_runner::{BlockedPollCount, PlanRunSummary};
+
+    #[test]
+    fn emits_format_version_one_in_json_and_renders_text() {
+        let checked = (|| -> Option<()> {
+            let summary = PlanRunSummary {
+                plan_path: PlanPath::from_str("plan.yaml").ok()?,
+                provider: CliProviderChoice::Codex,
+                worker_mode: CliExecutionMode::ReadOnly,
+                filter: PlanFilterMode::All,
+                capacity: Capacity::const_new::<2>(),
+                resume: ResumeMode::Fresh,
+                state_dir: Some(StateDirPath::from_str(".symbiote/s1").ok()?),
+                session_id: SessionId::const_new::<1>(),
+                ticks: EventCount::const_new::<3>(),
+                blocked_polls: BlockedPollCount::const_new::<0>(),
+                accepted_events: EventCount::const_new::<5>(),
+                rejected_events: EventCount::const_new::<0>(),
+                splices_admitted: EventCount::const_new::<0>(),
+                task_count: EventCount::const_new::<1>(),
+                final_context: Context::try_new(vec!["done".to_owned()]).ok()?,
+                scope_rollup: ScopeRollupList::empty(),
+            };
+            let text = super::super::format_plan_run_summary(&summary, OutputFormat::Text);
+            assert!(text.contains("session_id: 1"));
+            let json_str = super::super::format_plan_run_summary(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["format_version"], 1);
+            assert_eq!(val["mode"], "execute");
+            assert_eq!(val["session_id"], 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_reconcile_summary {
+    use core::str::FromStr;
+
+    use symbiote_event_log::EventId;
+    use symbiote_kernel::{JobId, SessionId};
+
+    use super::*;
+    use crate::cli::{ReconcileEvidence, StateDirPath};
+    use crate::reconcile::{
+        ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
+    };
+    use crate::status::StatusDisposition;
+
+    #[test]
+    fn emits_format_version_one_in_json_and_renders_retried_and_cancelled_text() {
+        let checked = (|| -> Option<()> {
+            let reconciled_jobs = ReconciledJobList::try_new(vec![
+                ReconciledJobEntry {
+                    original_job: JobId::const_new::<1>(),
+                    resolution: ReconcileResolution::Retried {
+                        replacement_job: JobId::const_new::<2>(),
+                        evidence_event: EventId::try_new(1, 5).ok()?,
+                    },
+                },
+                ReconciledJobEntry {
+                    original_job: JobId::const_new::<3>(),
+                    resolution: ReconcileResolution::Cancelled {
+                        cancelled_event: EventId::try_new(1, 6).ok()?,
+                    },
+                },
+            ])
+            .ok()?;
+            let summary = ReconcileSummary {
+                state_dir: StateDirPath::from_str(".symbiote/rec").ok()?,
+                session_id: SessionId::const_new::<1>(),
+                evidence: ReconcileEvidence::from_str("operator confirmed exit").ok()?,
+                reconciled_jobs,
+                remaining_in_doubt: EventCount::const_new::<0>(),
+                disposition: StatusDisposition::Active,
+            };
+            let text = super::super::format_reconcile_summary(&summary, OutputFormat::Text);
+            assert!(text.contains("resolution=retried"));
+            assert!(text.contains("resolution=cancelled"));
+            let json_str = super::super::format_reconcile_summary(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["format_version"], 1);
+            assert_eq!(val["disposition"], "active");
+            assert_eq!(val["reconciled_jobs"][0]["resolution"], "retried");
+            assert_eq!(val["reconciled_jobs"][1]["resolution"], "cancelled");
             Some(())
         })();
         assert_eq!(checked, Some(()));

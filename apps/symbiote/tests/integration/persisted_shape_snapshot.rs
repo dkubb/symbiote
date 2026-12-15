@@ -1,24 +1,35 @@
-//! Persisted-shape snapshot test locking durable `FormatVersion` 2 `plan_bindings.json` schema.
+//! Persisted-shape and CLI JSON output snapshot tests locking durable
+//! `FormatVersion` 2 `plan_bindings.json` and `CliOutputFormatVersion` 1 CLI JSON schemas.
 //!
-//! Any addition, removal, or rename of serialized `PlanBindings` / `PlanBinding`
-//! fields fails this test loudly until `FormatVersion` is bumped and the snapshot updated.
+//! Any addition, removal, or rename of serialized `PlanBindings`, `PlanBinding`,
+//! or top-level CLI JSON fields fails these tests loudly until the owning
+//! version discriminator is bumped and the snapshot updated.
 
 #![forbid(unsafe_code)]
 
+use core::str::FromStr;
 use std::collections::BTreeSet;
 use std::fs;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use symbiote::{
-    CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat,
-    PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
-    StateDirPath, execute_plan_with_spawner_and_clock,
+    CatalogMode, CliOutputFormatVersion, CliProviderChoice, ExecutionMode, MaxBlockedPolls,
+    MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
+    ProviderChoice, ReconcileEvidence, ReconcileResolution, ReconcileSummary, ReconciledJobEntry,
+    ReconciledJobList, ResumeMode, RunPlanOptions, ScopeRollupList, SessionSummary, StateDirPath,
+    StatusDisposition, execute_plan_with_spawner_and_clock, format_demo_report, format_dst_reports,
+    format_plan_dry_run, format_plan_run_summary, format_provider_schema, format_reconcile_summary,
+    format_session_status, format_session_summary, inspect_session_status,
 };
 use symbiote_adapter_cli::{CliExecutionMode, FakeProcessRunner, ThreadedProcessSpawner};
 use symbiote_atlas::ModelName;
+use symbiote_context::Context;
+use symbiote_event_log::EventId;
+use symbiote_kernel::{JobId, SessionId};
 use symbiote_runtime::{FormatVersion, ManualClock};
 use symbiote_scheduler::Capacity;
+use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
 fn sorted_object_keys(value: &Value) -> Vec<String> {
     let mut keys: Vec<String> =
@@ -151,6 +162,266 @@ fn plan_bindings_persisted_shape_snapshot() {
             kinds,
             BTreeSet::from(["plan_fork".to_owned(), "plan_join".to_owned(), "task".to_owned()])
         );
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn assert_demo_dst_run_json_shapes(expected_version: &Value) -> Option<()> {
+    let demo_rep = run_hierarchical_splice_demo(1, FaultProfile::clean()).ok()?;
+    let demo_val: Value =
+        serde_json::from_str(&format_demo_report(&demo_rep, OutputFormat::Json)).ok()?;
+    assert_eq!(&demo_val["format_version"], expected_version);
+    assert_eq!(
+        sorted_object_keys(&demo_val),
+        vec![
+            "accepted_events",
+            "cancel_races_tested",
+            "confluence_trials_passed",
+            "crashes_recovered",
+            "final_context",
+            "format_version",
+            "rejected_events",
+            "retries_executed",
+            "scope_rollup",
+            "seed",
+            "splices_admitted",
+            "splices_rejected",
+            "store_faults_recovered",
+            "ticks",
+        ]
+    );
+
+    let sweep = run_seed_sweep(1, 2, FaultProfile::clean()).ok()?;
+    let dst_val: Value =
+        serde_json::from_str(&format_dst_reports(SimSeed::new(1), &sweep, OutputFormat::Json))
+            .ok()?;
+    assert_eq!(&dst_val["format_version"], expected_version);
+    assert_eq!(
+        sorted_object_keys(&dst_val),
+        vec![
+            "format_version",
+            "oracle_failures",
+            "reports",
+            "seeds_executed",
+            "start_seed",
+            "total_accepted_events",
+            "total_cancel_races_tested",
+            "total_confluence_trials_passed",
+            "total_crashes_recovered",
+            "total_rejected_events",
+            "total_retries_executed",
+            "total_splices_admitted",
+            "total_splices_rejected",
+            "total_store_faults_recovered",
+            "total_ticks",
+        ]
+    );
+
+    let run_summary = SessionSummary {
+        provider: ProviderChoice::Agy,
+        ticks: MaxTicks::const_new::<4>(),
+        accepted_events: symbiote::EventCount::const_new::<5>(),
+        rejected_events: symbiote::EventCount::const_new::<0>(),
+        splices_admitted: symbiote::EventCount::const_new::<0>(),
+        final_context: Context::try_new(vec!["done".to_owned()]).ok()?,
+        scope_rollup: ScopeRollupList::empty(),
+    };
+    let run_val: Value =
+        serde_json::from_str(&format_session_summary(&run_summary, OutputFormat::Json)).ok()?;
+    assert_eq!(&run_val["format_version"], expected_version);
+    assert_eq!(
+        sorted_object_keys(&run_val),
+        vec![
+            "accepted_events",
+            "final_context",
+            "format_version",
+            "provider",
+            "rejected_events",
+            "scope_rollup",
+            "splices_admitted",
+            "ticks",
+        ]
+    );
+    Some(())
+}
+
+fn assert_plan_json_shapes(
+    dir: &std::path::Path,
+    state_dir: &StateDirPath,
+    expected_version: &Value,
+) -> Option<()> {
+    let dry_opts = RunPlanOptions {
+        plan_path: PlanPath::try_new(dir.join("plan.yaml").to_str()?.to_owned()).ok()?,
+        provider: CliProviderChoice::Codex,
+        model: None,
+        worker_mode: CliExecutionMode::ReadOnly,
+        catalog: CatalogMode::None,
+        filter: PlanFilterMode::All,
+        capacity: Capacity::const_new::<2>(),
+        max_ticks: MaxTicks::const_new::<64>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+        execution_mode: ExecutionMode::DryRun,
+        state_dir: None,
+        resume: ResumeMode::Fresh,
+        format: OutputFormat::Json,
+    };
+    let PlanExecutionOutput::DryRun(dry_summary) = execute_plan_with_spawner_and_clock(
+        &dry_opts,
+        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+        Arc::new(ManualClock::new()),
+        |_| {},
+        |_| {},
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    let dry_val: Value =
+        serde_json::from_str(&format_plan_dry_run(&dry_summary, OutputFormat::Json)).ok()?;
+    assert_eq!(&dry_val["format_version"], expected_version);
+    assert_eq!(
+        sorted_object_keys(&dry_val),
+        vec![
+            "capacity",
+            "filter",
+            "format_version",
+            "has_plan_fork",
+            "has_plan_join",
+            "mode",
+            "place_count",
+            "plan_path",
+            "provider",
+            "steps",
+            "task_count",
+            "transition_count",
+            "worker_mode",
+        ]
+    );
+
+    let plan_run_summary = symbiote::PlanRunSummary {
+        plan_path: dry_opts.plan_path,
+        provider: CliProviderChoice::Codex,
+        worker_mode: CliExecutionMode::ReadOnly,
+        filter: PlanFilterMode::All,
+        capacity: Capacity::const_new::<2>(),
+        resume: ResumeMode::Fresh,
+        state_dir: Some(state_dir.clone()),
+        session_id: SessionId::const_new::<1>(),
+        ticks: symbiote::EventCount::const_new::<5>(),
+        blocked_polls: symbiote::BlockedPollCount::const_new::<0>(),
+        accepted_events: symbiote::EventCount::const_new::<6>(),
+        rejected_events: symbiote::EventCount::const_new::<0>(),
+        splices_admitted: symbiote::EventCount::const_new::<0>(),
+        task_count: symbiote::EventCount::const_new::<2>(),
+        final_context: Context::try_new(vec!["done".to_owned()]).ok()?,
+        scope_rollup: ScopeRollupList::empty(),
+    };
+    let plan_run_val: Value =
+        serde_json::from_str(&format_plan_run_summary(&plan_run_summary, OutputFormat::Json))
+            .ok()?;
+    assert_eq!(&plan_run_val["format_version"], expected_version);
+    assert_eq!(
+        sorted_object_keys(&plan_run_val),
+        vec![
+            "accepted_events",
+            "blocked_polls",
+            "capacity",
+            "filter",
+            "final_context",
+            "format_version",
+            "mode",
+            "plan_path",
+            "provider",
+            "rejected_events",
+            "resume",
+            "scope_rollup",
+            "session_id",
+            "splices_admitted",
+            "state_dir",
+            "task_count",
+            "ticks",
+            "worker_mode",
+        ]
+    );
+    Some(())
+}
+
+#[test]
+fn cli_output_json_shape_snapshot() {
+    let checked = (|| -> Option<()> {
+        let expected_version = Value::from(CliOutputFormatVersion::CURRENT.as_u8());
+        assert_eq!(expected_version, Value::from(1));
+        assert_demo_dst_run_json_shapes(&expected_version)?;
+
+        let dir = std::env::temp_dir()
+            .join(format!("symbiote-snapshot-cli-output-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let bindings_path = run_diamond_plan_for_snapshot(&dir)?;
+        let state_path = bindings_path.parent()?;
+        let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+        let status = inspect_session_status(&state_dir).ok()?;
+        let status_val: Value =
+            serde_json::from_str(&format_session_status(&status, OutputFormat::Json)).ok()?;
+        assert_eq!(status_val["format_version"], expected_version);
+        assert_eq!(
+            sorted_object_keys(&status_val),
+            vec![
+                "accepted_events",
+                "admission_count",
+                "context_log_tail_health",
+                "context_status",
+                "context_warning",
+                "disposition",
+                "event_log_tail_health",
+                "final_context",
+                "format_version",
+                "jobs",
+                "rejected_events",
+                "scope_rollup",
+                "session_id",
+                "state_dir",
+            ]
+        );
+
+        assert_plan_json_shapes(&dir, &state_dir, &expected_version)?;
+
+        let reconcile_summary = ReconcileSummary {
+            state_dir,
+            session_id: SessionId::const_new::<1>(),
+            evidence: ReconcileEvidence::from_str("operator confirmed exit").ok()?,
+            reconciled_jobs: ReconciledJobList::try_new(vec![ReconciledJobEntry {
+                original_job: JobId::const_new::<1>(),
+                resolution: ReconcileResolution::Cancelled {
+                    cancelled_event: EventId::try_new(1, 7).ok()?,
+                },
+            }])
+            .ok()?,
+            remaining_in_doubt: symbiote::EventCount::const_new::<0>(),
+            disposition: StatusDisposition::Active,
+        };
+        let rec_val: Value =
+            serde_json::from_str(&format_reconcile_summary(&reconcile_summary, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(rec_val["format_version"], expected_version);
+        assert_eq!(
+            sorted_object_keys(&rec_val),
+            vec![
+                "disposition",
+                "evidence",
+                "format_version",
+                "reconciled_jobs",
+                "remaining_in_doubt",
+                "session_id",
+                "state_dir",
+            ]
+        );
+
+        let schema_val: Value = serde_json::from_str(&format_provider_schema()).ok()?;
+        assert!(schema_val.get("format_version").is_none());
 
         drop(fs::remove_dir_all(&dir));
         Some(())

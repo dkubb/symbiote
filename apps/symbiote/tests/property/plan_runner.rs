@@ -221,6 +221,7 @@ tasks:
                                 let parsed = serde_json::from_str::<serde_json::Value>(&line);
                                 prop_assert!(parsed.is_ok());
                                 if let Ok(val) = parsed {
+                                    prop_assert_eq!(val["format_version"].as_u64(), Some(1));
                                     prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
                                     prop_assert_eq!(
                                         val["transition_id"].as_u64(),
@@ -323,6 +324,7 @@ mod format_fact_progress_ndjson_with_diagnostic {
                         let parsed = serde_json::from_str::<serde_json::Value>(&line);
                         prop_assert!(parsed.is_ok());
                         if let Ok(val) = parsed {
+                            prop_assert_eq!(val["format_version"].as_u64(), Some(1));
                             prop_assert_eq!(val["event"].as_str(), Some("job_failed"));
                             prop_assert_eq!(val["reason"].as_str(), Some(reason.as_str()));
                             let expected_class =

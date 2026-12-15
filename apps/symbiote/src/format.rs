@@ -1,8 +1,9 @@
-//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, and `status` outputs.
+//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, `status`, and `reconcile` outputs.
 
 use core::fmt::Write as _;
+use core::num::NonZeroU8;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use symbiote_adapter_cli::provider_response_json_schema;
 use symbiote_kernel::ScopeRollup;
 use symbiote_sim::{SimReport, SimSeed};
@@ -14,6 +15,40 @@ use crate::plan_runner::{
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
 use crate::session::SessionSummary;
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
+
+/// Bounded machine-readable CLI output format version discriminator (`1..=1`).
+///
+/// Emitted as `"format_version": 1` on structured CLI JSON outputs and
+/// `run-plan` NDJSON progress lines so external scripts and orchestrators
+/// have a stable, explicitly versioned machine-readable contract.
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<CliOutputFormatVersion>` carries zero size overhead.
+#[verin::domain(1..=1)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliOutputFormatVersion(NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<CliOutputFormatVersion>>() == core::mem::size_of::<u8>());
+
+impl CliOutputFormatVersion {
+    /// Current machine-readable CLI output format version (`1`).
+    pub const CURRENT: Self = Self::const_new::<1>();
+
+    /// Return the underlying positive format version number (`1`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.as_inner().get()
+    }
+}
+
+impl Default for CliOutputFormatVersion {
+    #[inline]
+    fn default() -> Self {
+        Self::CURRENT
+    }
+}
 
 fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
     rollup
@@ -32,22 +67,22 @@ fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
         .collect()
 }
 
-fn demo_report_json_value(report: &SimReport) -> Value {
-    json!({
-        "seed": report.seed.as_u64(),
-        "ticks": report.ticks,
-        "accepted_events": report.accepted_events,
-        "rejected_events": report.rejected_events,
-        "splices_admitted": report.splices_admitted,
-        "splices_rejected": report.splices_rejected,
-        "retries_executed": report.retries_executed,
-        "crashes_recovered": report.crashes_recovered,
-        "store_faults_recovered": report.store_faults_recovered,
-        "cancel_races_tested": report.cancel_races_tested,
-        "confluence_trials_passed": report.confluence_trials_passed,
-        "scope_rollup": scope_rollup_json(&report.scope_rollup),
-        "final_context": report.final_context_items,
-    })
+fn demo_report_json_value(report: &SimReport) -> Map<String, Value> {
+    Map::from_iter([
+        ("seed".to_owned(), Value::from(report.seed.as_u64())),
+        ("ticks".to_owned(), Value::from(report.ticks)),
+        ("accepted_events".to_owned(), Value::from(report.accepted_events)),
+        ("rejected_events".to_owned(), Value::from(report.rejected_events)),
+        ("splices_admitted".to_owned(), Value::from(report.splices_admitted)),
+        ("splices_rejected".to_owned(), Value::from(report.splices_rejected)),
+        ("retries_executed".to_owned(), Value::from(report.retries_executed)),
+        ("crashes_recovered".to_owned(), Value::from(report.crashes_recovered)),
+        ("store_faults_recovered".to_owned(), Value::from(report.store_faults_recovered)),
+        ("cancel_races_tested".to_owned(), Value::from(report.cancel_races_tested)),
+        ("confluence_trials_passed".to_owned(), Value::from(report.confluence_trials_passed)),
+        ("scope_rollup".to_owned(), Value::Array(scope_rollup_json(&report.scope_rollup))),
+        ("final_context".to_owned(), json!(report.final_context_items)),
+    ])
 }
 
 fn append_scope_rollup_lines(out: &mut String, rollup: &[ScopeRollup]) {
@@ -72,7 +107,12 @@ fn append_scope_rollup_lines(out: &mut String, rollup: &[ScopeRollup]) {
 #[must_use]
 pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
-        return format!("{:#}", demo_report_json_value(report));
+        let mut obj = demo_report_json_value(report);
+        drop(obj.insert(
+            "format_version".to_owned(),
+            Value::from(CliOutputFormatVersion::CURRENT.as_u8()),
+        ));
+        return format!("{:#}", Value::Object(obj));
     }
 
     let mut out = String::new();
@@ -113,8 +153,10 @@ pub fn format_dst_reports(
     let total_confluence_trials: usize = reports.iter().map(|r| r.confluence_trials_passed).sum();
 
     if format == OutputFormat::Json {
-        let per_seed: Vec<Value> = reports.iter().map(demo_report_json_value).collect();
+        let per_seed: Vec<Value> =
+            reports.iter().map(|report| Value::Object(demo_report_json_value(report))).collect();
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "start_seed": start_seed_u64,
             "seeds_executed": reports.len(),
             "oracle_failures": 0,
@@ -156,6 +198,7 @@ pub fn format_dst_reports(
 pub fn format_session_summary(summary: &SessionSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "provider": summary.provider.as_str(),
             "ticks": summary.ticks.into_inner(),
             "accepted_events": summary.accepted_events.into_inner(),
@@ -228,6 +271,7 @@ fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
 pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "mode": "dry-run",
             "plan_path": summary.plan_path.as_str(),
             "filter": summary.filter.as_str(),
@@ -279,6 +323,7 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
 pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "mode": "execute",
             "plan_path": summary.plan_path.as_str(),
             "provider": summary.provider.as_str(),
@@ -391,6 +436,7 @@ fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
 pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "state_dir": status.state_dir.as_str(),
             "session_id": status.session_id.map(symbiote_kernel::SessionId::as_u64),
             "disposition": status.disposition.as_str(),
@@ -503,6 +549,7 @@ fn reconciled_jobs_json(entries: &[ReconciledJobEntry]) -> Vec<Value> {
 pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "state_dir": summary.state_dir.as_str(),
             "session_id": summary.session_id.as_u64(),
             "evidence": summary.evidence.as_str(),

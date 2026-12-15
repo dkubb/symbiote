@@ -1,0 +1,73 @@
+{
+  "accepted_events": 6,
+  "admission_count": 0,
+  "context_log_tail_health": "clean",
+  "context_status": "verified",
+  "context_warning": null,
+  "disposition": "completed",
+  "event_log_tail_health": "clean",
+  "final_context": [
+    "goal:golden",
+    "done:t1"
+  ],
+  "format_version": 1,
+  "jobs": [
+    {
+      "cancel_requested": false,
+      "capability": 1001,
+      "job_id": 1,
+      "phase": "succeeded",
+      "producer": {
+        "instruction_digest": "11111111111111111111111111111111",
+        "model": "gpt-5",
+        "pattern": {
+          "id": "remediation",
+          "version": 1
+        },
+        "prompt_digest": "22222222222222222222222222222222",
+        "provider": "codex",
+        "status": "available"
+      },
+      "producer_descriptor_id": "33333333333333333333333333333333",
+      "scope": 1,
+      "transition": 1
+    },
+    {
+      "cancel_requested": false,
+      "capability": 1002,
+      "job_id": 2,
+      "phase": "succeeded",
+      "producer": null,
+      "producer_descriptor_id": null,
+      "scope": 1,
+      "transition": 2
+    },
+    {
+      "cancel_requested": true,
+      "capability": 1003,
+      "job_id": 3,
+      "phase": "failed",
+      "producer": {
+        "diagnostic": "artifact file missing",
+        "status": "durably_missing"
+      },
+      "producer_descriptor_id": "44444444444444444444444444444444",
+      "scope": 1,
+      "transition": 3
+    }
+  ],
+  "rejected_events": 0,
+  "scope_rollup": [
+    {
+      "completed_jobs": 2,
+      "drain_state": "drained",
+      "open_jobs": 0,
+      "output_state": "returned",
+      "parent": null,
+      "revision": 1,
+      "scope_id": 1
+    }
+  ],
+  "session_id": 1,
+  "state_dir": ".symbiote/golden-session"
+}

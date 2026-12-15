@@ -293,9 +293,9 @@ pub use crate::cli::{
     SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
 };
 pub use crate::format::{
-    format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_execution_output,
-    format_plan_run_summary, format_provider_schema, format_reconcile_summary,
-    format_session_status, format_session_summary,
+    CliOutputFormatVersion, format_demo_report, format_dst_reports, format_plan_dry_run,
+    format_plan_execution_output, format_plan_run_summary, format_provider_schema,
+    format_reconcile_summary, format_session_status, format_session_summary,
 };
 pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,

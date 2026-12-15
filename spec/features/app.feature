@@ -240,3 +240,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then sym status reports that Job with unavailable producer status "invalid"
       When the persisted artifact is replaced by an unsupported future FormatVersion payload whose digest matches the Job submission
       Then sym status fails closed with an unsupported FormatVersion error
+
+  Rule: Machine-readable CLI JSON and run-plan NDJSON outputs carry explicit format version 1
+
+    @APP-26
+    Scenario: sym status JSON, run-plan NDJSON, and other CLI JSON outputs emit format_version 1 matching checked-in golden fixtures
+      Given a durable run-plan Session and checked-in version 1 golden fixtures for sym status JSON and run-plan NDJSON
+      When run-plan executes a PlanTask emitting live NDJSON progress and sym status inspects the Session in JSON mode
+      Then sym status JSON output and every run-plan NDJSON event line emit "format_version" 1
+      And sym status JSON output matches the checked-in version 1 status golden fixture schema and canonical snapshot
+      And every run-plan NDJSON event variant matches the checked-in version 1 NDJSON golden fixture schema and canonical snapshot
+      And demo, dst, run, run-plan, and reconcile JSON outputs each emit "format_version" 1 while schema output remains an unversioned JSON Schema document
