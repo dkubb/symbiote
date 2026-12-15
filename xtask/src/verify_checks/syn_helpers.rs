@@ -14,7 +14,7 @@ pub(super) struct SynUseBinding {
     pub(super) is_exported: bool,
 }
 
-pub(super) fn unraw_ident(ident: &syn::Ident) -> String {
+pub(crate) fn unraw_ident(ident: &syn::Ident) -> String {
     ident.unraw().to_string()
 }
 
@@ -300,7 +300,7 @@ pub(super) fn extract_mod_path_attr(attrs: &[syn::Attribute]) -> Option<String> 
     None
 }
 
-pub(super) fn module_search_dirs(file: &Path, is_root_or_path_attr: bool) -> (PathBuf, PathBuf) {
+pub(crate) fn module_search_dirs(file: &Path, is_root_or_path_attr: bool) -> (PathBuf, PathBuf) {
     let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
     let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");

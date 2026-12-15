@@ -31,6 +31,7 @@ pub(crate) use architecture::{check_architecture_doc_parity, check_crate_tier_de
 use architecture::{check_architecture_doc_parity_with, check_crate_tier_dependencies_with};
 #[cfg(test)]
 use cfg_resolver::{CfgExpr, Satisfiability, parse_cfg_expr_tokens};
+pub(crate) use cfg_resolver::{eval_static_str_tokens, extract_unconditional_mod_path_attrs};
 pub(crate) use composition_root::check_composition_root_isolation;
 #[cfg(test)]
 use composition_root::{
@@ -82,6 +83,7 @@ use source_hygiene::{
     check_no_oracle_fingerprint_sort_in_source, find_load_snapshot_unwrap_or_default,
     find_personal_path_in_line,
 };
+pub(crate) use syn_helpers::{module_search_dirs, unraw_ident};
 #[cfg(test)]
 use test_layout::check_tests_before_proptests_in_source;
 pub(crate) use test_layout::{check_external_test_layout, check_tests_before_proptests};

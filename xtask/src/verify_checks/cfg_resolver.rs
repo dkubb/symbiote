@@ -328,7 +328,10 @@ pub(super) fn item_is_cfg_test(item: &syn::Item) -> bool {
     has_cfg_test_attr(item_attrs(item))
 }
 
-fn eval_static_str_tokens(stream: TokenStream, manifest_dir: Option<&Path>) -> Option<String> {
+pub(crate) fn eval_static_str_tokens(
+    stream: TokenStream,
+    manifest_dir: Option<&Path>,
+) -> Option<String> {
     eval_static_str_tokens_inner(stream, manifest_dir, false)
 }
 
@@ -495,6 +498,45 @@ pub(super) fn resolve_include_macro_file_strict(
     Ok(Some(resolved))
 }
 
+fn meta_path_segments(meta: &syn::Meta) -> Vec<String> {
+    meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect()
+}
+
+fn is_cfg_attr_segments(segs: &[&str]) -> bool {
+    matches!(segs, ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+}
+
+fn extract_path_attr_literal(meta: &syn::Meta) -> Option<String> {
+    if let syn::Meta::NameValue(nv) = meta
+        && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
+    {
+        return Some(lit.value());
+    }
+    None
+}
+
+/// Extract all `#[path = "..."]` string literals from `meta`, descending
+/// unconditionally through nested `#[cfg_attr(..., ...)]` wrappers (used by
+/// workspace-wide AST hygiene scanning across both production and test code).
+pub(crate) fn extract_unconditional_mod_path_attrs(meta: &syn::Meta, out: &mut Vec<String>) {
+    let segs = meta_path_segments(meta);
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if seg_refs.as_slice() == ["path"] {
+        if let Some(lit) = extract_path_attr_literal(meta) {
+            out.push(lit);
+        }
+        return;
+    }
+    if is_cfg_attr_segments(&seg_refs)
+        && let syn::Meta::List(list) = meta
+        && let Some((_, metas)) = parse_cfg_attr_args(list.tokens.clone())
+    {
+        for nested in &metas {
+            extract_unconditional_mod_path_attrs(nested, out);
+        }
+    }
+}
+
 fn collect_mod_path_candidates_from_meta(
     meta: &syn::Meta,
     inherited_cfg: &CfgExpr,
@@ -504,14 +546,11 @@ fn collect_mod_path_candidates_from_meta(
     if !inherited_cfg.is_possibly_satisfiable() {
         return Ok(());
     }
-    let segs: Vec<String> =
-        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let segs = meta_path_segments(meta);
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     if seg_refs.as_slice() == ["path"] {
-        if let syn::Meta::NameValue(nv) = meta
-            && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
-        {
-            out.push((inherited_cfg.clone(), lit.value()));
+        if let Some(lit) = extract_path_attr_literal(meta) {
+            out.push((inherited_cfg.clone(), lit));
             return Ok(());
         }
         return Err(format!(
@@ -519,7 +558,7 @@ fn collect_mod_path_candidates_from_meta(
             source_file.display()
         ));
     }
-    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+    if is_cfg_attr_segments(&seg_refs)
         && let syn::Meta::List(list) = meta
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES, VerusPackage,
+    ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES, VerusPackage,
     aggregate_dst_coverage_by_crate, check_no_python, check_rust_hygiene, check_tier0_isolation,
     collect_isolated_manifest_features, collect_manifest_feature_flags, contains_identifier_word,
     discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
@@ -207,13 +207,14 @@ TOTAL                                         600                70    88.33%   
     assert_eq!(rows[0].0, "symbiote-kernel");
     assert_eq!(
         rows[0].1,
-        CovCounts {
-            regions: super::domain::AxisCounts::try_new(300, 230, 70).map_err(|e| e.to_string())?,
-            functions: super::domain::AxisCounts::try_new(30, 23, 7).map_err(|e| e.to_string())?,
-            lines: super::domain::AxisCounts::try_new(200, 160, 40).map_err(|e| e.to_string())?,
-        }
+        super::domain::CoverageTotals::new(
+            super::domain::AxisCounts::try_new(300, 230, 70).map_err(|e| e.to_string())?,
+            super::domain::AxisCounts::try_new(30, 23, 7).map_err(|e| e.to_string())?,
+            super::domain::AxisCounts::try_new(200, 160, 40).map_err(|e| e.to_string())?,
+            super::domain::AxisCounts::zero(),
+        )
     );
-    assert_eq!(rows[0].1.lines.format_dst_pct(), "80.00%");
+    assert_eq!(rows[0].1.axis(super::domain::CoverageAxis::Lines).format_dst_pct(), "80.00%");
     assert_eq!(super::domain::AxisCounts::zero().format_dst_pct(), "100.00%");
     Ok(())
 }

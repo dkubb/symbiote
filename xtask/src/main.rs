@@ -18,7 +18,10 @@ use std::sync::LazyLock;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex_lite::Regex;
-use syn::ext::IdentExt as _;
+
+use crate::verify_checks::{
+    eval_static_str_tokens, extract_unconditional_mod_path_attrs, module_search_dirs, unraw_ident,
+};
 
 static NEGATIVE_NUMERIC_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
@@ -525,28 +528,7 @@ fn run_doc_build(repo_root: &Path) -> Result<(), String> {
     )
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct CovCounts {
-    regions: domain::AxisCounts,
-    functions: domain::AxisCounts,
-    lines: domain::AxisCounts,
-}
-
-impl CovCounts {
-    fn add(&mut self, other: Self) {
-        if let Some(regions) = self.regions.checked_add(other.regions) {
-            self.regions = regions;
-        }
-        if let Some(functions) = self.functions.checked_add(other.functions) {
-            self.functions = functions;
-        }
-        if let Some(lines) = self.lines.checked_add(other.lines) {
-            self.lines = lines;
-        }
-    }
-}
-
-fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, CovCounts)> {
+fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, domain::CoverageTotals)> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 10 {
         return None;
@@ -557,29 +539,24 @@ fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, CovCounts)> {
         .split('/')
         .next()
         .filter(|name| name.starts_with("symbiote-") && *name != "symbiote-sim")?;
-    let counts = CovCounts {
-        regions: domain::AxisCounts::from_count_and_missed(
-            cols[1].parse().ok()?,
-            cols[2].parse().ok()?,
-        )?,
-        functions: domain::AxisCounts::from_count_and_missed(
-            cols[4].parse().ok()?,
-            cols[5].parse().ok()?,
-        )?,
-        lines: domain::AxisCounts::from_count_and_missed(
-            cols[7].parse().ok()?,
-            cols[8].parse().ok()?,
-        )?,
-    };
+    let counts = domain::CoverageTotals::new(
+        domain::AxisCounts::from_count_and_missed(cols[1].parse().ok()?, cols[2].parse().ok()?)?,
+        domain::AxisCounts::from_count_and_missed(cols[4].parse().ok()?, cols[5].parse().ok()?)?,
+        domain::AxisCounts::from_count_and_missed(cols[7].parse().ok()?, cols[8].parse().ok()?)?,
+        domain::AxisCounts::zero(),
+    );
     Some((crate_name.to_owned(), counts))
 }
 
-fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, CovCounts)> {
-    let mut per_crate: std::collections::BTreeMap<String, CovCounts> =
+fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, domain::CoverageTotals)> {
+    let mut per_crate: std::collections::BTreeMap<String, domain::CoverageTotals> =
         std::collections::BTreeMap::new();
     for line in summary.lines() {
         if let Some((name, counts)) = parse_llvm_cov_summary_line(line) {
-            per_crate.entry(name).or_default().add(counts);
+            let entry = per_crate.entry(name).or_default();
+            if let Some(sum) = entry.checked_add(counts) {
+                *entry = sum;
+            }
         }
     }
     per_crate.into_iter().collect()
@@ -953,29 +930,32 @@ fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), Strin
     }
 
     let rows = aggregate_dst_coverage_by_crate(&stdout);
-    let mut total = CovCounts::default();
+    let mut total = domain::CoverageTotals::default();
     println!("=== DST-ONLY PRODUCTION COVERAGE (symbiote-sim --test sim_scenarios) ===");
     println!("{:<24} {:>10} {:>10} {:>10}", "Crate", "Regions", "Functions", "Lines");
     println!("{}", "-".repeat(58));
     for (name, counts) in &rows {
-        total.add(*counts);
+        if let Some(sum) = total.checked_add(*counts) {
+            total = sum;
+        }
         println!(
             "{:<24} {:>10} {:>10} {:>10}",
             name,
-            counts.regions.format_dst_pct(),
-            counts.functions.format_dst_pct(),
-            counts.lines.format_dst_pct(),
+            counts.axis(domain::CoverageAxis::Regions).format_dst_pct(),
+            counts.axis(domain::CoverageAxis::Functions).format_dst_pct(),
+            counts.axis(domain::CoverageAxis::Lines).format_dst_pct(),
         );
     }
     println!("{}", "-".repeat(58));
+    let total_lines = total.axis(domain::CoverageAxis::Lines);
     println!(
         "{:<24} {:>10} {:>10} {:>10}  (lines: {}/{})",
         "TOTAL",
-        total.regions.format_dst_pct(),
-        total.functions.format_dst_pct(),
-        total.lines.format_dst_pct(),
-        total.lines.covered_count(),
-        total.lines.total_count(),
+        total.axis(domain::CoverageAxis::Regions).format_dst_pct(),
+        total.axis(domain::CoverageAxis::Functions).format_dst_pct(),
+        total_lines.format_dst_pct(),
+        total_lines.covered_count(),
+        total_lines.total_count(),
     );
     Ok(())
 }
@@ -1600,7 +1580,7 @@ fn scan_rust_file_hygiene(
     let mut included = Vec::new();
     let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
     let manifest_dir = find_crate_manifest_dir(file, repo_root);
-    let (path_attr_dir, submod_dir) = rust_module_dirs(file, is_path_attr_mod);
+    let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
     let ctx = IncludeScanContext {
         file_dir: parent_dir,
         manifest_dir: manifest_dir.as_deref(),
@@ -1637,137 +1617,6 @@ fn scan_rust_file_hygiene(
         }
     }
     Ok(())
-}
-
-fn rust_module_dirs(file: &Path, is_path_attr_mod: bool) -> (PathBuf, PathBuf) {
-    let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    if is_path_attr_mod
-        || matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
-        || matches!(parent_name, "tests" | "benches" | "examples" | "bin")
-    {
-        return (parent.clone(), parent);
-    }
-    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
-        && !stem.is_empty()
-    {
-        return (parent.clone(), parent.join(stem));
-    }
-    (parent.clone(), parent)
-}
-
-fn strip_std_macro_prefix(
-    tokens: &[TokenTree],
-) -> Option<(&proc_macro2::Ident, &proc_macro2::Group)> {
-    let mut idx = 0;
-    if matches!(
-        tokens.get(idx..idx + 2),
-        Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
-            if p1.as_char() == ':' && p2.as_char() == ':'
-    ) {
-        idx += 2;
-    }
-    if matches!(
-        tokens.get(idx..idx + 3),
-        Some([TokenTree::Ident(ns), TokenTree::Punct(p1), TokenTree::Punct(p2)])
-            if matches!(unraw_ident(ns).as_str(), "core" | "std")
-                && p1.as_char() == ':'
-                && p2.as_char() == ':'
-    ) {
-        idx += 3;
-    }
-    let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)] =
-        tokens.get(idx..)?
-    else {
-        return None;
-    };
-    (bang.as_char() == '!').then_some((name, group))
-}
-
-fn eval_static_string_expr(stream: TokenStream, manifest_dir: Option<&Path>) -> Option<String> {
-    let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
-    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
-        tokens.pop();
-    }
-    match tokens.as_slice() {
-        [TokenTree::Literal(_)] => {
-            syn::parse2::<syn::LitStr>(tokens.into_iter().collect()).ok().map(|lit| lit.value())
-        }
-        _ => eval_static_macro_expr(&tokens, manifest_dir),
-    }
-}
-
-fn eval_static_macro_expr(tokens: &[TokenTree], manifest_dir: Option<&Path>) -> Option<String> {
-    let (name, group) = strip_std_macro_prefix(tokens)?;
-    match unraw_ident(name).as_str() {
-        "concat" => {
-            let mut out = String::new();
-            let mut part_tokens = Vec::new();
-            for tt in group.stream() {
-                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
-                    if !part_tokens.is_empty() {
-                        let part =
-                            eval_static_string_expr(part_tokens.drain(..).collect(), manifest_dir)?;
-                        out.push_str(&part);
-                    }
-                } else {
-                    part_tokens.push(tt);
-                }
-            }
-            if !part_tokens.is_empty() {
-                let part =
-                    eval_static_string_expr(part_tokens.into_iter().collect(), manifest_dir)?;
-                out.push_str(&part);
-            }
-            Some(out)
-        }
-        "env" => {
-            let mut first_arg = Vec::new();
-            for tt in group.stream() {
-                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
-                    break;
-                }
-                first_arg.push(tt);
-            }
-            let var_name = eval_static_string_expr(first_arg.into_iter().collect(), manifest_dir)?;
-            if var_name == "CARGO_MANIFEST_DIR" {
-                return manifest_dir.and_then(Path::to_str).map(str::to_owned);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn extract_path_attrs_from_meta(meta: &syn::Meta, out: &mut Vec<String>) {
-    let segs: Vec<String> =
-        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if seg_refs.as_slice() == ["path"]
-        && let syn::Meta::NameValue(nv) = meta
-        && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
-    {
-        out.push(lit.value());
-        return;
-    }
-    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
-        && let syn::Meta::List(list) = meta
-    {
-        let mut iter = list.tokens.clone().into_iter();
-        for tt in &mut iter {
-            if matches!(tt, TokenTree::Punct(ref p) if p.as_char() == ',') {
-                break;
-            }
-        }
-        let rest: TokenStream = iter.collect();
-        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-        if let Ok(nested) = syn::parse::Parser::parse2(parser, rest) {
-            for item in &nested {
-                extract_path_attrs_from_meta(item, out);
-            }
-        }
-    }
 }
 
 fn is_include_macro_invocation(before: &[TokenTree], name: &proc_macro2::Ident) -> bool {
@@ -1830,7 +1679,7 @@ fn collect_included_sources(
                 if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
             {
                 if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream()) {
-                    extract_path_attrs_from_meta(&meta, &mut pending_mod_paths);
+                    extract_unconditional_mod_path_attrs(&meta, &mut pending_mod_paths);
                 }
                 idx += 2;
                 continue;
@@ -1847,7 +1696,7 @@ fn collect_included_sources(
                 pending_mod_paths.clear();
                 if !matches!(unraw_ident(name).as_str(), "stringify" | "concat") {
                     if is_include_macro_invocation(&tokens[..idx], name) {
-                        if let Some(rel) = eval_static_string_expr(group.stream(), ctx.manifest_dir)
+                        if let Some(rel) = eval_static_str_tokens(group.stream(), ctx.manifest_dir)
                         {
                             out.push(IncludedSource::Include(ctx.file_dir.join(rel)));
                         }
@@ -1931,10 +1780,6 @@ fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, String> {
         TokenStream::from_str(source).map_err(|err| format!("failed to lex Rust source: {err}"))?;
     let (_, violations) = scan_stream_hygiene(&stream, true, &BTreeSet::new())?;
     Ok(violations)
-}
-
-fn unraw_ident(ident: &proc_macro2::Ident) -> String {
-    ident.unraw().to_string()
 }
 
 fn flatten_use_tree_for_namespaces(
