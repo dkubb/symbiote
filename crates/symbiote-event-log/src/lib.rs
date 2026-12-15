@@ -11,9 +11,6 @@ mod proofs;
 
 use core::fmt;
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::View;
-
 pub use crate::log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLog, EventLogIdSnapshot,
 };
