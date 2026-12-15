@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use super::{AxisCounts, CoverageTotals};
+use super::{AxisCounts, CoverageTotals, CrateTier, TierDependencyKind};
 
 proptest! {
     #[test]
@@ -59,6 +59,30 @@ proptest! {
         if let (Ok(r), Ok(f), Ok(l), Ok(b)) = (r, f, l, b) {
             let totals = CoverageTotals::new(r, f, l, b);
             prop_assert_eq!(totals.passes_strict(), totals.is_non_vacuous() && !totals.has_misses());
+        }
+    }
+
+    #[test]
+    fn crate_tier_dependency_classification_matches_strict_order(
+        raw_from in 0u8..=5,
+        raw_to in 0u8..=5,
+    ) {
+        let from = CrateTier::try_new(raw_from);
+        let to = CrateTier::try_new(raw_to);
+        prop_assert!(from.is_ok() && to.is_ok());
+        if let (Ok(from), Ok(to)) = (from, to) {
+            let kind = from.classify_dependency(to);
+            let expected = if raw_from == 0 {
+                TierDependencyKind::Tier0Forbidden
+            } else if raw_to > raw_from {
+                TierDependencyKind::Upward
+            } else if raw_to == raw_from {
+                TierDependencyKind::Lateral
+            } else {
+                TierDependencyKind::Downward
+            };
+            prop_assert_eq!(kind, expected);
+            prop_assert_eq!(from.is_strictly_downward(to), kind == TierDependencyKind::Downward);
         }
     }
 }

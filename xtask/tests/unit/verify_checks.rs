@@ -6141,8 +6141,8 @@ symbiote-a2 = { path = \"../../crates/symbiote-a2\" }
 ",
     )?;
 
-    let design = [("symbiote-t1b", "symbiote-t1a")];
-    let debt = [("symbiote-a2", "symbiote-a1")];
+    let design = [super::StaticCrateEdge::new("symbiote-t1b", "symbiote-t1a")];
+    let debt = [super::StaticCrateEdge::new("symbiote-a2", "symbiote-a1")];
     assert_eq!(super::check_crate_tier_dependencies_with(&dir.path, &design, &debt), Ok(()));
 
     // Unlisted lateral dependency fails.

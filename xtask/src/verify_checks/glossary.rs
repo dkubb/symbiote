@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::collect_files;
+pub(super) use crate::domain::GlossaryScope;
 
 /// Polysemous English verbs or canonical core nouns that appear in `spec/GLOSSARY.md`
 /// `Forbidden Synonyms` but still legitimately occur within their own glossary scope
@@ -20,29 +21,13 @@ use crate::collect_files;
 pub(super) const CONTEXT_SENSITIVE_SYNONYMS: &[&str] =
     &["action", "entry", "item", "record", "run", "slot", "status", "step", "stored"];
 
-/// Architectural layer scope declared in `spec/GLOSSARY.md`'s `Scope` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum GlossaryScope {
-    Core,
-    Runtime,
-    AdapterCli,
-    Plan,
-    Atlas,
-}
-
-impl GlossaryScope {
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim_matches('`').trim() {
-            "core" => Ok(Self::Core),
-            "runtime" => Ok(Self::Runtime),
-            "adapter-cli" => Ok(Self::AdapterCli),
-            "plan" => Ok(Self::Plan),
-            "atlas" => Ok(Self::Atlas),
-            other => Err(format!(
-                "invalid glossary `Scope` `{other}` (expected one of `core`, `runtime`, `adapter-cli`, `plan`, `atlas`)"
-            )),
-        }
-    }
+fn parse_glossary_scope_cell(raw: &str) -> Result<GlossaryScope, String> {
+    let trimmed = raw.trim_matches('`').trim();
+    GlossaryScope::parse(trimmed).map_err(|_| {
+        format!(
+            "invalid glossary `Scope` `{trimmed}` (expected one of `core`, `runtime`, `adapter-cli`, `plan`, `atlas`)"
+        )
+    })
 }
 
 type ScopedGlossarySynonyms = BTreeMap<GlossaryScope, BTreeMap<String, Vec<String>>>;
@@ -218,7 +203,7 @@ pub(super) fn parse_glossary_forbidden_synonyms(
                 line_idx + 1,
             ));
         }
-        let scope = GlossaryScope::parse(cells[2])
+        let scope = parse_glossary_scope_cell(cells[2])
             .map_err(|err| format!("line {} (`{canonical}`): {err}", line_idx + 1))?;
         let scope_map = map.entry(scope).or_default();
         for synonym in extract_backtick_tokens(cells[4]) {

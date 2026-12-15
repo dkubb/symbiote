@@ -4,8 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) const DEP_SECTIONS: &[&str] =
-    &["dependencies", "dev-dependencies", "build-dependencies"];
+use crate::domain::DepSection;
 
 fn normalize_relative_path(raw: &str) -> Option<String> {
     let normalized = raw.replace('\\', "/");
@@ -151,8 +150,8 @@ fn collect_in_tree_dep_paths(
     workspace_deps: Option<&toml::Table>,
     out_rel_dirs: &mut Vec<String>,
 ) {
-    for section in DEP_SECTIONS {
-        let Some(deps) = table.get(*section).and_then(toml::Value::as_table) else {
+    for &section in DepSection::members() {
+        let Some(deps) = table.get(section.as_str()).and_then(toml::Value::as_table) else {
             continue;
         };
         for (dep_key, dep_val) in deps {

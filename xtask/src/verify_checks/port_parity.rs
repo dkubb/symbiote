@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
 
+pub(super) use crate::domain::PublicTraitKind;
+
 use super::cfg_resolver::{
     CfgExpr, Satisfiability, conjoin_attrs_cfg, conjoin_attrs_cfg_strict, parse_cfg_attr_args,
     resolve_include_macro_file_strict, resolve_inline_mod_dirs, resolve_out_of_line_mod_files_all,
@@ -16,16 +18,6 @@ use super::syn_helpers::{
     module_search_dirs_for_known_root, unraw_ident,
 };
 use super::workspace::{collect_crate_entry_files, discover_package_dirs};
-
-/// Classification of a `pub trait` declared in `crates/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PublicTraitKind {
-    /// Injectable I/O or runtime boundary that must have a simulator `impl` in
-    /// `crates/symbiote-sim/src/`.
-    Port,
-    /// Pure value or domain abstraction that does not require a simulator port `impl`.
-    DomainTrait,
-}
 
 /// Closed-manifest entry classifying one `pub trait` declared under `crates/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +212,7 @@ pub(super) fn check_port_parity_with(
 
     let expected_ports: BTreeMap<(String, String), (&str, &str)> = manifest
         .iter()
-        .filter(|entry| entry.kind == PublicTraitKind::Port)
+        .filter(|entry| entry.kind.requires_sim_impl())
         .map(|entry| {
             (
                 (entry.crate_name.replace('-', "_"), entry.trait_name.to_owned()),

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use super::workspace::{DEP_SECTIONS, discover_workspace_member_manifests};
+use crate::domain::DepSection;
+
+use super::workspace::discover_workspace_member_manifests;
 
 /// Verify that every crate under `crates/` or `apps/` declaring
 /// `[package.metadata.verus] verify = true` forwards `"<dep>/verus"` in its
@@ -414,20 +416,21 @@ fn check_no_extra_verin_dep_tables(
     path: &Path,
     allow_top_level_dependencies_verin: bool,
 ) -> Result<(), String> {
-    for section in DEP_SECTIONS {
-        let Some(deps) = table.get(*section).and_then(toml::Value::as_table) else {
+    for &section in DepSection::members() {
+        let section_name = section.as_str();
+        let Some(deps) = table.get(section_name).and_then(toml::Value::as_table) else {
             continue;
         };
         for (dep_key, dep_val) in deps {
             if allow_top_level_dependencies_verin
-                && *section == "dependencies"
+                && section == DepSection::Dependencies
                 && dep_key == "verin"
             {
                 continue;
             }
             if is_verin_dependency(dep_key, dep_val) {
                 return Err(format!(
-                    "`{}` defines duplicate `verin` dependency `{dep_key}` in `[{section}]`",
+                    "`{}` defines duplicate `verin` dependency `{dep_key}` in `[{section_name}]`",
                     path.display(),
                 ));
             }
@@ -449,8 +452,9 @@ fn check_member_verin_inheritance(member: &toml::Table, path: &Path) -> Result<(
 }
 
 fn check_member_verin_dep_tables(table: &toml::Table, path: &Path) -> Result<(), String> {
-    for section in DEP_SECTIONS {
-        let Some(deps) = table.get(*section).and_then(toml::Value::as_table) else {
+    for &section in DepSection::members() {
+        let section_name = section.as_str();
+        let Some(deps) = table.get(section_name).and_then(toml::Value::as_table) else {
             continue;
         };
         for (dep_key, dep_val) in deps {
@@ -459,33 +463,33 @@ fn check_member_verin_dep_tables(table: &toml::Table, path: &Path) -> Result<(),
             }
             if dep_key != "verin" {
                 return Err(format!(
-                    "`{}` `[{section}].{dep_key}` must inherit `verin = {{ workspace = true }}` directly",
+                    "`{}` `[{section_name}].{dep_key}` must inherit `verin = {{ workspace = true }}` directly",
                     path.display(),
                 ));
             }
             let Some(spec) = dep_val.as_table() else {
                 return Err(format!(
-                    "`{}` `[{section}].verin` must use `{{ workspace = true }}`",
+                    "`{}` `[{section_name}].verin` must use `{{ workspace = true }}`",
                     path.display(),
                 ));
             };
             if spec.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
                 return Err(format!(
-                    "`{}` `[{section}].verin` must set `workspace = true`",
+                    "`{}` `[{section_name}].verin` must set `workspace = true`",
                     path.display(),
                 ));
             }
             for forbidden in ["path", "git", "rev", "branch", "tag", "version", "package"] {
                 if spec.contains_key(forbidden) {
                     return Err(format!(
-                        "`{}` `[{section}].verin` must not duplicate `{forbidden}` inline",
+                        "`{}` `[{section_name}].verin` must not duplicate `{forbidden}` inline",
                         path.display(),
                     ));
                 }
             }
             if spec.get("default-features").and_then(toml::Value::as_bool) == Some(true) {
                 return Err(format!(
-                    "`{}` `[{section}].verin` must not re-enable `default-features = true`",
+                    "`{}` `[{section_name}].verin` must not re-enable `default-features = true`",
                     path.display(),
                 ));
             }

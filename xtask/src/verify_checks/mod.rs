@@ -23,6 +23,8 @@ mod xtask_docs;
 
 use std::path::Path;
 
+#[cfg(test)]
+use crate::domain::StaticCrateEdge;
 pub(crate) use architecture::{check_architecture_doc_parity, check_crate_tier_dependencies};
 #[cfg(test)]
 use architecture::{check_architecture_doc_parity_with, check_crate_tier_dependencies_with};

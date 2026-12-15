@@ -1237,9 +1237,6 @@ const REQUIRED_TCB_ZERO_ESCAPE_MARKERS: &[&str] = &[
     "#[verifier::external_body]",
 ];
 
-const CANONICAL_VERUS_LINKAGE_TIERS: &[&str] =
-    &["exec ensures", "verified helper call", "model + tests/DST"];
-
 fn discover_all_verus_package_names(repo_root: &Path) -> Result<BTreeSet<String>, String> {
     let mut names = BTreeSet::new();
     for root in ["crates", "apps"] {
@@ -1342,7 +1339,10 @@ fn parse_tcb_proof_surface_table(
                 ));
             }
             let linkage = cells[linkage_col];
-            if !CANONICAL_VERUS_LINKAGE_TIERS.iter().any(|tier| linkage.contains(tier)) {
+            if !domain::VerusLinkageTier::members()
+                .iter()
+                .any(|tier| linkage.contains(tier.as_str()))
+            {
                 return Err(format!(
                     "TCB manifest `{}:{}` for `{crate_name}` must declare a canonical linkage tier (`exec ensures`, `verified helper call`, or `model + tests/DST`), found `{linkage}`",
                     manifest_path.display(),
@@ -2516,8 +2516,8 @@ fn check_dep_spec_forbidden(
 }
 
 fn check_dep_tables_forbidden(table: &toml::Table, workspace_deps: &toml::Table) -> Option<String> {
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(deps) = table.get(section).and_then(toml::Value::as_table) else {
+    for &section in domain::DepSection::members() {
+        let Some(deps) = table.get(section.as_str()).and_then(toml::Value::as_table) else {
             continue;
         };
         for (dep_key, dep_val) in deps {

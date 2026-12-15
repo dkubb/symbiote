@@ -1,7 +1,9 @@
 //! Verus-verified `verin` domain types, closed sets, and models for `xtask`.
 
+use std::fmt;
+
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{int, use_type_invariant};
+use vstd::prelude::{View, int, use_type_invariant};
 
 /// Closed four-axis LLVM-cov coverage metric taxonomy.
 #[verin::closed_set]
@@ -120,6 +122,151 @@ impl Default for CoverageTotals {
     fn default() -> Self {
         Self::zero()
     }
+}
+
+/// Bounded architectural crate tier declared in `[package.metadata.symbiote] tier = 0..=5`.
+#[verin::domain(0..=5)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrateTier(u8);
+
+impl CrateTier {
+    /// Maximum valid architectural crate tier (`5`).
+    pub const MAX: Self = Self::const_new::<5>();
+}
+
+/// Closed classification of a directed dependency edge between two [`CrateTier`]s.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TierDependencyKind {
+    /// Strictly downward dependency (`dep.tier < pkg.tier` with `pkg.tier > 0`).
+    #[verin(wire = "downward")]
+    Downward,
+    /// Same-tier lateral dependency (`dep.tier == pkg.tier` with `pkg.tier > 0`).
+    #[verin(wire = "lateral")]
+    Lateral,
+    /// Forbidden upward dependency (`dep.tier > pkg.tier` with `pkg.tier > 0`).
+    #[verin(wire = "upward")]
+    Upward,
+    /// Forbidden workspace dependency originating from Tier 0 (`pkg.tier == 0`).
+    #[verin(wire = "tier0_forbidden")]
+    Tier0Forbidden,
+}
+
+/// Validated Cargo package identifier (`1..=64` ASCII alphanumeric, `-`, or `_` bytes).
+#[verin::domain(bytes(1..=64), each_char(ascii_alphanumeric | '-' | '_'))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackageName(String);
+
+/// Const descriptor for a directed crate dependency edge `from -> to` in allowlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct StaticCrateEdge {
+    /// Dependent package name.
+    pub(crate) from: &'static str,
+    /// Dependency package name.
+    pub(crate) to: &'static str,
+}
+
+impl StaticCrateEdge {
+    /// Construct a static crate dependency edge descriptor `from -> to`.
+    #[must_use]
+    pub(crate) const fn new(from: &'static str, to: &'static str) -> Self {
+        Self { from, to }
+    }
+}
+
+/// Validated directed workspace dependency edge `from -> to` between two Cargo packages.
+#[verin::model]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrateEdge {
+    /// Dependent package name.
+    from: PackageName,
+    /// Dependency package name.
+    to: PackageName,
+}
+
+impl CrateEdge {
+    /// Parse a [`StaticCrateEdge`] into a validated [`CrateEdge`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either endpoint is not a valid [`PackageName`].
+    pub(crate) fn try_from_static(edge: StaticCrateEdge) -> Result<Self, String> {
+        let from = PackageName::try_new(edge.from.to_owned())
+            .map_err(|err| format!("invalid edge source package `{}`: {err}", edge.from))?;
+        let to = PackageName::try_new(edge.to.to_owned())
+            .map_err(|err| format!("invalid edge target package `{}`: {err}", edge.to))?;
+        Ok(Self::new(from, to))
+    }
+}
+
+impl fmt::Display for CrateEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} -> {}", self.from(), self.to())
+    }
+}
+
+/// Architectural layer scope declared in `spec/GLOSSARY.md`'s `Scope` column.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GlossaryScope {
+    /// Core layer terms.
+    #[verin(wire = "core")]
+    Core,
+    /// Runtime and adapter layer terms.
+    #[verin(wire = "runtime")]
+    Runtime,
+    /// CLI adapter containment terms.
+    #[verin(wire = "adapter-cli")]
+    AdapterCli,
+    /// Plan DAG compiler terms.
+    #[verin(wire = "plan")]
+    Plan,
+    /// Pattern atlas terms.
+    #[verin(wire = "atlas")]
+    Atlas,
+}
+
+/// Classification of a `pub trait` declared in `crates/`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PublicTraitKind {
+    /// Injectable I/O or runtime boundary that must have a simulator `impl` in
+    /// `crates/symbiote-sim/src/`.
+    #[verin(wire = "Port")]
+    Port,
+    /// Pure value or domain abstraction that does not require a simulator port `impl`.
+    #[verin(wire = "DomainTrait")]
+    DomainTrait,
+}
+
+/// Closed set of Cargo manifest dependency table sections audited by `xtask`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DepSection {
+    /// Normal `[dependencies]` table.
+    #[verin(wire = "dependencies")]
+    Dependencies,
+    /// Development `[dev-dependencies]` table.
+    #[verin(wire = "dev-dependencies")]
+    DevDependencies,
+    /// Build-script `[build-dependencies]` table.
+    #[verin(wire = "build-dependencies")]
+    BuildDependencies,
+}
+
+/// Canonical Verus proof-to-executable linkage tiers documented in `docs/verification.md`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerusLinkageTier {
+    /// Postconditions verified directly on executable Rust functions.
+    #[verin(wire = "exec ensures")]
+    ExecEnsures,
+    /// Executable Rust code invokes Verus-verified helper predicates/checkers.
+    #[verin(wire = "verified helper call")]
+    VerifiedHelperCall,
+    /// Formal model or specialized mirror bridged to runtime code via tests and DST.
+    #[verin(wire = "model + tests/DST")]
+    ModelAndTestsDst,
 }
 
 verin::verus! {
@@ -487,6 +634,91 @@ verin::verus! {
                 }
                 _ => None,
             }
+        }
+    }
+
+    impl CrateTier {
+        /// Return the underlying raw `u8` tier in `0..=5`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                out <= 5,
+        {
+            *self.as_inner()
+        }
+
+        /// Specification predicate: `true` when `dep` lies strictly below `self` (`dep < self`).
+        pub open spec fn spec_is_strictly_downward(self, dep: Self) -> bool {
+            dep@ < self@
+        }
+
+        /// Return `true` when `dep` lies strictly below `self` (`dep.tier < pkg.tier`).
+        #[inline]
+        #[must_use]
+        pub const fn is_strictly_downward(self, dep: Self) -> (out: bool)
+            ensures
+                out == self.spec_is_strictly_downward(dep),
+                out ==> self@ > 0,
+        {
+            *dep.as_inner() < *self.as_inner()
+        }
+
+        /// Classify a directed dependency from `self` (dependent) to `dep` (dependency).
+        ///
+        /// Verus proves that all `(pkg, dep)` tier pairs partition cleanly into
+        /// `Tier0Forbidden`, `Upward`, `Lateral`, and `Downward`, with `Downward`
+        /// matching strict downward tier order `dep@ < self@`.
+        #[inline]
+        #[must_use]
+        pub const fn classify_dependency(self, dep: Self) -> (out: TierDependencyKind)
+            ensures
+                (self@ == 0) <==> matches!(out, TierDependencyKind::Tier0Forbidden),
+                (self@ > 0 && dep@ > self@) <==> matches!(out, TierDependencyKind::Upward),
+                (self@ > 0 && dep@ == self@) <==> matches!(out, TierDependencyKind::Lateral),
+                (self@ > 0 && dep@ < self@) <==> matches!(out, TierDependencyKind::Downward),
+                matches!(out, TierDependencyKind::Downward) <==> self.spec_is_strictly_downward(dep),
+        {
+            let from = *self.as_inner();
+            let to = *dep.as_inner();
+            if from == 0 {
+                TierDependencyKind::Tier0Forbidden
+            } else if to > from {
+                TierDependencyKind::Upward
+            } else if to == from {
+                TierDependencyKind::Lateral
+            } else {
+                TierDependencyKind::Downward
+            }
+        }
+
+        /// Prove that strict downward tier ordering is irreflexive, asymmetric, and
+        /// transitive (hence acyclic across all workspace packages).
+        pub proof fn lemma_strict_downward_is_strict_order(a: Self, b: Self, c: Self)
+            ensures
+                !a.spec_is_strictly_downward(a),
+                a.spec_is_strictly_downward(b) ==> !b.spec_is_strictly_downward(a),
+                (a.spec_is_strictly_downward(b) && b.spec_is_strictly_downward(c))
+                    ==> a.spec_is_strictly_downward(c),
+        {
+        }
+    }
+
+    impl PublicTraitKind {
+        /// Specification predicate: `true` when this trait requires a simulator `impl`.
+        pub open spec fn spec_requires_sim_impl(self) -> bool {
+            matches!(self, PublicTraitKind::Port)
+        }
+
+        /// Return `true` when this trait kind requires a simulator implementation.
+        #[inline]
+        #[must_use]
+        pub const fn requires_sim_impl(self) -> (out: bool)
+            ensures
+                out == self.spec_requires_sim_impl(),
+        {
+            matches!(self, Self::Port)
         }
     }
 }

@@ -1,4 +1,8 @@
-use super::{AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals};
+use super::{
+    AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier, DepSection,
+    GlossaryScope, PackageName, PublicTraitKind, StaticCrateEdge, TierDependencyKind,
+    VerusLinkageTier,
+};
 
 #[test]
 fn coverage_axis_closed_set_round_trips_and_formats_display_names() {
@@ -96,4 +100,70 @@ fn coverage_totals_tracks_non_vacuous_and_strict_gates() -> Result<(), String> {
         assert!(sum.passes_strict());
     }
     Ok(())
+}
+
+#[test]
+fn crate_tier_bounds_and_dependency_classification() -> Result<(), String> {
+    assert!(CrateTier::try_new(6).is_err());
+    assert!(CrateTier::try_new(255).is_err());
+    let t0 = CrateTier::try_new(0).map_err(|e| e.to_string())?;
+    let t1 = CrateTier::try_new(1).map_err(|e| e.to_string())?;
+    let t3 = CrateTier::try_new(3).map_err(|e| e.to_string())?;
+    let t5 = CrateTier::MAX;
+
+    assert_eq!(t0.as_u8(), 0);
+    assert_eq!(t5.as_u8(), 5);
+    assert_eq!(format!("{t3}"), "3");
+
+    assert_eq!(t0.classify_dependency(t0), TierDependencyKind::Tier0Forbidden);
+    assert_eq!(t0.classify_dependency(t1), TierDependencyKind::Tier0Forbidden);
+    assert_eq!(t3.classify_dependency(t1), TierDependencyKind::Downward);
+    assert_eq!(t3.classify_dependency(t3), TierDependencyKind::Lateral);
+    assert_eq!(t1.classify_dependency(t3), TierDependencyKind::Upward);
+    assert!(t3.is_strictly_downward(t1));
+    assert!(!t3.is_strictly_downward(t3));
+    assert!(!t0.is_strictly_downward(t0));
+    Ok(())
+}
+
+#[test]
+fn package_name_and_crate_edge_validate_and_format() -> Result<(), String> {
+    let from = PackageName::try_new("symbiote-scheduler".to_owned()).map_err(|e| e.to_string())?;
+    let to = PackageName::try_new("symbiote-kernel".to_owned()).map_err(|e| e.to_string())?;
+    let edge = CrateEdge::new(from, to);
+    assert_eq!(format!("{edge}"), "symbiote-scheduler -> symbiote-kernel");
+
+    let from_static =
+        CrateEdge::try_from_static(StaticCrateEdge::new("symbiote-scheduler", "symbiote-kernel"))?;
+    assert_eq!(from_static, edge);
+    assert!(CrateEdge::try_from_static(StaticCrateEdge::new("", "symbiote-kernel")).is_err());
+    assert!(CrateEdge::try_from_static(StaticCrateEdge::new("symbiote-a", "bad/name")).is_err());
+    assert!(PackageName::try_new(String::new()).is_err());
+    assert!(PackageName::try_new("a".repeat(65)).is_err());
+    Ok(())
+}
+
+#[test]
+fn architecture_and_manifest_closed_sets_round_trip() {
+    for &scope in GlossaryScope::members() {
+        assert_eq!(GlossaryScope::parse(scope.as_str()), Ok(scope));
+    }
+    assert!(GlossaryScope::parse("unknown").is_err());
+
+    for &kind in PublicTraitKind::members() {
+        assert_eq!(PublicTraitKind::parse(kind.as_str()), Ok(kind));
+    }
+    assert!(PublicTraitKind::Port.requires_sim_impl());
+    assert!(!PublicTraitKind::DomainTrait.requires_sim_impl());
+    assert!(PublicTraitKind::parse("Other").is_err());
+
+    for &section in DepSection::members() {
+        assert_eq!(DepSection::parse(section.as_str()), Ok(section));
+    }
+    for &tier in VerusLinkageTier::members() {
+        assert_eq!(VerusLinkageTier::parse(tier.as_str()), Ok(tier));
+    }
+    for &kind in TierDependencyKind::members() {
+        assert_eq!(TierDependencyKind::parse(kind.as_str()), Ok(kind));
+    }
 }
