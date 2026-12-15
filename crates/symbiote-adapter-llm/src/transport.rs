@@ -24,7 +24,12 @@ use symbiote_adapter_cli::{
     ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
 
-use crate::config::{BearerToken, EndpointUrl, MAX_TIMEOUT_SECS, TimeoutSecs};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View, int, reveal_strlit};
+
+use crate::config::{
+    BearerToken, EndpointUrl, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
+};
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
@@ -54,6 +59,12 @@ verin::verus! {
     const MAX_CURL_STDIN_CONFIG_BYTES: usize =
         4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 14 + (2 * MAX_HTTP_BODY_BYTES);
 
+    /// Maximum UTF-8 byte length permitted in [`HttpResponseBody`] (`4 MiB`).
+    ///
+    /// Matches [`symbiote_adapter_cli::MAX_PROCESS_OUTPUT_BYTES`] so any
+    /// bounded `curl` standard output payload fits cleanly.
+    pub const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 4_194_304;
+
     /// Formal proof that every worst-case JSON-serialized `ResponsesRequestDto`
     /// fits within [`MAX_HTTP_BODY_BYTES`].
     proof fn lemma_responses_request_fits_in_http_body()
@@ -80,6 +91,11 @@ verin::verus! {
 }
 
 const _: () = assert!(
+    symbiote_adapter_cli::MAX_PROCESS_OUTPUT_BYTES <= MAX_HTTP_RESPONSE_BODY_BYTES,
+    "MAX_HTTP_RESPONSE_BODY_BYTES must fit every bounded curl stdout response"
+);
+
+const _: () = assert!(
     MAX_RESPONSES_REQUEST_JSON_BYTES <= MAX_HTTP_BODY_BYTES,
     "MAX_HTTP_BODY_BYTES must fit every JSON-serialized ResponsesRequestDto"
 );
@@ -90,9 +106,15 @@ const _: () = assert!(
 );
 
 /// Validated numeric HTTP status code (`100..=599`).
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<HttpStatusCode>` carries zero size overhead.
 #[verin::domain(100..=599)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HttpStatusCode(u16);
+pub struct HttpStatusCode(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<HttpStatusCode>>() == core::mem::size_of::<u16>());
 
 impl HttpStatusCode {
     /// HTTP `200 OK`.
@@ -112,7 +134,7 @@ verin::verus! {
                 out == self@,
                 100 <= out && out <= 599,
         {
-            *self.as_inner()
+            self.as_inner().get()
         }
 
         /// Return `true` if this status code lies in the `2xx` success range (`200..=299`).
@@ -147,12 +169,6 @@ verin::verus! {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CustomHeaderName(String);
 
-#[derive(Debug, Clone)]
-enum HeaderNameRepr {
-    Builtin(&'static str),
-    Custom(CustomHeaderName),
-}
-
 /// Typed error returned when constructing an [`HttpHeaderName`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeaderNameError(String);
@@ -165,19 +181,103 @@ impl fmt::Display for HttpHeaderNameError {
 
 impl core::error::Error for HttpHeaderNameError {}
 
-/// Validated HTTP header field name (`1..=128` ASCII token bytes from `[A-Za-z0-9_-]`).
-///
-/// Rejects whitespace, colons, CR/LF, and control characters at construction time.
-#[derive(Clone)]
-pub struct HttpHeaderName(HeaderNameRepr);
+verin::verus! {
+    proof fn lemma_ascii_encode_utf8_len(chars: Seq<char>)
+        requires
+            forall|i: int| 0 <= i < chars.len() ==> ((#[trigger] chars[i]) as u32) < 0x80,
+        ensures
+            vstd::utf8::encode_utf8(chars).len() == chars.len(),
+        decreases chars.len(),
+    {
+        if chars.len() > 0 {
+            vstd::utf8::encode_utf8_first_scalar(chars);
+            lemma_ascii_encode_utf8_len(chars.skip(1));
+        }
+    }
+
+    #[derive(Debug)]
+    enum HeaderNameRepr {
+        ContentType,
+        Authorization,
+        Custom(CustomHeaderName),
+    }
+
+    /// Validated HTTP header field name (`1..=128` ASCII token bytes from `[A-Za-z0-9_-]`).
+    ///
+    /// Rejects whitespace, colons, CR/LF, and control characters at construction time.
+    pub struct HttpHeaderName(HeaderNameRepr);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for HttpHeaderName {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            match &self.0 {
+                HeaderNameRepr::ContentType => vstd::utf8::encode_utf8("Content-Type"@),
+                HeaderNameRepr::Authorization => vstd::utf8::encode_utf8("Authorization"@),
+                HeaderNameRepr::Custom(name) => name@,
+            }
+        }
+    }
+
+    impl HttpHeaderName {
+        /// Borrow the validated header field name as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 128,
+        {
+            match &self.0 {
+                HeaderNameRepr::ContentType => {
+                    proof {
+                        reveal_strlit("Content-Type");
+                        lemma_ascii_encode_utf8_len("Content-Type"@);
+                    }
+                    "Content-Type"
+                }
+                HeaderNameRepr::Authorization => {
+                    proof {
+                        reveal_strlit("Authorization");
+                        lemma_ascii_encode_utf8_len("Authorization"@);
+                    }
+                    "Authorization"
+                }
+                HeaderNameRepr::Custom(name) => name.as_str(),
+            }
+        }
+    }
+}
 
 impl HttpHeaderName {
     /// Canonical `Content-Type` header name.
-    pub const CONTENT_TYPE: Self = Self(HeaderNameRepr::Builtin("Content-Type"));
+    pub const CONTENT_TYPE: Self = Self(HeaderNameRepr::ContentType);
 
     /// Canonical `Authorization` header name.
-    pub const AUTHORIZATION: Self = Self(HeaderNameRepr::Builtin("Authorization"));
+    pub const AUTHORIZATION: Self = Self(HeaderNameRepr::Authorization);
+}
 
+impl Clone for HeaderNameRepr {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::ContentType => Self::ContentType,
+            Self::Authorization => Self::Authorization,
+            Self::Custom(name) => Self::Custom(name.clone()),
+        }
+    }
+}
+
+impl Clone for HttpHeaderName {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl HttpHeaderName {
     /// Validate `raw` and construct an [`HttpHeaderName`].
     ///
     /// # Errors
@@ -188,16 +288,6 @@ impl HttpHeaderName {
         CustomHeaderName::try_new(raw.into())
             .map(|validated| Self(HeaderNameRepr::Custom(validated)))
             .map_err(|err| HttpHeaderNameError(err.to_string()))
-    }
-
-    /// Borrow the validated header field name as `&str`.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match &self.0 {
-            HeaderNameRepr::Builtin(name) => name,
-            HeaderNameRepr::Custom(name) => name.as_str(),
-        }
     }
 }
 
@@ -251,12 +341,6 @@ impl FromStr for HttpHeaderName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CustomHeaderPlainValue(String);
 
-#[derive(Debug, Clone)]
-enum HeaderPlainValueRepr {
-    Builtin(&'static str),
-    Custom(CustomHeaderPlainValue),
-}
-
 /// Typed error returned when constructing an [`HttpHeaderPlainValue`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeaderValueError(String);
@@ -269,16 +353,79 @@ impl fmt::Display for HttpHeaderValueError {
 
 impl core::error::Error for HttpHeaderValueError {}
 
-/// Validated single-line printable non-secret HTTP header value (`1..=4096` bytes).
-///
-/// Rejects empty, oversized, and CR/LF or control-character values at construction time.
-#[derive(Clone)]
-pub struct HttpHeaderPlainValue(HeaderPlainValueRepr);
+verin::verus! {
+    #[derive(Debug)]
+    enum HeaderPlainValueRepr {
+        ApplicationJson,
+        Custom(CustomHeaderPlainValue),
+    }
+
+    /// Validated single-line printable non-secret HTTP header value (`1..=4096` bytes).
+    ///
+    /// Rejects empty, oversized, and CR/LF or control-character values at construction time.
+    pub struct HttpHeaderPlainValue(HeaderPlainValueRepr);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for HttpHeaderPlainValue {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            match &self.0 {
+                HeaderPlainValueRepr::ApplicationJson => {
+                    vstd::utf8::encode_utf8("application/json"@)
+                }
+                HeaderPlainValueRepr::Custom(value) => value@,
+            }
+        }
+    }
+
+    impl HttpHeaderPlainValue {
+        /// Borrow the validated header value as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 4096,
+        {
+            match &self.0 {
+                HeaderPlainValueRepr::ApplicationJson => {
+                    proof {
+                        reveal_strlit("application/json");
+                        lemma_ascii_encode_utf8_len("application/json"@);
+                    }
+                    "application/json"
+                }
+                HeaderPlainValueRepr::Custom(value) => value.as_str(),
+            }
+        }
+    }
+}
 
 impl HttpHeaderPlainValue {
     /// Canonical `application/json` media type header value.
-    pub const APPLICATION_JSON: Self = Self(HeaderPlainValueRepr::Builtin("application/json"));
+    pub const APPLICATION_JSON: Self = Self(HeaderPlainValueRepr::ApplicationJson);
+}
 
+impl Clone for HeaderPlainValueRepr {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::ApplicationJson => Self::ApplicationJson,
+            Self::Custom(value) => Self::Custom(value.clone()),
+        }
+    }
+}
+
+impl Clone for HttpHeaderPlainValue {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl HttpHeaderPlainValue {
     /// Validate `raw` and construct an [`HttpHeaderPlainValue`].
     ///
     /// # Errors
@@ -289,16 +436,6 @@ impl HttpHeaderPlainValue {
         CustomHeaderPlainValue::try_new(raw.into())
             .map(|validated| Self(HeaderPlainValueRepr::Custom(validated)))
             .map_err(|err| HttpHeaderValueError(err.to_string()))
-    }
-
-    /// Borrow the validated header value as `&str`.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match &self.0 {
-            HeaderPlainValueRepr::Builtin(value) => value,
-            HeaderPlainValueRepr::Custom(value) => value.as_str(),
-        }
     }
 }
 
@@ -348,13 +485,217 @@ impl FromStr for HttpHeaderPlainValue {
     }
 }
 
-/// Validated HTTP header value separating plain headers from redacted bearer credentials.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum HttpHeaderValue {
-    /// Single-line printable non-secret header value.
-    Plain(HttpHeaderPlainValue),
-    /// Sealed bearer credential encoded on the wire as `Bearer <token>` and always redacted in `Debug`.
-    Bearer(BearerToken),
+verin::verus! {
+    /// Validated HTTP header value separating plain headers from redacted bearer credentials.
+    #[derive(PartialEq, Eq, Hash)]
+    pub enum HttpHeaderValue {
+        /// Single-line printable non-secret header value.
+        Plain(HttpHeaderPlainValue),
+        /// Sealed bearer credential encoded on the wire as `Bearer <token>` and always redacted in `Debug`.
+        Bearer(BearerToken),
+    }
+
+    /// Validated single HTTP request header whose name and value cannot contain CR/LF.
+    ///
+    /// The [`fmt::Debug`] implementation redacts sensitive authentication and cookie
+    /// headers (case-insensitive) even when constructed with [`HttpHeaderValue::Plain`].
+    #[derive(PartialEq, Eq, Hash)]
+    pub struct HttpHeader {
+        /// Validated HTTP header field name.
+        pub name: HttpHeaderName,
+        /// Validated HTTP header value (plain or redacted bearer credential).
+        pub value: HttpHeaderValue,
+    }
+
+    impl HttpHeader {
+        /// Construct a `Content-Type: application/json` header.
+        #[inline]
+        #[must_use]
+        pub const fn content_type_json() -> (out: Self)
+            ensures
+                out.name@ == vstd::utf8::encode_utf8("Content-Type"@),
+                out.value matches HttpHeaderValue::Plain(v)
+                    && v@ == vstd::utf8::encode_utf8("application/json"@),
+        {
+            Self {
+                name: HttpHeaderName(HeaderNameRepr::ContentType),
+                value: HttpHeaderValue::Plain(HttpHeaderPlainValue(
+                    HeaderPlainValueRepr::ApplicationJson,
+                )),
+            }
+        }
+
+        /// Construct an `Authorization: Bearer <token>` header carrying a sealed [`BearerToken`].
+        #[inline]
+        #[must_use]
+        pub const fn authorization_bearer(token: BearerToken) -> (out: Self)
+            ensures
+                out.name@ == vstd::utf8::encode_utf8("Authorization"@),
+                out.value == HttpHeaderValue::Bearer(token),
+        {
+            Self {
+                name: HttpHeaderName(HeaderNameRepr::Authorization),
+                value: HttpHeaderValue::Bearer(token),
+            }
+        }
+
+        /// Construct a validated plain HTTP header.
+        #[inline]
+        #[must_use]
+        pub const fn plain(name: HttpHeaderName, value: HttpHeaderPlainValue) -> (out: Self)
+            ensures
+                out.name == name,
+                out.value == HttpHeaderValue::Plain(value),
+        {
+            Self { name, value: HttpHeaderValue::Plain(value) }
+        }
+    }
+
+    /// Typed error returned when constructing [`HttpHeaders`] exceeds [`MAX_HTTP_HEADERS`].
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct HttpHeadersError {
+        actual: usize,
+        max: usize,
+    }
+
+    impl HttpHeadersError {
+        /// Ghost view of the rejected header count.
+        pub closed spec fn spec_actual(&self) -> usize {
+            self.actual
+        }
+
+        /// Ghost view of the maximum permitted header count.
+        pub closed spec fn spec_max(&self) -> usize {
+            self.max
+        }
+    }
+
+    /// Bounded ordered list of validated [`HttpHeader`] entries (`0..=64`).
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct HttpHeaders {
+        items: Vec<HttpHeader>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for HttpHeaders {
+        type V = Seq<HttpHeader>;
+
+        closed spec fn view(&self) -> Seq<HttpHeader> {
+            self.items@
+        }
+    }
+
+    impl HttpHeaders {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_HTTP_HEADERS
+        }
+
+        /// Construct an empty [`HttpHeaders`] list.
+        #[inline]
+        #[must_use]
+        pub fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Validate `headers.len() <= MAX_HTTP_HEADERS` and construct [`HttpHeaders`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`HttpHeadersError`] if `headers.len() > MAX_HTTP_HEADERS`.
+        pub fn try_new(headers: Vec<HttpHeader>) -> (out: Result<Self, HttpHeadersError>)
+            ensures
+                match out {
+                    Ok(valid) => headers@.len() <= MAX_HTTP_HEADERS && valid@ == headers@,
+                    Err(err) => {
+                        headers@.len() > MAX_HTTP_HEADERS
+                            && err.spec_actual() == headers@.len()
+                            && err.spec_max() == MAX_HTTP_HEADERS
+                    }
+                },
+        {
+            if headers.len() > MAX_HTTP_HEADERS {
+                return Err(HttpHeadersError { actual: headers.len(), max: MAX_HTTP_HEADERS });
+            }
+            Ok(Self { items: headers })
+        }
+
+        /// Construct [`HttpHeaders`] for a JSON request with an optional sealed [`BearerToken`].
+        ///
+        /// Statically verified to fit within [`MAX_HTTP_HEADERS`] with zero silent fallbacks.
+        #[must_use]
+        pub fn for_json_request(bearer: Option<BearerToken>) -> (out: Self)
+            ensures
+                out@.len() == if bearer is Some { 2usize } else { 1usize },
+                out@.len() <= MAX_HTTP_HEADERS,
+                out@[0].name@ == vstd::utf8::encode_utf8("Content-Type"@),
+        {
+            proof {
+                lemma_json_request_headers_fit_in_max();
+            }
+            let mut items = Vec::with_capacity(if bearer.is_some() { 2 } else { 1 });
+            items.push(HttpHeader::content_type_json());
+            if let Some(token) = bearer {
+                items.push(HttpHeader::authorization_bearer(token));
+            }
+            Self { items }
+        }
+
+        /// Borrow the underlying [`HttpHeader`] slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[HttpHeader])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_HTTP_HEADERS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for HttpHeaderValue {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Plain(value) => Self::Plain(value.clone()),
+            Self::Bearer(token) => Self::Bearer(token.clone()),
+        }
+    }
+}
+
+impl Clone for HttpHeader {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { name: self.name.clone(), value: self.value.clone() }
+    }
+}
+
+impl Clone for HttpHeadersError {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { actual: self.actual, max: self.max }
+    }
+}
+
+impl Clone for HttpHeaders {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for HttpHeaders {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl fmt::Debug for HttpHeaderValue {
@@ -376,18 +717,6 @@ fn is_sensitive_header_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("set-cookie")
 }
 
-/// Validated single HTTP request header whose name and value cannot contain CR/LF.
-///
-/// The [`fmt::Debug`] implementation redacts sensitive authentication and cookie
-/// headers (case-insensitive) even when constructed with [`HttpHeaderValue::Plain`].
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct HttpHeader {
-    /// Validated HTTP header field name.
-    pub name: HttpHeaderName,
-    /// Validated HTTP header value (plain or redacted bearer credential).
-    pub value: HttpHeaderValue,
-}
-
 impl fmt::Debug for HttpHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("HttpHeader");
@@ -401,39 +730,6 @@ impl fmt::Debug for HttpHeader {
     }
 }
 
-impl HttpHeader {
-    /// Construct a `Content-Type: application/json` header.
-    #[inline]
-    #[must_use]
-    pub const fn content_type_json() -> Self {
-        Self {
-            name: HttpHeaderName::CONTENT_TYPE,
-            value: HttpHeaderValue::Plain(HttpHeaderPlainValue::APPLICATION_JSON),
-        }
-    }
-
-    /// Construct an `Authorization: Bearer <token>` header carrying a sealed [`BearerToken`].
-    #[inline]
-    #[must_use]
-    pub const fn authorization_bearer(token: BearerToken) -> Self {
-        Self { name: HttpHeaderName::AUTHORIZATION, value: HttpHeaderValue::Bearer(token) }
-    }
-
-    /// Construct a validated plain HTTP header.
-    #[inline]
-    #[must_use]
-    pub const fn plain(name: HttpHeaderName, value: HttpHeaderPlainValue) -> Self {
-        Self { name, value: HttpHeaderValue::Plain(value) }
-    }
-}
-
-/// Typed error returned when constructing [`HttpHeaders`] exceeds [`MAX_HTTP_HEADERS`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpHeadersError {
-    actual: usize,
-    max: usize,
-}
-
 impl fmt::Display for HttpHeadersError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "HTTP header count {} exceeds maximum {}", self.actual, self.max)
@@ -441,59 +737,6 @@ impl fmt::Display for HttpHeadersError {
 }
 
 impl core::error::Error for HttpHeadersError {}
-
-/// Bounded ordered list of validated [`HttpHeader`] entries (`0..=64`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct HttpHeaders {
-    items: Vec<HttpHeader>,
-}
-
-impl HttpHeaders {
-    /// Construct an empty [`HttpHeaders`] list.
-    #[inline]
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
-    }
-
-    /// Validate `headers.len() <= MAX_HTTP_HEADERS` and construct [`HttpHeaders`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HttpHeadersError`] if `headers.len() > MAX_HTTP_HEADERS`.
-    pub fn try_new(headers: Vec<HttpHeader>) -> Result<Self, HttpHeadersError> {
-        if headers.len() > MAX_HTTP_HEADERS {
-            return Err(HttpHeadersError { actual: headers.len(), max: MAX_HTTP_HEADERS });
-        }
-        Ok(Self { items: headers })
-    }
-
-    /// Construct [`HttpHeaders`] for a JSON request with an optional sealed [`BearerToken`].
-    ///
-    /// Statically verified to fit within [`MAX_HTTP_HEADERS`] with zero silent fallbacks.
-    #[must_use]
-    pub fn for_json_request(bearer: Option<BearerToken>) -> Self {
-        const {
-            assert!(
-                2 <= MAX_HTTP_HEADERS,
-                "MAX_HTTP_HEADERS must fit Content-Type and Authorization headers"
-            );
-        }
-        let mut items = Vec::with_capacity(if bearer.is_some() { 2 } else { 1 });
-        items.push(HttpHeader::content_type_json());
-        if let Some(token) = bearer {
-            items.push(HttpHeader::authorization_bearer(token));
-        }
-        Self { items }
-    }
-
-    /// Borrow the underlying [`HttpHeader`] slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[HttpHeader] {
-        &self.items
-    }
-}
 
 impl Deref for HttpHeaders {
     type Target = [HttpHeader];
@@ -552,13 +795,18 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// Captured HTTP response status code and UTF-8 body from [`HttpTransport::post_json`].
+/// Bounded UTF-8 HTTP response body (`0..=4_194_304` bytes).
+#[verin::domain(bytes(0..=4_194_304))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HttpResponseBody(String);
+
+/// Captured HTTP response status code and bounded UTF-8 body from [`HttpTransport::post_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// Validated numeric HTTP status code (`100..=599`).
     pub status_code: HttpStatusCode,
-    /// Raw UTF-8 response body.
-    pub body: String,
+    /// Bounded UTF-8 response body (`0..=4_194_304` bytes).
+    pub body: HttpResponseBody,
 }
 
 verin::verus! {
@@ -989,9 +1237,9 @@ impl FakeHttpTransport {
         Self { responses: responses.into_iter().collect(), recorded: Vec::new() }
     }
 
-    /// Enqueue an HTTP `200 OK` [`HttpResponse`] with `body`.
-    pub fn push_json_ok(&mut self, body: impl Into<String>) {
-        self.push_response(HttpResponse { status_code: HttpStatusCode::OK, body: body.into() });
+    /// Enqueue an HTTP `200 OK` [`HttpResponse`] with validated `body`.
+    pub fn push_json_ok(&mut self, body: HttpResponseBody) {
+        self.push_response(HttpResponse { status_code: HttpStatusCode::OK, body });
     }
 
     /// Enqueue an explicit [`HttpResponse`] (including non-2xx status codes).
@@ -1048,10 +1296,10 @@ verin::verus! {
         budget_ms: Option<u64>,
     ) -> (out: u64)
         ensures
-            out <= (request_timeout@ as u64) * 1_000,
+            out <= request_timeout@ * 1_000,
             out <= (MAX_TIMEOUT_SECS as u64) * 1_000,
             match ceiling {
-                Some(cap) => out <= (cap@ as u64) * 1_000,
+                Some(cap) => out <= cap@ * 1_000,
                 None => true,
             },
             match budget_ms {
@@ -1059,10 +1307,10 @@ verin::verus! {
                 None => true,
             },
     {
-        let req_secs = *request_timeout.as_inner();
+        let req_secs = request_timeout.as_u16();
         let eff_secs = match ceiling {
             Some(cap) => {
-                let cap_secs = *cap.as_inner();
+                let cap_secs = cap.as_u16();
                 if cap_secs < req_secs { cap_secs } else { req_secs }
             }
             None => req_secs,
@@ -1425,7 +1673,28 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
     parse_curl_stdout(&output.stdout)
 }
 
-const CURL_PROCESS_TIMEOUT_GRACE_SECS: u16 = 5;
+verin::verus! {
+    const CURL_PROCESS_TIMEOUT_GRACE_MS: u64 = 5_000;
+    const CURL_MAX_CLI_TIMEOUT_SECS: u16 = 3_600;
+    const CURL_MAX_CLI_TIMEOUT_MS: u64 = 3_600_000;
+
+    proof fn lemma_curl_timeout_ms_constants()
+        ensures
+            CURL_MAX_CLI_TIMEOUT_MS == (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
+    {
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CurlBudgetMode {
+        WithGrace,
+        ExactBudget,
+    }
+}
+
+const _: () = assert!(
+    CURL_MAX_CLI_TIMEOUT_SECS == MAX_CLI_TIMEOUT_SECS,
+    "CURL_MAX_CLI_TIMEOUT_SECS must match symbiote_adapter_cli::MAX_CLI_TIMEOUT_SECS"
+);
 
 fn map_process_error(err: &ProcessError) -> TransportError {
     match err {
@@ -1477,7 +1746,16 @@ verin::verus! {
         let cap = runner_cap?;
         let cap_secs = cap.as_u16();
         let raw = if cap_secs <= MAX_TIMEOUT_SECS { cap_secs } else { MAX_TIMEOUT_SECS };
-        TimeoutSecs::try_new(raw).ok()
+        timeout_secs_from_u16(raw)
+    }
+
+    fn cli_timeout_from_u16(raw: u16) -> (out: Option<CliTimeoutSecs>)
+        ensures
+            (1 <= raw && raw <= 3_600) <==> out is Some,
+            out matches Some(val) ==> val@ == raw,
+    {
+        let nz = NonZeroU16::new(raw)?;
+        CliTimeoutSecs::try_new(nz).ok()
     }
 }
 
@@ -1489,27 +1767,69 @@ fn curl_request_budget_ms(
     shortest_http_budget_ms(request.timeout_secs, clamp_cli_timeout_to_http(runner_cap), budget_ms)
 }
 
+verin::verus! {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::manual_div_ceil,
+        reason = "Verus proves process_budget_ms <= cap_ms <= 3_600_000 so (process_budget_ms + 999) / 1_000 <= 3_600 fits losslessly in u16; manual expression lets Verus reason over integer division"
+    )]
+    fn curl_process_limit_with_fallback(
+        remaining_request_ms: u64,
+        runner_cap: Option<CliTimeoutSecs>,
+        budget_mode: CurlBudgetMode,
+        max_cli_timeout: CliTimeoutSecs,
+    ) -> (out: (CliTimeoutSecs, u64))
+        ensures
+            1 <= out.0@ && out.0@ <= CURL_MAX_CLI_TIMEOUT_SECS,
+            out.1 <= (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
+            match runner_cap {
+                Some(cap) => out.0@ <= cap@ && out.1 <= cap@ * 1_000,
+                None => true,
+            },
+    {
+        let grace_ms: u64 = match budget_mode {
+            CurlBudgetMode::ExactBudget => 0,
+            CurlBudgetMode::WithGrace => CURL_PROCESS_TIMEOUT_GRACE_MS,
+        };
+        let max_cli_ms: u64 = CURL_MAX_CLI_TIMEOUT_MS;
+        let cap_ms = match runner_cap {
+            Some(cap) => cap.as_millis(),
+            None => max_cli_ms,
+        };
+        let with_grace = if remaining_request_ms <= cap_ms && grace_ms <= cap_ms - remaining_request_ms {
+            remaining_request_ms + grace_ms
+        } else {
+            cap_ms
+        };
+        let process_budget_ms = with_grace;
+        let ceil_secs = ((process_budget_ms + 999) / 1_000) as u16;
+        let secs = if ceil_secs < 1 { 1u16 } else { ceil_secs };
+        let derived = cli_timeout_from_u16(secs).unwrap_or(max_cli_timeout);
+        let process_timeout = match runner_cap {
+            Some(cap) => {
+                if derived.as_u16() <= cap.as_u16() {
+                    derived
+                } else {
+                    cap
+                }
+            }
+            None => derived,
+        };
+        (process_timeout, process_budget_ms)
+    }
+}
+
 fn curl_process_limit(
     remaining_request_ms: u64,
     runner_cap: Option<CliTimeoutSecs>,
-    explicit_budget: bool,
+    budget_mode: CurlBudgetMode,
 ) -> (CliTimeoutSecs, u64) {
-    let grace_ms = if explicit_budget {
-        0
-    } else {
-        u64::from(CURL_PROCESS_TIMEOUT_GRACE_SECS).saturating_mul(1_000)
-    };
-    let max_cli_ms = u64::from(MAX_CLI_TIMEOUT_SECS).saturating_mul(1_000);
-    let cap_ms = runner_cap.map_or(max_cli_ms, CliTimeoutSecs::as_millis);
-    let process_budget_ms = remaining_request_ms.saturating_add(grace_ms).min(cap_ms);
-    let secs =
-        u16::try_from(process_budget_ms.div_ceil(1_000).clamp(1, u64::from(MAX_CLI_TIMEOUT_SECS)))
-            .unwrap_or(MAX_CLI_TIMEOUT_SECS);
-    let derived = NonZeroU16::new(secs)
-        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
-        .unwrap_or(CliTimeoutSecs::MAX);
-    let process_timeout = runner_cap.map_or(derived, |cap| derived.min(cap));
-    (process_timeout, process_budget_ms)
+    curl_process_limit_with_fallback(
+        remaining_request_ms,
+        runner_cap,
+        budget_mode,
+        CliTimeoutSecs::MAX,
+    )
 }
 
 fn prepare_curl_dispatch_with_anchor(
@@ -1537,8 +1857,10 @@ fn prepare_curl_dispatch_with_anchor(
         stdin,
         format_curl_max_time(remaining_request_ms),
     )?;
+    let budget_mode =
+        if budget_ms.is_some() { CurlBudgetMode::ExactBudget } else { CurlBudgetMode::WithGrace };
     let (timeout, process_budget_ms) =
-        curl_process_limit(remaining_request_ms, runner_cap, budget_ms.is_some());
+        curl_process_limit(remaining_request_ms, runner_cap, budget_mode);
     Ok((spec, timeout, process_budget_ms))
 }
 
@@ -2081,10 +2403,17 @@ fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportError> {
         .trim()
         .parse::<u16>()
         .map_err(|_| TransportError::InvalidResponse("unparseable HTTP status code".to_owned()))?;
-    let status_code = HttpStatusCode::try_new(raw_code).map_err(|_| {
-        TransportError::InvalidResponse(format!("HTTP status code {raw_code} outside 100..=599"))
+    let status_code = NonZeroU16::new(raw_code)
+        .and_then(|nz| HttpStatusCode::try_new(nz).ok())
+        .ok_or_else(|| {
+            TransportError::InvalidResponse(format!(
+                "HTTP status code {raw_code} outside 100..=599"
+            ))
+        })?;
+    let body = HttpResponseBody::try_new(body.to_owned()).map_err(|err| {
+        TransportError::InvalidResponse(format!("HTTP response body invalid: {err}"))
     })?;
-    Ok(HttpResponse { status_code, body: body.to_owned() })
+    Ok(HttpResponse { status_code, body })
 }
 
 #[cfg(test)]

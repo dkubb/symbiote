@@ -1,3 +1,4 @@
+use core::num::NonZeroU16;
 use core::str::FromStr;
 
 use proptest::prelude::*;
@@ -5,7 +6,7 @@ use symbiote_adapter_cli::FakeProcessRunner;
 
 use super::{
     CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest,
-    HttpResponse, HttpStatusCode, HttpTransport, TransportError,
+    HttpResponse, HttpResponseBody, HttpStatusCode, HttpTransport, TransportError,
 };
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
 
@@ -15,9 +16,9 @@ mod http_status_code {
     proptest! {
         #[test]
         fn try_new_and_classification_match_http_ranges(raw in any::<u16>()) {
-            let parsed = HttpStatusCode::try_new(raw);
-            prop_assert_eq!(parsed.is_ok(), (100..=599).contains(&raw));
-            if let Ok(code) = parsed {
+            let parsed = NonZeroU16::new(raw).and_then(|nz| HttpStatusCode::try_new(nz).ok());
+            prop_assert_eq!(parsed.is_some(), (100..=599).contains(&raw));
+            if let Some(code) = parsed {
                 prop_assert_eq!(code.as_u16(), raw);
                 prop_assert_eq!(code.is_success(), (200..=299).contains(&raw));
                 prop_assert_eq!(code.is_timeout(), raw == 408);
@@ -41,13 +42,14 @@ mod fake_http_transport {
                 let mut transport = FakeHttpTransport::new();
                 let statuses: Vec<HttpStatusCode> = raw_statuses
                     .into_iter()
-                    .filter_map(|raw| HttpStatusCode::try_new(raw).ok())
+                    .filter_map(|raw| NonZeroU16::new(raw).and_then(|nz| HttpStatusCode::try_new(nz).ok()))
                     .collect();
                 for &status_code in &statuses {
-                    transport.push_response(HttpResponse {
-                        status_code,
-                        body: format!("status-{}", status_code.as_u16()),
-                    });
+                    if let Ok(resp_body) =
+                        HttpResponseBody::try_new(format!("status-{}", status_code.as_u16()))
+                    {
+                        transport.push_response(HttpResponse { status_code, body: resp_body });
+                    }
                 }
                 prop_assert_eq!(transport.remaining(), statuses.len());
 
@@ -58,13 +60,14 @@ mod fake_http_transport {
                         body: body.clone(),
                         timeout_secs: TimeoutSecs::const_new::<10>(),
                     };
-                    prop_assert_eq!(
-                        transport.post_json(&req),
-                        Ok(HttpResponse {
-                            status_code,
-                            body: format!("status-{}", status_code.as_u16()),
-                        })
-                    );
+                    if let Ok(expected_body) =
+                        HttpResponseBody::try_new(format!("status-{}", status_code.as_u16()))
+                    {
+                        prop_assert_eq!(
+                            transport.post_json(&req),
+                            Ok(HttpResponse { status_code, body: expected_body })
+                        );
+                    }
                 }
 
                 let extra_req = HttpRequest {
@@ -114,11 +117,12 @@ mod curl_http_transport {
             raw_status in 100u16..=599,
             body in "[a-zA-Z0-9_{}\":, \\n-]{0,32}",
         ) {
-            if let (Ok(url), Ok(token), Ok(req_body), Ok(status_code)) = (
+            if let (Ok(url), Ok(token), Ok(req_body), Some(status_code), Ok(expected_body)) = (
                 EndpointUrl::from_str("https://api.example.com/v1/responses"),
                 BearerToken::try_new(secret.clone()),
                 HttpBody::from_str("{\"ok\":true}"),
-                HttpStatusCode::try_new(raw_status),
+                NonZeroU16::new(raw_status).and_then(|nz| HttpStatusCode::try_new(nz).ok()),
+                HttpResponseBody::try_new(body.clone()),
             ) && let Ok(headers) = HttpHeaders::try_new(vec![HttpHeader::authorization_bearer(token)])
             {
                 let mut runner = FakeProcessRunner::new();
@@ -132,7 +136,7 @@ mod curl_http_transport {
                     timeout_secs: TimeoutSecs::const_new::<15>(),
                 };
                 let resp = transport.post_json(&req);
-                prop_assert_eq!(resp, Ok(HttpResponse { status_code, body }));
+                prop_assert_eq!(resp, Ok(HttpResponse { status_code, body: expected_body }));
 
                 let spec = &transport.runner().recorded()[0];
                 prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
@@ -162,7 +166,9 @@ mod boxed_spawned_http_request {
 
     impl SpawnedHttpRequest for PropHttpHandle {
         fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-            Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() }))
+            let body = HttpResponseBody::try_new(self.body.clone())
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body }))
         }
 
         fn cancel(&mut self) -> Result<(), TransportError> {
@@ -375,7 +381,7 @@ mod shared_http_transport {
         proptest! {
             #[test]
             fn ceiling_matches_while_mutex_held_or_released(raw in prop::option::of(1u16..=600)) {
-                let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                let ceiling = raw.and_then(|v| NonZeroU16::new(v).and_then(|nz| TimeoutSecs::try_new(nz).ok()));
                 let shared = SharedHttpTransport::new(PropCappedTransport {
                     ceiling,
                     inner: FakeHttpTransport::new(),
@@ -395,7 +401,9 @@ mod shared_http_transport {
             fn observes_queued_response_count_read_only(count in 0usize..=8) {
                 let mut fake = FakeHttpTransport::new();
                 for idx in 0..count {
-                    fake.push_json_ok(format!(r#"{{"i":{idx}}}"#));
+                    if let Ok(body) = HttpResponseBody::try_new(format!(r#"{{"i":{idx}}}"#)) {
+                        fake.push_json_ok(body);
+                    }
                 }
                 let shared = SharedHttpTransport::new(fake);
                 prop_assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(count));
@@ -416,7 +424,7 @@ mod shared_http_transport {
             proptest! {
                 #[test]
                 fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=600)) {
-                    let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                    let ceiling = raw.and_then(|v| NonZeroU16::new(v).and_then(|nz| TimeoutSecs::try_new(nz).ok()));
                     let shared = SharedHttpTransport::new(PropCappedTransport {
                         ceiling,
                         inner: FakeHttpTransport::new(),
@@ -437,7 +445,7 @@ mod shared_http_transport {
             proptest! {
                 #[test]
                 fn returns_captured_ceiling_for_any_timeout(raw in prop::option::of(1u16..=600)) {
-                    let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                    let ceiling = raw.and_then(|v| NonZeroU16::new(v).and_then(|nz| TimeoutSecs::try_new(nz).ok()));
                     let shared = SharedHttpTransport::new(PropCappedTransport {
                         ceiling,
                         inner: FakeHttpTransport::new(),
@@ -453,8 +461,10 @@ mod shared_http_transport {
             proptest! {
                 #[test]
                 fn delegates_post_json_response(payload in "[a-z0-9]{0,16}") {
-                    if let Some(req) = prop_http_request() {
-                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                    if let (Some(req), Ok(body)) = (
+                        prop_http_request(),
+                        HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
+                    ) {
                         let mut fake = FakeHttpTransport::new();
                         fake.push_json_ok(body.clone());
                         let mut shared = SharedHttpTransport::new(fake);
@@ -474,8 +484,10 @@ mod shared_http_transport {
                     payload in "[a-z0-9]{0,16}",
                     budget_ms in 0u64..=5_000,
                 ) {
-                    if let Some(req) = prop_http_request() {
-                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                    if let (Some(req), Ok(body)) = (
+                        prop_http_request(),
+                        HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
+                    ) {
                         let mut fake = FakeHttpTransport::new();
                         fake.push_json_ok(body.clone());
                         let mut shared = SharedHttpTransport::new(fake);
@@ -500,8 +512,10 @@ mod shared_http_transport {
                     payload in "[a-z0-9]{0,16}",
                     is_cancelled in any::<bool>(),
                 ) {
-                    if let Some(req) = prop_http_request() {
-                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                    if let (Some(req), Ok(body)) = (
+                        prop_http_request(),
+                        HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
+                    ) {
                         let mut fake = FakeHttpTransport::new();
                         fake.push_json_ok(body.clone());
                         let mut shared = SharedHttpTransport::new(fake);
@@ -529,8 +543,10 @@ mod shared_http_transport {
                     budget_ms in 0u64..=5_000,
                     is_cancelled in any::<bool>(),
                 ) {
-                    if let Some(req) = prop_http_request() {
-                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                    if let (Some(req), Ok(body)) = (
+                        prop_http_request(),
+                        HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
+                    ) {
                         let mut fake = FakeHttpTransport::new();
                         fake.push_json_ok(body.clone());
                         let mut shared = SharedHttpTransport::new(fake);
@@ -565,8 +581,10 @@ mod shared_http_transport {
                     budget_ms in prop::option::of(0u64..=5_000),
                     is_cancelled in any::<bool>(),
                 ) {
-                    if let Some(req) = prop_http_request() {
-                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                    if let (Some(req), Ok(body)) = (
+                        prop_http_request(),
+                        HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
+                    ) {
                         let mut fake = FakeHttpTransport::new();
                         fake.push_json_ok(body.clone());
                         let mut shared = SharedHttpTransport::new(fake);

@@ -20,9 +20,34 @@ use super::{
 };
 use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig, TimeoutSecs};
 use crate::transport::{
-    FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpRequest, HttpResponse, HttpStatusCode,
-    HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, TransportError,
+    FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, SpawnedHttpRequest,
+    TransportError,
 };
+
+fn try_body(raw: impl Into<String>) -> Option<HttpResponseBody> {
+    HttpResponseBody::try_new(raw.into()).ok()
+}
+
+fn push_ok_body(transport: &mut FakeHttpTransport, raw: impl Into<String>) {
+    let body = HttpResponseBody::try_new(raw.into());
+    assert!(body.is_ok());
+    if let Ok(body) = body {
+        transport.push_json_ok(body);
+    }
+}
+
+fn push_status_body(
+    transport: &mut FakeHttpTransport,
+    status_code: HttpStatusCode,
+    raw: impl Into<String>,
+) {
+    let body = HttpResponseBody::try_new(raw.into());
+    assert!(body.is_ok());
+    if let Ok(body) = body {
+        transport.push_response(HttpResponse { status_code, body });
+    }
+}
 
 fn sample_config(with_token: bool) -> Option<OpenResponsesConfig> {
     EndpointUrl::from_str("https://api.example.com/v1/")
@@ -81,7 +106,7 @@ mod open_responses_worker_port {
                     OpenResponsesWorkerPort::new(cfg, FakeHttpTransport::new(), Vec::new());
                 assert_eq!(port.config().model.as_str(), "gpt-5.4");
                 assert_eq!(port.transport().remaining(), 0);
-                port.transport_mut().push_json_ok("{}");
+                push_ok_body(port.transport_mut(), "{}");
                 assert_eq!(port.transport().remaining(), 1);
                 assert_eq!(port.catalog_ids(), &[]);
                 assert_eq!(port.pending_count(), 0);
@@ -108,7 +133,7 @@ mod open_responses_worker_port {
                     });
 
                     let mut transport = FakeHttpTransport::new();
-                    transport.push_json_ok(completed_envelope(&provider_payload.to_string()));
+                    push_ok_body(&mut transport, completed_envelope(&provider_payload.to_string()));
                     let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
 
                     let job = make_job(
@@ -160,24 +185,24 @@ mod open_responses_worker_port {
                 // Job 2: transport IO failure -> CapabilityError.
                 transport.push_error(TransportError::IoFailed("connection reset".to_owned()));
                 // Job 3: HTTP 408 -> TimedOut.
-                transport.push_response(HttpResponse {
-                    status_code: HttpStatusCode::REQUEST_TIMEOUT,
-                    body: "timeout".to_owned(),
-                });
+                push_status_body(&mut transport, HttpStatusCode::REQUEST_TIMEOUT, "timeout");
                 // Job 4: HTTP 429 -> CapabilityError.
-                transport.push_response(HttpResponse {
-                    status_code: HttpStatusCode::const_new::<429>(),
-                    body: "rate limited".to_owned(),
-                });
+                push_status_body(
+                    &mut transport,
+                    HttpStatusCode::const_new::<429>(),
+                    "rate limited",
+                );
                 // Job 5: HTTP 500 -> CapabilityError.
-                transport.push_response(HttpResponse {
-                    status_code: HttpStatusCode::const_new::<500>(),
-                    body: "server error".to_owned(),
-                });
+                push_status_body(
+                    &mut transport,
+                    HttpStatusCode::const_new::<500>(),
+                    "server error",
+                );
                 // Job 6: HTTP 200 non-JSON body -> ValidationRejected.
-                transport.push_json_ok("not-json");
+                push_ok_body(&mut transport, "not-json");
                 // Job 7: HTTP 200 API error object -> CapabilityError.
-                transport.push_json_ok(
+                push_ok_body(
+                    &mut transport,
                     json!({
                         "id": "r7",
                         "status": "failed",
@@ -186,7 +211,8 @@ mod open_responses_worker_port {
                     .to_string(),
                 );
                 // Job 8: HTTP 200 refusal content part -> ValidationRejected.
-                transport.push_json_ok(
+                push_ok_body(
+                    &mut transport,
                     json!({
                         "id": "r8",
                         "status": "completed",
@@ -198,12 +224,12 @@ mod open_responses_worker_port {
                     .to_string(),
                 );
                 // Job 9: HTTP 200 invalid GuardTag (0) -> ValidationRejected.
-                transport.push_json_ok(completed_envelope(r#"{"outcome":0,"context_delta":[]}"#));
+                push_ok_body(
+                    &mut transport,
+                    completed_envelope(r#"{"outcome":0,"context_delta":[]}"#),
+                );
                 // Job 10: HTTP 100 informational -> CapabilityError (not TimedOut).
-                transport.push_response(HttpResponse {
-                    status_code: HttpStatusCode::const_new::<100>(),
-                    body: "continue".to_owned(),
-                });
+                push_status_body(&mut transport, HttpStatusCode::const_new::<100>(), "continue");
 
                 let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
                 let expected = [
@@ -240,7 +266,10 @@ mod open_responses_worker_port {
         fn pre_execution_cancel_emits_cancel_acknowledged_and_failed_without_http_call() {
             let checked = sample_config(false).map(|cfg| {
                 let mut transport = FakeHttpTransport::new();
-                transport.push_json_ok(completed_envelope(r#"{"outcome":1,"context_delta":[]}"#));
+                push_ok_body(
+                    &mut transport,
+                    completed_envelope(r#"{"outcome":1,"context_delta":[]}"#),
+                );
                 let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
 
                 let job_id = JobId::const_new::<11>();
@@ -270,9 +299,10 @@ mod open_responses_worker_port {
         fn retains_unacknowledged_reports_and_tracks_job_ownership() {
             let checked = sample_config(false).map(|cfg| {
                 let mut transport = FakeHttpTransport::new();
-                transport.push_json_ok(completed_envelope(
-                    r#"{"outcome":1,"context_delta":["llm-ok"]}"#,
-                ));
+                push_ok_body(
+                    &mut transport,
+                    completed_envelope(r#"{"outcome":1,"context_delta":["llm-ok"]}"#),
+                );
                 let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
                 let j1 = JobId::const_new::<1>();
                 let other = JobId::const_new::<99>();
@@ -335,10 +365,11 @@ mod open_responses_worker_port {
                 ) -> Result<HttpResponse, TransportError> {
                     self.invocations += 1;
                     let _ = self.clock.advance_millis(self.advance_on_call_ms);
-                    Ok(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
-                    })
+                    let body = HttpResponseBody::try_new(completed_envelope(
+                        r#"{"outcome":1,"context_delta":["late"]}"#,
+                    ))
+                    .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+                    Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
                 }
 
                 fn post_json_with_budget(
@@ -481,12 +512,11 @@ mod concurrent_open_responses_worker_port {
             }
             let tag =
                 if request.body.as_str().contains("CapabilityId: 1") { "http-1" } else { "http-2" };
-            Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: completed_envelope(&format!(
-                    "{{\"outcome\":1,\"context_delta\":[\"{tag}\"]}}"
-                )),
-            })
+            let body = HttpResponseBody::try_new(completed_envelope(&format!(
+                "{{\"outcome\":1,\"context_delta\":[\"{tag}\"]}}"
+            )))
+            .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
         }
     }
 
@@ -564,13 +594,15 @@ mod concurrent_open_responses_worker_port {
             let cancelled_1 = Arc::new(AtomicBool::new(false));
             let mut spawner = ScriptedHttpSpawner::default();
             spawner.next.push_back(Ok(ScriptedHttpHandle::new(None, Arc::clone(&cancelled_1))));
-            spawner.next.push_back(Ok(ScriptedHttpHandle::new(
-                Some(Ok(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: completed_envelope(r#"{"outcome":1,"context_delta":["fast"]}"#),
-                })),
-                Arc::new(AtomicBool::new(false)),
-            )));
+            let fast_body =
+                try_body(completed_envelope(r#"{"outcome":1,"context_delta":["fast"]}"#));
+            assert!(fast_body.is_some());
+            if let Some(body) = fast_body {
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Ok(HttpResponse { status_code: HttpStatusCode::OK, body })),
+                    Arc::new(AtomicBool::new(false)),
+                )));
+            }
             spawner.next.push_back(Err(TransportError::TimedOut("connect timeout".to_owned())));
             spawner.next.push_back(Ok(ScriptedHttpHandle::new(
                 Some(Err(TransportError::IoFailed("reset".to_owned()))),
@@ -747,17 +779,19 @@ mod concurrent_open_responses_worker_port {
         let checked = sample_config(false).map(|cfg| {
             let cancelled = Arc::new(AtomicBool::new(false));
             let mut spawner = ScriptedHttpSpawner::default();
-            spawner.next.push_back(Ok(ScriptedHttpHandle {
-                ready: Some(Ok(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: completed_envelope(r#"{"outcome":1,"context_delta":["natural"]}"#),
-                })),
-                cancelled: Arc::clone(&cancelled),
-                cancel_results: VecDeque::from([
-                    Err(TransportError::IoFailed("EPERM".to_owned())),
-                    Err(TransportError::IoFailed("EPERM".to_owned())),
-                ]),
-            }));
+            let nat_body =
+                try_body(completed_envelope(r#"{"outcome":1,"context_delta":["natural"]}"#));
+            assert!(nat_body.is_some());
+            if let Some(body) = nat_body {
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Ok(HttpResponse { status_code: HttpStatusCode::OK, body })),
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_results: VecDeque::from([
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                    ]),
+                }));
+            }
 
             let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
             let job_id = JobId::const_new::<9>();
@@ -873,8 +907,8 @@ mod concurrent_open_responses_worker_port {
     fn from_transport_with_fake_http_transport_advances_scripted_queue_and_records_calls() {
         let checked = sample_config(false).map(|cfg| {
             let mut fake = FakeHttpTransport::new();
-            fake.push_json_ok(completed_envelope(r#"{"outcome":1,"context_delta":["A"]}"#));
-            fake.push_json_ok(completed_envelope(r#"{"outcome":1,"context_delta":["B"]}"#));
+            push_ok_body(&mut fake, completed_envelope(r#"{"outcome":1,"context_delta":["A"]}"#));
+            push_ok_body(&mut fake, completed_envelope(r#"{"outcome":1,"context_delta":["B"]}"#));
             let sync_fake = fake.clone();
 
             let mut concurrent =
@@ -922,9 +956,10 @@ mod concurrent_open_responses_worker_port {
     fn concurrent_port_retains_unacknowledged_reports_and_tracks_job_ownership() {
         let checked = sample_config(false).map(|cfg| {
             let mut transport = FakeHttpTransport::new();
-            transport.push_json_ok(completed_envelope(
-                r#"{"outcome":1,"context_delta":["conc-llm-ok"]}"#,
-            ));
+            push_ok_body(
+                &mut transport,
+                completed_envelope(r#"{"outcome":1,"context_delta":["conc-llm-ok"]}"#),
+            );
             let mut port =
                 ConcurrentOpenResponsesWorkerPort::from_transport(cfg, transport, Vec::new());
             let j1 = JobId::const_new::<1>();
@@ -1073,42 +1108,39 @@ mod concurrent_open_responses_worker_port {
             }
         }
 
-        let checked = sample_config(false).map(|cfg| {
-            let handle = TimeoutThenLateOkHandle {
-                polls: VecDeque::from([
-                    Err(TransportError::TimedOut("request timed out".to_owned())),
-                    Ok(Some(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: completed_envelope(
-                            r#"{"outcome":1,"context_delta":["late-http-ok"]}"#,
-                        ),
-                    })),
-                ]),
-            };
-            let mut port = ConcurrentOpenResponsesWorkerPort::new(
-                cfg,
-                SingleExchangeSpawner(Some(handle)),
-                Vec::new(),
-            );
-            let job_id = JobId::const_new::<29>();
-            assert_eq!(
-                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+        let checked = sample_config(false)
+            .zip(try_body(completed_envelope(r#"{"outcome":1,"context_delta":["late-http-ok"]}"#)))
+            .map(|(cfg, late_body)| {
+                let handle = TimeoutThenLateOkHandle {
+                    polls: VecDeque::from([
+                        Err(TransportError::TimedOut("request timed out".to_owned())),
+                        Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: late_body })),
+                    ]),
+                };
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    SingleExchangeSpawner(Some(handle)),
+                    Vec::new(),
+                );
+                let job_id = JobId::const_new::<29>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
 
-            // First poll times out and cancel() fails -> Stopping(PollFailure(TimedOut)).
-            assert_eq!(port.poll_report(), None);
-            assert_eq!(port.in_flight_count(), 1);
+                // First poll times out and cancel() fails -> Stopping(PollFailure(TimedOut)).
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
 
-            // Second poll: cancel() still fails and late HTTP 200 arrives;
-            // MUST preserve TimedOut rather than reporting Succeeded.
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
-            );
-            assert_eq!(port.in_flight_count(), 0);
-        });
+                // Second poll: cancel() still fails and late HTTP 200 arrives;
+                // MUST preserve TimedOut rather than reporting Succeeded.
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.in_flight_count(), 0);
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -1142,68 +1174,75 @@ mod concurrent_open_responses_worker_port {
             }
         }
 
-        let checked = sample_config(false).map(|cfg| {
-            // Case 1: send_cancel arrives after Stopping(PollFailure(TimedOut)), cancel
-            // keeps failing, late HTTP 200 arrives -> MUST preserve TimedOut, never Succeeded.
-            let handle_late = ScriptedHttpPollFailureHandle {
-                polls: VecDeque::from([
-                    Err(TransportError::TimedOut("deadline".to_owned())),
-                    Ok(Some(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: completed_envelope(
-                            r#"{"outcome":1,"context_delta":["late-http-ok"]}"#,
-                        ),
-                    })),
-                ]),
-                cancels: VecDeque::from([
-                    Err(TransportError::IoFailed("busy".to_owned())),
-                    Err(TransportError::IoFailed("busy".to_owned())),
-                ]),
-            };
-            let mut port_late = ConcurrentOpenResponsesWorkerPort::new(
-                cfg.clone(),
-                OneShotHttpSpawner(Some(handle_late)),
-                Vec::new(),
-            );
-            let job_late = JobId::const_new::<31>();
-            assert_eq!(
-                port_late.dispatch(make_job(job_late, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
-            assert_eq!(port_late.poll_report(), None);
-            port_late.send_cancel(job_late);
-            assert_eq!(
-                port_late.poll_report(),
-                Some(WorkerReport::Failed { job: job_late, reason: FailureKind::TimedOut })
-            );
-            assert_eq!(port_late.poll_report(), None);
+        let checked = sample_config(false)
+            .zip(try_body(completed_envelope(r#"{"outcome":1,"context_delta":["late-http-ok"]}"#)))
+            .map(|(cfg, late_body)| {
+                // Case 1: send_cancel arrives after Stopping(PollFailure(TimedOut)), cancel
+                // keeps failing, late HTTP 200 arrives -> MUST preserve TimedOut, never Succeeded.
+                let handle_late = ScriptedHttpPollFailureHandle {
+                    polls: VecDeque::from([
+                        Err(TransportError::TimedOut("deadline".to_owned())),
+                        Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: late_body })),
+                    ]),
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                    ]),
+                };
+                let mut port_late = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg.clone(),
+                    OneShotHttpSpawner(Some(handle_late)),
+                    Vec::new(),
+                );
+                let job_late = JobId::const_new::<31>();
+                assert_eq!(
+                    port_late.dispatch(make_job(job_late, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
+                assert_eq!(port_late.poll_report(), None);
+                port_late.send_cancel(job_late);
+                assert_eq!(
+                    port_late.poll_report(),
+                    Some(WorkerReport::Failed { job: job_late, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port_late.poll_report(), None);
 
-            // Case 2: send_cancel arrives after Stopping(PollFailure), next poll's cancel
-            // succeeds -> MUST emit TimedOut, never CancelAcknowledged or Cancelled.
-            let handle_cancel = ScriptedHttpPollFailureHandle {
-                polls: VecDeque::from([Err(TransportError::TimedOut("deadline".to_owned()))]),
-                cancels: VecDeque::from([Err(TransportError::IoFailed("busy".to_owned())), Ok(())]),
-            };
-            let mut port_cancel = ConcurrentOpenResponsesWorkerPort::new(
-                cfg,
-                OneShotHttpSpawner(Some(handle_cancel)),
-                Vec::new(),
-            );
-            let job_cancel = JobId::const_new::<32>();
-            assert_eq!(
-                port_cancel.dispatch(make_job(job_cancel, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port_cancel.poll_report(), Some(WorkerReport::Started { job: job_cancel }));
-            assert_eq!(port_cancel.poll_report(), None);
-            port_cancel.send_cancel(job_cancel);
-            assert_eq!(
-                port_cancel.poll_report(),
-                Some(WorkerReport::Failed { job: job_cancel, reason: FailureKind::TimedOut })
-            );
-            assert_eq!(port_cancel.poll_report(), None);
-        });
+                // Case 2: send_cancel arrives after Stopping(PollFailure), next poll's cancel
+                // succeeds -> MUST emit TimedOut, never CancelAcknowledged or Cancelled.
+                let handle_cancel = ScriptedHttpPollFailureHandle {
+                    polls: VecDeque::from([Err(TransportError::TimedOut("deadline".to_owned()))]),
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                        Ok(()),
+                    ]),
+                };
+                let mut port_cancel = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    OneShotHttpSpawner(Some(handle_cancel)),
+                    Vec::new(),
+                );
+                let job_cancel = JobId::const_new::<32>();
+                assert_eq!(
+                    port_cancel.dispatch(make_job(
+                        job_cancel,
+                        CapabilityId::const_new::<1>(),
+                        vec![]
+                    )),
+                    Ok(())
+                );
+                assert_eq!(
+                    port_cancel.poll_report(),
+                    Some(WorkerReport::Started { job: job_cancel })
+                );
+                assert_eq!(port_cancel.poll_report(), None);
+                port_cancel.send_cancel(job_cancel);
+                assert_eq!(
+                    port_cancel.poll_report(),
+                    Some(WorkerReport::Failed { job: job_cancel, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port_cancel.poll_report(), None);
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -1333,10 +1372,9 @@ mod concurrent_open_responses_worker_port {
         impl SpawnedHttpRequest for CountingRefuseCancelHandle {
             fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
                 if self.released.load(AtomicOrdering::Acquire) {
-                    Ok(Some(HttpResponse {
-                        status_code: HttpStatusCode::const_new::<503>(),
-                        body: String::new(),
-                    }))
+                    let body = HttpResponseBody::try_new(String::new())
+                        .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+                    Ok(Some(HttpResponse { status_code: HttpStatusCode::const_new::<503>(), body }))
                 } else {
                     Ok(None)
                 }
@@ -1518,7 +1556,9 @@ mod concurrent_open_responses_worker_port {
             fn post_json(&mut self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
                 let _ = self.entered.wait();
                 let _ = self.release.wait();
-                Ok(HttpResponse { status_code: HttpStatusCode::OK, body: "{}".to_owned() })
+                let body = HttpResponseBody::try_new("{}".to_owned())
+                    .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+                Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
             }
         }
 
@@ -1586,7 +1626,11 @@ mod concurrent_open_responses_worker_port {
                 if !self.return_response {
                     return Ok(None);
                 }
-                let body = r#"{"id":"resp_late","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}]}]}"#.to_owned();
+                let body = HttpResponseBody::try_new(
+                    r#"{"id":"resp_late","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}]}]}"#
+                        .to_owned(),
+                )
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
                 Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body }))
             }
             fn cancel(&mut self) -> Result<(), TransportError> {
@@ -1707,11 +1751,12 @@ mod concurrent_open_responses_worker_port {
                 _request: &HttpRequest,
             ) -> Result<Self::Handle, TransportError> {
                 let _ = self.clock.advance_millis(self.spawn_lag_ms);
+                let body = HttpResponseBody::try_new(completed_envelope(
+                    r#"{"outcome":1,"context_delta":["late"]}"#,
+                ))
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
                 Ok(SlowHttpHandle {
-                    response: Some(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
-                    }),
+                    response: Some(HttpResponse { status_code: HttpStatusCode::OK, body }),
                 })
             }
 
@@ -1801,7 +1846,7 @@ mod concurrent_open_responses_worker_port {
             .to_string();
 
             let mut sync_transport = FakeHttpTransport::new();
-            sync_transport.push_json_ok(ok_body.clone());
+            push_ok_body(&mut sync_transport, ok_body.clone());
             let mut sync_port =
                 OpenResponsesWorkerPort::new(cfg.clone(), sync_transport, Vec::new());
             let sync_job =
@@ -1814,7 +1859,7 @@ mod concurrent_open_responses_worker_port {
             assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
 
             let mut conc_transport = FakeHttpTransport::new();
-            conc_transport.push_json_ok(ok_body);
+            push_ok_body(&mut conc_transport, ok_body);
             let mut conc_port =
                 ConcurrentOpenResponsesWorkerPort::from_transport(cfg, conc_transport, Vec::new());
             let conc_job =
@@ -1926,41 +1971,41 @@ mod concurrent_open_responses_worker_port {
 
     #[test]
     fn late_poll_after_deadline_rejects_succeeding_http_response() {
-        let checked = sample_config(false).map(|cfg| {
-            let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<2>());
-            let clock = Arc::new(ManualClock::new());
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let ready = HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
-            };
-            let mut spawner = ScriptedHttpSpawner::default();
-            spawner
-                .next
-                .push_back(Ok(ScriptedHttpHandle::new(Some(Ok(ready)), Arc::clone(&cancelled))));
+        let checked = sample_config(false)
+            .zip(try_body(completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#)))
+            .map(|(cfg, body)| {
+                let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<2>());
+                let clock = Arc::new(ManualClock::new());
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let ready = HttpResponse { status_code: HttpStatusCode::OK, body };
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Ok(ready)),
+                    Arc::clone(&cancelled),
+                )));
 
-            let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
-                cfg,
-                spawner,
-                Arc::clone(&clock),
-                Vec::new(),
-            );
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    spawner,
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
 
-            let job = JobId::const_new::<1>();
-            assert_eq!(
-                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-            assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
-            );
-            assert!(cancelled.load(AtomicOrdering::Acquire));
-            assert_eq!(port.in_flight_count(), 0);
-        });
+                assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -1979,9 +2024,8 @@ mod concurrent_open_responses_worker_port {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
             }
-            Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: json!({
+            let body = HttpResponseBody::try_new(
+                json!({
                     "id": "resp_nonblocking",
                     "status": "completed",
                     "output": [{
@@ -1993,7 +2037,9 @@ mod concurrent_open_responses_worker_port {
                     }]
                 })
                 .to_string(),
-            })
+            )
+            .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
         }
     }
 
@@ -2005,75 +2051,74 @@ mod concurrent_open_responses_worker_port {
 
         use crate::transport::{SharedHttpTransport, ThreadedHttpTransportSpawner};
 
-        let checked = sample_config(false)
-            .zip(TimeoutSecs::try_new(4).ok())
-            .zip(TimeoutSecs::try_new(30).ok())
-            .map(|((cfg, ceiling), cfg_timeout)| {
-                let origin = EpochMillis::from_millis(1_700_000_000_000);
-                let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
-                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
-                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-                let shared = SharedHttpTransport::new(CappedBlockingTransport {
-                    ceiling,
-                    gate: Some((entered_tx, release_rx)),
-                });
-                let spawner = ThreadedHttpTransportSpawner::new(shared.clone());
-                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
-                    cfg.clone().with_timeout_secs(cfg_timeout),
-                    spawner,
-                    Arc::clone(&clock),
-                    Vec::new(),
-                );
-                let sync_port = OpenResponsesWorkerPort::with_clock(
-                    cfg.with_timeout_secs(cfg_timeout),
-                    shared.clone(),
-                    Arc::clone(&clock),
-                    Vec::new(),
-                );
-
-                let job_a = JobId::const_new::<1>();
-                let job_b = JobId::const_new::<2>();
-                assert_eq!(
-                    port.dispatch(make_job(job_a, CapabilityId::const_new::<1>(), vec![])),
-                    Ok(())
-                );
-                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
-                assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-
-                // While Job A holds the execution mutex, ceiling remains identical lock-free
-                // on the transport, sync worker, concurrent worker, and newly built spawners.
-                let target_b = JobDeadlineTarget {
-                    scope: ROOT_SCOPE_ID,
-                    transition: TransitionId::const_new::<2>(),
-                    capability: CapabilityId::const_new::<2>(),
-                };
-                let expected_deadline = Some(origin.saturating_add_millis(4_000));
-                assert_eq!(shared.max_timeout_secs(), Some(ceiling));
-                assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
-                assert_eq!(port.next_job_deadline(target_b), expected_deadline);
-                let contended_spawner = ThreadedHttpTransportSpawner::new(shared.clone());
-                assert_eq!(contended_spawner.max_timeout_secs(), Some(ceiling));
-                assert_eq!(
-                    port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])),
-                    Ok(())
-                );
-                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_b }));
-
-                let _ = release_tx.send(());
-                let mut finished = 0usize;
-                let wait_limit = Instant::now() + Duration::from_secs(5);
-                while finished < 2 {
-                    assert!(Instant::now() < wait_limit, "timed out waiting for HTTP jobs");
-                    if let Some(WorkerReport::Succeeded { .. }) = port.poll_report() {
-                        finished += 1;
-                    } else {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                assert_eq!(port.in_flight_count(), 0);
-                assert_eq!(shared.max_timeout_secs(), Some(ceiling));
-                assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+        let checked = sample_config(false).map(|cfg| {
+            let ceiling = TimeoutSecs::const_new::<4>();
+            let cfg_timeout = TimeoutSecs::const_new::<30>();
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let shared = SharedHttpTransport::new(CappedBlockingTransport {
+                ceiling,
+                gate: Some((entered_tx, release_rx)),
             });
+            let spawner = ThreadedHttpTransportSpawner::new(shared.clone());
+            let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.clone().with_timeout_secs(cfg_timeout),
+                spawner,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let sync_port = OpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(cfg_timeout),
+                shared.clone(),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+
+            let job_a = JobId::const_new::<1>();
+            let job_b = JobId::const_new::<2>();
+            assert_eq!(
+                port.dispatch(make_job(job_a, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+            // While Job A holds the execution mutex, ceiling remains identical lock-free
+            // on the transport, sync worker, concurrent worker, and newly built spawners.
+            let target_b = JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<2>(),
+                capability: CapabilityId::const_new::<2>(),
+            };
+            let expected_deadline = Some(origin.saturating_add_millis(4_000));
+            assert_eq!(shared.max_timeout_secs(), Some(ceiling));
+            assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+            assert_eq!(port.next_job_deadline(target_b), expected_deadline);
+            let contended_spawner = ThreadedHttpTransportSpawner::new(shared.clone());
+            assert_eq!(contended_spawner.max_timeout_secs(), Some(ceiling));
+            assert_eq!(
+                port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_b }));
+
+            let _ = release_tx.send(());
+            let mut finished = 0usize;
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while finished < 2 {
+                assert!(Instant::now() < wait_limit, "timed out waiting for HTTP jobs");
+                if let Some(WorkerReport::Succeeded { .. }) = port.poll_report() {
+                    finished += 1;
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(shared.max_timeout_secs(), Some(ceiling));
+            assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -2132,72 +2177,71 @@ mod concurrent_open_responses_worker_port {
             }
         }
 
-        let checked =
-            sample_config(false).zip(TimeoutSecs::try_new(2).ok()).map(|(cfg, timeout)| {
-                let clock = Arc::new(ManualClock::new());
-                let state = Arc::new(AtomicU8::new(0));
-                let mut port = OpenResponsesWorkerPort::with_clock(
-                    cfg.clone().with_timeout_secs(timeout),
-                    UnconfirmedSyncTransport {
-                        clock: Arc::clone(&clock),
-                        advance_ms: 5_000,
-                        state: Arc::clone(&state),
-                    },
-                    Arc::clone(&clock),
-                    Vec::new(),
-                );
-                let job = JobId::const_new::<1>();
-                assert_eq!(
-                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
-                    Ok(())
-                );
-                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
-                assert_eq!(port.poll_report(), None);
-                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
-                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-                port.send_cancel(job);
-                assert_eq!(port.poll_report(), None);
-                state.store(1, Ordering::Release);
-                assert_eq!(port.poll_report(), None);
+        let checked = sample_config(false).map(|cfg| {
+            let timeout = TimeoutSecs::const_new::<2>();
+            let clock = Arc::new(ManualClock::new());
+            let state = Arc::new(AtomicU8::new(0));
+            let mut port = OpenResponsesWorkerPort::with_clock(
+                cfg.clone().with_timeout_secs(timeout),
+                UnconfirmedSyncTransport {
+                    clock: Arc::clone(&clock),
+                    advance_ms: 5_000,
+                    state: Arc::clone(&state),
+                },
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            port.send_cancel(job);
+            assert_eq!(port.poll_report(), None);
+            state.store(1, Ordering::Release);
+            assert_eq!(port.poll_report(), None);
 
-                state.store(2, Ordering::Release);
-                assert_eq!(
-                    port.poll_report(),
-                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
-                );
-                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+            state.store(2, Ordering::Release);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
 
-                // Non-expired UnconfirmedTermination reports CapabilityError after stop confirms.
-                let clock_init = Arc::new(ManualClock::at_epoch(
-                    MonotonicInstant::ZERO,
-                    symbiote_kernel::EpochMillis::from_millis(1_000),
-                ));
-                let state_init = Arc::new(AtomicU8::new(0));
-                let mut init_port = OpenResponsesWorkerPort::with_clock(
-                    cfg.with_timeout_secs(timeout),
-                    UnconfirmedSyncTransport {
-                        clock: Arc::clone(&clock_init),
-                        advance_ms: 0,
-                        state: Arc::clone(&state_init),
-                    },
-                    Arc::clone(&clock_init),
-                    Vec::new(),
-                );
-                let job2 = JobId::const_new::<2>();
-                let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
-                dispatched2.deadline_epoch_ms =
-                    Some(symbiote_kernel::EpochMillis::from_millis(3_000));
-                assert_eq!(init_port.dispatch(dispatched2), Ok(()));
-                assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
-                assert_eq!(init_port.poll_report(), None);
-                state_init.store(2, Ordering::Release);
-                assert_eq!(
-                    init_port.poll_report(),
-                    Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
-                );
-                assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
-            });
+            // Non-expired UnconfirmedTermination reports CapabilityError after stop confirms.
+            let clock_init = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                symbiote_kernel::EpochMillis::from_millis(1_000),
+            ));
+            let state_init = Arc::new(AtomicU8::new(0));
+            let mut init_port = OpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(timeout),
+                UnconfirmedSyncTransport {
+                    clock: Arc::clone(&clock_init),
+                    advance_ms: 0,
+                    state: Arc::clone(&state_init),
+                },
+                Arc::clone(&clock_init),
+                Vec::new(),
+            );
+            let job2 = JobId::const_new::<2>();
+            let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
+            dispatched2.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(3_000));
+            assert_eq!(init_port.dispatch(dispatched2), Ok(()));
+            assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
+            assert_eq!(init_port.poll_report(), None);
+            state_init.store(2, Ordering::Release);
+            assert_eq!(
+                init_port.poll_report(),
+                Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -2564,23 +2608,24 @@ mod concurrent_open_responses_worker_port {
 
         use HttpClockReadKind::{Epoch, Mono};
 
-        let checked =
-            sample_config(false).zip(TimeoutSecs::try_new(5).ok()).map(|(cfg, timeout)| {
-                let valid_response = HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: json!({
-                        "id": "resp_durable",
-                        "status": "completed",
-                        "output": [{
-                            "type": "message",
-                            "content": [{
-                                "type": "output_text",
-                                "text": r#"{"outcome":1,"context_delta":["late"]}"#
-                            }]
+        let checked = sample_config(false)
+            .zip(try_body(
+                json!({
+                    "id": "resp_durable",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": r#"{"outcome":1,"context_delta":["late"]}"#
                         }]
-                    })
-                    .to_string(),
-                };
+                    }]
+                })
+                .to_string(),
+            ))
+            .map(|(cfg, body)| {
+                let timeout = TimeoutSecs::const_new::<5>();
+                let valid_response = HttpResponse { status_code: HttpStatusCode::OK, body };
 
                 // Case 1 (Pass 41 table): durable=1000, dispatch mono=800 then epoch=800,
                 // poll mono=950 then epoch=1050 -> MUST reject as TimedOut.
@@ -2682,63 +2727,63 @@ mod concurrent_open_responses_worker_port {
             }
         }
 
-        let checked =
-            sample_config(false).zip(TimeoutSecs::try_new(1).ok()).map(|(cfg, timeout)| {
-                let clock1 = Arc::new(ManualClock::new());
-                let mut port1 = ConcurrentOpenResponsesWorkerPort::with_clock(
-                    cfg.clone().with_timeout_secs(timeout),
-                    RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
-                        cancels: VecDeque::from([
-                            Err(TransportError::IoFailed("EPERM".to_owned())),
-                            Ok(()),
-                        ]),
-                    }])),
-                    Arc::clone(&clock1),
-                    Vec::new(),
-                );
-                let job1 = JobId::const_new::<1>();
-                assert_eq!(
-                    port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])),
-                    Ok(())
-                );
-                assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
-                assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
-                port1.send_cancel(job1);
-                assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
-                assert_eq!(
-                    port1.poll_report(),
-                    Some(WorkerReport::Failed { job: job1, reason: FailureKind::TimedOut })
-                );
-                assert_eq!(port1.poll_report(), None);
+        let checked = sample_config(false).map(|cfg| {
+            let timeout = TimeoutSecs::const_new::<1>();
+            let clock1 = Arc::new(ManualClock::new());
+            let mut port1 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.clone().with_timeout_secs(timeout),
+                RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                        Ok(()),
+                    ]),
+                }])),
+                Arc::clone(&clock1),
+                Vec::new(),
+            );
+            let job1 = JobId::const_new::<1>();
+            assert_eq!(
+                port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
+            assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
+            port1.send_cancel(job1);
+            assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
+            assert_eq!(
+                port1.poll_report(),
+                Some(WorkerReport::Failed { job: job1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port1.poll_report(), None);
 
-                let clock2 = Arc::new(ManualClock::new());
-                let mut port2 = ConcurrentOpenResponsesWorkerPort::with_clock(
-                    cfg.with_timeout_secs(timeout),
-                    RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
-                        cancels: VecDeque::from([
-                            Err(TransportError::IoFailed("EPERM".to_owned())),
-                            Ok(()),
-                        ]),
-                    }])),
-                    Arc::clone(&clock2),
-                    Vec::new(),
-                );
-                let job2 = JobId::const_new::<2>();
-                assert_eq!(
-                    port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])),
-                    Ok(())
-                );
-                assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
-                assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
-                port2.send_cancel(job2);
-                assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
-                port2.send_cancel(job2);
-                assert_eq!(
-                    port2.poll_report(),
-                    Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
-                );
-                assert_eq!(port2.poll_report(), None);
-            });
+            let clock2 = Arc::new(ManualClock::new());
+            let mut port2 = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(timeout),
+                RetryCancelSpawner(VecDeque::from([RetryCancelHandle {
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                        Ok(()),
+                    ]),
+                }])),
+                Arc::clone(&clock2),
+                Vec::new(),
+            );
+            let job2 = JobId::const_new::<2>();
+            assert_eq!(
+                port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
+            assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
+            port2.send_cancel(job2);
+            assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
+            port2.send_cancel(job2);
+            assert_eq!(
+                port2.poll_report(),
+                Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port2.poll_report(), None);
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -2779,16 +2824,15 @@ mod concurrent_open_responses_worker_port {
             }
         }
 
-        let checked =
-            sample_config(false).zip(TimeoutSecs::try_new(1).ok()).map(|(cfg, timeout)| {
+        let checked = sample_config(false)
+            .zip(try_body(r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[]}"}]}]}"#))
+            .map(|(cfg, body)| {
+                let timeout = TimeoutSecs::const_new::<1>();
                 let clock = Arc::new(ManualClock::new());
                 let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
                     cfg.with_timeout_secs(timeout),
                     LateResponseOnStopSpawner(Some(LateResponseOnStopHandle {
-                        response: Some(HttpResponse {
-                            status_code: HttpStatusCode::OK,
-                            body: r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[]}"}]}]}"#.to_owned(),
-                        }),
+                        response: Some(HttpResponse { status_code: HttpStatusCode::OK, body }),
                     })),
                     Arc::clone(&clock),
                     Vec::new(),

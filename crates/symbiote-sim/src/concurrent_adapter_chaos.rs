@@ -5,6 +5,7 @@
 //! and context-verified replay confluence.
 
 use core::cell::RefCell;
+use core::num::NonZeroU16;
 use core::str::FromStr;
 use core::sync::atomic::AtomicBool;
 use std::collections::{BTreeSet, VecDeque};
@@ -21,8 +22,8 @@ use symbiote_adapter_cli::{
 use symbiote_adapter_llm::{
     BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
     FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName, HttpHeaderPlainValue, HttpHeaderValue,
-    HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode, HttpTransport, HttpTransportSpawner,
-    ModelName, OpenResponsesConfig, SpawnedHttpRequest, SystemInstructions,
+    HttpHeaders, HttpRequest, HttpResponse, HttpResponseBody, HttpStatusCode, HttpTransport,
+    HttpTransportSpawner, ModelName, OpenResponsesConfig, SpawnedHttpRequest, SystemInstructions,
     ThreadedHttpTransportSpawner, TimeoutSecs, TransportError,
 };
 use symbiote_atlas::{InMemoryPatternCatalog, PatternId};
@@ -553,14 +554,13 @@ fn stage_concurrent_llm_job(
     };
     if let Some(delta) = main_delta {
         let polls = 1 + rng.next_usize_below(4);
-        port.spawner_mut().push_handle(ScriptedHttpHandle {
-            polls_remaining: polls,
-            cancel_errors_remaining: 0,
-            outcome: Some(Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: format_llm_ok_body(delta),
-            })),
-            cancelled: false,
+        let _ = HttpResponseBody::try_new(format_llm_ok_body(delta)).map(|body| {
+            port.spawner_mut().push_handle(ScriptedHttpHandle {
+                polls_remaining: polls,
+                cancel_errors_remaining: 0,
+                outcome: Some(Ok(HttpResponse { status_code: HttpStatusCode::OK, body })),
+                cancelled: false,
+            });
         });
         return;
     }
@@ -569,14 +569,13 @@ fn stage_concurrent_llm_job(
         let _ = cancel_on_running.insert(job);
         let cancel_errs = 1 + rng.next_usize_below(3);
         *cancel_retry_faults += cancel_errs;
-        port.spawner_mut().push_handle(ScriptedHttpHandle {
-            polls_remaining: 16,
-            cancel_errors_remaining: cancel_errs,
-            outcome: Some(Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: format_llm_ok_body("side-1"),
-            })),
-            cancelled: false,
+        let _ = HttpResponseBody::try_new(format_llm_ok_body("side-1")).map(|body| {
+            port.spawner_mut().push_handle(ScriptedHttpHandle {
+                polls_remaining: 16,
+                cancel_errors_remaining: cancel_errs,
+                outcome: Some(Ok(HttpResponse { status_code: HttpStatusCode::OK, body })),
+                cancelled: false,
+            });
         });
     } else if cap == CAP_CONC_SIDE_2 {
         if rng.chance_percent(50) {
@@ -593,15 +592,18 @@ fn stage_concurrent_llm_job(
     } else {
         let _ = cancel_on_running.insert(job);
         *cancel_retry_faults += 2;
-        port.spawner_mut().push_handle(ScriptedHttpHandle {
-            polls_remaining: 1,
-            cancel_errors_remaining: 5,
-            outcome: Some(Ok(HttpResponse {
-                status_code: HttpStatusCode::const_new::<503>(),
-                body: "service unavailable while cancel pending".to_owned(),
-            })),
-            cancelled: false,
-        });
+        let _ = HttpResponseBody::try_new("service unavailable while cancel pending".to_owned())
+            .map(|body| {
+                port.spawner_mut().push_handle(ScriptedHttpHandle {
+                    polls_remaining: 1,
+                    cancel_errors_remaining: 5,
+                    outcome: Some(Ok(HttpResponse {
+                        status_code: HttpStatusCode::const_new::<503>(),
+                        body,
+                    })),
+                    cancelled: false,
+                });
+            });
     }
 }
 
@@ -666,7 +668,10 @@ fn verify_threaded_llm_spawner() -> bool {
         return false;
     };
     let mut transport = FakeHttpTransport::new();
-    transport.push_json_ok(format_llm_ok_body("threaded-llm"));
+    let Ok(body) = HttpResponseBody::try_new(format_llm_ok_body("threaded-llm")) else {
+        return false;
+    };
+    transport.push_json_ok(body);
     let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
         return false;
     };
@@ -836,9 +841,9 @@ fn verify_llm_config_and_header_boundaries() -> bool {
         BearerToken::try_new("").is_err() && BearerToken::try_new("bad\nsecret").is_err();
     let header_bad = HttpHeaderName::try_new("Bad Header").is_err()
         && HttpHeaderPlainValue::try_new("bad\r\nheader").is_err()
-        && HttpStatusCode::try_new(99).is_err()
-        && HttpStatusCode::try_new(600).is_err()
-        && TimeoutSecs::try_new(0).is_err();
+        && NonZeroU16::new(99).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err())
+        && NonZeroU16::new(600).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err())
+        && NonZeroU16::new(601).is_some_and(|nz| TimeoutSecs::try_new(nz).is_err());
     let status_ok = HttpStatusCode::OK.is_success()
         && HttpStatusCode::REQUEST_TIMEOUT.is_timeout()
         && !HttpStatusCode::REQUEST_TIMEOUT.is_success();

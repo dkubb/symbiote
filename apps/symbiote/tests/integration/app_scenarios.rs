@@ -269,7 +269,7 @@ fn app_06_run_wires_openresponses_over_fake_http_transport_and_curl_without_leak
         if let Ok(resolved) = cfg {
             let mut transport = FakeHttpTransport::new();
             for note in ["http-plan", "http-verify"] {
-                transport.push_json_ok(
+                let body = symbiote_adapter_llm::HttpResponseBody::try_new(
                     json!({
                         "id": "resp-1",
                         "status": "completed",
@@ -283,6 +283,10 @@ fn app_06_run_wires_openresponses_over_fake_http_transport_and_curl_without_leak
                     })
                     .to_string(),
                 );
+                assert!(body.is_ok());
+                if let Ok(body) = body {
+                    transport.push_json_ok(body);
+                }
             }
             let worker = OpenResponsesWorkerPort::new(resolved, transport, starter_catalog_ids());
             let goal = GoalText::from_str("verify llm");

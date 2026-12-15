@@ -652,14 +652,22 @@ mod execute_session_with_worker {
         );
         let checked = goal.zip(opts).map(|(g, o)| {
             let mut transport = FakeHttpTransport::new();
-            transport.push_json_ok(openresponses_completed(&json!({
-                "outcome": 1,
-                "context_delta": ["llm-plan"]
-            })));
-            transport.push_json_ok(openresponses_completed(&json!({
-                "outcome": 1,
-                "context_delta": ["llm-verify"]
-            })));
+            if let Ok(body) =
+                symbiote_adapter_llm::HttpResponseBody::try_new(openresponses_completed(&json!({
+                    "outcome": 1,
+                    "context_delta": ["llm-plan"]
+                })))
+            {
+                transport.push_json_ok(body);
+            }
+            if let Ok(body) =
+                symbiote_adapter_llm::HttpResponseBody::try_new(openresponses_completed(&json!({
+                    "outcome": 1,
+                    "context_delta": ["llm-verify"]
+                })))
+            {
+                transport.push_json_ok(body);
+            }
             if let Ok(cfg) = resolve_openresponses_config(&o, |_| None) {
                 let llm_worker =
                     OpenResponsesWorkerPort::new(cfg, transport, starter_catalog_ids());

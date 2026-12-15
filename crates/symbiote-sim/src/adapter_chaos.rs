@@ -11,8 +11,8 @@ use symbiote_adapter_cli::{
     FakeProcessRunner, ModelName as CliModelName, ProcessError, ProcessExit, ProcessOutput,
 };
 use symbiote_adapter_llm::{
-    BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, HttpStatusCode, ModelName,
-    OpenResponsesConfig, OpenResponsesWorkerPort, SystemInstructions, TransportError,
+    BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, HttpResponseBody, HttpStatusCode,
+    ModelName, OpenResponsesConfig, OpenResponsesWorkerPort, SystemInstructions, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -1159,6 +1159,18 @@ fn completed_llm_envelope(output_text: &str) -> String {
     .to_string()
 }
 
+fn push_staged_http_response(
+    shared: &SharedWorker<
+        OpenResponsesWorkerPort<FakeHttpTransport, symbiote_runtime::ManualClock>,
+    >,
+    status_code: HttpStatusCode,
+    raw_body: String,
+) {
+    let _ = HttpResponseBody::try_new(raw_body).map(|body| {
+        shared.0.borrow_mut().transport_mut().push_response(HttpResponse { status_code, body });
+    });
+}
+
 fn stage_llm_response(
     shared: &SharedWorker<
         OpenResponsesWorkerPort<FakeHttpTransport, symbiote_runtime::ManualClock>,
@@ -1175,8 +1187,7 @@ fn stage_llm_response(
         } else {
             payload.to_string()
         };
-        let body = completed_llm_envelope(&text);
-        shared.0.borrow_mut().transport_mut().push_json_ok(body);
+        push_staged_http_response(shared, HttpStatusCode::OK, completed_llm_envelope(&text));
         return;
     }
 
@@ -1185,23 +1196,22 @@ fn stage_llm_response(
             let _ = pre_cancel_on_running.insert(job);
         }
         1 => {
-            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
-                status_code: HttpStatusCode::REQUEST_TIMEOUT,
-                body: "timeout".to_owned(),
-            });
+            push_staged_http_response(
+                shared,
+                HttpStatusCode::REQUEST_TIMEOUT,
+                "timeout".to_owned(),
+            );
         }
-        2 => {
-            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
-                status_code: HttpStatusCode::const_new::<429>(),
-                body: "rate limited".to_owned(),
-            });
-        }
-        3 => {
-            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
-                status_code: HttpStatusCode::const_new::<500>(),
-                body: "server error".to_owned(),
-            });
-        }
+        2 => push_staged_http_response(
+            shared,
+            HttpStatusCode::const_new::<429>(),
+            "rate limited".to_owned(),
+        ),
+        3 => push_staged_http_response(
+            shared,
+            HttpStatusCode::const_new::<500>(),
+            "server error".to_owned(),
+        ),
         4 => {
             let err = match rng.next_usize_below(3) {
                 0 => TransportError::TimedOut("socket deadline".to_owned()),
@@ -1220,7 +1230,7 @@ fn stage_llm_response(
                 }]
             })
             .to_string();
-            shared.0.borrow_mut().transport_mut().push_json_ok(refusal);
+            push_staged_http_response(shared, HttpStatusCode::OK, refusal);
         }
         6 => {
             let api_err = if rng.chance_percent(50) {
@@ -1236,7 +1246,7 @@ fn stage_llm_response(
                     "error": { "message": "internal provider error" }
                 })
             };
-            shared.0.borrow_mut().transport_mut().push_json_ok(api_err.to_string());
+            push_staged_http_response(shared, HttpStatusCode::OK, api_err.to_string());
         }
         7 => {
             let incomplete = json!({
@@ -1245,7 +1255,7 @@ fn stage_llm_response(
                 "output": []
             })
             .to_string();
-            shared.0.borrow_mut().transport_mut().push_json_ok(incomplete);
+            push_staged_http_response(shared, HttpStatusCode::OK, incomplete);
         }
         8 => {
             let missing_text = json!({
@@ -1257,16 +1267,17 @@ fn stage_llm_response(
                 }]
             })
             .to_string();
-            shared.0.borrow_mut().transport_mut().push_json_ok(missing_text);
+            push_staged_http_response(shared, HttpStatusCode::OK, missing_text);
         }
         9 | 10 => {
             let bad_text = build_envelope_validation_fault_text(rng);
-            let body = completed_llm_envelope(&bad_text);
-            shared.0.borrow_mut().transport_mut().push_json_ok(body);
+            push_staged_http_response(
+                shared,
+                HttpStatusCode::OK,
+                completed_llm_envelope(&bad_text),
+            );
         }
-        _ => {
-            shared.0.borrow_mut().transport_mut().push_json_ok("<<<not-json>>>");
-        }
+        _ => push_staged_http_response(shared, HttpStatusCode::OK, "<<<not-json>>>".to_owned()),
     }
 }
 

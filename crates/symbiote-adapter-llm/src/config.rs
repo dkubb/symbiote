@@ -2,7 +2,11 @@
 
 use core::fmt;
 use core::net::Ipv6Addr;
+use core::num::NonZeroU16;
 use core::str::FromStr;
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View};
 
 verin::verus! {
     /// Default per-request HTTP timeout in seconds (`60`).
@@ -41,14 +45,46 @@ impl fmt::Display for BearerTokenError {
 
 impl core::error::Error for BearerTokenError {}
 
-/// Sealed, redacted bearer authentication token (`1..=4096` printable single-line bytes).
-///
-/// Always formats as `"BearerToken(<redacted>)"` in [`fmt::Debug`], omits
-/// [`fmt::Display`] and [`serde::Serialize`] so credentials never leak into
-/// logs or serialized JSON, and exposes raw bytes only via
-/// [`BearerToken::expose_secret`].
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct BearerToken(ValidBearerToken);
+verin::verus! {
+    /// Sealed, redacted bearer authentication token (`1..=4096` printable single-line bytes).
+    ///
+    /// Always formats as `"BearerToken(<redacted>)"` in [`fmt::Debug`], omits
+    /// [`fmt::Display`] and [`serde::Serialize`] so credentials never leak into
+    /// logs or serialized JSON, and exposes raw bytes only via
+    /// [`BearerToken::expose_secret`].
+    #[derive(PartialEq, Eq, Hash)]
+    pub struct BearerToken(ValidBearerToken);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for BearerToken {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl BearerToken {
+        /// Explicitly borrow the underlying secret token string for transport wire encoding.
+        #[inline]
+        #[must_use]
+        pub fn expose_secret(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 4096,
+        {
+            self.0.as_str()
+        }
+    }
+}
+
+impl Clone for BearerToken {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 impl BearerToken {
     /// Validate `raw` and construct a sealed [`BearerToken`].
@@ -63,13 +99,6 @@ impl BearerToken {
         ValidBearerToken::try_new(raw.into())
             .map(Self)
             .map_err(|err| BearerTokenError(err.to_string()))
-    }
-
-    /// Explicitly borrow the underlying secret token string for transport wire encoding.
-    #[inline]
-    #[must_use]
-    pub fn expose_secret(&self) -> &str {
-        self.0.as_str()
     }
 }
 
@@ -307,9 +336,49 @@ impl EndpointUrl {
 pub use symbiote_provider_contract::ModelName;
 
 /// Bounded HTTP request timeout in seconds (`1..=600`).
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<TimeoutSecs>` carries zero size overhead.
 #[verin::domain(1..=600)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TimeoutSecs(u16);
+pub struct TimeoutSecs(NonZeroU16);
+
+const _: () = assert!(core::mem::size_of::<Option<TimeoutSecs>>() == core::mem::size_of::<u16>());
+
+verin::verus! {
+    impl TimeoutSecs {
+        /// Return the underlying timeout duration in seconds (`1..=600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 600,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the timeout duration in milliseconds (`1_000..=600_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_millis(self) -> (out: u64)
+            ensures
+                out == self@ * 1_000,
+                1_000 <= out && out <= 600_000,
+        {
+            (self.as_u16() as u64) * 1_000
+        }
+    }
+
+    pub(crate) fn timeout_secs_from_u16(raw: u16) -> (out: Option<TimeoutSecs>)
+        ensures
+            (1 <= raw && raw <= MAX_TIMEOUT_SECS) <==> out is Some,
+            out matches Some(val) ==> val@ == raw,
+    {
+        let nz = NonZeroU16::new(raw)?;
+        TimeoutSecs::try_new(nz).ok()
+    }
+}
 
 const fn default_timeout_secs() -> TimeoutSecs {
     TimeoutSecs::const_new::<DEFAULT_TIMEOUT_SECS>()

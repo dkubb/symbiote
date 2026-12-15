@@ -1,5 +1,6 @@
 //! Anti-Corruption Layer and `WorkerPort` implementation for `OpenResponses` `/responses`.
 
+use core::num::NonZeroU16;
 use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::PatternId;
@@ -13,7 +14,7 @@ use symbiote_runtime::{
     WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
-use crate::config::{OpenResponsesConfig, SystemInstructions, TimeoutSecs};
+use crate::config::{OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16};
 use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
@@ -107,7 +108,8 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
         return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
     }
 
-    let Ok(response_dto) = serde_json::from_str::<ResponsesResponseDto>(&response.body) else {
+    let Ok(response_dto) = serde_json::from_str::<ResponsesResponseDto>(response.body.as_str())
+    else {
         return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
     };
 
@@ -152,7 +154,7 @@ verin::verus! {
             },
     {
         match transport_cap {
-            Some(cap) if *cap.as_inner() < *config_timeout.as_inner() => cap,
+            Some(cap) if cap.as_u16() < config_timeout.as_u16() => cap,
             _ => config_timeout,
         }
     }
@@ -163,7 +165,7 @@ verin::verus! {
             out == timeout@ * 1_000,
             1_000 <= out && out <= 600_000,
     {
-        (*timeout.as_inner() as u64) * 1_000
+        timeout.as_millis()
     }
 
     #[expect(
@@ -187,7 +189,7 @@ verin::verus! {
         }
         let ceil_secs = ((remaining_ms + 999) / 1_000) as u16;
         let clamped = if ceil_secs < 1 { 1u16 } else { ceil_secs };
-        TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
+        timeout_secs_from_u16(clamped).unwrap_or(ceiling)
     }
 }
 
@@ -229,10 +231,16 @@ impl UnconfirmedHttpStop {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCancelState {
+    Active,
+    Cancelled,
+}
+
 #[derive(Debug)]
 struct PendingHttpJob {
     job: DispatchedJob<String>,
-    cancelled: bool,
+    cancel_state: PendingCancelState,
 }
 
 /// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses` `/responses` endpoint.
@@ -431,14 +439,14 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
 impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerPort<T, C> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingHttpJob { job, cancelled: false });
+        self.pending.push_back(PendingHttpJob { job, cancel_state: PendingCancelState::Active });
         Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId) {
         for entry in &mut self.pending {
             if entry.job.job_id == job {
-                entry.cancelled = true;
+                entry.cancel_state = PendingCancelState::Cancelled;
             }
         }
     }
@@ -455,7 +463,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         }
 
         let entry = self.pending.pop_front()?;
-        if entry.cancelled {
+        if entry.cancel_state == PendingCancelState::Cancelled {
             self.reports.push_back(WorkerReport::Failed {
                 job: entry.job.job_id,
                 reason: FailureKind::Cancelled,
@@ -535,6 +543,36 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
 
 const MAX_STOPPING_CANCEL_ATTEMPTS: u16 = 16;
 
+#[verin::domain(1..=16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct StoppingCancelAttempts(NonZeroU16);
+
+impl StoppingCancelAttempts {
+    const MAX: Self = Self::const_new::<MAX_STOPPING_CANCEL_ATTEMPTS>();
+}
+
+verin::verus! {
+    impl StoppingCancelAttempts {
+        const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 16,
+        {
+            self.as_inner().get()
+        }
+
+        fn decrement(self) -> (out: Option<Self>)
+            ensures
+                self@ == 1 <==> out is None,
+                out matches Some(next) ==> next@ == self@ - 1 && 1 <= next@ && next@ < 16,
+        {
+            let prev = self.as_u16() - 1;
+            let nz = NonZeroU16::new(prev)?;
+            Self::try_new(nz).ok()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpStopReason {
     Cancelled,
@@ -567,7 +605,7 @@ impl HttpStopReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveExchangeState {
     Running,
-    Stopping { reason: HttpStopReason, attempts_remaining: u16 },
+    Stopping { reason: HttpStopReason, attempts_remaining: StoppingCancelAttempts },
     UnconfirmedStop { reason: HttpStopReason },
 }
 
@@ -611,7 +649,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             }
             self.state = LiveExchangeState::Stopping {
                 reason: HttpStopReason::TimedOut,
-                attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                attempts_remaining: StoppingCancelAttempts::MAX,
             };
             return None;
         }
@@ -642,7 +680,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                     };
                     self.state = LiveExchangeState::Stopping {
                         reason: stop_reason,
-                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                        attempts_remaining: StoppingCancelAttempts::MAX,
                     };
                     None
                 }
@@ -692,8 +730,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => {}
         }
 
-        *attempts_remaining = attempts_remaining.saturating_sub(1);
-        if *attempts_remaining == 0 {
+        if let Some(next) = attempts_remaining.decrement() {
+            *attempts_remaining = next;
+        } else {
             let parked_reason = *reason;
             self.state = LiveExchangeState::UnconfirmedStop { reason: parked_reason };
         }
@@ -1010,8 +1049,9 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                 ref mut attempts_remaining,
             } => {
                 if live.handle.cancel().is_err() {
-                    *attempts_remaining = attempts_remaining.saturating_sub(1);
-                    if *attempts_remaining == 0 {
+                    if let Some(next) = attempts_remaining.decrement() {
+                        *attempts_remaining = next;
+                    } else {
                         live.state = LiveExchangeState::UnconfirmedStop {
                             reason: HttpStopReason::Cancelled,
                         };
@@ -1023,7 +1063,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                 if live.handle.cancel().is_err() {
                     live.state = LiveExchangeState::Stopping {
                         reason: HttpStopReason::Cancelled,
-                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                        attempts_remaining: StoppingCancelAttempts::MAX,
                     };
                     return;
                 }

@@ -717,7 +717,11 @@ mod sim_http_transport {
         #[test]
         fn enqueues_both_response_and_error_variants_in_fifo_order() -> Result<(), String> {
             let req = sample_request("{\"ok\":true}")?;
-            let resp = HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
+            let resp = HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: symbiote_adapter_llm::HttpResponseBody::try_new("done".to_owned())
+                    .map_err(|e| e.to_string())?,
+            };
             let err = TransportError::IoFailed("drop".to_owned());
 
             let mut transport = SimHttpTransport::new();
@@ -754,8 +758,11 @@ mod sim_http_transport {
             #[test]
             fn replays_scripted_responses_and_errors_and_records_requests() -> Result<(), String> {
                 let req = sample_request("{\"ok\":true}")?;
-                let resp =
-                    HttpResponse { status_code: HttpStatusCode::OK, body: "done".to_owned() };
+                let resp = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: symbiote_adapter_llm::HttpResponseBody::try_new("done".to_owned())
+                        .map_err(|e| e.to_string())?,
+                };
                 let mut transport = SimHttpTransport::new();
                 transport.push_result(Ok(resp.clone()));
                 transport.push_result(Err(TransportError::IoFailed("drop".to_owned())));
@@ -776,8 +783,11 @@ mod sim_http_transport {
             fn advances_shared_queue_and_records_on_parent() -> Result<(), String> {
                 let req_a = sample_request("{\"req\":1}")?;
                 let req_b = sample_request("{\"req\":2}")?;
-                let resp =
-                    HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
+                let resp = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: symbiote_adapter_llm::HttpResponseBody::try_new("first".to_owned())
+                        .map_err(|e| e.to_string())?,
+                };
                 let err = TransportError::IoFailed("second".to_owned());
 
                 let mut parent = SimHttpTransport::new();
@@ -801,8 +811,11 @@ mod sim_http_transport {
             {
                 let req_a = sample_request("{\"req\":1}")?;
                 let req_b = sample_request("{\"req\":2}")?;
-                let resp =
-                    HttpResponse { status_code: HttpStatusCode::OK, body: "first".to_owned() };
+                let resp = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: symbiote_adapter_llm::HttpResponseBody::try_new("first".to_owned())
+                        .map_err(|e| e.to_string())?,
+                };
                 let err = TransportError::IoFailed("second".to_owned());
 
                 let mut parent = SimHttpTransport::new();

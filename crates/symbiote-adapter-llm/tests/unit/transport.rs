@@ -1,3 +1,4 @@
+use core::num::NonZeroU16;
 use core::str::FromStr;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -11,12 +12,25 @@ use symbiote_adapter_cli::{
 };
 
 use super::{
-    CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
-    HttpHeaderPlainValue, HttpHeaderValue, HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode,
-    HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest,
-    ThreadedHttpTransportSpawner, TransportError,
+    CurlBudgetMode, CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
+    HttpHeaderPlainValue, HttpHeaderValue, HttpHeaders, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS,
+    MAX_HTTP_RESPONSE_BODY_BYTES, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
+    cli_timeout_from_u16,
 };
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
+
+fn try_body(raw: impl Into<String>) -> Option<HttpResponseBody> {
+    HttpResponseBody::try_new(raw.into()).ok()
+}
+
+fn push_ok_body(transport: &mut FakeHttpTransport, raw: impl Into<String>) {
+    let body = HttpResponseBody::try_new(raw.into());
+    assert!(body.is_ok());
+    if let Ok(body) = body {
+        transport.push_json_ok(body);
+    }
+}
 
 fn sample_request(headers: Vec<HttpHeader>, body: &str) -> Option<HttpRequest> {
     let url = EndpointUrl::from_str("https://api.example.com/v1/responses").ok()?;
@@ -42,9 +56,18 @@ mod http_status_code {
         assert!(!HttpStatusCode::const_new::<199>().is_success());
         assert!(!HttpStatusCode::const_new::<300>().is_success());
 
-        assert!(HttpStatusCode::try_new(99).is_err());
-        assert!(HttpStatusCode::try_new(600).is_err());
+        assert!(NonZeroU16::new(99).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err()));
+        assert!(NonZeroU16::new(600).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err()));
         assert!(schemars::schema_for!(HttpStatusCode).as_object().is_some());
+
+        assert!(HttpResponseBody::try_new(String::new()).is_ok());
+        assert!(HttpResponseBody::try_new("x".repeat(MAX_HTTP_RESPONSE_BODY_BYTES + 1)).is_err());
+        assert_eq!(cli_timeout_from_u16(0), None);
+        assert_eq!(
+            cli_timeout_from_u16(1).map(symbiote_adapter_cli::CliTimeoutSecs::as_u16),
+            Some(1)
+        );
+        assert_eq!(cli_timeout_from_u16(3_601), None);
     }
 }
 
@@ -213,11 +236,13 @@ mod fake_http_transport {
         assert_eq!(transport.remaining(), 0);
         assert_eq!(transport.recorded(), []);
 
-        transport.push_json_ok(r#"{"id":"r1"}"#);
-        transport.push_response(HttpResponse {
-            status_code: HttpStatusCode::const_new::<503>(),
-            body: "busy".to_owned(),
-        });
+        push_ok_body(&mut transport, r#"{"id":"r1"}"#);
+        if let Some(body) = try_body("busy") {
+            transport.push_response(HttpResponse {
+                status_code: HttpStatusCode::const_new::<503>(),
+                body,
+            });
+        }
         transport.push_error(TransportError::TimedOut("slow".to_owned()));
         assert_eq!(transport.remaining(), 3);
 
@@ -225,19 +250,18 @@ mod fake_http_transport {
             .zip(sample_request(vec![], r#"{"b":2}"#))
             .zip(sample_request(vec![], r#"{"c":3}"#))
             .zip(sample_request(vec![], r#"{"d":4}"#))
-            .map(|(((req_a, req_b), req_c), req_d)| {
+            .zip(try_body(r#"{"id":"r1"}"#))
+            .zip(try_body("busy"))
+            .map(|(((((req_a, req_b), req_c), req_d), body_r1), body_busy)| {
                 assert_eq!(
                     transport.post_json(&req_a),
-                    Ok(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: r#"{"id":"r1"}"#.to_owned(),
-                    })
+                    Ok(HttpResponse { status_code: HttpStatusCode::OK, body: body_r1 })
                 );
                 assert_eq!(
                     transport.post_json(&req_b),
                     Ok(HttpResponse {
                         status_code: HttpStatusCode::const_new::<503>(),
-                        body: "busy".to_owned(),
+                        body: body_busy,
                     })
                 );
                 assert_eq!(
@@ -250,11 +274,13 @@ mod fake_http_transport {
             });
         assert_eq!(checked, Some(()));
 
-        let preloaded = FakeHttpTransport::with_responses([Ok(HttpResponse {
-            status_code: HttpStatusCode::const_new::<201>(),
-            body: "created".to_owned(),
-        })]);
-        assert_eq!(preloaded.remaining(), 1);
+        if let Some(body) = try_body("created") {
+            let preloaded = FakeHttpTransport::with_responses([Ok(HttpResponse {
+                status_code: HttpStatusCode::const_new::<201>(),
+                body,
+            })]);
+            assert_eq!(preloaded.remaining(), 1);
+        }
     }
 }
 
@@ -395,11 +421,11 @@ mod curl_http_transport {
                     .map(|req| {
                         let resp = transport.post_json(&req);
                         assert_eq!(
-                            resp,
-                            Ok(HttpResponse {
-                                status_code: HttpStatusCode::OK,
-                                body: "{\"id\":\"resp_1\",\"status\":\"completed\"}".to_owned(),
-                            })
+                            resp.as_ref().map(|r| (r.status_code, r.body.as_str())),
+                            Ok((
+                                HttpStatusCode::OK,
+                                "{\"id\":\"resp_1\",\"status\":\"completed\"}"
+                            ))
                         );
 
                         let specs = transport.runner().recorded();
@@ -508,11 +534,11 @@ mod curl_http_transport {
                     .map(|req| {
                         let resp = transport.post_json(&req);
                         assert_eq!(
-                            resp,
-                            Ok(HttpResponse {
-                                status_code: HttpStatusCode::OK,
-                                body: "{\"id\":\"resp_max\",\"status\":\"completed\"}".to_owned(),
-                            })
+                            resp.as_ref().map(|r| (r.status_code, r.body.as_str())),
+                            Ok((
+                                HttpStatusCode::OK,
+                                "{\"id\":\"resp_max\",\"status\":\"completed\"}"
+                            ))
                         );
                         let recorded = transport.runner().recorded();
                         assert_eq!(recorded.len(), 1);
@@ -835,11 +861,14 @@ mod curl_http_transport {
                     if let Ok(mut handle) = ok_call {
                         assert_eq!(handle.try_poll(), Ok(None));
                         assert_eq!(
-                            handle.try_poll(),
-                            Ok(Some(HttpResponse {
-                                status_code: HttpStatusCode::OK,
-                                body: "{\"id\":\"r1\",\"status\":\"completed\"}".to_owned(),
-                            }))
+                            handle
+                                .try_poll()
+                                .as_ref()
+                                .map(|o| o.as_ref().map(|r| (r.status_code, r.body.as_str()))),
+                            Ok(Some((
+                                HttpStatusCode::OK,
+                                "{\"id\":\"r1\",\"status\":\"completed\"}"
+                            )))
                         );
                     }
 
@@ -887,10 +916,9 @@ mod threaded_http_transport_spawner {
             {
                 let _ = rx.recv();
             }
-            Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: request.body.as_str().to_owned(),
-            })
+            let body = HttpResponseBody::try_new(request.body.as_str().to_owned())
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
         }
     }
 
@@ -970,8 +998,8 @@ mod threaded_http_transport_spawner {
     #[test]
     fn advances_fake_http_transport_queue_and_records_requests_without_aliasing_clones() {
         let mut base_fake = FakeHttpTransport::new();
-        base_fake.push_json_ok(r#"{"value":"A"}"#);
-        base_fake.push_json_ok(r#"{"value":"B"}"#);
+        push_ok_body(&mut base_fake, r#"{"value":"A"}"#);
+        push_ok_body(&mut base_fake, r#"{"value":"B"}"#);
         let mut sync_clone = base_fake.clone();
 
         let mut spawner = ThreadedHttpTransportSpawner::new(base_fake);
@@ -1015,8 +1043,8 @@ mod threaded_http_transport_spawner {
     #[test]
     fn shares_scripted_queue_and_recorded_requests_through_shared_transport() {
         let mut fake = FakeHttpTransport::new();
-        fake.push_json_ok(r#"{"id":"first"}"#);
-        fake.push_json_ok(r#"{"id":"second"}"#);
+        push_ok_body(&mut fake, r#"{"id":"first"}"#);
+        push_ok_body(&mut fake, r#"{"id":"second"}"#);
         let shared = super::super::SharedHttpTransport::new(fake);
         let mut spawner = ThreadedHttpTransportSpawner::new(shared.clone());
 
@@ -1030,8 +1058,10 @@ mod threaded_http_transport_spawner {
                 if let (Ok(mut handle_1), Ok(mut handle_2)) = (h1, h2) {
                     let resp_1 = poll_http_until_done(&mut handle_1, Duration::from_secs(5));
                     let resp_2 = poll_http_until_done(&mut handle_2, Duration::from_secs(5));
-                    let mut bodies =
-                        vec![resp_1.map_or_default(|r| r.body), resp_2.map_or_default(|r| r.body)];
+                    let mut bodies = vec![
+                        resp_1.map_or_else(|_| String::new(), |r| r.body.into_inner()),
+                        resp_2.map_or_else(|_| String::new(), |r| r.body.into_inner()),
+                    ];
                     bodies.sort();
                     assert_eq!(
                         bodies,
@@ -1096,9 +1126,9 @@ mod threaded_http_transport_spawner {
         use std::sync::mpsc;
 
         let mut fake = FakeHttpTransport::new();
-        fake.push_json_ok(r#"{"id":"blocker"}"#);
-        fake.push_json_ok(r#"{"id":"first"}"#);
-        fake.push_json_ok(r#"{"id":"second"}"#);
+        push_ok_body(&mut fake, r#"{"id":"blocker"}"#);
+        push_ok_body(&mut fake, r#"{"id":"first"}"#);
+        push_ok_body(&mut fake, r#"{"id":"second"}"#);
         let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
         let (after_pre_lock_tx, after_pre_lock_rx) = mpsc::sync_channel::<()>(1);
@@ -1274,34 +1304,33 @@ mod threaded_http_transport_spawner {
     fn threaded_http_handle_waits_for_drop_completion_on_normal_response() {
         use std::sync::mpsc;
 
-        let checked = sample_request(Vec::new(), r#"{"req":"drop-ok"}"#).map(|req| {
-            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
-            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-            let expected = HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: r#"{"after":"drop"}"#.to_owned(),
-            };
-            let transport = DropBlockingTransport {
-                run_entered_tx: None,
-                return_response: Some(expected.clone()),
-                _drop_gate: None,
-                pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
-                    entered_tx,
-                    release_rx: Mutex::new(Some(release_rx)),
-                }))),
-            };
-            let mut spawner = ThreadedHttpTransportSpawner::new(transport);
-            let handle = spawner.spawn_post_json(&req);
-            assert!(handle.is_ok());
-            if let Ok(mut h) = handle {
-                assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                assert_eq!(h.try_poll(), Ok(None));
-                assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
-                let _ = release_tx.send(());
-                let result = poll_http_until_done(&mut h, Duration::from_secs(5));
-                assert_eq!(result, Ok(expected));
-            }
-        });
+        let checked = sample_request(Vec::new(), r#"{"req":"drop-ok"}"#)
+            .zip(try_body(r#"{"after":"drop"}"#))
+            .map(|(req, body)| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = HttpResponse { status_code: HttpStatusCode::OK, body };
+                let transport = DropBlockingTransport {
+                    run_entered_tx: None,
+                    return_response: Some(expected.clone()),
+                    _drop_gate: None,
+                    pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                };
+                let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+                let handle = spawner.spawn_post_json(&req);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.try_poll(), Ok(None));
+                    assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
+                    let _ = release_tx.send(());
+                    let result = poll_http_until_done(&mut h, Duration::from_secs(5));
+                    assert_eq!(result, Ok(expected));
+                }
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -1341,37 +1370,36 @@ mod threaded_http_transport_spawner {
         super::super::reap_joined_http_worker(&closed_rx, &unused_exited_tx);
         assert!(unused_exited_rx.try_recv().is_err());
 
-        let checked = sample_request(Vec::new(), r#"{"req":"tls-drop"}"#).map(|req| {
-            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
-            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-            let expected = HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: r#"{"after":"tls-drop"}"#.to_owned(),
-            };
-            let transport = TlsDropBlockingTransport {
-                pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
-                    entered_tx,
-                    release_rx: Mutex::new(Some(release_rx)),
-                }))),
-                response: expected.clone(),
-            };
-            let mut spawner = ThreadedHttpTransportSpawner::new(transport);
-            let handle = spawner.spawn_post_json(&req);
-            assert!(handle.is_ok());
-            if let Ok(mut h) = handle {
-                assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
-                assert_eq!(h.try_poll(), Ok(None));
-                assert!(h.cancel().is_err());
-                let _ = release_tx.send(());
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while h.poll_stop_status() != super::super::HttpStopStatus::ConfirmedStopped {
-                    assert!(Instant::now() < deadline);
-                    thread::sleep(Duration::from_millis(1));
+        let checked = sample_request(Vec::new(), r#"{"req":"tls-drop"}"#)
+            .zip(try_body(r#"{"after":"tls-drop"}"#))
+            .map(|(req, body)| {
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let expected = HttpResponse { status_code: HttpStatusCode::OK, body };
+                let transport = TlsDropBlockingTransport {
+                    pending_gate: Arc::new(Mutex::new(Some(HttpDropGate {
+                        entered_tx,
+                        release_rx: Mutex::new(Some(release_rx)),
+                    }))),
+                    response: expected.clone(),
+                };
+                let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+                let handle = spawner.spawn_post_json(&req);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(h.poll_stop_status(), super::super::HttpStopStatus::StillRunning);
+                    assert_eq!(h.try_poll(), Ok(None));
+                    assert!(h.cancel().is_err());
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != super::super::HttpStopStatus::ConfirmedStopped {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(h.cancel(), Ok(()));
                 }
-                assert_eq!(h.cancel(), Ok(()));
-            }
-        });
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -1399,7 +1427,9 @@ mod threaded_http_transport_spawner {
             budget_ms: u64,
         ) -> Result<HttpResponse, TransportError> {
             self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
-            Ok(HttpResponse { status_code: HttpStatusCode::OK, body: r#"{"ok":true}"#.to_owned() })
+            let body = HttpResponseBody::try_new(r#"{"ok":true}"#.to_owned())
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
         }
 
         fn post_json_cancellable_with_budget(
@@ -1520,7 +1550,9 @@ mod threaded_http_transport_spawner {
             budget_ms: u64,
         ) -> Result<HttpResponse, TransportError> {
             self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
-            Ok(HttpResponse { status_code: HttpStatusCode::OK, body: r#"{"ok":true}"#.to_owned() })
+            let body = HttpResponseBody::try_new(r#"{"ok":true}"#.to_owned())
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
         }
 
         fn post_json_cancellable_with_budget(
@@ -1718,11 +1750,11 @@ mod threaded_http_transport_spawner {
             assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), Some(10_000)), 4_000);
             assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), Some(750)), 750);
             assert_eq!(
-                super::super::curl_process_limit(750, Some(cap), true),
+                super::super::curl_process_limit(750, Some(cap), CurlBudgetMode::ExactBudget),
                 (symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>(), 750)
             );
             assert_eq!(
-                super::super::curl_process_limit(700, Some(cap30), false),
+                super::super::curl_process_limit(700, Some(cap30), CurlBudgetMode::WithGrace),
                 (symbiote_adapter_cli::CliTimeoutSecs::const_new::<6>(), 5_700)
             );
 
@@ -2246,7 +2278,7 @@ mod threaded_http_transport_spawner {
     fn post_json_cancellable_skips_execution_across_mutex_and_curl_wrappers() {
         let checked = sample_request(Vec::new(), r#"{"req":"check"}"#).map(|req| {
             let mut plain = FakeHttpTransport::new();
-            plain.push_json_ok(r#"{"never":true}"#);
+            push_ok_body(&mut plain, r#"{"never":true}"#);
             let already_cancelled = AtomicBool::new(true);
             assert_eq!(plain.post_json_cancellable(&req, &already_cancelled), Ok(None));
             assert_eq!(plain.recorded(), &[]);
@@ -2324,11 +2356,10 @@ mod threaded_http_transport_spawner {
             // Non-cancelled CurlHttpTransport::post_json_cancellable executes normally.
             let live_flag = AtomicBool::new(false);
             assert_eq!(
-                curl.post_json_cancellable(&req, &live_flag),
-                Ok(Some(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: "{\"id\":\"ok\"}".to_owned(),
-                }))
+                curl.post_json_cancellable(&req, &live_flag)
+                    .as_ref()
+                    .map(|o| o.as_ref().map(|r| (r.status_code, r.body.as_str()))),
+                Ok(Some((HttpStatusCode::OK, "{\"id\":\"ok\"}")))
             );
         });
         assert_eq!(checked, Some(()));
@@ -2412,56 +2443,58 @@ mod threaded_http_transport_spawner {
             }
         }
 
-        let checked = sample_request(vec![], "{}").map(|request| {
-            // Non-Clone synchronous ProcessRunner remains supported in CurlHttpTransport.
-            let mut non_clone = CurlHttpTransport::new(NonCloneRunner { calls: 0 });
-            assert_eq!(
-                non_clone.post_json(&request),
-                Ok(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: "{\"ok\":true}".to_owned(),
-                })
-            );
-            assert_eq!(non_clone.runner().calls, 1);
+        let checked =
+            sample_request(vec![], "{}").zip(try_body("{}")).map(|(request, empty_json_body)| {
+                // Non-Clone synchronous ProcessRunner remains supported in CurlHttpTransport.
+                let mut non_clone = CurlHttpTransport::new(NonCloneRunner { calls: 0 });
+                assert_eq!(
+                    non_clone
+                        .post_json(&request)
+                        .as_ref()
+                        .map(|r| (r.status_code, r.body.as_str())),
+                    Ok((HttpStatusCode::OK, "{\"ok\":true}"))
+                );
+                assert_eq!(non_clone.runner().calls, 1);
 
-            // Cloneable scripted FakeProcessRunner advances its queue and records specs.
-            let mut runner = FakeProcessRunner::new();
-            runner.push_stdout("{}\n200");
-            runner.push_stdout("{}\n408");
-            let mut wrapped = CurlHttpTransport::new(runner.clone());
-            let mut spawner = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(runner));
+                // Cloneable scripted FakeProcessRunner advances its queue and records specs.
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout("{}\n200");
+                runner.push_stdout("{}\n408");
+                let mut wrapped = CurlHttpTransport::new(runner.clone());
+                let mut spawner = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(runner));
 
-            let ok = HttpResponse { status_code: HttpStatusCode::OK, body: "{}".to_owned() };
-            let timeout = HttpResponse {
-                status_code: HttpStatusCode::REQUEST_TIMEOUT,
-                body: "{}".to_owned(),
-            };
+                let ok =
+                    HttpResponse { status_code: HttpStatusCode::OK, body: empty_json_body.clone() };
+                let timeout = HttpResponse {
+                    status_code: HttpStatusCode::REQUEST_TIMEOUT,
+                    body: empty_json_body,
+                };
 
-            let mut w1 = wrapped.prepare_threaded(&request);
-            let mut w2 = wrapped.prepare_threaded(&request);
-            assert_eq!(
-                w1.post_json_cancellable(&request, &AtomicBool::new(false)),
-                Ok(Some(ok.clone()))
-            );
-            assert_eq!(
-                w2.post_json_cancellable(&request, &AtomicBool::new(false)),
-                Ok(Some(timeout.clone()))
-            );
-            assert_eq!(wrapped.runner().recorded().len(), 2);
-            assert_eq!(wrapped.runner().remaining(), 0);
+                let mut w1 = wrapped.prepare_threaded(&request);
+                let mut w2 = wrapped.prepare_threaded(&request);
+                assert_eq!(
+                    w1.post_json_cancellable(&request, &AtomicBool::new(false)),
+                    Ok(Some(ok.clone()))
+                );
+                assert_eq!(
+                    w2.post_json_cancellable(&request, &AtomicBool::new(false)),
+                    Ok(Some(timeout.clone()))
+                );
+                assert_eq!(wrapped.runner().recorded().len(), 2);
+                assert_eq!(wrapped.runner().remaining(), 0);
 
-            // Through ThreadedHttpTransportSpawner, outcomes arrive in scripted order too.
-            if let (Ok(mut h1), Ok(mut h2)) =
-                (spawner.spawn_post_json(&request), spawner.spawn_post_json(&request))
-            {
-                let r1 = poll_http_until_done(&mut h1, Duration::from_secs(5));
-                let r2 = poll_http_until_done(&mut h2, Duration::from_secs(5));
-                assert_eq!(r1, Ok(ok));
-                assert_eq!(r2, Ok(timeout));
-            }
-            assert_eq!(spawner.transport().runner().recorded().len(), 2);
-            assert_eq!(spawner.transport().runner().remaining(), 0);
-        });
+                // Through ThreadedHttpTransportSpawner, outcomes arrive in scripted order too.
+                if let (Ok(mut h1), Ok(mut h2)) =
+                    (spawner.spawn_post_json(&request), spawner.spawn_post_json(&request))
+                {
+                    let r1 = poll_http_until_done(&mut h1, Duration::from_secs(5));
+                    let r2 = poll_http_until_done(&mut h2, Duration::from_secs(5));
+                    assert_eq!(r1, Ok(ok));
+                    assert_eq!(r2, Ok(timeout));
+                }
+                assert_eq!(spawner.transport().runner().recorded().len(), 2);
+                assert_eq!(spawner.transport().runner().remaining(), 0);
+            });
         assert_eq!(checked, Some(()));
     }
 
@@ -2545,9 +2578,11 @@ mod threaded_http_transport_spawner {
                 assert_eq!(handle.poll_stop_status(), HttpStopStatus::ConfirmedStopped);
                 assert_eq!(
                     handle.poll_stop_status(),
-                    HttpStopStatus::ConfirmedWithResponse(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: "{}".to_owned(),
+                    try_body("{}").map_or(HttpStopStatus::Inconclusive, |body| {
+                        HttpStopStatus::ConfirmedWithResponse(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body,
+                        })
                     })
                 );
             }
@@ -2652,14 +2687,16 @@ mod boxed_spawned_http_request {
 
             #[test]
             fn delegates_try_poll_to_inner_handle() {
-                let expected =
-                    HttpResponse { status_code: HttpStatusCode::OK, body: "ok".to_owned() };
-                let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
-                    poll_result: Ok(Some(expected.clone())),
-                    cancel_result: Ok(()),
-                    stop_status: HttpStopStatus::ConfirmedStopped,
-                }));
-                assert_eq!(boxed.try_poll(), Ok(Some(expected)));
+                let checked = try_body("ok").map(|body| {
+                    let expected = HttpResponse { status_code: HttpStatusCode::OK, body };
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(StubHttpHandle {
+                        poll_result: Ok(Some(expected.clone())),
+                        cancel_result: Ok(()),
+                        stop_status: HttpStopStatus::ConfirmedStopped,
+                    }));
+                    assert_eq!(boxed.try_poll(), Ok(Some(expected)));
+                });
+                assert_eq!(checked, Some(()));
             }
         }
 
@@ -2791,7 +2828,7 @@ mod shared_http_transport {
         #[test]
         fn reads_inner_state_without_exposing_mutable_access() {
             let mut fake = FakeHttpTransport::new();
-            fake.push_json_ok(r#"{"ok":true}"#);
+            push_ok_body(&mut fake, r#"{"ok":true}"#);
             let shared = SharedHttpTransport::new(fake);
             assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(1));
         }
@@ -2811,7 +2848,7 @@ mod shared_http_transport {
             fn clones_share_inner_state_and_immutable_ceiling() {
                 let ceiling = TimeoutSecs::const_new::<3>();
                 let mut fake = FakeHttpTransport::new();
-                fake.push_json_ok(r#"{"shared":true}"#);
+                push_ok_body(&mut fake, r#"{"shared":true}"#);
                 let shared = SharedHttpTransport::new(CappedFakeTransport {
                     ceiling: Some(ceiling),
                     inner: fake,
@@ -2853,7 +2890,7 @@ mod shared_http_transport {
             fn delegates_post_json_through_shared_mutex() {
                 let checked = sample_request(Vec::new(), r#"{"post":1}"#).map(|req| {
                     let mut fake = FakeHttpTransport::new();
-                    fake.push_json_ok(r#"{"res":1}"#);
+                    push_ok_body(&mut fake, r#"{"res":1}"#);
                     let mut shared = SharedHttpTransport::new(fake);
                     assert_eq!(
                         shared.post_json(&req).as_ref().map(|r| r.body.as_str()),
@@ -2872,7 +2909,7 @@ mod shared_http_transport {
             fn delegates_post_json_with_budget_and_rejects_zero_budget() {
                 let checked = sample_request(Vec::new(), r#"{"budget":1}"#).map(|req| {
                     let mut fake = FakeHttpTransport::new();
-                    fake.push_json_ok(r#"{"res":2}"#);
+                    push_ok_body(&mut fake, r#"{"res":2}"#);
                     let mut shared = SharedHttpTransport::new(fake);
                     assert!(matches!(
                         shared.post_json_with_budget(&req, 0),
@@ -2894,7 +2931,7 @@ mod shared_http_transport {
             fn delegates_post_json_cancellable_and_honors_cancelled_flag() {
                 let checked = sample_request(Vec::new(), r#"{"cancel":1}"#).map(|req| {
                     let mut fake = FakeHttpTransport::new();
-                    fake.push_json_ok(r#"{"res":3}"#);
+                    push_ok_body(&mut fake, r#"{"res":3}"#);
                     let mut shared = SharedHttpTransport::new(fake);
                     assert_eq!(
                         shared.post_json_cancellable(&req, &AtomicBool::new(true)),
@@ -2994,7 +3031,7 @@ mod shared_http_transport {
             fn delegates_post_json_cancellable_with_budget_through_shared_mutex() {
                 let checked = sample_request(Vec::new(), r#"{"cb":1}"#).map(|req| {
                     let mut fake = FakeHttpTransport::new();
-                    fake.push_json_ok(r#"{"res":4}"#);
+                    push_ok_body(&mut fake, r#"{"res":4}"#);
                     let mut shared = SharedHttpTransport::new(fake);
                     assert!(matches!(
                         shared.post_json_cancellable_with_budget(&req, 0, &AtomicBool::new(false),),
@@ -3019,7 +3056,7 @@ mod shared_http_transport {
             fn delegates_post_json_with_stop_handle_and_enforces_zero_budget() {
                 let checked = sample_request(Vec::new(), r#"{"stop":1}"#).map(|req| {
                     let mut fake = FakeHttpTransport::new();
-                    fake.push_json_ok(r#"{"res":5}"#);
+                    push_ok_body(&mut fake, r#"{"res":5}"#);
                     let mut shared = SharedHttpTransport::new(fake);
                     let flag = AtomicBool::new(false);
                     assert!(matches!(

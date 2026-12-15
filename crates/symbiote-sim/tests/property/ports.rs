@@ -910,7 +910,9 @@ mod sim_http_transport {
                 err_msg in "[a-z0-9]{1,16}",
             ) {
                 let req = prop_request("{\"ok\":true}")?;
-                let resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                let body = symbiote_adapter_llm::HttpResponseBody::try_new(body_out)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let resp = HttpResponse { status_code: HttpStatusCode::OK, body };
                 let err = TransportError::IoFailed(err_msg);
                 let mut transport = SimHttpTransport::new();
                 transport.push_result(Ok(resp.clone()));
@@ -950,7 +952,9 @@ mod sim_http_transport {
                 #[test]
                 fn replays_scripted_response_and_records_request(body_out in "[a-z0-9]{1,16}") {
                     let req = prop_request("{\"ok\":true}")?;
-                    let resp = HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                    let body = symbiote_adapter_llm::HttpResponseBody::try_new(body_out)
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    let resp = HttpResponse { status_code: HttpStatusCode::OK, body };
                     let mut transport = SimHttpTransport::new();
                     transport.push_result(Ok(resp.clone()));
                     prop_assert_eq!(transport.post_json(&req), Ok(resp));
@@ -970,8 +974,9 @@ mod sim_http_transport {
                 ) {
                     let req_a = prop_request("{\"req\":1}")?;
                     let req_b = prop_request("{\"req\":2}")?;
-                    let expected_resp =
-                        HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                    let body = symbiote_adapter_llm::HttpResponseBody::try_new(body_out)
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    let expected_resp = HttpResponse { status_code: HttpStatusCode::OK, body };
                     let expected_err = TransportError::IoFailed(err_msg);
 
                     let mut parent = SimHttpTransport::new();
@@ -998,8 +1003,9 @@ mod sim_http_transport {
                 ) {
                     let req_a = prop_request("{\"req\":1}")?;
                     let req_b = prop_request("{\"req\":2}")?;
-                    let expected_resp =
-                        HttpResponse { status_code: HttpStatusCode::OK, body: body_out };
+                    let body = symbiote_adapter_llm::HttpResponseBody::try_new(body_out)
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    let expected_resp = HttpResponse { status_code: HttpStatusCode::OK, body };
                     let expected_err = TransportError::IoFailed(err_msg);
 
                     let mut parent = SimHttpTransport::new();

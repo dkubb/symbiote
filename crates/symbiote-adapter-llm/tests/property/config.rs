@@ -1,3 +1,5 @@
+use core::num::NonZeroU16;
+
 use proptest::prelude::*;
 use verin::Predicate;
 
@@ -151,7 +153,12 @@ mod timeout_secs {
         #[test]
         fn try_new_matches_inclusive_range(raw in any::<u16>()) {
             let expected_ok = (1..=600).contains(&raw);
-            prop_assert_eq!(TimeoutSecs::try_new(raw).is_ok(), expected_ok);
+            let parsed = NonZeroU16::new(raw).and_then(|nz| TimeoutSecs::try_new(nz).ok());
+            prop_assert_eq!(parsed.is_some(), expected_ok);
+            if let Some(secs) = parsed {
+                prop_assert_eq!(secs.as_u16(), raw);
+                prop_assert_eq!(secs.as_millis(), u64::from(raw) * 1_000);
+            }
         }
     }
 }

@@ -1,10 +1,11 @@
+use core::num::NonZeroU16;
 use core::str::FromStr;
 
 use verin::Predicate;
 
 use super::{
     BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName,
-    OpenResponsesConfig, SystemInstructions, TimeoutSecs,
+    OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16,
 };
 
 mod bearer_token {
@@ -341,14 +342,32 @@ mod timeout_secs {
     fn validates_inclusive_range_1_to_600() {
         let min = TimeoutSecs::const_new::<1>();
         let max = TimeoutSecs::const_new::<600>();
-        assert_eq!(min.into_inner(), 1);
-        assert_eq!(max.into_inner(), 600);
+        assert_eq!(min.as_u16(), 1);
+        assert_eq!(max.as_u16(), 600);
+        assert_eq!(min.as_millis(), 1_000);
+        assert_eq!(max.as_millis(), 600_000);
         assert_eq!(min.to_string(), "1");
-        assert_eq!(TimeoutSecs::from_str("60").map(TimeoutSecs::into_inner), Ok(60));
-        assert_eq!(TimeoutSecs::try_from(60u16).map(TimeoutSecs::into_inner), Ok(60));
-        assert_eq!(TimeoutSecs::try_new(DEFAULT_TIMEOUT_SECS).map(TimeoutSecs::into_inner), Ok(60));
-        assert!(TimeoutSecs::try_new(0).as_ref().is_err_and(|e| !e.to_string().is_empty()));
-        assert!(TimeoutSecs::try_new(601).as_ref().is_err_and(|e| !e.to_string().is_empty()));
+        assert_eq!(TimeoutSecs::from_str("60").map(TimeoutSecs::as_u16), Ok(60));
+        assert_eq!(
+            NonZeroU16::new(60)
+                .and_then(|nz| TimeoutSecs::try_from(nz).ok())
+                .map(TimeoutSecs::as_u16),
+            Some(60)
+        );
+        assert_eq!(
+            NonZeroU16::new(DEFAULT_TIMEOUT_SECS)
+                .and_then(|nz| TimeoutSecs::try_new(nz).ok())
+                .map(TimeoutSecs::as_u16),
+            Some(60)
+        );
+        assert_eq!(timeout_secs_from_u16(0), None);
+        assert_eq!(timeout_secs_from_u16(DEFAULT_TIMEOUT_SECS).map(TimeoutSecs::as_u16), Some(60));
+        assert_eq!(timeout_secs_from_u16(601), None);
+        assert!(
+            NonZeroU16::new(601)
+                .map(TimeoutSecs::try_new)
+                .is_some_and(|res| res.as_ref().is_err_and(|e| !e.to_string().is_empty()))
+        );
         assert!(TimeoutSecs::from_str("not-a-num").is_err());
         assert!(schemars::schema_for!(TimeoutSecs).as_object().is_some());
     }
@@ -380,7 +399,7 @@ mod open_responses_config {
             .zip(SystemInstructions::from_str("Return strict JSON.").ok())
             .map(|(((url, model), token), instructions)| {
                 let base = OpenResponsesConfig::new(url, model);
-                assert_eq!(base.timeout_secs.into_inner(), DEFAULT_TIMEOUT_SECS);
+                assert_eq!(base.timeout_secs.as_u16(), DEFAULT_TIMEOUT_SECS);
                 assert_eq!(base.bearer_token, None);
                 assert_eq!(base.instructions, None);
                 assert_eq!(
@@ -400,7 +419,7 @@ mod open_responses_config {
                     });
                 assert!(configured.is_some());
                 if let Some(configured) = configured {
-                    assert_eq!(configured.timeout_secs.into_inner(), 30);
+                    assert_eq!(configured.timeout_secs.as_u16(), 30);
                     assert_eq!(
                         configured.base_url().as_str(),
                         "https://api.example.com/v1"
@@ -451,7 +470,7 @@ mod open_responses_config {
                     r#"{"base_url":"http://127.0.0.1:8080","model":"gpt-5.4"}"#,
                 );
                 assert_eq!(
-                    minimal.as_ref().map(|cfg| cfg.timeout_secs.into_inner()).ok(),
+                    minimal.as_ref().map(|cfg| cfg.timeout_secs.as_u16()).ok(),
                     Some(DEFAULT_TIMEOUT_SECS)
                 );
                 assert!(

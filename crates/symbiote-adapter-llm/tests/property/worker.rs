@@ -1,3 +1,5 @@
+use core::num::NonZeroU16;
+
 use proptest::prelude::*;
 use serde_json::json;
 use symbiote_context::{Context, EffectiveInput};
@@ -7,7 +9,7 @@ use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerRepo
 
 use super::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
 use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
-use crate::transport::{FakeHttpTransport, HttpResponse, HttpStatusCode};
+use crate::transport::{FakeHttpTransport, HttpResponse, HttpResponseBody, HttpStatusCode};
 
 mod open_responses_worker_port {
     use super::*;
@@ -34,7 +36,9 @@ mod open_responses_worker_port {
                 .to_string();
 
                 let mut transport = FakeHttpTransport::new();
-                transport.push_json_ok(body);
+                if let Ok(body) = HttpResponseBody::try_new(body) {
+                    transport.push_json_ok(body);
+                }
                 let mut port = OpenResponsesWorkerPort::new(
                     OpenResponsesConfig::new(url, model),
                     transport,
@@ -86,16 +90,18 @@ mod open_responses_worker_port {
         ) {
             let url = EndpointUrl::try_new("https://api.example.com/v1".to_owned());
             let model = ModelName::try_new("gpt-5.4".to_owned());
-            let status_code = HttpStatusCode::try_new(raw_status);
+            let status_code = NonZeroU16::new(raw_status)
+                .ok_or(())
+                .and_then(|nz| HttpStatusCode::try_new(nz).map_err(|_| ()));
+            let body = HttpResponseBody::try_new("error".to_owned());
             prop_assert!(url.is_ok());
             prop_assert!(model.is_ok());
             prop_assert!(status_code.is_ok());
-            if let (Ok(url), Ok(model), Ok(status_code)) = (url, model, status_code) {
+            prop_assert!(body.is_ok());
+            if let (Ok(url), Ok(model), Ok(status_code), Ok(body)) = (url, model, status_code, body)
+            {
                 let mut transport = FakeHttpTransport::new();
-                transport.push_response(HttpResponse {
-                    status_code,
-                    body: "error".to_owned(),
-                });
+                transport.push_response(HttpResponse { status_code, body });
                 let mut port = OpenResponsesWorkerPort::new(
                     OpenResponsesConfig::new(url, model),
                     transport,
@@ -146,7 +152,9 @@ mod open_responses_worker_port {
                 })
                 .to_string();
                 let mut transport = FakeHttpTransport::new();
-                transport.push_json_ok(body);
+                if let Ok(body) = HttpResponseBody::try_new(body) {
+                    transport.push_json_ok(body);
+                }
                 let job = DispatchedJob {
                     job_id,
                     scope: ROOT_SCOPE_ID,

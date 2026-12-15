@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU16;
 use core::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -16,9 +17,9 @@ use symbiote_adapter_cli::{
 use symbiote_adapter_llm::{
     BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
     FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse,
-    HttpStatusCode, HttpTransport, HttpTransportSpawner, ModelName, OpenResponsesConfig,
-    OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME, SpawnedHttpRequest, SystemInstructions,
-    TimeoutSecs, TransportError,
+    HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, ModelName,
+    OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
+    SpawnedHttpRequest, SystemInstructions, TimeoutSecs, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -85,6 +86,10 @@ fn single_step_workflow(cap: CapabilityId) -> Option<WorkflowNet<CapabilityId, G
     sequence(vec![cap]).ok()
 }
 
+fn response_body(raw: impl Into<String>) -> Option<HttpResponseBody> {
+    HttpResponseBody::try_new(raw.into()).ok()
+}
+
 fn completed_response_json(output_text: &str) -> String {
     json!({
         "id": "resp_scenario",
@@ -125,12 +130,12 @@ fn allm_01_coordinator_drives_open_responses_session_with_pattern_ref_splice() {
             .ok()?;
 
         let mut transport = FakeHttpTransport::new();
-        transport.push_json_ok(completed_response_json(
+        transport.push_json_ok(response_body(completed_response_json(
             r#"{"outcome":1,"context_delta":["planned"],"expansion":{"PatternRef":{"id":"core/review","version":1}}}"#,
-        ));
-        transport.push_json_ok(completed_response_json(
+        ))?);
+        transport.push_json_ok(response_body(completed_response_json(
             r#"{"outcome":1,"context_delta":["reviewed"],"expansion":null}"#,
-        ));
+        ))?);
 
         let mut coord = build_coordinator(cfg, transport, catalog, vec![pattern_id]);
         drop(
@@ -201,9 +206,10 @@ fn allm_02_coordinator_drives_open_responses_session_with_inline_workflow_splice
         });
 
         let mut transport = FakeHttpTransport::new();
-        transport.push_json_ok(completed_response_json(&first_payload.to_string()));
-        transport
-            .push_json_ok(completed_response_json(r#"{"outcome":1,"context_delta":["verified"]}"#));
+        transport.push_json_ok(response_body(completed_response_json(&first_payload.to_string()))?);
+        transport.push_json_ok(response_body(completed_response_json(
+            r#"{"outcome":1,"context_delta":["verified"]}"#,
+        ))?);
 
         let mut coord =
             build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
@@ -313,7 +319,7 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
             .zip(single_step_workflow(CapabilityId::const_new::<1>()))
             .and_then(|(cfg, wf)| {
                 let mut transport = FakeHttpTransport::new();
-                transport.push_json_ok(body);
+                transport.push_json_ok(response_body(body)?);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
                 let session_id = SessionId::try_new((idx as u64) + 10).ok()?;
@@ -349,30 +355,27 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
 #[test]
 fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() {
     let cases = [
-        Ok(HttpResponse {
-            status_code: HttpStatusCode::const_new::<429>(),
-            body: "rate limited".to_owned(),
-        }),
-        Ok(HttpResponse {
-            status_code: HttpStatusCode::const_new::<500>(),
-            body: "internal error".to_owned(),
-        }),
-        Err(TransportError::IoFailed("connection refused".to_owned())),
-        Ok(HttpResponse {
-            status_code: HttpStatusCode::OK,
-            body: json!({
+        response_body("rate limited")
+            .map(|body| Ok(HttpResponse { status_code: HttpStatusCode::const_new::<429>(), body })),
+        response_body("internal error")
+            .map(|body| Ok(HttpResponse { status_code: HttpStatusCode::const_new::<500>(), body })),
+        Some(Err(TransportError::IoFailed("connection refused".to_owned()))),
+        response_body(
+            json!({
                 "id": "resp_err",
                 "status": "failed",
                 "error": {"code": "server_error", "message": "upstream overloaded"}
             })
             .to_string(),
-        }),
+        )
+        .map(|body| Ok(HttpResponse { status_code: HttpStatusCode::OK, body })),
     ];
 
     for (idx, scripted) in cases.into_iter().enumerate() {
-        let checked = default_config()
+        let checked = scripted
+            .zip(default_config())
             .zip(single_step_workflow(CapabilityId::const_new::<1>()))
-            .and_then(|(cfg, wf)| {
+            .and_then(|((scripted, cfg), wf)| {
                 let transport = FakeHttpTransport::with_responses([scripted]);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
@@ -408,17 +411,16 @@ fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() 
 #[test]
 fn allm_05_http_408_and_transport_timeout_map_to_timed_out() {
     let cases = [
-        Ok(HttpResponse {
-            status_code: HttpStatusCode::REQUEST_TIMEOUT,
-            body: "request timeout".to_owned(),
-        }),
-        Err(TransportError::TimedOut("deadline exceeded".to_owned())),
+        response_body("request timeout")
+            .map(|body| Ok(HttpResponse { status_code: HttpStatusCode::REQUEST_TIMEOUT, body })),
+        Some(Err(TransportError::TimedOut("deadline exceeded".to_owned()))),
     ];
 
     for (idx, scripted) in cases.into_iter().enumerate() {
-        let checked = default_config()
+        let checked = scripted
+            .zip(default_config())
             .zip(single_step_workflow(CapabilityId::const_new::<1>()))
-            .and_then(|(cfg, wf)| {
+            .and_then(|((scripted, cfg), wf)| {
                 let transport = FakeHttpTransport::with_responses([scripted]);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
@@ -457,7 +459,9 @@ fn allm_06_pre_execution_cancel_avoids_sending_http_request() {
         .zip(single_step_workflow(CapabilityId::const_new::<1>()))
         .and_then(|(cfg, wf)| {
             let mut transport = FakeHttpTransport::new();
-            transport.push_json_ok(completed_response_json(r#"{"outcome":1,"context_delta":[]}"#));
+            transport.push_json_ok(response_body(completed_response_json(
+                r#"{"outcome":1,"context_delta":[]}"#,
+            ))?);
             let mut coord =
                 build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
             drop(
@@ -522,7 +526,7 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
             transport.post_json(&req),
             Ok(HttpResponse {
                 status_code: HttpStatusCode::OK,
-                body: "{\"id\":\"r1\",\"status\":\"completed\"}".to_owned(),
+                body: response_body("{\"id\":\"r1\",\"status\":\"completed\"}")?,
             })
         );
 
@@ -563,10 +567,15 @@ fn allm_08_validated_config_types_enforce_bounds_and_normalize_responses_url() {
     assert!(ModelName::try_new("   ".to_owned()).is_err());
     assert!(ModelName::try_new("bad model!".to_owned()).is_err());
 
-    assert_eq!(TimeoutSecs::try_new(1).map(TimeoutSecs::into_inner), Ok(1));
-    assert_eq!(TimeoutSecs::try_new(600).map(TimeoutSecs::into_inner), Ok(600));
-    assert!(TimeoutSecs::try_new(0).is_err());
-    assert!(TimeoutSecs::try_new(601).is_err());
+    assert_eq!(
+        NonZeroU16::new(1).and_then(|nz| TimeoutSecs::try_new(nz).ok()).map(TimeoutSecs::as_u16),
+        Some(1)
+    );
+    assert_eq!(
+        NonZeroU16::new(600).and_then(|nz| TimeoutSecs::try_new(nz).ok()).map(TimeoutSecs::as_u16),
+        Some(600)
+    );
+    assert!(NonZeroU16::new(601).is_some_and(|nz| TimeoutSecs::try_new(nz).is_err()));
 }
 
 fn drive_concurrent_until_terminal<W: symbiote_runtime::WorkerPort<String>>(
@@ -628,10 +637,11 @@ impl HttpTransport for BarrierParallelHttpTransport {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let body = request.body.as_str();
         if body.contains("CapabilityId: 1\\n") || body.contains("CapabilityId: 4\\n") {
-            return Ok(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
-            });
+            let resp_body = HttpResponseBody::try_new(completed_response_json(
+                r#"{"outcome":1,"context_delta":[]}"#,
+            ))
+            .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            return Ok(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body });
         }
         let _ = self.barrier.wait();
         let _ = self.reached_barrier.fetch_add(1, Ordering::AcqRel);
@@ -641,12 +651,11 @@ impl HttpTransport for BarrierParallelHttpTransport {
             let _ = rx.recv();
         }
         let delta = if body.contains("CapabilityId: 2\\n") { "http-a" } else { "http-b" };
-        Ok(HttpResponse {
-            status_code: HttpStatusCode::OK,
-            body: completed_response_json(&format!(
-                "{{\"outcome\":1,\"context_delta\":[\"{delta}\"]}}"
-            )),
-        })
+        let resp_body = HttpResponseBody::try_new(completed_response_json(&format!(
+            "{{\"outcome\":1,\"context_delta\":[\"{delta}\"]}}"
+        )))
+        .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+        Ok(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body })
     }
 }
 
@@ -766,12 +775,13 @@ impl HttpTransportSpawner for CancelScenarioHttpSpawner {
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
         let body = request.body.as_str();
         if body.contains("CapabilityId: 1\\n") {
+            let resp_body = HttpResponseBody::try_new(completed_response_json(
+                r#"{"outcome":1,"context_delta":[]}"#,
+            ))
+            .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
             return Ok(ControllableHttpHandle {
                 ready: Arc::new(AtomicBool::new(true)),
-                response: Some(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
-                }),
+                response: Some(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body }),
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
         }
@@ -782,12 +792,13 @@ impl HttpTransportSpawner for CancelScenarioHttpSpawner {
                 cancelled: Arc::clone(&self.held_cancelled),
             });
         }
+        let resp_body = HttpResponseBody::try_new(completed_response_json(
+            r#"{"outcome":1,"context_delta":["sibling-http"]}"#,
+        ))
+        .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
         Ok(ControllableHttpHandle {
             ready: Arc::clone(&self.sibling_ready),
-            response: Some(HttpResponse {
-                status_code: HttpStatusCode::OK,
-                body: completed_response_json(r#"{"outcome":1,"context_delta":["sibling-http"]}"#),
-            }),
+            response: Some(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body }),
             cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -973,7 +984,7 @@ fn recover_rejects_retained_llm_worker_from_another_session() {
         let make_ready = |session: SessionId, goal: &str, delta: &str| -> Option<LlmCoordinator> {
             let mut transport = FakeHttpTransport::new();
             let payload = format!(r#"{{"outcome":1,"context_delta":["{delta}"]}}"#);
-            transport.push_json_ok(completed_response_json(&payload));
+            transport.push_json_ok(response_body(completed_response_json(&payload))?);
             let mut coord = Coordinator::new(
                 InMemoryEventLogStore::new(),
                 InMemoryPatternCatalog::new(),
@@ -1062,10 +1073,11 @@ fn failed_cancel_and_failed_poll_do_not_admit_another_http_job() {
     impl SpawnedHttpRequest for RefusesCancel {
         fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
             if self.live.load(Ordering::SeqCst) == 0 {
-                return Ok(Some(HttpResponse {
-                    status_code: HttpStatusCode::OK,
-                    body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
-                }));
+                let resp_body = HttpResponseBody::try_new(completed_response_json(
+                    r#"{"outcome":1,"context_delta":[]}"#,
+                ))
+                .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+                return Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body }));
             }
             if self.poll_error && self.stops.load(Ordering::SeqCst) > 0 {
                 return Err(TransportError::IoFailed("poll unavailable".to_owned()));
@@ -1247,10 +1259,11 @@ fn allm_11_workers_embed_openai_strict_schema_matching_text_format() {
 
     let expected = symbiote_provider_contract::provider_response_openai_strict_schema();
     let marker = "Return only one JSON object matching this schema:\n";
-    let ok_body =
-        completed_response_json(r#"{"outcome":1,"context_delta":["llm-ok"],"expansion":null}"#);
+    let ok_body = response_body(completed_response_json(
+        r#"{"outcome":1,"context_delta":["llm-ok"],"expansion":null}"#,
+    ));
 
-    let checked = default_config().map(|cfg| {
+    let checked = default_config().zip(ok_body).map(|(cfg, ok_body)| {
         let mut sync_transport = FakeHttpTransport::new();
         sync_transport.push_json_ok(ok_body.clone());
         let mut sync_port = OpenResponsesWorkerPort::new(cfg.clone(), sync_transport, Vec::new());
