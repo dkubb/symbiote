@@ -73,6 +73,7 @@ mod selected_batch {
         let batch = SelectedBatch::try_new(vec![j2, j1]);
         assert!(batch.is_ok());
         if let Ok(batch) = batch {
+            assert_eq!(&*batch, &[j2, j1]);
             assert_eq!(batch.as_slice(), &[j2, j1]);
             assert_eq!(batch.as_ref(), &[j2, j1]);
             let borrowed: Vec<JobId> = (&batch).into_iter().copied().collect();
@@ -200,6 +201,8 @@ mod session_disposition {
         assert_eq!(checked, Some(()));
 
         // Standalone Serde holes from Astra audit must fail closed.
+        assert!(serde_json::from_str::<SelectedBatch>("123").is_err());
+        assert!(serde_json::from_str::<UnmatchedTokenBatch>("123").is_err());
         assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[]}"#).is_err());
         assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[1,1]}"#).is_err());
         assert!(serde_json::from_str::<SessionDisposition>(r#"{"Stuck":[]}"#).is_err());
