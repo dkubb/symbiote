@@ -855,6 +855,30 @@ Ignore `[fake](missing.md)`.
     assert!(parse_skill_frontmatter("---\nname: symbiote-demo\n---\n").is_err());
     assert!(parse_skill_frontmatter("---\ndescription: missing name\n---\n").is_err());
     assert!(parse_skill_frontmatter("---\nname: symbiote-demo\ndescription: ok\n").is_err());
+    assert!(parse_skill_frontmatter("---\n---\n").is_err());
+    assert!(parse_skill_frontmatter("---\n- not-a-mapping\n---\n").is_err());
+    assert!(parse_skill_frontmatter("---\nname: [unclosed\n---\n").is_err());
+    assert!(parse_skill_frontmatter("---\nname: 123\ndescription: ok\n---\n").is_err());
+    assert!(parse_skill_frontmatter("---\nname: \"   \"\ndescription: ok\n---\n").is_err());
+
+    let quoted_and_literal = "\
+---
+name: \"symbiote-quoted\"
+description: |
+  Line one
+  Line two
+---
+
+See [first](a.md?raw=1 \"title\") and [second](<b.md#frag>) and [mail](mailto:a@b.c) and [file](file:///tmp/x) and [hash](#top).
+Ignore unclosed `[still-code](ignored.md)
+";
+    let fm_quoted = parse_skill_frontmatter(quoted_and_literal)?;
+    assert_eq!(fm_quoted.name, "symbiote-quoted");
+    assert_eq!(fm_quoted.description, "Line one\nLine two");
+    assert_eq!(
+        extract_relative_markdown_links(quoted_and_literal),
+        vec![(8, "a.md".to_owned()), (8, "b.md".to_owned())]
+    );
     Ok(())
 }
 

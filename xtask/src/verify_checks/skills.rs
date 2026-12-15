@@ -3,8 +3,41 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::collect_files;
+
+use super::xtask_docs::{is_closing_fence, parse_opening_fence};
+
+static SKILL_DIR_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^symbiote-[a-z0-9-]{1,128}$").expect("SKILL_DIR_NAME_RE must compile")
+});
+
+// Intentionally unanchored inline scanner: consumes inline code spans (including
+// unclosed trailing backticks) so `](target)` links inside backticks are skipped.
+static MARKDOWN_LINK_OR_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"`[^`]*(?:`|$)|\]\(([^)]*)\)").expect("MARKDOWN_LINK_OR_CODE_RE must compile")
+});
+
+static EXTERNAL_OR_FRAGMENT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^(?:https?://|mailto:|file://|#)")
+        .expect("EXTERNAL_OR_FRAGMENT_LINK_RE must compile")
+});
 
 /// Verify repository-local `skills/` artifacts:
 /// - every skill directory name starts with `symbiote-`,
@@ -45,9 +78,7 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("non-UTF-8 skill directory `{}`", subdir.display()))?;
-        if !dir_name.starts_with("symbiote-")
-            || !dir_name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !SKILL_DIR_NAME_RE.is_match(dir_name) {
             return Err(format!(
                 "skill directory `{dir_name}` must start with `symbiote-` and use lowercase hyphenated names"
             ));
@@ -134,94 +165,54 @@ pub(super) fn parse_skill_frontmatter(markdown: &str) -> Result<SkillFrontmatter
         return Err("missing closing `---` YAML frontmatter delimiter".to_owned());
     }
 
-    let mut name: Option<String> = None;
-    let mut description: Option<String> = None;
-    let mut i = 0;
-    while i < yaml_lines.len() {
-        let line = yaml_lines[i];
-        if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
-            i += 1;
-            continue;
-        }
-        if let Some((raw_key, raw_val)) = line.split_once(':') {
-            let key = raw_key.trim();
-            let val = raw_val.trim();
-            let parsed_val = if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
-                let mut block = Vec::new();
-                i += 1;
-                while i < yaml_lines.len() {
-                    let next = yaml_lines[i];
-                    if next.starts_with(' ') || next.starts_with('\t') {
-                        let trimmed = next.trim();
-                        if !trimmed.is_empty() {
-                            block.push(trimmed);
-                        }
-                        i += 1;
-                    } else if next.trim().is_empty() {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                block.join(" ")
-            } else {
-                i += 1;
-                val.trim_matches('"').trim_matches('\'').trim().to_owned()
-            };
+    let yaml_src = yaml_lines.join("\n");
+    let docs = YamlLoader::load_from_str(&yaml_src)
+        .map_err(|err| format!("invalid YAML frontmatter: {err}"))?;
+    let [Yaml::Hash(map)] = docs.as_slice() else {
+        return Err("YAML frontmatter must be a single top-level mapping".to_owned());
+    };
 
-            match key {
-                "name" if !parsed_val.is_empty() => name = Some(parsed_val),
-                "description" if !parsed_val.is_empty() => description = Some(parsed_val),
-                _ => {}
-            }
-            continue;
-        }
-        i += 1;
-    }
+    let name = map
+        .get(&Yaml::String("name".to_owned()))
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "missing non-empty `name` field".to_owned())?;
+    let description = map
+        .get(&Yaml::String("description".to_owned()))
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "missing non-empty `description` field".to_owned())?;
 
-    let name = name.ok_or_else(|| "missing non-empty `name` field".to_owned())?;
-    let description =
-        description.ok_or_else(|| "missing non-empty `description` field".to_owned())?;
     Ok(SkillFrontmatter { name, description })
 }
 
 pub(super) fn extract_relative_markdown_links(markdown: &str) -> Vec<(usize, String)> {
     let mut links = Vec::new();
-    let mut in_fence = false;
+    let mut active_fence: Option<(u8, usize)> = None;
 
     for (line_idx, raw_line) in markdown.lines().enumerate() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some((fence_byte, fence_len)) = active_fence {
+            if is_closing_fence(raw_line, fence_byte, fence_len) {
+                active_fence = None;
+            }
             continue;
         }
-        if in_fence {
+        if let Some(fence) = parse_opening_fence(raw_line) {
+            active_fence = Some(fence);
             continue;
         }
 
-        let bytes = raw_line.as_bytes();
-        let mut i = 0;
-        let mut in_inline_code = false;
-        while i < bytes.len() {
-            if bytes[i] == b'`' {
-                in_inline_code = !in_inline_code;
-                i += 1;
+        for caps in MARKDOWN_LINK_OR_CODE_RE.captures_iter(raw_line) {
+            let Some(raw_target) = caps.get(1).map(|m| m.as_str()) else {
                 continue;
+            };
+            if let Some(local_path) = normalize_relative_link_target(raw_target) {
+                links.push((line_idx + 1, local_path));
             }
-            if !in_inline_code
-                && bytes[i] == b']'
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'('
-                && let Some(close_rel) = raw_line[i + 2..].find(')')
-            {
-                let raw_target = &raw_line[i + 2..i + 2 + close_rel];
-                if let Some(local_path) = normalize_relative_link_target(raw_target) {
-                    links.push((line_idx + 1, local_path));
-                }
-                i = i + 2 + close_rel + 1;
-                continue;
-            }
-            i += 1;
         }
     }
 
@@ -238,13 +229,7 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
     } else {
         trimmed.split_whitespace().next().unwrap_or("")
     };
-    if without_title.is_empty()
-        || without_title.starts_with('#')
-        || without_title.starts_with("http://")
-        || without_title.starts_with("https://")
-        || without_title.starts_with("mailto:")
-        || without_title.starts_with("file://")
-    {
+    if without_title.is_empty() || EXTERNAL_OR_FRAGMENT_LINK_RE.is_match(without_title) {
         return None;
     }
     let path_only =
