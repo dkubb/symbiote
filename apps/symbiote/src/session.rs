@@ -2,6 +2,7 @@
 //! configuration, and injectable `WorkerPort` execution into `Coordinator`.
 
 use core::fmt;
+use core::num::NonZeroUsize;
 
 use symbiote_adapter_cli::{CliExecutionMode, CliProviderConfig, CliProviderKind};
 use symbiote_adapter_llm::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
@@ -26,7 +27,7 @@ use crate::cli::{
     CliParseError, GoalText, MAX_SESSION_TICKS, MaxBlockedPolls, MaxTicks, ProviderChoice,
     RunOptions,
 };
-use crate::plan_runner::InDoubtJobList;
+use crate::plan_runner::{BoundedList, InDoubtJobList};
 
 /// Capability identifier for the starter `Plan` `Transition`.
 pub const CAP_PLAN: CapabilityId = CapabilityId::const_new::<1>();
@@ -64,6 +65,19 @@ pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
 pub struct EventCount(usize);
 
 verin::verus! {
+    impl EventCount {
+        /// Return the underlying bounded event count (`0..=1_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@,
+                out <= 1_000_000,
+        {
+            *self.as_inner()
+        }
+    }
+
     /// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
     /// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
     pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS + 1;
@@ -103,7 +117,7 @@ verin::verus! {
 }
 
 const _: () = assert!(
-    *MaxTicks::const_new::<MAX_SESSION_TICKS>().as_inner() + 1 == MAX_SCOPE_ROLLUPS,
+    MaxTicks::const_new::<MAX_SESSION_TICKS>().as_usize() + 1 == MAX_SCOPE_ROLLUPS,
     "MAX_SCOPE_ROLLUPS must fit root scope plus one child scope per tick up to MaxTicks"
 );
 
@@ -118,15 +132,15 @@ impl core::error::Error for ScopeRollupListError {}
 /// Bounded hierarchical [`ScopeRollup`] collection (`0..=10_001` entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeRollupList {
-    items: Vec<ScopeRollup>,
+    inner: BoundedList<ScopeRollup, MAX_SCOPE_ROLLUPS>,
 }
 
 impl ScopeRollupList {
     /// Construct an empty [`ScopeRollupList`].
     #[must_use]
     #[inline]
-    pub const fn empty() -> Self {
-        Self { items: Vec::new() }
+    pub fn empty() -> Self {
+        Self { inner: BoundedList::empty() }
     }
 
     /// Validate and wrap a list of [`ScopeRollup`] entries.
@@ -135,17 +149,16 @@ impl ScopeRollupList {
     ///
     /// Returns [`ScopeRollupListError`] if `items.len() > MAX_SCOPE_ROLLUPS`.
     pub fn try_new(items: Vec<ScopeRollup>) -> Result<Self, ScopeRollupListError> {
-        if items.len() > MAX_SCOPE_ROLLUPS {
-            return Err(ScopeRollupListError { len: items.len() });
-        }
-        Ok(Self { items })
+        BoundedList::try_new(items)
+            .map(|inner| Self { inner })
+            .map_err(|err| ScopeRollupListError { len: err.actual() })
     }
 
     /// Borrow the validated [`ScopeRollup`] entries as a slice.
     #[must_use]
     #[inline]
     pub fn as_slice(&self) -> &[ScopeRollup] {
-        &self.items
+        self.inner.as_slice()
     }
 }
 
@@ -154,7 +167,7 @@ impl core::ops::Deref for ScopeRollupList {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 
@@ -257,6 +270,27 @@ pub enum AppError {
     },
 }
 
+/// Closed five-state POSIX process exit code classification for `sym` / `symbiote`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliExitCode {
+    /// Clean execution completed (`0`).
+    #[verin(wire = "success")]
+    Success,
+    /// Permanent failure, including transient in-memory budget stops (`1`).
+    #[verin(wire = "failure")]
+    Failure,
+    /// CLI usage or argument parse failure (`2`).
+    #[verin(wire = "usage")]
+    Usage,
+    /// Resumable persisted `--state-dir` budget stop (`3`).
+    #[verin(wire = "resumable_stop")]
+    ResumableStop,
+    /// Stranded `InDoubt` session requiring `sym reconcile` (`4`).
+    #[verin(wire = "in_doubt")]
+    InDoubt,
+}
+
 verin::verus! {
     /// Process exit code returned on clean execution (`0`).
     pub const EXIT_CODE_SUCCESS: u8 = 0;
@@ -291,36 +325,89 @@ verin::verus! {
     {
     }
 
-    const fn budget_stop_exit_code(resumability: BudgetStopResumability) -> (out: u8)
+    impl CliExitCode {
+        /// Spec mapping of each [`CliExitCode`] variant to its canonical POSIX status byte (`0..=4`).
+        pub open spec fn spec_code(self) -> u8 {
+            match self {
+                Self::Success => EXIT_CODE_SUCCESS,
+                Self::Failure => EXIT_CODE_FAILURE,
+                Self::Usage => EXIT_CODE_USAGE,
+                Self::ResumableStop => EXIT_CODE_RESUMABLE_STOP,
+                Self::InDoubt => EXIT_CODE_IN_DOUBT,
+            }
+        }
+
+        /// Return the canonical POSIX exit status byte (`0..=4`) for this [`CliExitCode`].
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self.spec_code(),
+                out <= EXIT_CODE_IN_DOUBT,
+                (out == EXIT_CODE_SUCCESS) <==> (self == Self::Success),
+                (out == EXIT_CODE_FAILURE) <==> (self == Self::Failure),
+                (out == EXIT_CODE_USAGE) <==> (self == Self::Usage),
+                (out == EXIT_CODE_RESUMABLE_STOP) <==> (self == Self::ResumableStop),
+                (out == EXIT_CODE_IN_DOUBT) <==> (self == Self::InDoubt),
+        {
+            match self {
+                Self::Success => EXIT_CODE_SUCCESS,
+                Self::Failure => EXIT_CODE_FAILURE,
+                Self::Usage => EXIT_CODE_USAGE,
+                Self::ResumableStop => EXIT_CODE_RESUMABLE_STOP,
+                Self::InDoubt => EXIT_CODE_IN_DOUBT,
+            }
+        }
+
+        /// Return `true` if and only if this exit code represents clean success (`0`).
+        #[inline]
+        #[must_use]
+        pub const fn is_success(self) -> (out: bool)
+            ensures
+                out <==> self == Self::Success,
+                out <==> self.spec_code() == EXIT_CODE_SUCCESS,
+        {
+            matches!(self, Self::Success)
+        }
+    }
+
+    const fn budget_stop_exit_code(resumability: BudgetStopResumability) -> (out: CliExitCode)
         ensures
-            resumability == BudgetStopResumability::Resumable <==> out == EXIT_CODE_RESUMABLE_STOP,
-            resumability == BudgetStopResumability::Transient <==> out == EXIT_CODE_FAILURE,
-            out != EXIT_CODE_SUCCESS,
+            resumability == BudgetStopResumability::Resumable <==> out == CliExitCode::ResumableStop,
+            resumability == BudgetStopResumability::Transient <==> out == CliExitCode::Failure,
+            out != CliExitCode::Success,
     {
         match resumability {
-            BudgetStopResumability::Resumable => EXIT_CODE_RESUMABLE_STOP,
-            BudgetStopResumability::Transient => EXIT_CODE_FAILURE,
+            BudgetStopResumability::Resumable => CliExitCode::ResumableStop,
+            BudgetStopResumability::Transient => CliExitCode::Failure,
         }
     }
 }
 
+impl From<CliExitCode> for std::process::ExitCode {
+    #[inline]
+    fn from(code: CliExitCode) -> Self {
+        Self::from(code.as_u8())
+    }
+}
+
 impl AppError {
-    /// Return the stable POSIX process exit code for this [`AppError`].
+    /// Return the closed [`CliExitCode`] classification for this [`AppError`].
     ///
-    /// - `2`: CLI usage / parse error (`AppError::Parse`)
-    /// - `3`: resumable persisted `--state-dir` budget stop
-    /// - `4`: stranded in-doubt session requiring `sym reconcile` (`JobsInDoubt`)
-    /// - `1`: permanent failure (including transient in-memory budget stops)
+    /// - [`CliExitCode::Usage`] (`2`): CLI usage / parse error (`AppError::Parse`)
+    /// - [`CliExitCode::ResumableStop`] (`3`): resumable persisted `--state-dir` budget stop
+    /// - [`CliExitCode::InDoubt`] (`4`): stranded in-doubt session requiring `sym reconcile`
+    /// - [`CliExitCode::Failure`] (`1`): permanent failure (including transient in-memory budget stops)
     #[inline]
     #[must_use]
-    pub const fn exit_code(&self) -> u8 {
+    pub const fn cli_exit_code(&self) -> CliExitCode {
         match self {
-            Self::Parse(_) => EXIT_CODE_USAGE,
+            Self::Parse(_) => CliExitCode::Usage,
             Self::TickBudgetExceeded { resumability, .. }
             | Self::BlockedPollBudgetExceeded { resumability, .. } => {
                 budget_stop_exit_code(*resumability)
             }
-            Self::JobsInDoubt(_) => EXIT_CODE_IN_DOUBT,
+            Self::JobsInDoubt(_) => CliExitCode::InDoubt,
             Self::Sim(_)
             | Self::Runtime(_)
             | Self::MissingConfig(_)
@@ -329,8 +416,17 @@ impl AppError {
             | Self::PlanParse(_)
             | Self::PlanCompile(_)
             | Self::UnsupportedFormatVersion(_)
-            | Self::Io { .. } => EXIT_CODE_FAILURE,
+            | Self::Io { .. } => CliExitCode::Failure,
         }
+    }
+
+    /// Return the stable POSIX process exit code byte (`1..=4`) for this [`AppError`].
+    ///
+    /// Delegates directly to [`AppError::cli_exit_code`] and [`CliExitCode::as_u8`].
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        self.cli_exit_code().as_u8()
     }
 }
 
@@ -599,7 +695,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
         GuardTag::const_new::<1>(),
     )?);
 
-    let limit = max_ticks.into_inner();
+    let limit = max_ticks.as_usize();
     for tick in 1..=limit {
         let outcome = coord.tick()?;
         match outcome {
@@ -633,7 +729,11 @@ pub(crate) fn checked_context(items: Vec<String>) -> Result<Context<String>, App
 }
 
 fn checked_tick_count(tick: usize) -> Result<MaxTicks, AppError> {
-    MaxTicks::try_new(tick)
+    let nz = NonZeroUsize::new(tick).ok_or_else(|| AppError::InvalidConfig {
+        field: "ticks",
+        detail: "tick count must be at least 1".to_owned(),
+    })?;
+    MaxTicks::try_new(nz)
         .map_err(|err| AppError::InvalidConfig { field: "ticks", detail: err.to_string() })
 }
 

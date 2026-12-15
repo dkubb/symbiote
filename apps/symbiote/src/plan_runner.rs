@@ -33,6 +33,7 @@ pub use self::ndjson::{format_fact_progress_ndjson, format_fact_progress_ndjson_
 pub use self::routing::build_plan_router;
 #[cfg(test)]
 use self::routing::compiled_binding_for_job;
+pub(crate) use self::types::BoundedList;
 pub use self::types::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,

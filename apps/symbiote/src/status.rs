@@ -19,13 +19,19 @@ use symbiote_scheduler::{
 };
 
 use crate::cli::StateDirPath;
-use crate::plan_runner::BoundedListError;
+use crate::plan_runner::{BoundedList, BoundedListError};
 use crate::session::{
     AppError, EventCount, ScopeRollupList, checked_event_count, derive_final_context,
 };
 
-/// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`].
-pub const MAX_STATUS_JOBS: usize = DEFAULT_MAX_EVENTS;
+verin::verus! {
+    /// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`]
+    /// (matches [`DEFAULT_MAX_EVENTS`]).
+    pub const MAX_STATUS_JOBS: usize = 65_536;
+}
+
+const _: () =
+    assert!(MAX_STATUS_JOBS == DEFAULT_MAX_EVENTS, "MAX_STATUS_JOBS must match DEFAULT_MAX_EVENTS");
 
 /// Closed seven-state classification of a replayed `Session`'s status.
 #[verin::closed_set]
@@ -196,7 +202,7 @@ pub struct JobStatusSummary {
 /// Bounded canonical ascending collection of [`JobStatusSummary`] entries (`0..=MAX_STATUS_JOBS`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobStatusList {
-    items: Vec<JobStatusSummary>,
+    inner: BoundedList<JobStatusSummary, MAX_STATUS_JOBS>,
 }
 
 impl JobStatusList {
@@ -206,17 +212,14 @@ impl JobStatusList {
     ///
     /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
     pub fn try_new(items: Vec<JobStatusSummary>) -> Result<Self, BoundedListError> {
-        if items.len() > MAX_STATUS_JOBS {
-            return Err(BoundedListError::new(items.len(), MAX_STATUS_JOBS));
-        }
-        Ok(Self { items })
+        BoundedList::try_new(items).map(|inner| Self { inner })
     }
 
     /// Borrow the validated [`JobStatusSummary`] slice.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[JobStatusSummary] {
-        &self.items
+        self.inner.as_slice()
     }
 }
 
@@ -225,7 +228,7 @@ impl Deref for JobStatusList {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 

@@ -40,7 +40,7 @@ pub(crate) fn emit_cli_result<Out: io::Write, ErrOut: io::Write>(
             }
         },
         Err(err) => {
-            let code = ExitCode::from(err.exit_code());
+            let code = ExitCode::from(err.cli_exit_code());
             drop(write_line_and_flush(stderr, &format!("error: {err}")));
             code
         }

@@ -48,7 +48,7 @@ mod parse_cli_args {
                 parsed_dst,
                 Ok(CliCommand::Dst(opts))
                     if opts.start_seed == SimSeed::new(seed)
-                        && opts.seeds.into_inner() == count
+                        && opts.seeds.as_u64() == count
                         && opts.format == expected_format
             ));
         }
@@ -123,7 +123,7 @@ mod parse_cli_args {
                 Ok(CliCommand::Run(opts))
                     if opts.provider == provider
                         && opts.goal.as_str() == goal.trim()
-                        && opts.max_ticks.into_inner() == max_ticks
+                        && opts.max_ticks.as_usize() == max_ticks
                         && opts.format == expected_format
             ));
         }
@@ -163,7 +163,22 @@ mod parse_cli_args {
             let matched = matches!(
                 parsed,
                 Ok(CliCommand::RunPlan(opts))
-                    if opts.max_blocked_polls.into_inner() == expected
+                    if opts.max_blocked_polls.as_usize() == expected
+            );
+            prop_assert!(matched);
+        }
+
+        #[test]
+        fn parses_run_plan_poll_ms_and_preserves_bounds(poll_ms in 1u64..=60_000) {
+            let parsed = parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--poll-ms",
+                &poll_ms.to_string(),
+            ]);
+            let matched = matches!(
+                parsed,
+                Ok(CliCommand::RunPlan(opts)) if opts.poll_ms.as_u64() == poll_ms
             );
             prop_assert!(matched);
         }

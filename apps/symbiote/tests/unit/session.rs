@@ -181,6 +181,39 @@ mod app_error {
         assert!(!idle_msg.contains("without root exit"));
         assert!(idle_msg.contains("idle"));
     }
+
+    #[test]
+    fn cli_exit_code_closed_set_and_event_count_accessors_preserve_invariants() {
+        use verin::ClosedSet as _;
+
+        use crate::{
+            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
+            EXIT_CODE_SUCCESS, EXIT_CODE_USAGE,
+        };
+
+        let expected = [
+            (CliExitCode::Success, "success", EXIT_CODE_SUCCESS, true),
+            (CliExitCode::Failure, "failure", EXIT_CODE_FAILURE, false),
+            (CliExitCode::Usage, "usage", EXIT_CODE_USAGE, false),
+            (CliExitCode::ResumableStop, "resumable_stop", EXIT_CODE_RESUMABLE_STOP, false),
+            (CliExitCode::InDoubt, "in_doubt", EXIT_CODE_IN_DOUBT, false),
+        ];
+        assert_eq!(CliExitCode::members().len(), expected.len());
+        for (idx, (code, wire, raw, is_ok)) in expected.into_iter().enumerate() {
+            assert_eq!(code.index(), idx);
+            assert_eq!(CliExitCode::parse(wire), Ok(code));
+            assert_eq!(code.as_u8(), raw);
+            assert_eq!(code.is_success(), is_ok);
+            assert_eq!(std::process::ExitCode::from(code), std::process::ExitCode::from(raw));
+        }
+        assert_eq!(
+            AppError::from(CliParseError::MissingSubcommand).cli_exit_code(),
+            CliExitCode::Usage
+        );
+        assert_eq!(AppError::from(CliParseError::MissingSubcommand).exit_code(), EXIT_CODE_USAGE);
+        assert_eq!(EventCount::const_new::<0>().as_usize(), 0);
+        assert_eq!(EventCount::const_new::<1_000_000>().as_usize(), 1_000_000);
+    }
 }
 
 mod scope_rollup_list {
@@ -784,8 +817,10 @@ mod execute_session_with_worker {
             // One or more empty polls between Started and Succeeded complete cleanly.
             for empty_polls in [0usize, 1, 3] {
                 let expected_ticks = 9 + 2 * empty_polls;
-                let exact_budget = MaxTicks::try_new(expected_ticks).ok();
-                let tight_budget = MaxTicks::try_new(expected_ticks - 1).ok();
+                let exact_budget = core::num::NonZeroUsize::new(expected_ticks)
+                    .and_then(|nz| MaxTicks::try_new(nz).ok());
+                let tight_budget = core::num::NonZeroUsize::new(expected_ticks - 1)
+                    .and_then(|nz| MaxTicks::try_new(nz).ok());
                 assert!(exact_budget.is_some());
                 assert!(tight_budget.is_some());
 

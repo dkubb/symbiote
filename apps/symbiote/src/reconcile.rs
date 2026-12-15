@@ -12,6 +12,9 @@ use core::ops::Deref;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View};
+
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
 use symbiote_kernel::{
@@ -30,56 +33,103 @@ use crate::plan_runner::BoundedListError;
 use crate::session::{AppError, EventCount, checked_event_count};
 use crate::status::{MAX_STATUS_JOBS, StatusDisposition, classify_offline_status_disposition};
 
-/// Concrete resolution applied to a reconciled `Job`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReconcileResolution {
-    /// Non-cancelled `Job` superseded by a freshly queued replacement `Job`.
-    Retried {
-        /// Newly queued replacement `JobId` admitted via `Fact::JobRetried`.
-        replacement_job: JobId,
-        /// Durable `EventId` of the authorizing `Fact::RetryEvidenceRecorded`.
-        evidence_event: EventId,
-    },
-    /// Cancel-requested `Job` terminated via `Fact::JobCancelled`.
-    Cancelled {
-        /// Durable `EventId` of the persisted `Fact::JobCancelled`.
-        cancelled_event: EventId,
-    },
-}
-
-/// One reconciled `Job` transition emitted by [`reconcile_session_jobs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ReconciledJobEntry {
-    /// Original `InDoubt` (or orphaned `Submitted`/`Running`) `JobId`.
-    pub original_job: JobId,
-    /// Concrete resolution applied to `original_job` (`Retried` or `Cancelled`).
-    pub resolution: ReconcileResolution,
-}
-
-/// Bounded ascending collection of [`ReconciledJobEntry`] records (`0..=MAX_STATUS_JOBS`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReconciledJobList {
-    items: Vec<ReconciledJobEntry>,
-}
-
-impl ReconciledJobList {
-    /// Validate and wrap reconciled job entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
-    pub fn try_new(items: Vec<ReconciledJobEntry>) -> Result<Self, BoundedListError> {
-        if items.len() > MAX_STATUS_JOBS {
-            return Err(BoundedListError::new(items.len(), MAX_STATUS_JOBS));
-        }
-        Ok(Self { items })
+verin::verus! {
+    /// Concrete resolution applied to a reconciled `Job`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ReconcileResolution {
+        /// Non-cancelled `Job` superseded by a freshly queued replacement `Job`.
+        Retried {
+            /// Newly queued replacement `JobId` admitted via `Fact::JobRetried`.
+            replacement_job: JobId,
+            /// Durable `EventId` of the authorizing `Fact::RetryEvidenceRecorded`.
+            evidence_event: EventId,
+        },
+        /// Cancel-requested `Job` terminated via `Fact::JobCancelled`.
+        Cancelled {
+            /// Durable `EventId` of the persisted `Fact::JobCancelled`.
+            cancelled_event: EventId,
+        },
     }
 
-    /// Borrow the validated [`ReconciledJobEntry`] slice.
+    /// One reconciled `Job` transition emitted by [`reconcile_session_jobs`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ReconciledJobEntry {
+        /// Original `InDoubt` (or orphaned `Submitted`/`Running`) `JobId`.
+        pub original_job: JobId,
+        /// Concrete resolution applied to `original_job` (`Retried` or `Cancelled`).
+        pub resolution: ReconcileResolution,
+    }
+
+    /// Bounded ascending collection of [`ReconciledJobEntry`] records (`0..=MAX_STATUS_JOBS`).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct ReconciledJobList {
+        items: Vec<ReconciledJobEntry>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for ReconciledJobList {
+        type V = Seq<ReconciledJobEntry>;
+
+        closed spec fn view(&self) -> Seq<ReconciledJobEntry> {
+            self.items@
+        }
+    }
+
+    impl ReconciledJobList {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_STATUS_JOBS
+        }
+
+        /// Validate and wrap reconciled job entries.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
+        pub fn try_new(items: Vec<ReconciledJobEntry>) -> (out: Result<Self, BoundedListError>)
+            ensures
+                match out {
+                    Ok(valid) => items@.len() <= MAX_STATUS_JOBS && valid@ == items@,
+                    Err(err) => {
+                        items@.len() > MAX_STATUS_JOBS
+                            && err.spec_actual() == items@.len()
+                            && err.spec_max() == MAX_STATUS_JOBS
+                    }
+                },
+        {
+            if items.len() > MAX_STATUS_JOBS {
+                return Err(BoundedListError::new(items.len(), MAX_STATUS_JOBS));
+            }
+            Ok(Self { items })
+        }
+
+        /// Borrow the validated [`ReconciledJobEntry`] slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[ReconciledJobEntry])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_STATUS_JOBS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for ReconciledJobList {
     #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[ReconciledJobEntry] {
-        &self.items
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for ReconciledJobList {
+    #[inline]
+    fn default() -> Self {
+        Self { items: Vec::new() }
     }
 }
 
@@ -88,7 +138,7 @@ impl Deref for ReconciledJobList {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 
@@ -159,8 +209,13 @@ impl WorkerPort<String> for ReconcileWorker {
     }
 }
 
-const fn is_reconcilable_phase(phase: JobPhase) -> bool {
-    matches!(phase, JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running)
+verin::verus! {
+    const fn is_reconcilable_phase(phase: JobPhase) -> (out: bool)
+        ensures
+            out <==> matches!(phase, JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running),
+    {
+        matches!(phase, JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running)
+    }
 }
 
 fn collect_all_job_ids(accepted: &[Accepted<Fact>]) -> BTreeSet<JobId> {

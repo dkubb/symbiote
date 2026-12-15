@@ -13,10 +13,41 @@ use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 use verin::ClosedSet;
 
 use super::{
-    AppError, CAP_PLAN, EventCount, HaltKind, build_cli_provider_config,
+    AppError, CAP_PLAN, CliExitCode, EventCount, HaltKind, build_cli_provider_config,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
 use crate::cli::{GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
+
+mod cli_exit_code {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_wire_and_byte_code_round_trip(idx in 0usize..5) {
+            let code = CliExitCode::members()[idx];
+            prop_assert_eq!(code.index(), idx);
+            prop_assert_eq!(CliExitCode::verus_from_index(idx), Some(code));
+            prop_assert_eq!(CliExitCode::parse(code.as_str()), Ok(code));
+            prop_assert_eq!(CliExitCode::from_str(code.as_str()), Ok(code));
+            prop_assert_eq!(CliExitCode::verus_parse_bytes(code.as_str().as_bytes()), Some(code));
+            prop_assert_eq!(code.to_string(), code.as_str());
+            prop_assert!(code.as_u8() <= 4);
+            prop_assert_eq!(code.is_success(), code.as_u8() == 0);
+        }
+    }
+}
+
+mod event_count {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn as_usize_matches_validated_count(raw in 0usize..=1_000_000) {
+            let count = EventCount::try_new(raw);
+            prop_assert_eq!(count.map(EventCount::as_usize), Ok(raw));
+        }
+    }
+}
 
 mod halt_kind {
     use super::*;
@@ -205,7 +236,9 @@ mod execute_session_with_worker {
         ) {
             if let Ok(goal) = GoalText::try_new(goal_raw.clone()) {
                 let expected_ticks = 9 + 2 * empty_polls;
-                if let Ok(exact_budget) = MaxTicks::try_new(expected_ticks) {
+                if let Some(Ok(exact_budget)) =
+                    core::num::NonZeroUsize::new(expected_ticks).map(MaxTicks::try_new)
+                {
                     let res = execute_session_with_worker(
                         ProviderChoice::Codex,
                         &goal,
@@ -227,7 +260,9 @@ mod execute_session_with_worker {
                     }
                 }
 
-                if let Ok(short_budget) = MaxTicks::try_new(expected_ticks - 1) {
+                if let Some(Ok(short_budget)) =
+                    core::num::NonZeroUsize::new(expected_ticks - 1).map(MaxTicks::try_new)
+                {
                     let exceeded = execute_session_with_worker(
                         ProviderChoice::Codex,
                         &goal,

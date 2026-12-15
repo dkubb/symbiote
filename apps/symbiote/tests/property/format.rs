@@ -143,14 +143,14 @@ mod format_session_summary {
         ) {
             let provider = ProviderChoice::members()[provider_idx];
             if let (
-                Ok(ticks_dom),
+                Some(Ok(ticks_dom)),
                 Ok(accepted_dom),
                 Ok(rejected_dom),
                 Ok(splices_dom),
                 Ok(final_context),
                 Ok(scope_rollup),
             ) = (
-                MaxTicks::try_new(ticks),
+                core::num::NonZeroUsize::new(ticks).map(MaxTicks::try_new),
                 EventCount::try_new(accepted),
                 EventCount::try_new(rejected),
                 EventCount::try_new(splices),

@@ -208,10 +208,10 @@ pub fn format_session_summary(summary: &SessionSummary, format: OutputFormat) ->
         let value = json!({
             "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
             "provider": summary.provider.as_str(),
-            "ticks": summary.ticks.into_inner(),
-            "accepted_events": summary.accepted_events.into_inner(),
-            "rejected_events": summary.rejected_events.into_inner(),
-            "splices_admitted": summary.splices_admitted.into_inner(),
+            "ticks": summary.ticks.as_usize(),
+            "accepted_events": summary.accepted_events.as_usize(),
+            "rejected_events": summary.rejected_events.as_usize(),
+            "splices_admitted": summary.splices_admitted.as_usize(),
             "scope_rollup": scope_rollup_json(summary.scope_rollup.as_slice()),
             "final_context": summary.final_context.items(),
         });
@@ -221,10 +221,10 @@ pub fn format_session_summary(summary: &SessionSummary, format: OutputFormat) ->
     let mut out = String::new();
     let _ = writeln!(out, "Symbiote Session Summary");
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
-    let _ = writeln!(out, "ticks: {}", summary.ticks.into_inner());
-    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.into_inner());
-    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.into_inner());
-    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.into_inner());
+    let _ = writeln!(out, "ticks: {}", summary.ticks.as_usize());
+    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.as_usize());
+    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.as_usize());
+    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.as_usize());
     append_scope_rollup_lines(&mut out, summary.scope_rollup.as_slice());
     let _ = write!(out, "final_context: [{}]", summary.final_context.items().join(", "));
     out
@@ -286,9 +286,9 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
             "provider": summary.provider.as_str(),
             "worker_mode": summary.worker_mode.as_str(),
             "capacity": summary.capacity.into_inner(),
-            "task_count": summary.task_count.into_inner(),
-            "transition_count": summary.transition_count.into_inner(),
-            "place_count": summary.place_count.into_inner(),
+            "task_count": summary.task_count.as_usize(),
+            "transition_count": summary.transition_count.as_usize(),
+            "place_count": summary.place_count.as_usize(),
             "has_plan_fork": summary.has_plan_fork.is_present(),
             "has_plan_join": summary.has_plan_join.is_present(),
             "steps": compiled_steps_json(summary.steps.as_slice()),
@@ -303,9 +303,9 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
     let _ = writeln!(out, "worker_mode: {}", summary.worker_mode.as_str());
     let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
-    let _ = writeln!(out, "task_count: {}", summary.task_count.into_inner());
-    let _ = writeln!(out, "transition_count: {}", summary.transition_count.into_inner());
-    let _ = writeln!(out, "place_count: {}", summary.place_count.into_inner());
+    let _ = writeln!(out, "task_count: {}", summary.task_count.as_usize());
+    let _ = writeln!(out, "transition_count: {}", summary.transition_count.as_usize());
+    let _ = writeln!(out, "place_count: {}", summary.place_count.as_usize());
     let _ = writeln!(out, "has_plan_fork: {}", summary.has_plan_fork.as_str());
     let _ = writeln!(out, "has_plan_join: {}", summary.has_plan_join.as_str());
     let _ = writeln!(out, "steps:");
@@ -341,12 +341,12 @@ pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -
             "resume": summary.resume.as_str(),
             "state_dir": summary.state_dir.as_ref().map(crate::cli::StateDirPath::as_str),
             "session_id": summary.session_id.as_u64(),
-            "ticks": summary.ticks.into_inner(),
-            "blocked_polls": summary.blocked_polls.into_inner(),
-            "accepted_events": summary.accepted_events.into_inner(),
-            "rejected_events": summary.rejected_events.into_inner(),
-            "splices_admitted": summary.splices_admitted.into_inner(),
-            "task_count": summary.task_count.into_inner(),
+            "ticks": summary.ticks.as_usize(),
+            "blocked_polls": summary.blocked_polls.as_u64(),
+            "accepted_events": summary.accepted_events.as_usize(),
+            "rejected_events": summary.rejected_events.as_usize(),
+            "splices_admitted": summary.splices_admitted.as_usize(),
+            "task_count": summary.task_count.as_usize(),
             "scope_rollup": scope_rollup_json(summary.scope_rollup.as_slice()),
             "final_context": summary.final_context.items(),
         });
@@ -365,12 +365,12 @@ pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -
         let _ = writeln!(out, "state_dir: {}", dir.as_str());
     }
     let _ = writeln!(out, "session_id: {}", summary.session_id.as_u64());
-    let _ = writeln!(out, "ticks: {}", summary.ticks.into_inner());
-    let _ = writeln!(out, "blocked_polls: {}", summary.blocked_polls.into_inner());
-    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.into_inner());
-    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.into_inner());
-    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.into_inner());
-    let _ = writeln!(out, "task_count: {}", summary.task_count.into_inner());
+    let _ = writeln!(out, "ticks: {}", summary.ticks.as_usize());
+    let _ = writeln!(out, "blocked_polls: {}", summary.blocked_polls.as_u64());
+    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.as_usize());
+    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.as_usize());
+    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.as_usize());
+    let _ = writeln!(out, "task_count: {}", summary.task_count.as_usize());
     append_scope_rollup_lines(&mut out, summary.scope_rollup.as_slice());
     let _ = write!(out, "final_context: [{}]", summary.final_context.items().join(", "));
     out
@@ -452,9 +452,9 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
             "context_warning": status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str),
             "event_log_tail_health": status.event_log_tail_health.as_str(),
             "context_log_tail_health": status.context_log_tail_health.as_str(),
-            "accepted_events": status.accepted_events.into_inner(),
-            "rejected_events": status.rejected_events.into_inner(),
-            "admission_count": status.admission_count.into_inner(),
+            "accepted_events": status.accepted_events.as_usize(),
+            "rejected_events": status.rejected_events.as_usize(),
+            "admission_count": status.admission_count.as_usize(),
             "scope_rollup": scope_rollup_json(status.scope_rollup.as_slice()),
             "jobs": jobs_status_json(status.jobs.as_slice()),
             "final_context": status.final_context.as_ref().map(symbiote_context::Context::items),
@@ -475,9 +475,9 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     }
     let _ = writeln!(out, "event_log_tail_health: {}", status.event_log_tail_health.as_str());
     let _ = writeln!(out, "context_log_tail_health: {}", status.context_log_tail_health.as_str());
-    let _ = writeln!(out, "accepted_events: {}", status.accepted_events.into_inner());
-    let _ = writeln!(out, "rejected_events: {}", status.rejected_events.into_inner());
-    let _ = writeln!(out, "admission_count: {}", status.admission_count.into_inner());
+    let _ = writeln!(out, "accepted_events: {}", status.accepted_events.as_usize());
+    let _ = writeln!(out, "rejected_events: {}", status.rejected_events.as_usize());
+    let _ = writeln!(out, "admission_count: {}", status.admission_count.as_usize());
     append_scope_rollup_lines(&mut out, status.scope_rollup.as_slice());
     let _ = writeln!(out, "jobs:");
     for job in status.jobs.as_slice() {
@@ -562,7 +562,7 @@ pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat
             "session_id": summary.session_id.as_u64(),
             "evidence": summary.evidence.as_str(),
             "reconciled_jobs": reconciled_jobs_json(summary.reconciled_jobs.as_slice()),
-            "remaining_in_doubt": summary.remaining_in_doubt.into_inner(),
+            "remaining_in_doubt": summary.remaining_in_doubt.as_usize(),
             "disposition": summary.disposition.as_str(),
         });
         return format!("{value:#}");
@@ -595,7 +595,7 @@ pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat
             }
         }
     }
-    let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.into_inner());
+    let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.as_usize());
     let _ = write!(out, "disposition: {}", summary.disposition.as_str());
     out
 }

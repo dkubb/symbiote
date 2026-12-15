@@ -101,31 +101,45 @@ mod provider_choice {
 }
 
 mod seed_count {
+    use core::num::NonZeroU64;
+
     use super::*;
 
     #[test]
     fn enforces_bounds_1_to_100_000() {
-        assert_eq!(SeedCount::const_new::<DEFAULT_DST_SEEDS>().into_inner(), 25);
-        assert_eq!(SeedCount::from_str("1").map(SeedCount::into_inner), Ok(1));
-        assert_eq!(SeedCount::try_from(100_000u64).map(SeedCount::into_inner), Ok(100_000));
+        assert_eq!(SeedCount::const_new::<DEFAULT_DST_SEEDS>().as_u64(), 25);
+        assert_eq!(SeedCount::from_str("1").map(SeedCount::as_u64), Ok(1));
+        assert_eq!(
+            NonZeroU64::new(100_000)
+                .and_then(|nz| SeedCount::try_from(nz).ok())
+                .map(SeedCount::as_u64),
+            Some(100_000)
+        );
         assert_eq!(SeedCount::const_new::<1>().to_string(), "1");
-        assert!(SeedCount::try_new(0).is_err());
-        assert!(SeedCount::try_new(100_001).is_err());
+        assert!(SeedCount::from_str("0").is_err());
+        assert_eq!(NonZeroU64::new(100_001).map(|nz| SeedCount::try_new(nz).is_err()), Some(true));
         assert!(SeedCount::from_str("bad").is_err());
     }
 }
 
 mod max_ticks {
+    use core::num::NonZeroUsize;
+
     use super::*;
 
     #[test]
     fn enforces_bounds_1_to_10_000() {
-        assert_eq!(MaxTicks::const_new::<DEFAULT_MAX_TICKS>().into_inner(), 128);
-        assert_eq!(MaxTicks::from_str("1").map(MaxTicks::into_inner), Ok(1));
-        assert_eq!(MaxTicks::try_from(10_000usize).map(MaxTicks::into_inner), Ok(10_000));
+        assert_eq!(MaxTicks::const_new::<DEFAULT_MAX_TICKS>().as_usize(), 128);
+        assert_eq!(MaxTicks::from_str("1").map(MaxTicks::as_usize), Ok(1));
+        assert_eq!(
+            NonZeroUsize::new(10_000)
+                .and_then(|nz| MaxTicks::try_from(nz).ok())
+                .map(MaxTicks::as_usize),
+            Some(10_000)
+        );
         assert_eq!(MaxTicks::const_new::<1>().to_string(), "1");
-        assert!(MaxTicks::try_new(0).is_err());
-        assert!(MaxTicks::try_new(10_001).is_err());
+        assert!(MaxTicks::from_str("0").is_err());
+        assert_eq!(NonZeroUsize::new(10_001).map(|nz| MaxTicks::try_new(nz).is_err()), Some(true));
         assert!(MaxTicks::from_str("bad").is_err());
     }
 }
@@ -250,20 +264,31 @@ mod run_plan_types {
         );
         assert!(StateDirPath::try_new(String::new()).is_err());
 
-        assert_eq!(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>().into_inner(), 50);
-        assert!(PollIntervalMs::try_new(0).is_err());
-        assert!(PollIntervalMs::try_new(60_001).is_err());
+        assert_eq!(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>().as_u64(), 50);
+        assert!(PollIntervalMs::from_str("0").is_err());
+        assert_eq!(
+            core::num::NonZeroU64::new(60_001).map(|nz| PollIntervalMs::try_new(nz).is_err()),
+            Some(true)
+        );
 
-        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().into_inner(), 72_000);
+        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().as_usize(), 72_000);
         assert_eq!(
             u64::try_from(DEFAULT_MAX_BLOCKED_POLLS)
                 .ok()
                 .map(|polls| polls * DEFAULT_POLL_INTERVAL_MS),
             Some(3_600_000)
         );
-        assert!(MaxBlockedPolls::try_new(0).is_err());
-        assert!(MaxBlockedPolls::try_new(MAX_BLOCKED_POLLS).is_ok());
-        assert!(MaxBlockedPolls::try_new(MAX_BLOCKED_POLLS + 1).is_err());
+        assert!(MaxBlockedPolls::from_str("0").is_err());
+        assert_eq!(
+            core::num::NonZeroUsize::new(MAX_BLOCKED_POLLS)
+                .map(|nz| MaxBlockedPolls::try_new(nz).is_ok()),
+            Some(true)
+        );
+        assert_eq!(
+            core::num::NonZeroUsize::new(MAX_BLOCKED_POLLS + 1)
+                .map(|nz| MaxBlockedPolls::try_new(nz).is_err()),
+            Some(true)
+        );
     }
 }
 

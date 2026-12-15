@@ -6,6 +6,9 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View};
+
 use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
 use symbiote_context::Context;
 use symbiote_event_log::DEFAULT_MAX_EVENTS;
@@ -23,11 +26,15 @@ use super::execute_plan_with_spawner_and_clock;
 use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
 use crate::session::{AppError, EventCount, ScopeRollupList};
 
-/// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
-/// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
-pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
-
 verin::verus! {
+    /// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
+    /// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
+    pub const MAX_COMPILED_STEPS: usize = 1_026;
+
+    /// Maximum number of [`InDoubtJobSummary`] entries permitted in an [`InDoubtJobList`]
+    /// (matches [`DEFAULT_MAX_EVENTS`]).
+    const MAX_IN_DOUBT_JOBS: usize = 65_536;
+
     /// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
     pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
 
@@ -42,6 +49,16 @@ verin::verus! {
     }
 }
 
+const _: () = assert!(
+    MAX_COMPILED_STEPS == MAX_PLAN_TASKS + 2,
+    "MAX_COMPILED_STEPS must equal MAX_PLAN_TASKS + 2"
+);
+
+const _: () = assert!(
+    MAX_IN_DOUBT_JOBS == DEFAULT_MAX_EVENTS,
+    "MAX_IN_DOUBT_JOBS must match DEFAULT_MAX_EVENTS"
+);
+
 /// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
 /// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
 /// `MaxBlockedPolls` (`172_800`) waits without overflowing [`EventCount`].
@@ -51,6 +68,17 @@ pub struct BlockedPollCount(u64);
 
 verin::verus! {
     impl BlockedPollCount {
+        /// Return the underlying bounded total blocked-poll count (`0..=10_000_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                out <= MAX_TOTAL_BLOCKED_POLLS,
+        {
+            *self.as_inner()
+        }
+
         /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
         #[inline]
         #[must_use]
@@ -311,10 +339,91 @@ impl CompiledStepSummary {
     }
 }
 
+verin::verus! {
+    /// Generic Verus-verified bounded list enforcing `items@.len() <= MAX` via
+    /// `#[verifier::type_invariant]` for any element type `T`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct BoundedList<T, const MAX: usize> {
+        items: Vec<T>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl<T, const MAX: usize> View for BoundedList<T, MAX> {
+        type V = Seq<T>;
+
+        closed spec fn view(&self) -> Seq<T> {
+            self.items@
+        }
+    }
+
+    impl<T, const MAX: usize> BoundedList<T, MAX> {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX
+        }
+
+        /// Construct an empty [`BoundedList`].
+        #[inline]
+        #[must_use]
+        pub(crate) fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Validate `items.len() <= MAX` and construct a [`BoundedList`].
+        pub(crate) fn try_new(items: Vec<T>) -> (out: Result<Self, BoundedListError>)
+            ensures
+                match out {
+                    Ok(valid) => items@.len() <= MAX && valid@ == items@,
+                    Err(err) => {
+                        items@.len() > MAX
+                            && err.spec_actual() == items@.len()
+                            && err.spec_max() == MAX
+                    }
+                },
+        {
+            if items.len() > MAX {
+                return Err(BoundedListError::new(items.len(), MAX));
+            }
+            Ok(Self { items })
+        }
+
+        /// Borrow the validated element slice, propagating `out@.len() <= MAX`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn as_slice(&self) -> (out: &[T])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl<T: Clone, const MAX: usize> Clone for BoundedList<T, MAX> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl<T, const MAX: usize> Default for BoundedList<T, MAX> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 /// Bounded collection of [`CompiledStepSummary`] entries (`0..=MAX_COMPILED_STEPS`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledStepList {
-    items: Vec<CompiledStepSummary>,
+    inner: BoundedList<CompiledStepSummary, MAX_COMPILED_STEPS>,
 }
 
 impl CompiledStepList {
@@ -324,17 +433,14 @@ impl CompiledStepList {
     ///
     /// Returns [`BoundedListError`] if `items.len() > MAX_COMPILED_STEPS`.
     pub fn try_new(items: Vec<CompiledStepSummary>) -> Result<Self, BoundedListError> {
-        if items.len() > MAX_COMPILED_STEPS {
-            return Err(BoundedListError { actual: items.len(), max: MAX_COMPILED_STEPS });
-        }
-        Ok(Self { items })
+        BoundedList::try_new(items).map(|inner| Self { inner })
     }
 
     /// Borrow the validated [`CompiledStepSummary`] slice.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[CompiledStepSummary] {
-        &self.items
+        self.inner.as_slice()
     }
 }
 
@@ -343,47 +449,106 @@ impl Deref for CompiledStepList {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 
-/// Observable summary of an unowned external `InDoubt` `Job` blocking `Session` completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InDoubtJobSummary {
-    /// Admitted `JobId` currently in `JobPhase::InDoubt`.
-    pub job_id: JobId,
-    /// Owning `ScopeInstanceId` for this `Job`.
-    pub scope_id: ScopeInstanceId,
-    /// `TransitionId` bound to this `Job`.
-    pub transition_id: TransitionId,
-    /// Optional `PlanTask` identifier bound to this `Transition`.
-    pub task_id: Option<TaskId>,
-}
+verin::verus! {
+    /// Observable summary of an unowned external `InDoubt` `Job` blocking `Session` completion.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct InDoubtJobSummary {
+        /// Admitted `JobId` currently in `JobPhase::InDoubt`.
+        pub job_id: JobId,
+        /// Owning `ScopeInstanceId` for this `Job`.
+        pub scope_id: ScopeInstanceId,
+        /// `TransitionId` bound to this `Job`.
+        pub transition_id: TransitionId,
+        /// Optional `PlanTask` identifier bound to this `Transition`.
+        pub task_id: Option<TaskId>,
+    }
 
-/// Bounded ascending collection of [`InDoubtJobSummary`] entries (`0..=DEFAULT_MAX_EVENTS`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InDoubtJobList {
-    items: Vec<InDoubtJobSummary>,
-}
+    /// Bounded ascending collection of [`InDoubtJobSummary`] entries (`0..=DEFAULT_MAX_EVENTS`).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct InDoubtJobList {
+        items: Vec<InDoubtJobSummary>,
+    }
 
-impl InDoubtJobList {
-    /// Validate and wrap unowned `InDoubt` job summaries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BoundedListError`] if `items.len() > DEFAULT_MAX_EVENTS`.
-    pub fn try_new(items: Vec<InDoubtJobSummary>) -> Result<Self, BoundedListError> {
-        if items.len() > DEFAULT_MAX_EVENTS {
-            return Err(BoundedListError::new(items.len(), DEFAULT_MAX_EVENTS));
+    #[cfg(verus_keep_ghost)]
+    impl View for InDoubtJobList {
+        type V = Seq<InDoubtJobSummary>;
+
+        closed spec fn view(&self) -> Seq<InDoubtJobSummary> {
+            self.items@
         }
-        Ok(Self { items })
     }
 
-    /// Borrow the validated [`InDoubtJobSummary`] slice.
+    impl InDoubtJobList {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_IN_DOUBT_JOBS
+        }
+
+        /// Validate and wrap unowned `InDoubt` job summaries.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`BoundedListError`] if `items.len() > DEFAULT_MAX_EVENTS`.
+        pub fn try_new(items: Vec<InDoubtJobSummary>) -> (out: Result<Self, BoundedListError>)
+            ensures
+                match out {
+                    Ok(valid) => items@.len() <= 65_536 && valid@ == items@,
+                    Err(err) => {
+                        items@.len() > 65_536
+                            && err.spec_actual() == items@.len()
+                            && err.spec_max() == 65_536
+                    }
+                },
+        {
+            if items.len() > MAX_IN_DOUBT_JOBS {
+                return Err(BoundedListError::new(items.len(), MAX_IN_DOUBT_JOBS));
+            }
+            Ok(Self { items })
+        }
+
+        /// Borrow the validated [`InDoubtJobSummary`] slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[InDoubtJobSummary])
+            ensures
+                out@ == self@,
+                out@.len() <= 65_536,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+    }
+}
+
+impl Clone for InDoubtJobSummary {
     #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[InDoubtJobSummary] {
-        &self.items
+    fn clone(&self) -> Self {
+        Self {
+            job_id: self.job_id,
+            scope_id: self.scope_id,
+            transition_id: self.transition_id,
+            task_id: self.task_id.clone(),
+        }
+    }
+}
+
+impl Clone for InDoubtJobList {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+impl Default for InDoubtJobList {
+    #[inline]
+    fn default() -> Self {
+        Self { items: Vec::new() }
     }
 }
 
@@ -392,7 +557,7 @@ impl Deref for InDoubtJobList {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.items
+        self.as_slice()
     }
 }
 

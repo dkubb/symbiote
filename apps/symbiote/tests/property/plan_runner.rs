@@ -85,7 +85,7 @@ mod blocked_poll_count {
             #[test]
             fn matches_min_with_domain_cap(raw in any::<u64>()) {
                 let count = BlockedPollCount::saturating_new(raw);
-                prop_assert_eq!(count.into_inner(), raw.min(MAX_TOTAL_BLOCKED_POLLS));
+                prop_assert_eq!(count.as_u64(), raw.min(MAX_TOTAL_BLOCKED_POLLS));
             }
         }
     }

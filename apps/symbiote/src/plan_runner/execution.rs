@@ -232,11 +232,26 @@ pub(super) enum BudgetStopDisposition {
     Stopped(BudgetStopResumability),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatePersistenceMode {
+    Transient,
+    Durable,
+}
+
+impl StatePersistenceMode {
+    const fn from_state_dir(state_dir: Option<&crate::cli::StateDirPath>) -> Self {
+        match state_dir {
+            Some(_) => Self::Durable,
+            None => Self::Transient,
+        }
+    }
+}
+
 pub(super) fn classify_budget_stop(
     view: symbiote_kernel::ExecutionView<'_>,
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
-    has_state_dir: bool,
+    persistence: StatePersistenceMode,
 ) -> Result<BudgetStopDisposition, AppError> {
     match classify_terminal_view(view) {
         Some(TerminalViewOutcome::Completed) => return Ok(BudgetStopDisposition::Completed),
@@ -246,7 +261,7 @@ pub(super) fn classify_budget_stop(
     if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy)? {
         return Ok(BudgetStopDisposition::Stranded(in_doubt));
     }
-    if !has_state_dir {
+    if persistence == StatePersistenceMode::Transient {
         return Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Transient));
     }
     let admitted = classify_admitted_jobs(view, compiled);
@@ -304,7 +319,7 @@ where
         view,
         params.compiled,
         *coord.policy(),
-        params.options.state_dir.is_some(),
+        StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref()),
     )? {
         BudgetStopDisposition::Completed => {
             let exit_tokens = view.root_exit_tokens();
@@ -384,10 +399,10 @@ where
     P: FnMut(Duration),
     O: FnMut(&str),
 {
-    let tick_limit = params.max_ticks.into_inner();
-    let blocked_limit = params.max_blocked_polls.into_inner();
-    let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
-    let has_state_dir = params.options.state_dir.is_some();
+    let tick_limit = params.max_ticks.as_usize();
+    let blocked_limit = params.max_blocked_polls.as_usize();
+    let poll_duration = Duration::from_millis(params.poll_ms.as_u64());
+    let persistence = StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref());
     let mut mode = LoopMode::Normal;
     let mut counts = LoopProgress::default();
     let mut consecutive_blocked: usize = 0;
@@ -396,7 +411,9 @@ where
         match mode {
             LoopMode::Normal if counts.ticks >= tick_limit => {
                 let trigger = BudgetTrigger::Tick(params.max_ticks);
-                if has_state_dir && has_drain_work(coord.view(), params.compiled) {
+                if persistence == StatePersistenceMode::Durable
+                    && has_drain_work(coord.view(), params.compiled)
+                {
                     mode = LoopMode::Draining(trigger);
                     consecutive_blocked = 0;
                     continue;
@@ -511,7 +528,7 @@ where
     progress(&format_completed_ndjson(
         session_id,
         progress_ticks,
-        blocked_polls.into_inner(),
+        blocked_polls.as_u64(),
         snapshot.accepted.len(),
     ));
 

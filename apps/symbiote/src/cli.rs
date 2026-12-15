@@ -6,6 +6,8 @@
 
 use core::error::Error as _;
 use core::fmt;
+use core::num::{NonZeroU64, NonZeroUsize};
+use core::str::FromStr as _;
 use std::ffi::{OsStr, OsString};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -235,14 +237,26 @@ pub enum ExecutionMode {
 }
 
 /// Bounded sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60_000`).
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<PollIntervalMs>` carries zero size overhead.
 #[verin::domain(1..=60_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PollIntervalMs(u64);
+pub struct PollIntervalMs(NonZeroU64);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<PollIntervalMs>>() == core::mem::size_of::<u64>());
 
 /// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=172_800`).
+///
+/// Backed by [`NonZeroUsize`] so `0` is unrepresentable in layout and
+/// `Option<MaxBlockedPolls>` carries zero size overhead.
 #[verin::domain(1..=172_800)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MaxBlockedPolls(usize);
+pub struct MaxBlockedPolls(NonZeroUsize);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<MaxBlockedPolls>>() == core::mem::size_of::<usize>());
 
 /// Bounded rendered CLI help or version banner text (`1..=16_384` UTF-8 bytes).
 #[verin::domain(bytes(1..=16_384))]
@@ -264,14 +278,78 @@ pub enum ReconcileTarget {
 }
 
 /// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<SeedCount>` carries zero size overhead.
 #[verin::domain(1..=100_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SeedCount(u64);
+pub struct SeedCount(NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<SeedCount>>() == core::mem::size_of::<u64>());
 
 /// Bounded maximum `Coordinator::tick` limit for a live `Session` (`1..=10_000`).
+///
+/// Backed by [`NonZeroUsize`] so `0` is unrepresentable in layout and
+/// `Option<MaxTicks>` carries zero size overhead.
 #[verin::domain(1..=10_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MaxTicks(usize);
+pub struct MaxTicks(NonZeroUsize);
+
+const _: () = assert!(core::mem::size_of::<Option<MaxTicks>>() == core::mem::size_of::<usize>());
+
+verin::verus! {
+    impl PollIntervalMs {
+        /// Return the underlying poll interval in milliseconds (`1..=60_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 60_000,
+        {
+            self.as_inner().get()
+        }
+    }
+
+    impl MaxBlockedPolls {
+        /// Return the underlying consecutive blocked-poll limit (`1..=172_800`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_BLOCKED_POLLS,
+        {
+            self.as_inner().get()
+        }
+    }
+
+    impl SeedCount {
+        /// Return the underlying DST seed count (`1..=100_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 100_000,
+        {
+            self.as_inner().get()
+        }
+    }
+
+    impl MaxTicks {
+        /// Return the underlying positive tick limit (`1..=10_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_SESSION_TICKS,
+        {
+            self.as_inner().get()
+        }
+    }
+}
 
 /// Validated non-empty goal text supplied to `run --goal` (`1..=4096` UTF-8 bytes after trim).
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096))]
@@ -711,8 +789,7 @@ fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
 }
 
 fn parse_seed_count_value(raw: &str) -> Result<SeedCount, String> {
-    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
-    SeedCount::try_new(parsed).map_err(|err| err.to_string())
+    SeedCount::from_str(raw).map_err(|err| err.to_string())
 }
 
 fn parse_provider_choice_value(raw: &str) -> Result<ProviderChoice, String> {
@@ -765,18 +842,15 @@ fn parse_plan_capacity_clap(raw: &str) -> Result<Capacity, String> {
 }
 
 fn parse_max_ticks_clap(raw: &str) -> Result<MaxTicks, String> {
-    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
-    MaxTicks::try_new(parsed).map_err(|err| err.to_string())
+    MaxTicks::from_str(raw).map_err(|err| err.to_string())
 }
 
 fn parse_poll_ms_clap(raw: &str) -> Result<PollIntervalMs, String> {
-    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
-    PollIntervalMs::try_new(parsed).map_err(|err| err.to_string())
+    PollIntervalMs::from_str(raw).map_err(|err| err.to_string())
 }
 
 fn parse_max_blocked_polls_clap(raw: &str) -> Result<MaxBlockedPolls, String> {
-    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
-    MaxBlockedPolls::try_new(parsed).map_err(|err| err.to_string())
+    MaxBlockedPolls::from_str(raw).map_err(|err| err.to_string())
 }
 
 fn parse_job_id_value(raw: &str) -> Result<JobId, String> {

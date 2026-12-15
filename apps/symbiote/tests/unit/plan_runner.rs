@@ -4748,9 +4748,13 @@ tasks:
                 "tasks:\n- id: T-1\n  title: Ext\n  status: pending\n",
                 SessionId::const_new::<1>(),
             )?;
-            let ext_stop =
-                super::super::classify_budget_stop(ext_coord.view(), &ext_compiled, policy, true)
-                    .ok()?;
+            let ext_stop = super::super::classify_budget_stop(
+                ext_coord.view(),
+                &ext_compiled,
+                policy,
+                crate::plan_runner::execution::StatePersistenceMode::Durable,
+            )
+            .ok()?;
             assert!(matches!(
                 ext_stop,
                 super::super::BudgetStopDisposition::Stranded(ref list) if list.len() == 1
@@ -4770,9 +4774,13 @@ tasks:
                 )
                 .is_ok()
             );
-            let fork_stop =
-                super::super::classify_budget_stop(fork_coord.view(), &fork_compiled, policy, true)
-                    .ok()?;
+            let fork_stop = super::super::classify_budget_stop(
+                fork_coord.view(),
+                &fork_compiled,
+                policy,
+                crate::plan_runner::execution::StatePersistenceMode::Durable,
+            )
+            .ok()?;
             assert!(matches!(
                 fork_stop,
                 super::super::BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable)
