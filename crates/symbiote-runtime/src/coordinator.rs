@@ -1583,7 +1583,9 @@ where
                 Some(CompositeEntryRejectionReason::RecordTooLarge)
             }
             StoreError::InvalidRecord(_) => Some(CompositeEntryRejectionReason::InvalidRecord),
-            StoreError::DuplicateEvent(_) | StoreError::Backend(_) => None,
+            StoreError::DuplicateEvent(_)
+            | StoreError::UnsupportedFormatVersion(_)
+            | StoreError::Backend(_) => None,
         }
     }
 

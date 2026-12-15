@@ -3,9 +3,10 @@ use symbiote_kernel::SessionId;
 use verin::ClosedSet;
 
 use super::{
-    ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
-    SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactStatus, FormatVersion, LogTailHealth, PersistedArtifactKind,
+    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
+    UnsupportedFormatVersion, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
+    WorkerSessionSlot, fnv1a_128_hex,
 };
 
 mod fnv1a_128_hex {
@@ -742,6 +743,194 @@ mod check_report_seq {
                     core::cmp::Ordering::Less => ReportSeqDisposition::StaleOrDuplicate,
                 };
                 prop_assert_eq!(check_report_seq(expected, received), expected_disp);
+            }
+        }
+    }
+}
+
+mod persisted_artifact_kind {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_round_trip(idx in 0usize..4) {
+            let kind = PersistedArtifactKind::members()[idx];
+            prop_assert_eq!(kind.index(), idx);
+            prop_assert_eq!(PersistedArtifactKind::verus_from_index(idx), Some(kind));
+            prop_assert_eq!(PersistedArtifactKind::parse(kind.as_str()), Ok(kind));
+            prop_assert_eq!(
+                PersistedArtifactKind::verus_parse_bytes(kind.as_str().as_bytes()),
+                Some(kind)
+            );
+        }
+    }
+}
+
+mod format_version {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn try_new_accepts_only_zero_and_one(raw in any::<u16>()) {
+            let parsed = FormatVersion::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), raw <= 1);
+            if let Ok(ver) = parsed {
+                prop_assert_eq!(ver.as_u16(), raw);
+                prop_assert_eq!(ver.is_legacy(), raw == 0);
+                prop_assert_eq!(ver.is_current(), raw == 1);
+            }
+        }
+    }
+
+    mod legacy_v0 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_equals_zero(artifact_idx in 0usize..4) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                prop_assert_eq!(FormatVersion::legacy_v0().as_u16(), 0);
+                prop_assert_eq!(
+                    FormatVersion::decode_optional(artifact, None),
+                    Ok(FormatVersion::legacy_v0())
+                );
+            }
+        }
+    }
+
+    mod current {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_equals_one(artifact_idx in 0usize..4) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                prop_assert_eq!(FormatVersion::current().as_u16(), 1);
+                prop_assert_eq!(
+                    FormatVersion::decode_optional(artifact, Some(1)),
+                    Ok(FormatVersion::current())
+                );
+            }
+        }
+    }
+
+    mod as_u16 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_raw_domain_value(raw in 0u16..=1) {
+                if let Ok(ver) = FormatVersion::try_new(raw) {
+                    prop_assert_eq!(ver.as_u16(), raw);
+                }
+            }
+        }
+    }
+
+    mod is_legacy {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn holds_iff_zero(raw in 0u16..=1) {
+                if let Ok(ver) = FormatVersion::try_new(raw) {
+                    prop_assert_eq!(ver.is_legacy(), raw == 0);
+                }
+            }
+        }
+    }
+
+    mod is_current {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn holds_iff_one(raw in 0u16..=1) {
+                if let Ok(ver) = FormatVersion::try_new(raw) {
+                    prop_assert_eq!(ver.is_current(), raw == 1);
+                }
+            }
+        }
+    }
+
+    mod decode_optional {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn decodes_supported_and_rejects_every_future_version(
+                artifact_idx in 0usize..4,
+                raw in prop::option::of(any::<u64>()),
+            ) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                let decoded = FormatVersion::decode_optional(artifact, raw);
+                match raw {
+                    None | Some(0) => prop_assert_eq!(decoded, Ok(FormatVersion::LEGACY_V0)),
+                    Some(1) => prop_assert_eq!(decoded, Ok(FormatVersion::CURRENT)),
+                    Some(future) => {
+                        prop_assert!(decoded.is_err());
+                        if let Err(err) = decoded {
+                            prop_assert_eq!(err.artifact(), artifact);
+                            prop_assert_eq!(err.found(), future);
+                            prop_assert_eq!(err.max_supported(), FormatVersion::CURRENT);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod unsupported_format_version {
+    use super::*;
+
+    mod artifact {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_artifact_for_any_future_version(
+                artifact_idx in 0usize..4,
+                future in 2u64..=u64::MAX,
+            ) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                let res = FormatVersion::decode_optional(artifact, Some(future));
+                prop_assert_eq!(res.err().map(UnsupportedFormatVersion::artifact), Some(artifact));
+            }
+        }
+    }
+
+    mod found {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_observed_version(
+                artifact_idx in 0usize..4,
+                future in 2u64..=u64::MAX,
+            ) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                let res = FormatVersion::decode_optional(artifact, Some(future));
+                prop_assert_eq!(res.err().map(UnsupportedFormatVersion::found), Some(future));
+            }
+        }
+    }
+
+    mod max_supported {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_reports_current(
+                artifact_idx in 0usize..4,
+                future in 2u64..=u64::MAX,
+            ) {
+                let artifact = PersistedArtifactKind::members()[artifact_idx];
+                let res = FormatVersion::decode_optional(artifact, Some(future));
+                prop_assert_eq!(
+                    res.err().map(UnsupportedFormatVersion::max_supported),
+                    Some(FormatVersion::CURRENT)
+                );
             }
         }
     }

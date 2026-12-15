@@ -4,9 +4,10 @@ use symbiote_kernel::SessionId;
 use verin::{ClosedSet, DomainType};
 
 use super::{
-    ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
-    SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactStatus, FormatVersion, LogTailHealth, PersistedArtifactKind,
+    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
+    UnsupportedFormatVersion, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
+    WorkerSessionSlot, fnv1a_128_hex,
 };
 
 mod fnv1a_128_hex {
@@ -808,6 +809,189 @@ mod check_report_seq {
         for (idx, &disp) in ReportSeqDisposition::members().iter().enumerate() {
             assert_eq!(ReportSeqDisposition::verus_from_index(idx), Some(disp));
             assert_eq!(ReportSeqDisposition::parse(disp.as_str()), Ok(disp));
+        }
+    }
+}
+
+mod persisted_artifact_kind {
+    use super::*;
+
+    #[test]
+    fn enforces_four_state_closed_set_wire_round_trip() {
+        assert_eq!(
+            PersistedArtifactKind::members(),
+            &[
+                PersistedArtifactKind::EventLog,
+                PersistedArtifactKind::ContextLog,
+                PersistedArtifactKind::ContextSnapshot,
+                PersistedArtifactKind::PlanBindings,
+            ]
+        );
+        for (idx, &kind) in PersistedArtifactKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(PersistedArtifactKind::verus_from_index(idx), Some(kind));
+            assert_eq!(PersistedArtifactKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(PersistedArtifactKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(
+                PersistedArtifactKind::verus_parse_bytes(kind.as_str().as_bytes()),
+                Some(kind)
+            );
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(PersistedArtifactKind::verus_from_index(4), None);
+        assert_eq!(PersistedArtifactKind::verus_parse_bytes(b"unknown"), None);
+        assert!(PersistedArtifactKind::parse("unknown").is_err());
+    }
+}
+
+mod format_version {
+    use super::*;
+
+    #[test]
+    fn accepts_v0_and_v1_and_rejects_future_versions() {
+        assert_eq!(FormatVersion::LEGACY_V0, FormatVersion::legacy_v0());
+        assert_eq!(FormatVersion::CURRENT, FormatVersion::current());
+        assert_eq!(FormatVersion::try_new(0), Ok(FormatVersion::LEGACY_V0));
+        assert_eq!(FormatVersion::try_new(1), Ok(FormatVersion::CURRENT));
+        assert!(FormatVersion::try_new(2).is_err());
+        assert!(FormatVersion::try_new(99).is_err());
+        assert!(FormatVersion::try_new(u16::MAX).is_err());
+        let _schema = FormatVersion::schema();
+    }
+
+    mod legacy_v0 {
+        use super::*;
+
+        #[test]
+        fn returns_zero_version() {
+            assert_eq!(FormatVersion::legacy_v0().as_u16(), 0);
+        }
+    }
+
+    mod current {
+        use super::*;
+
+        #[test]
+        fn returns_one_version() {
+            assert_eq!(FormatVersion::current().as_u16(), 1);
+        }
+    }
+
+    mod as_u16 {
+        use super::*;
+
+        #[test]
+        fn returns_underlying_numeric_version() {
+            assert_eq!(FormatVersion::LEGACY_V0.as_u16(), 0);
+            assert_eq!(FormatVersion::CURRENT.as_u16(), 1);
+        }
+    }
+
+    mod is_legacy {
+        use super::*;
+
+        #[test]
+        fn identifies_v0_exclusively() {
+            assert!(FormatVersion::LEGACY_V0.is_legacy());
+            assert!(!FormatVersion::CURRENT.is_legacy());
+        }
+    }
+
+    mod is_current {
+        use super::*;
+
+        #[test]
+        fn identifies_v1_exclusively() {
+            assert!(!FormatVersion::LEGACY_V0.is_current());
+            assert!(FormatVersion::CURRENT.is_current());
+        }
+    }
+
+    mod decode_optional {
+        use super::*;
+
+        #[test]
+        fn decodes_omitted_v0_v1_and_rejects_future_versions() {
+            for &artifact in PersistedArtifactKind::members() {
+                assert_eq!(
+                    FormatVersion::decode_optional(artifact, None),
+                    Ok(FormatVersion::LEGACY_V0)
+                );
+                assert_eq!(
+                    FormatVersion::decode_optional(artifact, Some(0)),
+                    Ok(FormatVersion::LEGACY_V0)
+                );
+                assert_eq!(
+                    FormatVersion::decode_optional(artifact, Some(1)),
+                    Ok(FormatVersion::CURRENT)
+                );
+                for future in [2u64, 99, u64::MAX] {
+                    let err = FormatVersion::decode_optional(artifact, Some(future));
+                    assert!(err.is_err());
+                    if let Err(unsupported) = err {
+                        assert_eq!(unsupported.artifact(), artifact);
+                        assert_eq!(unsupported.found(), future);
+                        assert_eq!(unsupported.max_supported(), FormatVersion::CURRENT);
+                        let rendered = unsupported.to_string();
+                        assert!(rendered.contains(&future.to_string()));
+                        assert!(rendered.contains(artifact.as_str()));
+                        assert!(rendered.contains("maximum supported: 1"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_future_and_non_integer_values() {
+        assert_eq!(serde_json::to_string(&FormatVersion::LEGACY_V0).ok().as_deref(), Some("0"));
+        assert_eq!(serde_json::to_string(&FormatVersion::CURRENT).ok().as_deref(), Some("1"));
+        assert_eq!(serde_json::from_str::<FormatVersion>("0").ok(), Some(FormatVersion::LEGACY_V0));
+        assert_eq!(serde_json::from_str::<FormatVersion>("1").ok(), Some(FormatVersion::CURRENT));
+        assert!(serde_json::from_str::<FormatVersion>("2").is_err());
+        assert!(serde_json::from_str::<FormatVersion>("-1").is_err());
+        assert!(serde_json::from_str::<FormatVersion>("null").is_err());
+        assert!(serde_json::from_str::<FormatVersion>("\"1\"").is_err());
+    }
+}
+
+mod unsupported_format_version {
+    use super::*;
+
+    mod artifact {
+        use super::*;
+
+        #[test]
+        fn returns_rejected_artifact_kind() {
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::PlanBindings, Some(2));
+            assert_eq!(
+                err.err().map(UnsupportedFormatVersion::artifact),
+                Some(PersistedArtifactKind::PlanBindings)
+            );
+        }
+    }
+
+    mod found {
+        use super::*;
+
+        #[test]
+        fn returns_observed_future_version_number() {
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(99));
+            assert_eq!(err.err().map(UnsupportedFormatVersion::found), Some(99));
+        }
+    }
+
+    mod max_supported {
+        use super::*;
+
+        #[test]
+        fn returns_current_supported_version() {
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::ContextLog, Some(2));
+            assert_eq!(
+                err.err().map(UnsupportedFormatVersion::max_supported),
+                Some(FormatVersion::CURRENT)
+            );
         }
     }
 }

@@ -52,6 +52,7 @@ scope.
 | `Runtime` | Noun | `runtime` | The thin steppable `Coordinator` and its injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`, `ClockPort`, plus standalone `ArtifactStore`) consuming `PatternCatalog`. | `engine`, `executor_loop` |
 | `TickMode` | Noun | `runtime` | A closed two-state `Coordinator` stepping mode (`Normal` or `DrainOnly`) controlling whether a tick may submit new `Created` `Job`s. | `drain_flag`, `submit_mode` |
 | `WorkerJobOwnership` | Noun | `runtime` | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
+| `FormatVersion` | Noun | `runtime` | A bounded persisted on-disk artifact format discriminator (`0` for legacy pre-versioning files, `1` for current versioned files) that fails closed on unsupported future values. | `schema_ver`, `format_rev` |
 | `PlanTask` | Noun | `plan` | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
 | `TaskGraph` | Noun | `plan` | A validated, acyclic, topologically ordered collection of `PlanTask` definitions parsed fail-closed from a `dag-chart` YAML plan. | `task_dag_raw`, `plan_tree` |
 | `PlanFilter` | Noun | `plan` | A closed classification (`All`, `Runnable`, or `PendingOnly`) selecting which `PlanTask` subset compiles into a `WorkflowNet`. | `task_filter_mode` |

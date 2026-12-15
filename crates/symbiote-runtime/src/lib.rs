@@ -33,9 +33,10 @@ pub use crate::coordinator::{
     MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError, TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, ArtifactStatus, JobReportSeq, LogTailHealth,
-    ReportSeqDisposition, SessionBinding, SessionOriginDigest, SessionRunSalt, SessionRunSaltError,
-    TickKind, TickMode, WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState,
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, FormatVersion, FormatVersionError,
+    JobReportSeq, LogTailHealth, PersistedArtifactKind, ReportSeqDisposition, SessionBinding,
+    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, TickMode,
+    UnsupportedFormatVersion, WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot, check_report_seq, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};

@@ -110,6 +110,46 @@ pub enum LogTailHealth {
     TornTrailingLine,
 }
 
+/// Bounded persisted on-disk artifact [`FormatVersion`] discriminator (`0..=1`).
+///
+/// - `0` ([`Self::LEGACY_V0`]): legacy pre-versioning artifact written before
+///   explicit `format_version` discriminators existed (decoded from an omitted
+///   `format_version` field or explicit `0`).
+/// - `1` ([`Self::CURRENT`]): current explicitly versioned on-disk format.
+///
+/// Any integer strictly greater than [`Self::CURRENT`] is unrepresentable in
+/// [`FormatVersion`] and fails closed during decoding.
+#[verin::domain(0..=1)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FormatVersion(u16);
+
+impl FormatVersion {
+    /// Legacy pre-versioning format (`0`), assigned when a persisted artifact
+    /// omits `format_version` or explicitly records `0`.
+    pub const LEGACY_V0: Self = Self::const_new::<0>();
+
+    /// Current explicitly versioned format (`1`) emitted on all newly written artifacts.
+    pub const CURRENT: Self = Self::const_new::<1>();
+}
+
+/// Closed four-state classification of versioned durable on-disk `Session` artifacts.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PersistedArtifactKind {
+    /// Append-only JSONL `EventLog` (`event_log.jsonl`).
+    #[verin(wire = "event_log.jsonl")]
+    EventLog,
+    /// Append-only JSONL `ContextStore` log (`contexts.jsonl`).
+    #[verin(wire = "contexts.jsonl")]
+    ContextLog,
+    /// Atomic JSON `ContextStore` snapshot (`contexts.json`).
+    #[verin(wire = "contexts.json")]
+    ContextSnapshot,
+    /// Atomic JSON compiled plan bindings metadata (`plan_bindings.json`).
+    #[verin(wire = "plan_bindings.json")]
+    PlanBindings,
+}
+
 /// Compute the 128-bit FNV-1a hash value for `bytes`.
 #[inline]
 #[must_use]
@@ -986,7 +1026,196 @@ verin::verus! {
             matches!(self, Self::Normal)
         }
     }
+
+    /// Typed error returned when a persisted artifact declares an unsupported
+    /// future `format_version` strictly greater than [`FormatVersion::CURRENT`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct UnsupportedFormatVersion {
+        artifact: PersistedArtifactKind,
+        found: u64,
+        max_supported: FormatVersion,
+    }
+
+    impl UnsupportedFormatVersion {
+        /// Spec accessor for the persisted artifact kind whose version was rejected.
+        pub closed spec fn spec_artifact(self) -> PersistedArtifactKind {
+            self.artifact
+        }
+
+        /// Spec accessor for the unsupported numeric `format_version` observed on disk.
+        pub closed spec fn spec_found(self) -> u64 {
+            self.found
+        }
+
+        /// Spec accessor for the maximum supported [`FormatVersion`].
+        pub closed spec fn spec_max_supported(self) -> FormatVersion {
+            self.max_supported
+        }
+
+        /// Return the persisted artifact kind whose `format_version` was rejected.
+        #[inline]
+        #[must_use]
+        pub const fn artifact(self) -> (out: PersistedArtifactKind)
+            ensures
+                out == self.spec_artifact(),
+        {
+            self.artifact
+        }
+
+        /// Return the unsupported numeric `format_version` observed on disk.
+        #[inline]
+        #[must_use]
+        pub const fn found(self) -> (out: u64)
+            ensures
+                out == self.spec_found(),
+        {
+            self.found
+        }
+
+        /// Return the maximum supported [`FormatVersion`].
+        #[inline]
+        #[must_use]
+        pub const fn max_supported(self) -> (out: FormatVersion)
+            ensures
+                out == self.spec_max_supported(),
+        {
+            self.max_supported
+        }
+    }
+
+    /// Canonical specification decoding an optional raw `format_version` integer
+    /// into a bounded [`FormatVersion`] or failing closed on future versions.
+    pub open spec fn spec_decode_format_version(raw: Option<u64>) -> Option<int> {
+        match raw {
+            None => Some(0int),
+            Some(v) => if v <= 1u64 {
+                Some(v as int)
+            } else {
+                None
+            },
+        }
+    }
+
+    impl FormatVersion {
+        /// Return the legacy pre-versioning [`FormatVersion`] (`0`) for serde defaults.
+        #[inline]
+        #[must_use]
+        pub const fn legacy_v0() -> (out: Self)
+            ensures
+                out@ == 0int,
+        {
+            Self::const_new::<0>()
+        }
+
+        /// Return the current [`FormatVersion`] (`1`) emitted on all newly written artifacts.
+        #[inline]
+        #[must_use]
+        pub const fn current() -> (out: Self)
+            ensures
+                out@ == 1int,
+        {
+            Self::const_new::<1>()
+        }
+
+        /// Return the numeric `u16` value of this [`FormatVersion`].
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out as int == self@,
+                out <= 1u16,
+        {
+            *self.as_inner()
+        }
+
+        /// Return `true` when this [`FormatVersion`] is legacy pre-versioning (`0`).
+        #[inline]
+        #[must_use]
+        pub const fn is_legacy(self) -> (out: bool)
+            ensures
+                out <==> self@ == 0int,
+        {
+            self.as_u16() == 0
+        }
+
+        /// Return `true` when this [`FormatVersion`] is the current format (`1`).
+        #[inline]
+        #[must_use]
+        pub const fn is_current(self) -> (out: bool)
+            ensures
+                out <==> self@ == 1int,
+        {
+            self.as_u16() == 1
+        }
+
+        /// Decode an optional raw `format_version` discriminator for `artifact`.
+        ///
+        /// - `None` decodes explicitly as [`Self::LEGACY_V0`] (`0`).
+        /// - `Some(0)` decodes as [`Self::LEGACY_V0`] (`0`).
+        /// - `Some(1)` decodes as [`Self::CURRENT`] (`1`).
+        /// - Any `Some(found)` strictly greater than `1` fails closed with
+        ///   [`UnsupportedFormatVersion`].
+        #[inline]
+        pub const fn decode_optional(
+            artifact: PersistedArtifactKind,
+            raw: Option<u64>,
+        ) -> (out: Result<Self, UnsupportedFormatVersion>)
+            ensures
+                match out {
+                    Ok(ver) => spec_decode_format_version(raw) == Some(ver@),
+                    Err(err) => {
+                        spec_decode_format_version(raw) is None
+                            && err.spec_artifact() == artifact
+                            && raw == Some(err.spec_found())
+                            && err.spec_found() > 1u64
+                            && err.spec_max_supported()@ == 1int
+                    }
+                },
+        {
+            match raw {
+                None | Some(0) => Ok(Self::legacy_v0()),
+                Some(1) => Ok(Self::current()),
+                Some(found) => Err(UnsupportedFormatVersion {
+                    artifact,
+                    found,
+                    max_supported: Self::current(),
+                }),
+            }
+        }
+    }
+
+    /// Prove every [`FormatVersion`] is either legacy (`0`) or current (`1`) and
+    /// `spec_decode_format_version` accepts omitted/`0`/`1` while failing closed on `future > 1`.
+    pub proof fn format_version_partition_and_fail_closed(
+        tracked ver: FormatVersion,
+        future: u64,
+    )
+        requires
+            future > 1u64,
+        ensures
+            (ver@ == 0int) || (ver@ == 1int),
+            spec_decode_format_version(None) == Some(0int),
+            spec_decode_format_version(Some(0u64)) == Some(0int),
+            spec_decode_format_version(Some(1u64)) == Some(1int),
+            spec_decode_format_version(Some(future)) is None,
+    {
+        vstd::prelude::use_type_invariant(&ver);
+    }
 }
+
+impl fmt::Display for UnsupportedFormatVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unsupported format_version {} in `{}` (maximum supported: {})",
+            self.found,
+            self.artifact.as_str(),
+            self.max_supported.as_u16()
+        )
+    }
+}
+
+impl core::error::Error for UnsupportedFormatVersion {}
 
 impl SessionOriginDigest {
     /// Compute the deterministic 128-bit FNV-1a [`SessionOriginDigest`] of `bytes`.

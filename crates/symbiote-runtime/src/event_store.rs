@@ -11,7 +11,7 @@ use symbiote_event_log::{
 use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
-use crate::domain::{JobReportSeq, WorkerReportDigest};
+use crate::domain::{JobReportSeq, UnsupportedFormatVersion, WorkerReportDigest};
 use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
@@ -115,6 +115,8 @@ pub enum StoreError {
     },
     /// Record permanently violates durable encoding, nesting-depth, or round-trip contracts.
     InvalidRecord(String),
+    /// Persisted on-disk artifact declared an unsupported future [`crate::FormatVersion`].
+    UnsupportedFormatVersion(UnsupportedFormatVersion),
     /// Underlying persistence adapter failed with a descriptive diagnostic message.
     Backend(String),
 }
@@ -139,6 +141,7 @@ impl fmt::Display for StoreError {
             Self::InvalidRecord(message) => {
                 write!(f, "record permanently failed store encoding validation: {message}")
             }
+            Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
             Self::Backend(message) => write!(f, "event log store backend error: {message}"),
         }
     }
