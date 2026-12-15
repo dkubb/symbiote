@@ -1,0 +1,4478 @@
+use core::str::FromStr;
+use std::collections::VecDeque;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use symbiote_atlas::{PatternId, sequence};
+use symbiote_context::{Context, EffectiveInput};
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
+use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_runtime::{
+    ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport,
+};
+
+use super::{
+    CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
+    ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, MAX_STOPPING_KILL_ATTEMPTS,
+};
+use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
+use crate::routing::{
+    CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    UnroutedJobPolicy,
+};
+use crate::runner::{
+    CliTimeoutSecs, CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
+};
+
+mod cli_failure_class {
+    use verin::ClosedSet;
+
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_failure_kind_and_default_summaries() {
+        assert_eq!(CliFailureClass::members().len(), 12);
+        for (idx, &class) in CliFailureClass::members().iter().enumerate() {
+            assert_eq!(class.index(), idx);
+            assert_eq!(*class.refined_index().as_inner(), idx);
+            assert_eq!(CliFailureClass::verus_from_index(idx), Some(class));
+            assert_eq!(CliFailureClass::verus_parse_bytes(class.as_str().as_bytes()), Some(class));
+            assert_eq!(CliFailureClass::parse(class.as_str()), Ok(class));
+            assert_eq!(CliFailureClass::from_str(class.as_str()), Ok(class));
+            assert_eq!(class.to_string(), class.as_str());
+            assert_ne!(class.default_summary(), "");
+            assert!(!class.default_summary().contains('\n'));
+        }
+        assert_eq!(CliFailureClass::SpawnFailed.failure_kind(), FailureKind::CapabilityError);
+        assert_eq!(CliFailureClass::PollFailed.failure_kind(), FailureKind::CapabilityError);
+        assert_eq!(CliFailureClass::ProcessExit.failure_kind(), FailureKind::CapabilityError);
+        assert_eq!(CliFailureClass::ProviderError.failure_kind(), FailureKind::CapabilityError);
+        assert_eq!(CliFailureClass::UnroutedJob.failure_kind(), FailureKind::ValidationRejected);
+        assert_eq!(CliFailureClass::PromptTooLarge.failure_kind(), FailureKind::ValidationRejected);
+        assert_eq!(CliFailureClass::EmptyOutput.failure_kind(), FailureKind::ValidationRejected);
+        assert_eq!(
+            CliFailureClass::MalformedOutput.failure_kind(),
+            FailureKind::ValidationRejected
+        );
+        assert_eq!(
+            CliFailureClass::MissingAssistantText.failure_kind(),
+            FailureKind::ValidationRejected
+        );
+        assert_eq!(
+            CliFailureClass::ValidationRejected.failure_kind(),
+            FailureKind::ValidationRejected
+        );
+        assert_eq!(CliFailureClass::Cancelled.failure_kind(), FailureKind::Cancelled);
+        assert_eq!(CliFailureClass::TimedOut.failure_kind(), FailureKind::TimedOut);
+        assert_eq!(CliFailureClass::verus_from_index(12), None);
+        assert!(CliFailureClass::parse("unknown").is_err());
+    }
+}
+
+mod cli_failure_diagnostic {
+    use super::*;
+
+    #[test]
+    fn exposes_accessors_and_falls_back_to_default_summary() {
+        let empty_diag = CliFailureDiagnostic::try_new(CliFailureClass::EmptyOutput, None, None);
+        assert!(empty_diag.is_ok());
+        if let Ok(empty_diag) = empty_diag {
+            assert_eq!(empty_diag.class(), CliFailureClass::EmptyOutput);
+            assert_eq!(empty_diag.reason(), FailureKind::ValidationRejected);
+            assert_eq!(empty_diag.exit(), None);
+            assert_eq!(empty_diag.failed_exit(), None);
+            assert_eq!(empty_diag.detail(), None);
+            assert_eq!(empty_diag.summary(), CliFailureClass::EmptyOutput.default_summary());
+        }
+
+        // Contradictory (class, exit) states must be rejected by try_new.
+        assert_eq!(
+            CliFailureDiagnostic::try_new(CliFailureClass::ProcessExit, None, None),
+            Err(super::super::CliFailureDiagnosticError::MissingFailedProcessExit)
+        );
+        assert_eq!(
+            CliFailureDiagnostic::try_new(
+                CliFailureClass::ProcessExit,
+                Some(ProcessExit::SUCCESS),
+                None,
+            ),
+            Err(super::super::CliFailureDiagnosticError::SuccessfulProcessExit)
+        );
+    }
+
+    #[test]
+    fn rejects_contradictory_class_exit_combinations_and_displays_errors() {
+        for class in CliFailureClass::members() {
+            if *class == CliFailureClass::ProcessExit {
+                continue;
+            }
+            for exit in [
+                ProcessExit::SUCCESS,
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                ProcessExit::Signaled,
+            ] {
+                assert_eq!(
+                    CliFailureDiagnostic::try_new(*class, Some(exit), None),
+                    Err(super::super::CliFailureDiagnosticError::UnexpectedProcessExit(*class))
+                );
+            }
+            assert!(CliFailureDiagnostic::try_new(*class, None, None).is_ok());
+        }
+        for err in [
+            super::super::CliFailureDiagnosticError::MissingFailedProcessExit,
+            super::super::CliFailureDiagnosticError::SuccessfulProcessExit,
+            super::super::CliFailureDiagnosticError::UnexpectedProcessExit(
+                CliFailureClass::Cancelled,
+            ),
+        ] {
+            assert_ne!(err.to_string(), "");
+            let dyn_err: &dyn core::error::Error = &err;
+            assert_eq!(dyn_err.to_string(), err.to_string());
+        }
+    }
+
+    #[test]
+    fn validates_summary_lines_and_process_exit_accessors() {
+        let detail = CliFailureSummary::try_new("  exit code 2: unknown flag  ".to_owned());
+        assert_eq!(detail.as_ref().map(CliFailureSummary::as_str), Ok("exit code 2: unknown flag"));
+        assert!(CliFailureSummary::try_new(String::new()).is_err());
+        assert!(CliFailureSummary::try_new("x".repeat(MAX_FAILURE_SUMMARY_BYTES + 1)).is_err());
+        for bad in [
+            "line1\nline2",
+            "line1\rline2",
+            "line1\r\nline2",
+            "tab\tinside",
+            "nel\u{0085}line",
+            "lsep\u{2028}line",
+            "psep\u{2029}line",
+            "nul\0inside",
+        ] {
+            let err = CliFailureSummary::try_new(bad.to_owned());
+            assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            if let Err(e) = err {
+                let dyn_err: &dyn core::error::Error = &e;
+                assert_eq!(dyn_err.to_string(), e.to_string());
+            }
+        }
+        assert_eq!(
+            CliFailureSummary::try_new("invalid token ‘foo’".to_owned())
+                .as_ref()
+                .map(CliFailureSummary::as_str),
+            Ok("invalid token ‘foo’")
+        );
+        let single_err = super::super::SingleLineSummaryError;
+        let dyn_single_err: &dyn core::error::Error = &single_err;
+        assert_eq!(dyn_single_err.to_string(), single_err.to_string());
+        if let Ok(summary) = detail {
+            let diag = CliFailureDiagnostic::try_new(
+                CliFailureClass::ProcessExit,
+                Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
+                Some(summary.clone()),
+            );
+            assert!(diag.is_ok());
+            if let Ok(diag) = diag {
+                assert_eq!(diag.class(), CliFailureClass::ProcessExit);
+                assert_eq!(diag.reason(), FailureKind::CapabilityError);
+                assert_eq!(diag.exit(), Some(ProcessExit::Exited(ExitCode::const_new::<2>())));
+                assert_eq!(
+                    diag.failed_exit(),
+                    Some(crate::runner::FailedProcessExit::Exited(
+                        crate::runner::NonZeroExitCode::const_new::<2>()
+                    ))
+                );
+                assert_eq!(diag.detail(), Some(&summary));
+                assert_eq!(diag.summary(), "exit code 2: unknown flag");
+            }
+            let sig_diag = CliFailureDiagnostic::process_exit(
+                crate::runner::FailedProcessExit::Signaled,
+                None,
+            );
+            assert_eq!(sig_diag.class(), CliFailureClass::ProcessExit);
+            assert_eq!(sig_diag.exit(), Some(ProcessExit::Signaled));
+            assert_eq!(sig_diag.failed_exit(), Some(crate::runner::FailedProcessExit::Signaled));
+        }
+    }
+}
+
+mod cli_failure_summary {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_ascii_whitespace_and_rejects_empty_or_multiline_inputs() {
+            let parsed = CliFailureSummary::try_new("  ok summary  ".to_owned());
+            assert_eq!(parsed.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+            assert!(CliFailureSummary::try_new(String::new()).is_err());
+            assert!(CliFailureSummary::try_new("bad\nline".to_owned()).is_err());
+            assert!(CliFailureSummary::try_new("bad\rline".to_owned()).is_err());
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_validated_summary_slice() {
+            let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+            assert_eq!(summary.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+        }
+    }
+
+    mod as_inner {
+        use super::*;
+
+        #[test]
+        fn borrows_underlying_validated_string() {
+            let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+            assert_eq!(summary.as_ref().map(|item| item.as_inner().as_str()), Ok("ok summary"));
+        }
+    }
+
+    mod into_inner {
+        use super::*;
+
+        #[test]
+        fn returns_owned_validated_string() {
+            let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+            assert_eq!(summary.map(CliFailureSummary::into_inner), Ok("ok summary".to_owned()));
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            #[test]
+            fn returns_validated_str_reference() {
+                let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                assert_eq!(summary.as_ref().map(AsRef::as_ref), Ok("ok summary"));
+            }
+        }
+    }
+
+    mod core {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            mod from_str {
+                use super::*;
+
+                #[test]
+                fn parses_trimmed_single_line_and_rejects_invalid_strings() {
+                    let parsed = "  ok summary  ".parse::<CliFailureSummary>();
+                    assert_eq!(parsed.as_ref().map(CliFailureSummary::as_str), Ok("ok summary"));
+                    assert!(CliFailureSummary::from_str("").is_err());
+                    assert!(CliFailureSummary::from_str("bad\nline").is_err());
+                }
+            }
+        }
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn formats_validated_summary_text() {
+                        let summary = CliFailureSummary::try_new("  ok summary  ".to_owned());
+                        assert_eq!(
+                            summary.as_ref().map(ToString::to_string),
+                            Ok("ok summary".to_owned())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod try_from {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            #[test]
+            fn converts_str_inputs_with_validation() {
+                let from_ref = CliFailureSummary::try_from("  from str  ");
+                assert_eq!(from_ref.as_ref().map(CliFailureSummary::as_str), Ok("from str"));
+                assert!(CliFailureSummary::try_from("").is_err());
+            }
+        }
+
+        mod string {
+            use super::*;
+
+            #[test]
+            fn converts_string_inputs_with_validation() {
+                let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
+                assert_eq!(from_owned.as_ref().map(CliFailureSummary::as_str), Ok("from string"));
+                assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
+            }
+        }
+    }
+}
+
+fn make_job(job_id: JobId, capability: CapabilityId, items: Vec<&str>) -> DispatchedJob<String> {
+    let ctx =
+        Context::try_new(items.into_iter().map(ToOwned::to_owned).collect()).unwrap_or_default();
+    DispatchedJob {
+        job_id,
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(capability, ctx),
+        deadline_epoch_ms: None,
+    }
+}
+
+mod cli_worker_port {
+    use super::*;
+
+    #[test]
+    fn exposes_accessors_and_updates_catalog_ids() {
+        let mut port =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        assert_eq!(port.config().provider, CliProviderKind::Agy);
+        assert_eq!(port.runner().remaining(), 0);
+        port.runner_mut().push_stdout("ok");
+        assert_eq!(port.runner().remaining(), 1);
+        assert_eq!(port.catalog_ids(), &[]);
+        assert_eq!(port.pending_count(), 0);
+
+        if let Ok(pid) = PatternId::try_new("core/expand".to_owned()) {
+            port.set_catalog_ids(vec![pid.clone()]);
+            assert_eq!(port.catalog_ids(), &[pid]);
+        }
+    }
+
+    mod worker_port {
+        use super::*;
+
+        #[test]
+        fn executes_agy_and_codex_success_with_inline_expansion() {
+            let wf = sequence(vec![CapabilityId::const_new::<9>()]);
+            let checked = wf.ok().and_then(|workflow| {
+                let wf_json = serde_json::to_value(&workflow).ok()?;
+                let payload = serde_json::json!({
+                    "outcome": 1,
+                    "context_delta": ["step-done"],
+                    "expansion": { "InlineWorkflow": wf_json }
+                });
+                let agy_receipt = serde_json::json!({
+                    "status": "SUCCESS",
+                    "conversation_id": "conv-1",
+                    "structured_output": payload
+                });
+
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(agy_receipt.to_string());
+                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+
+                let job =
+                    make_job(JobId::const_new::<1>(), CapabilityId::const_new::<2>(), vec!["seed"]);
+                assert_eq!(port.dispatch(job), Ok(()));
+                assert_eq!(port.pending_count(), 1);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<1>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["step-done".to_owned()],
+                        expansion: Some(ExpansionProposal::Inline(workflow)),
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.runner().recorded().len(), 1);
+                Some(())
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn parses_fenced_json_inside_agy_receipt_response_end_to_end() {
+            let agy_receipt = serde_json::json!({
+                "status": "SUCCESS",
+                "conversation_id": "conv-fenced",
+                "response": "Completed edits.\n```json\n{\"outcome\":1,\"context_delta\":[\"edited-ok\"]}\n```"
+            });
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(agy_receipt.to_string());
+            let mut port = CliWorkerPort::new(
+                CliProviderConfig::agy()
+                    .with_execution_mode(crate::provider::CliExecutionMode::WorkspaceWrite),
+                runner,
+                Vec::new(),
+            );
+
+            let job = make_job(JobId::const_new::<7>(), CapabilityId::const_new::<2>(), vec![]);
+            assert_eq!(port.dispatch(job), Ok(()));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<7>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    job: JobId::const_new::<7>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["edited-ok".to_owned()],
+                    expansion: None,
+                })
+            );
+            assert_eq!(port.runner().recorded().len(), 1);
+            assert_eq!(
+                &port.runner().recorded()[0].args.as_slice()[..5],
+                &["--sandbox", "--output-format", "json", "--mode", "auto"]
+            );
+        }
+
+        #[test]
+        fn maps_spawn_nonzero_provider_error_and_validation_failures_accurately() {
+            let mut runner = FakeProcessRunner::new();
+            // Job 1: spawn failure -> CapabilityError.
+            runner.push_error(ProcessError::SpawnFailed {
+                program: "codex".to_owned(),
+                detail: "missing".to_owned(),
+            });
+            // Job 2: non-zero exit -> CapabilityError.
+            runner.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                String::new(),
+                "failed".to_owned(),
+            ));
+            // Job 3: provider-reported error in JSONL -> CapabilityError.
+            runner.push_stdout(r#"{"type":"error","message":"quota exceeded"}"#);
+            // Job 4: empty stdout -> ValidationRejected.
+            runner.push_stdout("   ");
+            // Job 5: malformed ProviderResponseDto JSON -> ValidationRejected.
+            runner.push_stdout(
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":0,\"context_delta\":[]}"}}"#,
+            );
+
+            let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new());
+            let expected = [
+                (JobId::const_new::<1>(), FailureKind::CapabilityError),
+                (JobId::const_new::<2>(), FailureKind::CapabilityError),
+                (JobId::const_new::<3>(), FailureKind::CapabilityError),
+                (JobId::const_new::<4>(), FailureKind::ValidationRejected),
+                (JobId::const_new::<5>(), FailureKind::ValidationRejected),
+            ];
+
+            for (job_id, reason) in expected {
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Failed { job: job_id, reason }));
+            }
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.runner().recorded().len(), 5);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::SpawnFailed)
+            );
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<2>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::ProcessExit)
+            );
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<2>())
+                    .and_then(CliFailureDiagnostic::exit),
+                Some(ProcessExit::Exited(ExitCode::const_new::<1>()))
+            );
+            assert!(port.failure_diagnostic(JobId::const_new::<2>()).is_some_and(|d| {
+                d.summary() == "exit code 1" && !d.summary().contains("failed")
+            }));
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<3>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::ProviderError)
+            );
+            assert!(port.failure_diagnostic(JobId::const_new::<3>()).is_some_and(|d| {
+                d.summary() == CliFailureClass::ProviderError.default_summary()
+                    && !d.summary().contains("quota exceeded")
+            }));
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<4>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::EmptyOutput)
+            );
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<5>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::ValidationRejected)
+            );
+        }
+
+        #[test]
+        fn records_detailed_diagnostics_for_exit_gateway_prompt_limit_and_eviction() {
+            let mut runner = FakeProcessRunner::new();
+            // Job 1: signaled exit with empty stderr falls back to stdout excerpt.
+            runner.push_output(ProcessOutput::new(
+                ProcessExit::Signaled,
+                "  killed\nby\tsignal  ".to_owned(),
+                "   ".to_owned(),
+            ));
+            // Job 2: non-zero exit with empty stdout and stderr uses exit display.
+            runner.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<42>()),
+                String::new(),
+                String::new(),
+            ));
+            // Job 3: malformed JSON receipt.
+            runner.push_stdout("{not-json");
+            // Job 4: missing assistant text.
+            runner.push_stdout(r#"{"status":"SUCCESS","response":"   "}"#);
+            // Job 5: rejected payload containing sensitive text reports structured error without echoing raw payload.
+            let secret_marker = "TOKEN=super-secret-payload-value";
+            let long_prose = format!("line1\n{secret_marker}\t{}", "z".repeat(400));
+            runner.push_stdout(
+                serde_json::json!({ "status": "SUCCESS", "response": long_prose }).to_string(),
+            );
+
+            let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+            let cases = [
+                (JobId::const_new::<1>(), CliFailureClass::ProcessExit),
+                (JobId::const_new::<2>(), CliFailureClass::ProcessExit),
+                (JobId::const_new::<3>(), CliFailureClass::MalformedOutput),
+                (JobId::const_new::<4>(), CliFailureClass::MissingAssistantText),
+                (JobId::const_new::<5>(), CliFailureClass::ValidationRejected),
+            ];
+            for (job_id, expected_class) in cases {
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                drop(port.poll_report());
+                let rep = port.poll_report();
+                assert!(matches!(rep, Some(WorkerReport::Failed { job, .. }) if job == job_id));
+                let diag = port.failure_diagnostic(job_id);
+                assert_eq!(diag.map(CliFailureDiagnostic::class), Some(expected_class));
+                assert!(diag.is_some_and(|d| !d.summary().contains('\n')));
+            }
+            assert!(port.failure_diagnostic(JobId::const_new::<5>()).is_some_and(|d| {
+                d.summary().contains("json syntax error at line 1 column 1")
+                    && !d.summary().contains(secret_marker)
+                    && !d.summary().contains("TOKEN=")
+            }));
+            assert!(port.failure_diagnostic(JobId::const_new::<1>()).is_some_and(|d| {
+                d.summary() == "terminated by signal" && !d.summary().contains("killed by signal")
+            }));
+            assert!(
+                port.failure_diagnostic(JobId::const_new::<2>())
+                    .is_some_and(|d| d.summary() == "exit code 42")
+            );
+
+            // Job 6: oversized context triggers PromptTooLarge without invoking runner.
+            let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+            let huge_job = make_job(
+                JobId::const_new::<6>(),
+                CapabilityId::const_new::<1>(),
+                vec![huge.as_str()],
+            );
+            assert_eq!(port.dispatch(huge_job), Ok(()));
+            drop(port.poll_report());
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<6>(),
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<6>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+
+            // Bounded retention evicts oldest diagnostic past 256 failed jobs.
+            for raw in 10u64..=270 {
+                if let Ok(job_id) = JobId::try_new(raw) {
+                    let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
+                    assert_eq!(port.dispatch(job), Ok(()));
+                    drop(port.poll_report());
+                    drop(port.poll_report());
+                }
+            }
+            assert_eq!(port.failure_diagnostic(JobId::const_new::<1>()), None);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<270>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+        }
+
+        #[test]
+        fn validation_diagnostics_redact_raw_json_values_and_pattern_ids() {
+            let secret = "TOKEN=super-secret-payload-value";
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(
+                serde_json::json!({
+                    "status": "SUCCESS",
+                    "response": format!(r#"{{"outcome":"{secret}","context_delta":[]}}"#)
+                })
+                .to_string(),
+            );
+            runner.push_stdout(
+                serde_json::json!({
+                    "status": "SUCCESS",
+                    "response": format!(
+                        r#"{{"outcome":1,"context_delta":[],"expansion":{{"PatternRef":{{"id":"{secret}"}}}}}}"#
+                    )
+                })
+                .to_string(),
+            );
+            let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+            for (job_id, expected_fragment) in [
+                (JobId::const_new::<1>(), "json data error at line 1 column"),
+                (JobId::const_new::<2>(), "invalid pattern identifier"),
+            ] {
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                drop(port.poll_report());
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: job_id,
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                let diag = port.failure_diagnostic(job_id);
+                assert_eq!(
+                    diag.map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::ValidationRejected)
+                );
+                assert!(diag.is_some_and(|d| {
+                    d.summary().contains(expected_fragment)
+                        && !d.summary().contains(secret)
+                        && !d.summary().contains("TOKEN=")
+                }));
+            }
+        }
+
+        #[test]
+        fn fail_closed_unrouted_policy_rejects_unmatched_jobs_without_spawning() {
+            let router =
+                CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new())
+                    .with_task_router(router.clone());
+            let job = make_job(JobId::const_new::<41>(), CapabilityId::const_new::<7>(), vec![]);
+            assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<41>() })
+            );
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<41>(),
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+            assert_eq!(sync_port.runner().recorded(), []);
+            assert_eq!(
+                sync_port
+                    .failure_diagnostic(JobId::const_new::<41>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::UnroutedJob)
+            );
+
+            let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::agy(),
+                FakeProcessRunner::new(),
+                Vec::new(),
+            )
+            .with_task_router(router);
+            assert_eq!(conc_port.dispatch(job), Ok(()));
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<41>(),
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+            assert_eq!(
+                conc_port
+                    .failure_diagnostic(JobId::const_new::<41>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::UnroutedJob)
+            );
+        }
+
+        #[test]
+        fn evicts_failure_diagnostics_in_fifo_order_not_lowest_job_id() {
+            let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), vec![]);
+            let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::agy(),
+                FakeProcessRunner::new(),
+                vec![],
+            );
+
+            // Record 2..=256 (255 entries), then 1 (256th), then 257 (257th -> evicts 2).
+            let sequence: Vec<u64> = (2u64..=256).chain([1u64, 257u64]).collect();
+            for raw in sequence {
+                if let Ok(job_id) = JobId::try_new(raw) {
+                    let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
+                    assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+                    drop(sync_port.poll_report());
+                    drop(sync_port.poll_report());
+
+                    assert_eq!(conc_port.dispatch(job), Ok(()));
+                    drop(conc_port.poll_report());
+                    drop(conc_port.poll_report());
+                }
+            }
+
+            // Oldest recorded JobId (2) must be evicted while later-recorded JobId (1) survives.
+            assert_eq!(sync_port.failure_diagnostic(JobId::const_new::<2>()), None);
+            assert_eq!(
+                sync_port
+                    .failure_diagnostic(JobId::const_new::<1>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+            assert_eq!(
+                sync_port
+                    .failure_diagnostic(JobId::const_new::<3>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+            assert_eq!(
+                sync_port
+                    .failure_diagnostic(JobId::const_new::<257>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+
+            assert_eq!(conc_port.failure_diagnostic(JobId::const_new::<2>()), None);
+            assert_eq!(
+                conc_port
+                    .failure_diagnostic(JobId::const_new::<1>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+            assert_eq!(
+                conc_port
+                    .failure_diagnostic(JobId::const_new::<3>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+            assert_eq!(
+                conc_port
+                    .failure_diagnostic(JobId::const_new::<257>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+
+            // Re-recording JobId 3 refreshes its recency so 4 becomes oldest next.
+            let refresh_job = make_job(
+                JobId::const_new::<3>(),
+                CapabilityId::const_new::<1>(),
+                vec![huge.as_str()],
+            );
+            assert_eq!(sync_port.dispatch(refresh_job), Ok(()));
+            drop(sync_port.poll_report());
+            drop(sync_port.poll_report());
+
+            let next_job = make_job(
+                JobId::const_new::<258>(),
+                CapabilityId::const_new::<1>(),
+                vec![huge.as_str()],
+            );
+            assert_eq!(sync_port.dispatch(next_job), Ok(()));
+            drop(sync_port.poll_report());
+            drop(sync_port.poll_report());
+
+            assert_eq!(sync_port.failure_diagnostic(JobId::const_new::<4>()), None);
+            assert_eq!(
+                sync_port
+                    .failure_diagnostic(JobId::const_new::<3>())
+                    .map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PromptTooLarge)
+            );
+        }
+
+        #[test]
+        fn pre_execution_cancel_emits_cancel_acknowledged_and_failed_without_spawning() {
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[]}"}"#,
+            );
+            let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+
+            let job_id = JobId::const_new::<11>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            port.send_cancel(job_id);
+
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.runner().recorded(), []);
+            assert_eq!(port.runner().remaining(), 1);
+        }
+
+        #[test]
+        fn applies_per_capability_cli_routes_and_synthetic_outcomes() {
+            let setup = PromptText::from_str("Work in task worktree A.")
+                .ok()
+                .zip(WorkingDir::from_str("/workspace/wt-task-a").ok())
+                .zip(Context::try_new(vec!["joined-ok".to_owned()]).ok());
+
+            let checked = setup.map(|((instr, dir), delta)| {
+                let mut router = CapabilityTaskRouter::new();
+                assert_eq!(
+                    router.insert(
+                        TaskRouteKey::root(
+                            TransitionId::const_new::<1>(),
+                            CapabilityId::const_new::<10>(),
+                        ),
+                        TaskRoute::Cli(
+                            CliTaskRoute::with_instructions(instr)
+                                .with_working_dir_override(dir.clone()),
+                        ),
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    router.insert(
+                        TaskRouteKey::root(
+                            TransitionId::const_new::<1>(),
+                            CapabilityId::const_new::<20>(),
+                        ),
+                        TaskRoute::Synthetic(SyntheticOutcome::new(
+                            GuardTag::const_new::<3>(),
+                            delta,
+                        )),
+                    ),
+                    Ok(None)
+                );
+
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"cli-done\"]}"}}"#,
+                );
+                let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new())
+                    .with_task_router(router);
+                assert_eq!(port.task_router().len(), 2);
+                assert_eq!(port.task_router_mut().len(), 2);
+
+                // Routed CLI capability gets custom instructions and WorkingDir override.
+                let cli_job = make_job(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<10>(),
+                    vec!["seed"],
+                );
+                assert_eq!(port.dispatch(cli_job), Ok(()));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<1>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["cli-done".to_owned()],
+                        expansion: None,
+                    })
+                );
+
+                // Routed Synthetic capability resolves without spawning any process.
+                let syn_job = make_job(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<20>(),
+                    vec![],
+                );
+                assert_eq!(port.dispatch(syn_job), Ok(()));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<2>(),
+                        outcome: GuardTag::const_new::<3>(),
+                        context_delta: vec!["joined-ok".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+
+                let recorded = port.runner().recorded();
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].working_dir, Some(dir));
+                assert!(recorded[0].stdin.contains("Work in task worktree A."));
+                assert!(recorded[0].stdin.contains("seed"));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn isolates_root_routes_from_child_scopes_and_spliced_transitions() {
+            let setup = PromptText::from_str("Work in task worktree A.")
+                .ok()
+                .zip(WorkingDir::from_str("/workspace/wt-task-a").ok())
+                .zip(Context::try_new(vec!["joined-ok".to_owned()]).ok());
+
+            let checked = setup.map(|((instr, dir), delta)| {
+                let mut router = CapabilityTaskRouter::new();
+                assert_eq!(
+                    router.insert(
+                        TaskRouteKey::root(
+                            TransitionId::const_new::<1>(),
+                            CapabilityId::const_new::<10>(),
+                        ),
+                        TaskRoute::Cli(
+                            CliTaskRoute::with_instructions(instr)
+                                .with_working_dir_override(dir),
+                        ),
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    router.insert(
+                        TaskRouteKey::root(
+                            TransitionId::const_new::<1>(),
+                            CapabilityId::const_new::<20>(),
+                        ),
+                        TaskRoute::Synthetic(SyntheticOutcome::new(
+                            GuardTag::const_new::<3>(),
+                            delta,
+                        )),
+                    ),
+                    Ok(None)
+                );
+
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"child-cli\"]}"}}"#,
+                );
+                runner.push_stdout(
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"spliced-cli\"]}"}}"#,
+                );
+                let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new())
+                    .with_task_router(router);
+
+                // Child-scope job with colliding synthetic capability must NOT forge synthetic outcome.
+                let child_syn_collide = DispatchedJob {
+                    job_id: JobId::const_new::<3>(),
+                    scope: ScopeInstanceId::const_new::<2>(),
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::const_new::<20>(),
+                        Context::empty(),
+                    ),
+                    deadline_epoch_ms: None,
+                };
+                assert_eq!(port.dispatch(child_syn_collide), Ok(()));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<3>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<3>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["child-cli".to_owned()],
+                        expansion: None,
+                    })
+                );
+
+                // Root-spliced transition with colliding CLI capability must NOT hijack worktree/instructions.
+                let spliced_cli_collide = DispatchedJob {
+                    job_id: JobId::const_new::<4>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<9>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::const_new::<10>(),
+                        Context::empty(),
+                    ),
+                    deadline_epoch_ms: None,
+                };
+                assert_eq!(port.dispatch(spliced_cli_collide), Ok(()));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<4>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<4>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["spliced-cli".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+
+                let recorded = port.runner().recorded();
+                assert_eq!(recorded.len(), 2);
+                for spec in recorded {
+                    assert_eq!(spec.working_dir, None);
+                    assert!(!spec.stdin.contains("Work in task worktree A."));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn retains_unacknowledged_reports_and_tracks_job_ownership() {
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"cli-ok\"]}"}"#,
+            );
+            let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+            let j1 = JobId::const_new::<1>();
+            let other = JobId::const_new::<99>();
+
+            assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+            assert_eq!(port.poll_durable_report(), None);
+            port.acknowledge_report(j1);
+
+            assert_eq!(
+                port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"])),
+                Ok(())
+            );
+            assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+            assert_eq!(port.job_ownership(other), WorkerJobOwnership::Unknown);
+
+            let started = WorkerReport::Started { job: j1 };
+            assert_eq!(port.poll_durable_report(), Some(started.clone()));
+            assert_eq!(port.poll_durable_report(), Some(started.clone()));
+            port.acknowledge_report(other);
+            assert_eq!(port.poll_durable_report(), Some(started));
+            port.acknowledge_report(j1);
+            assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+
+            let succeeded = WorkerReport::Succeeded {
+                job: j1,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec!["cli-ok".to_owned()],
+                expansion: None,
+            };
+            assert_eq!(port.poll_durable_report(), Some(succeeded.clone()));
+            assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+            assert_eq!(port.poll_durable_report(), Some(succeeded.clone()));
+            // Direct poll_report drains any unacknowledged report cleanly.
+            assert_eq!(port.poll_report(), Some(succeeded));
+            assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+            assert_eq!(port.poll_durable_report(), None);
+            assert_eq!(port.runner().recorded().len(), 1);
+        }
+
+        #[test]
+        fn enforces_propagated_deadline_budget_and_runner_timeout_clamp() {
+            use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+            struct BudgetRecordingRunner {
+                cap: Option<CliTimeoutSecs>,
+                clock: Arc<ManualClock>,
+                advance_on_run_ms: u64,
+                observed_budgets: Vec<(CliTimeoutSecs, u64)>,
+                invocations: usize,
+            }
+
+            impl ProcessRunner for BudgetRecordingRunner {
+                fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                    self.cap
+                }
+
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    self.invocations += 1;
+                    let _ = self.clock.advance_millis(self.advance_on_run_ms);
+                    Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                        String::new(),
+                    ))
+                }
+
+                fn run_with_budget(
+                    &mut self,
+                    spec: &CommandSpec,
+                    timeout: CliTimeoutSecs,
+                    budget_ms: u64,
+                ) -> Result<ProcessOutput, ProcessError> {
+                    self.observed_budgets.push((timeout, budget_ms));
+                    self.run(spec)
+                }
+            }
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let mut config = CliProviderConfig::agy();
+            config.timeout_secs = CliTimeoutSecs::const_new::<10>();
+            let cap = CliTimeoutSecs::const_new::<1>();
+            let runner = BudgetRecordingRunner {
+                cap: Some(cap),
+                clock: Arc::clone(&clock),
+                advance_on_run_ms: 300,
+                observed_budgets: Vec::new(),
+                invocations: 0,
+            };
+            let mut port =
+                CliWorkerPort::with_clock(config, runner, Arc::clone(&clock), Vec::new());
+            let target = JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+            };
+            // Durable deadline clamps 10 s config against 1 s runner cap -> origin + 1_000 ms.
+            let durable_deadline = port.next_job_deadline(target);
+            assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+            assert_eq!(port.current_epoch_millis(), Some(origin));
+
+            // 800 ms elapse before execution starts -> runner gets 200 ms remaining budget;
+            // returning after +300 ms (1_100 ms total) crosses deadline -> TimedOut.
+            let j1 = JobId::const_new::<1>();
+            let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+            job1.deadline_epoch_ms = durable_deadline;
+            assert_eq!(port.dispatch(job1), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+            let _ = clock.advance_millis(800);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.runner().observed_budgets, vec![(cap, 200)]);
+            assert_eq!(port.runner().invocations, 1);
+
+            // Already-expired deadline at execution time fails TimedOut without running.
+            let j2 = JobId::const_new::<2>();
+            let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+            job2.deadline_epoch_ms = Some(origin.saturating_add_millis(1_000));
+            assert_eq!(port.dispatch(job2), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.runner().invocations, 1);
+        }
+    }
+}
+
+mod concurrent_cli_worker_port {
+    use super::*;
+
+    #[derive(Clone)]
+    struct BarrierCliRunner {
+        barrier: Arc<Barrier>,
+        gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl ProcessRunner for BarrierCliRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            let _ = self.barrier.wait();
+            if let Ok(guard) = self.gate_rx.lock()
+                && let Some(rx) = guard.as_ref()
+            {
+                let _ = rx.recv();
+            }
+            let tag = if spec.stdin.contains("CapabilityId: 1") { "job-1" } else { "job-2" };
+            Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                format!(
+                    "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{tag}\\\"]}}\"}}}}"
+                ),
+                String::new(),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedHandle {
+        ready: Option<Result<ProcessOutput, ProcessError>>,
+        killed: Arc<std::sync::atomic::AtomicBool>,
+        kill_results: VecDeque<Result<(), ProcessError>>,
+    }
+
+    impl ScriptedHandle {
+        fn new(
+            ready: Option<Result<ProcessOutput, ProcessError>>,
+            killed: Arc<std::sync::atomic::AtomicBool>,
+        ) -> Self {
+            Self { ready, killed, kill_results: VecDeque::new() }
+        }
+    }
+
+    impl SpawnedProcess for ScriptedHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            match self.ready.take() {
+                Some(res) => res.map(Some),
+                None => Ok(None),
+            }
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            if let Some(res) = self.kill_results.pop_front() {
+                if res.is_ok() {
+                    self.killed.store(true, std::sync::atomic::Ordering::Release);
+                }
+                return res;
+            }
+            self.killed.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedSpawner {
+        next: VecDeque<Result<ScriptedHandle, ProcessError>>,
+    }
+
+    impl ProcessSpawner for ScriptedSpawner {
+        type Handle = ScriptedHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.next.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
+        }
+    }
+
+    fn poll_next_report<W: WorkerPort<String>>(
+        port: &mut W,
+        timeout: Duration,
+    ) -> Option<WorkerReport<String>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(report) = port.poll_report() {
+                return Some(report);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn exposes_accessors_and_rejects_duplicate_in_flight_job_id() {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed))));
+
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+        assert_eq!(port.config().provider, CliProviderKind::Agy);
+        assert_eq!(port.catalog_ids(), &[]);
+        assert_eq!(port.task_router().len(), 0);
+        assert_eq!(port.task_router_mut().len(), 0);
+        assert_eq!(port.in_flight_count(), 0);
+        let _ = port.spawner();
+        let _ = port.spawner_mut();
+
+        if let Ok(pid) = PatternId::try_new("core/async".to_owned()) {
+            port.set_catalog_ids(vec![pid.clone()]);
+            assert_eq!(port.catalog_ids(), &[pid]);
+        }
+
+        let job = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(port.dispatch(job.clone()), Ok(()));
+        assert_eq!(port.in_flight_count(), 1);
+        assert!(matches!(port.dispatch(job), Err(WorkerError::DispatchRejected(_))));
+
+        // Cancel unknown job is a no-op.
+        port.send_cancel(JobId::const_new::<99>());
+        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+
+        // Cancel active job calls kill() and duplicate cancel is a no-op.
+        port.send_cancel(JobId::const_new::<1>());
+        port.send_cancel(JobId::const_new::<1>());
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 0);
+
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<1>(),
+                reason: FailureKind::Cancelled,
+            })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::Cancelled)
+        );
+    }
+
+    #[test]
+    fn completes_jobs_out_of_order_and_cancels_remaining_in_flight_job() {
+        let mut spawner = ScriptedSpawner::default();
+        let killed_1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed_1))));
+        spawner.next.push_back(Ok(ScriptedHandle::new(
+            Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"second-first\"]}"}"#,
+                String::new(),
+            ))),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+
+        assert_eq!(
+            port.dispatch(make_job(
+                JobId::const_new::<1>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            port.dispatch(make_job(
+                JobId::const_new::<2>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Succeeded {
+                job: JobId::const_new::<2>(),
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec!["second-first".to_owned()],
+                expansion: None,
+            })
+        );
+        assert_eq!(port.poll_report(), None);
+
+        port.send_cancel(JobId::const_new::<1>());
+        assert!(killed_1.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<1>(),
+                reason: FailureKind::Cancelled,
+            })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::Cancelled)
+        );
+    }
+
+    #[test]
+    fn handles_spawn_error_poll_error_and_synthetic_route() {
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Err(ProcessError::SpawnFailed {
+            program: "agy".to_owned(),
+            detail: "missing".to_owned(),
+        }));
+        spawner.next.push_back(Ok(ScriptedHandle::new(
+            Some(Err(ProcessError::IoFailed("pipe broken".to_owned()))),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+
+        let mut router = CapabilityTaskRouter::new();
+        assert_eq!(
+            router.insert(
+                TaskRouteKey::root(
+                    TransitionId::const_new::<1>(),
+                    CapabilityId::const_new::<50>(),
+                ),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<2>())),
+            ),
+            Ok(None)
+        );
+
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new())
+            .with_task_router(router);
+
+        // Job 3 fails during spawn: emits Failed directly without a spurious Started report.
+        assert_eq!(
+            port.dispatch(make_job(
+                JobId::const_new::<3>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<3>(),
+                reason: FailureKind::CapabilityError,
+            })
+        );
+        for (job_id, cap_id) in [
+            (JobId::const_new::<4>(), CapabilityId::const_new::<1>()),
+            (JobId::const_new::<5>(), CapabilityId::const_new::<50>()),
+        ] {
+            assert_eq!(port.dispatch(make_job(job_id, cap_id, vec![])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+        }
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<4>(),
+                reason: FailureKind::CapabilityError,
+            })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Succeeded {
+                job: JobId::const_new::<5>(),
+                outcome: GuardTag::const_new::<2>(),
+                context_delta: Vec::new(),
+                expansion: None,
+            })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.failure_diagnostic(JobId::const_new::<3>()).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::SpawnFailed)
+        );
+        assert_eq!(
+            port.failure_diagnostic(JobId::const_new::<4>()).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::PollFailed)
+        );
+        assert_eq!(port.failure_diagnostic(JobId::const_new::<5>()), None);
+    }
+
+    #[test]
+    fn classifies_process_errors_identically_across_sync_threaded_and_spawner_ports() {
+        let errors = [
+            (
+                JobId::const_new::<1>(),
+                ProcessError::SpawnFailed {
+                    program: "codex".to_owned(),
+                    detail: "missing sk-spawn-secret".to_owned(),
+                },
+                CliFailureClass::SpawnFailed,
+            ),
+            (
+                JobId::const_new::<2>(),
+                ProcessError::IoFailed("broken pipe Bearer sk-io-secret".to_owned()),
+                CliFailureClass::PollFailed,
+            ),
+            (
+                JobId::const_new::<3>(),
+                ProcessError::NoScriptedResponse,
+                CliFailureClass::PollFailed,
+            ),
+        ];
+
+        let mut sync_runner = FakeProcessRunner::new();
+        let mut threaded_runner = FakeProcessRunner::new();
+        let mut direct_spawner = ScriptedSpawner::default();
+        for (_, err, _) in &errors {
+            sync_runner.push_error(err.clone());
+            threaded_runner.push_error(err.clone());
+            direct_spawner.next.push_back(Err(err.clone()));
+        }
+
+        let mut sync_port = CliWorkerPort::new(CliProviderConfig::codex(), sync_runner, Vec::new());
+        let mut threaded_port = ConcurrentCliWorkerPort::from_runner(
+            CliProviderConfig::codex(),
+            threaded_runner,
+            Vec::new(),
+        );
+        let mut spawner_port =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), direct_spawner, Vec::new());
+
+        for (job_id, _, expected_class) in &errors {
+            let job = make_job(*job_id, CapabilityId::const_new::<1>(), vec![]);
+
+            assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: *job_id }));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed { job: *job_id, reason: FailureKind::CapabilityError })
+            );
+
+            assert_eq!(threaded_port.dispatch(job.clone()), Ok(()));
+            assert_eq!(threaded_port.poll_report(), Some(WorkerReport::Started { job: *job_id }));
+            assert_eq!(
+                poll_next_report(&mut threaded_port, Duration::from_secs(5)),
+                Some(WorkerReport::Failed { job: *job_id, reason: FailureKind::CapabilityError })
+            );
+
+            assert_eq!(spawner_port.dispatch(job), Ok(()));
+            assert_eq!(
+                spawner_port.poll_report(),
+                Some(WorkerReport::Failed { job: *job_id, reason: FailureKind::CapabilityError })
+            );
+
+            let sync_diag = sync_port.failure_diagnostic(*job_id);
+            let threaded_diag = threaded_port.failure_diagnostic(*job_id);
+            let spawner_diag = spawner_port.failure_diagnostic(*job_id);
+            assert_eq!(sync_diag.map(CliFailureDiagnostic::class), Some(*expected_class));
+            assert_eq!(sync_diag.and_then(CliFailureDiagnostic::detail), None);
+            assert_eq!(
+                sync_diag.map(CliFailureDiagnostic::summary),
+                Some(expected_class.default_summary())
+            );
+            assert!(sync_diag.is_some_and(|d| {
+                !d.summary().contains("sk-spawn-secret") && !d.summary().contains("sk-io-secret")
+            }));
+            assert_eq!(sync_diag, threaded_diag);
+            assert_eq!(sync_diag, spawner_diag);
+        }
+    }
+
+    #[test]
+    fn executes_two_barrier_synchronized_jobs_concurrently_without_blocking_poll() {
+        let barrier = Arc::new(Barrier::new(2));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let runner = BarrierCliRunner { barrier, gate_rx: Arc::new(Mutex::new(Some(gate_rx))) };
+
+        let mut port =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::codex(), runner, Vec::new());
+
+        assert_eq!(
+            port.dispatch(make_job(
+                JobId::const_new::<1>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            port.dispatch(make_job(
+                JobId::const_new::<2>(),
+                CapabilityId::const_new::<2>(),
+                vec![]
+            )),
+            Ok(())
+        );
+
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        assert_eq!(port.in_flight_count(), 2);
+        // Non-blocking poll returns None while both jobs remain gated.
+        assert_eq!(port.poll_report(), None);
+
+        // Release gate: both threads already met at the 2-party barrier.
+        drop(gate_tx);
+
+        let first = poll_next_report(&mut port, Duration::from_secs(5));
+        let second = poll_next_report(&mut port, Duration::from_secs(5));
+        let mut finished_jobs = Vec::new();
+        for report in [first, second] {
+            if let Some(WorkerReport::Succeeded { job, outcome, .. }) = report {
+                assert_eq!(outcome, GuardTag::const_new::<1>());
+                finished_jobs.push(job);
+            }
+        }
+        finished_jobs.sort();
+        assert_eq!(finished_jobs, vec![JobId::const_new::<1>(), JobId::const_new::<2>()]);
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.poll_report(), None);
+    }
+
+    #[test]
+    fn failed_kill_keeps_job_in_flight_and_retries_during_poll_report() {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle {
+            ready: None,
+            killed: Arc::clone(&killed),
+            kill_results: VecDeque::from([
+                Err(ProcessError::IoFailed("permission denied".to_owned())),
+                Err(ProcessError::IoFailed("still busy".to_owned())),
+                Ok(()),
+            ]),
+        }));
+
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+        let job_id = JobId::const_new::<7>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        // First cancel fails kill(): job remains in flight and no cancellation is emitted.
+        port.send_cancel(job_id);
+        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 1);
+
+        // First poll retries kill(), still fails transiently, and keeps job in flight.
+        assert_eq!(port.poll_report(), None);
+        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Next poll retries kill() without another send_cancel(), succeeds, and emits cancellation.
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::Cancelled)
+        );
+    }
+
+    #[test]
+    fn failed_kill_emits_natural_outcome_when_child_exits_before_retry_succeeds() {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle {
+            ready: Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"natural\"]}"}"#,
+                String::new(),
+            ))),
+            killed: Arc::clone(&killed),
+            kill_results: VecDeque::from([
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+            ]),
+        }));
+
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+        let job_id = JobId::const_new::<8>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        port.send_cancel(job_id);
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Retry kill() still fails, so poll_report() observes natural completion.
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Succeeded {
+                job: job_id,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec!["natural".to_owned()],
+                expansion: None,
+            })
+        );
+        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.failure_diagnostic(job_id), None);
+    }
+
+    #[test]
+    fn failed_kill_plus_poll_io_error_retains_handle_until_termination_confirmed() {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle {
+            ready: Some(Err(ProcessError::IoFailed("wait unavailable".to_owned()))),
+            killed: Arc::clone(&killed),
+            kill_results: VecDeque::from([
+                Err(ProcessError::IoFailed("stop refused".to_owned())),
+                Err(ProcessError::IoFailed("stop refused again".to_owned())),
+                Ok(()),
+            ]),
+        }));
+
+        let mut port =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), spawner, Vec::new());
+        let job_id = JobId::const_new::<9>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        // First cancel fails kill(): handle enters Stopping(Cancelled).
+        port.send_cancel(job_id);
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+
+        // First poll fails kill() AND try_wait() returns IoFailed: MUST NOT emit terminal Failed!
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+        assert_eq!(port.failure_diagnostic(job_id), None);
+
+        // Second poll retries kill(), succeeds, and only then emits CancelAcknowledged + Failed.
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::Cancelled)
+        );
+    }
+
+    #[test]
+    fn running_poll_io_error_with_failed_kill_retains_handle_until_stop_succeeds() {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle {
+            ready: Some(Err(ProcessError::IoFailed("transient wait error".to_owned()))),
+            killed: Arc::clone(&killed),
+            kill_results: VecDeque::from([
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+                Ok(()),
+            ]),
+        }));
+
+        let mut port =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), spawner, Vec::new());
+        let job_id = JobId::const_new::<10>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        // Running try_wait() errors AND cleanup kill() fails: transitions to Stopping(PollFailure).
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(port.failure_diagnostic(job_id), None);
+
+        // Next poll still fails kill(): stays in flight.
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Third poll succeeds kill(): now confirms termination and emits Failed(PollFailed).
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
+        );
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(
+            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::PollFailed)
+        );
+    }
+
+    #[test]
+    fn stopping_poll_failure_preserves_failure_even_when_late_output_arrives() {
+        struct PollErrorThenLateSuccessHandle {
+            polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
+        }
+
+        impl SpawnedProcess for PollErrorThenLateSuccessHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.polls.pop_front().unwrap_or(Ok(None))
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+        }
+
+        struct SingleHandleSpawner(Option<PollErrorThenLateSuccessHandle>);
+
+        impl ProcessSpawner for SingleHandleSpawner {
+            type Handle = PollErrorThenLateSuccessHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        let handle = PollErrorThenLateSuccessHandle {
+            polls: VecDeque::from([
+                Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                    String::new(),
+                ))),
+            ]),
+        };
+        let mut port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            SingleHandleSpawner(Some(handle)),
+            Vec::new(),
+        );
+        let job_id = JobId::const_new::<19>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        // First poll hits IoFailed and kill() fails -> Stopping(PollFailure).
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Second poll: kill() still fails, late Ok(Some(output)) arrives,
+        // MUST preserve PollFailure rather than returning Succeeded.
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(
+            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::PollFailed)
+        );
+    }
+
+    #[test]
+    fn send_cancel_does_not_overwrite_stopping_poll_failure_state() {
+        struct ScriptedPollFailureHandle {
+            polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
+            kills: VecDeque<Result<(), ProcessError>>,
+        }
+
+        impl SpawnedProcess for ScriptedPollFailureHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.polls.pop_front().unwrap_or(Ok(None))
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.kills.pop_front().unwrap_or(Ok(()))
+            }
+        }
+
+        struct OneShotSpawner(Option<ScriptedPollFailureHandle>);
+
+        impl ProcessSpawner for OneShotSpawner {
+            type Handle = ScriptedPollFailureHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        // Case 1: send_cancel arrives after Stopping(PollFailure), kill keeps failing,
+        // late Ok(Some(output)) arrives -> MUST still emit PollFailure, never Succeeded.
+        let handle_late = ScriptedPollFailureHandle {
+            polls: VecDeque::from([
+                Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                    String::new(),
+                ))),
+            ]),
+            kills: VecDeque::from([
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+                Err(ProcessError::IoFailed("EPERM".to_owned())),
+            ]),
+        };
+        let mut port_late = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            OneShotSpawner(Some(handle_late)),
+            Vec::new(),
+        );
+        let job_late = JobId::const_new::<21>();
+        assert_eq!(
+            port_late.dispatch(make_job(job_late, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
+        assert_eq!(port_late.poll_report(), None);
+        port_late.send_cancel(job_late);
+        assert_eq!(
+            port_late.poll_report(),
+            Some(WorkerReport::Failed { job: job_late, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(port_late.poll_report(), None);
+        assert_eq!(
+            port_late.failure_diagnostic(job_late).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::PollFailed)
+        );
+
+        // Case 2: send_cancel arrives after Stopping(PollFailure), next poll's kill succeeds
+        // -> MUST emit PollFailure, never CancelAcknowledged or Cancelled.
+        let handle_kill = ScriptedPollFailureHandle {
+            polls: VecDeque::from([Err(ProcessError::IoFailed("pipe error".to_owned()))]),
+            kills: VecDeque::from([Err(ProcessError::IoFailed("EPERM".to_owned())), Ok(())]),
+        };
+        let mut port_kill = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            OneShotSpawner(Some(handle_kill)),
+            Vec::new(),
+        );
+        let job_kill = JobId::const_new::<22>();
+        assert_eq!(
+            port_kill.dispatch(make_job(job_kill, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(port_kill.poll_report(), Some(WorkerReport::Started { job: job_kill }));
+        assert_eq!(port_kill.poll_report(), None);
+        port_kill.send_cancel(job_kill);
+        assert_eq!(
+            port_kill.poll_report(),
+            Some(WorkerReport::Failed { job: job_kill, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(port_kill.poll_report(), None);
+        assert_eq!(
+            port_kill.failure_diagnostic(job_kill).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::PollFailed)
+        );
+    }
+
+    #[test]
+    fn codex_sync_worker_writes_and_cleans_exclusive_output_schema() {
+        struct SchemaInspectingRunner {
+            observed_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+            observed_schema: Arc<Mutex<Option<serde_json::Value>>>,
+        }
+
+        impl ProcessRunner for SchemaInspectingRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                let schema_path = spec
+                    .args
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()));
+                if let Some(raw_path) = schema_path {
+                    let path = std::path::PathBuf::from(raw_path);
+                    if let Ok(text) = std::fs::read_to_string(&path)
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+                        && let Ok(mut guard) = self.observed_schema.lock()
+                    {
+                        *guard = Some(parsed);
+                    }
+                    if let Ok(mut guard) = self.observed_path.lock() {
+                        *guard = Some(path);
+                    }
+                }
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"outcome":1,"context_delta":["schema-ok"],"expansion":null}"#,
+                    String::new(),
+                ))
+            }
+        }
+
+        let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+        let sync_path = Arc::new(Mutex::new(None));
+        let sync_schema = Arc::new(Mutex::new(None));
+        let mut sync_port = CliWorkerPort::new(
+            CliProviderConfig::codex(),
+            SchemaInspectingRunner {
+                observed_path: Arc::clone(&sync_path),
+                observed_schema: Arc::clone(&sync_schema),
+            },
+            Vec::new(),
+        );
+        let job1 = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(sync_port.dispatch(job1), Ok(()));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+        assert_eq!(sync_schema.lock().ok().and_then(|g| g.clone()), Some(expected_schema));
+        let captured_sync_path = sync_path.lock().ok().and_then(|g| g.clone());
+        assert!(captured_sync_path.is_some());
+        if let Some(path) = captured_sync_path {
+            assert!(!path.exists(), "sync temp schema file must be cleaned up");
+            assert!(
+                path.parent().is_some_and(|dir| !dir.exists()),
+                "sync temp schema directory must be cleaned up"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_concurrent_worker_retains_output_schema_until_exit_and_never_clobbers() {
+        struct HoldingSchemaSpawner {
+            observed_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+            ready: Arc<std::sync::atomic::AtomicBool>,
+        }
+        struct HoldingHandle {
+            ready: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl SpawnedProcess for HoldingHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"outcome":1,"context_delta":["conc-schema"],"expansion":null}"#,
+                        String::new(),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+        }
+        impl ProcessSpawner for HoldingSchemaSpawner {
+            type Handle = HoldingHandle;
+            fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                if let Some(raw) = spec
+                    .args
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
+                    && let Ok(mut guard) = self.observed_path.lock()
+                {
+                    *guard = Some(std::path::PathBuf::from(raw));
+                }
+                Ok(HoldingHandle { ready: Arc::clone(&self.ready) })
+            }
+        }
+
+        let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+        let conc_path = Arc::new(Mutex::new(None));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut conc_port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::codex(),
+            HoldingSchemaSpawner {
+                observed_path: Arc::clone(&conc_path),
+                ready: Arc::clone(&ready),
+            },
+            Vec::new(),
+        );
+        let job2 = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(conc_port.dispatch(job2), Ok(()));
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        assert_eq!(conc_port.poll_report(), None);
+
+        let captured_conc_path = conc_path.lock().ok().and_then(|g| g.clone());
+        assert!(captured_conc_path.is_some());
+        if let Some(path) = captured_conc_path {
+            assert!(path.is_file());
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            assert_eq!(parsed, Some(expected_schema));
+
+            ready.store(true, std::sync::atomic::Ordering::Release);
+            assert!(matches!(conc_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert!(!path.exists(), "concurrent temp schema file must be cleaned up");
+            assert!(
+                path.parent().is_some_and(|dir| !dir.exists()),
+                "concurrent temp schema directory must be cleaned up"
+            );
+        }
+
+        // Exclusive creation never overwrites or deletes a pre-existing file.
+        let collision_base = super::super::CodexSchemaTempFile::create();
+        assert!(collision_base.is_ok());
+        if let Ok(guard) = collision_base {
+            let existing_file = guard.file.clone();
+            let original = std::fs::read_to_string(&existing_file).ok();
+            let collision = super::super::CodexSchemaTempFile::write_exclusive(
+                guard.dir.clone(),
+                existing_file.clone(),
+                "{\"clobber\":true}",
+            );
+            assert!(collision.is_err());
+            assert!(existing_file.is_file(), "pre-existing file must not be deleted");
+            assert_eq!(std::fs::read_to_string(&existing_file).ok(), original);
+        }
+    }
+
+    #[test]
+    fn codex_schema_temp_file_canonicalizes_relative_base_and_guards_cleanup() {
+        use std::path::{Component, Path, PathBuf};
+
+        // Build a genuinely relative path pointing at std::env::temp_dir() so
+        // no temporary directory is created inside the repository worktree.
+        let checked = std::env::current_dir()
+            .ok()
+            .zip(std::fs::canonicalize(std::env::temp_dir()).ok())
+            .map(|(cwd, abs_tmp)| {
+                let mut rel_base = PathBuf::new();
+                for comp in cwd.components() {
+                    if matches!(comp, Component::Normal(_)) {
+                        rel_base.push("..");
+                    }
+                }
+                for comp in abs_tmp.components() {
+                    if let Component::Normal(seg) = comp {
+                        rel_base.push(seg);
+                    }
+                }
+                assert!(!rel_base.is_absolute());
+
+                let created =
+                    super::super::CodexSchemaTempFile::create_in(&rel_base, r#"{"type":"object"}"#);
+                assert!(created.is_ok());
+                if let Ok(guard) = created {
+                    let arg_path = Path::new(guard.arg().as_str());
+                    assert!(arg_path.is_absolute(), "schema arg path must be absolute");
+                    assert!(arg_path.is_file());
+                    let owned_dir = guard.dir.clone();
+                    let owned_file = guard.file.clone();
+                    drop(guard);
+                    assert!(!owned_file.exists());
+                    assert!(!owned_dir.exists());
+                }
+
+                // If write_exclusive fails AFTER exclusive file creation (e.g. newline
+                // rejected by CliArg), it cleans up the newly created file.
+                let scratch = super::super::CodexSchemaTempFile::create();
+                assert!(scratch.is_ok());
+                if let Ok(holder) = scratch {
+                    let bad_name = holder.dir.join("bad\nschema.json");
+                    let err = super::super::CodexSchemaTempFile::write_exclusive(
+                        holder.dir.clone(),
+                        bad_name.clone(),
+                        "{}",
+                    );
+                    assert!(err.is_err());
+                    assert!(!bad_name.exists(), "exclusively created file must be cleaned up");
+                    assert!(holder.file.is_file(), "sibling file must remain untouched");
+                }
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_schema_temp_file_sweeps_stale_dead_pid_dirs_and_preserves_live_or_unrelated_dirs() {
+        use std::process::Command;
+
+        // Obtain a guaranteed-dead PID by spawning and reaping a trivial child.
+        let dead_pid =
+            Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().ok().and_then(|mut child| {
+                let pid = child.id();
+                child.wait().ok().map(|_| pid)
+            });
+        assert!(dead_pid.is_some());
+        if let Some(dead_pid) = dead_pid {
+            let sandbox = std::env::temp_dir().join(format!(
+                "symbiote-schema-sweep-test-{}-{}",
+                std::process::id(),
+                super::super::NEXT_CODEX_SCHEMA_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            assert!(std::fs::create_dir(&sandbox).is_ok());
+
+            let stale_new = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-1"));
+            let stale_legacy = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-2-999"));
+            let stale_extra = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-3"));
+            let live_dir =
+                sandbox.join(format!("symbiote-codex-schema-{}-999999", std::process::id()));
+            let unrelated_dir = sandbox.join("other-dir");
+
+            for dir in [&stale_new, &stale_legacy, &stale_extra, &live_dir, &unrelated_dir] {
+                assert!(std::fs::create_dir(dir).is_ok());
+            }
+            assert!(std::fs::write(stale_new.join("provider-response.schema.json"), "{}").is_ok());
+            assert!(
+                std::fs::write(stale_legacy.join("provider-response.schema.json"), "{}").is_ok()
+            );
+            assert!(
+                std::fs::write(stale_extra.join("provider-response.schema.json"), "{}").is_ok()
+            );
+            assert!(std::fs::write(stale_extra.join("keep-me.txt"), "keep").is_ok());
+            assert!(std::fs::write(live_dir.join("provider-response.schema.json"), "{}").is_ok());
+
+            let created =
+                super::super::CodexSchemaTempFile::create_in(&sandbox, r#"{"type":"object"}"#);
+            assert!(created.is_ok());
+            assert!(!stale_new.exists(), "dead-PID schema dir must be swept");
+            assert!(!stale_legacy.exists(), "legacy dead-PID schema dir must be swept");
+            assert!(
+                stale_extra.join("keep-me.txt").is_file(),
+                "unexpected file inside stale dir must never be deleted"
+            );
+            assert!(
+                live_dir.join("provider-response.schema.json").is_file(),
+                "live current-PID schema dir must never be swept"
+            );
+            assert!(unrelated_dir.is_dir(), "unrelated dir must never be swept");
+
+            drop(created);
+            drop(std::fs::remove_dir_all(&sandbox));
+        }
+    }
+
+    #[test]
+    fn codex_schema_temp_file_survives_pid_reuse_with_70_stale_dirs() {
+        let pid = std::process::id();
+        let nonce = 0xdead_beef_cafe_babe_u64;
+        let sandbox = std::env::temp_dir().join(format!(
+            "symbiote-schema-pid-reuse-test-{pid}-{}",
+            super::super::NEXT_CODEX_SCHEMA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        assert!(std::fs::create_dir(&sandbox).is_ok());
+
+        // Pre-populate 70 stale legacy directories AND pre-collide the next
+        // sequence values for `nonce` under the exact same PID.
+        let next_seq =
+            super::super::NEXT_CODEX_SCHEMA_ID.load(std::sync::atomic::Ordering::Relaxed);
+        for offset in 0..70u64 {
+            assert!(
+                std::fs::create_dir(
+                    sandbox.join(format!("symbiote-codex-schema-{pid}-{}", offset + 1))
+                )
+                .is_ok()
+            );
+            assert!(
+                std::fs::create_dir(sandbox.join(format!(
+                    "symbiote-codex-schema-{pid}-{nonce:016x}-{}",
+                    next_seq + offset
+                )))
+                .is_ok()
+            );
+        }
+
+        // Parser accepts new hex-nonce format as well as legacy formats.
+        assert_eq!(
+            super::super::parse_codex_schema_dir_pid(&format!(
+                "symbiote-codex-schema-{pid}-{nonce:016x}-1"
+            )),
+            Some(pid)
+        );
+        assert_eq!(
+            super::super::parse_codex_schema_dir_pid(&format!("symbiote-codex-schema-{pid}-1")),
+            Some(pid)
+        );
+        assert_eq!(
+            super::super::parse_codex_schema_dir_pid("symbiote-codex-schema-42-nothex-1"),
+            None
+        );
+
+        let created = super::super::CodexSchemaTempFile::create_in_with_nonce(
+            &sandbox,
+            r#"{"type":"object"}"#,
+            pid,
+            nonce,
+        );
+        assert!(created.is_ok(), "PID reuse with 70 stale dirs must never exhaust startup");
+        drop(created);
+        drop(std::fs::remove_dir_all(&sandbox));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_schema_sweep_bounds_total_entries_and_rotates_past_256_live_dirs() {
+        use std::process::Command;
+
+        let dead_pid =
+            Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().ok().and_then(|mut child| {
+                let pid = child.id();
+                child.wait().ok().map(|_| pid)
+            });
+        assert!(dead_pid.is_some());
+        if let Some(dead_pid) = dead_pid {
+            let current_pid = std::process::id();
+            let sandbox = std::env::temp_dir().join(format!(
+                "symbiote-schema-bounded-sweep-{current_pid}-{}",
+                super::super::NEXT_CODEX_SCHEMA_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            assert!(std::fs::create_dir(&sandbox).is_ok());
+
+            // Populate 270 live current-PID dirs + 130 unrelated files + 6 stale dead-PID dirs.
+            for idx in 0..270u64 {
+                assert!(
+                    std::fs::create_dir(
+                        sandbox.join(format!("symbiote-codex-schema-{current_pid}-{idx}"))
+                    )
+                    .is_ok()
+                );
+            }
+            for idx in 0..130u64 {
+                assert!(std::fs::write(sandbox.join(format!("unrelated-{idx}.tmp")), "x").is_ok());
+            }
+            let mut stale_dirs = Vec::new();
+            for idx in 0..6u64 {
+                let stale = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-{idx}"));
+                assert!(std::fs::create_dir(&stale).is_ok());
+                assert!(std::fs::write(stale.join("provider-response.schema.json"), "{}").is_ok());
+                stale_dirs.push(stale);
+            }
+
+            let cursor = super::super::SchemaSweepCursor::new();
+            // First sweep scans at most MAX_STALE_SCHEMA_SWEEP_ENTRIES (256) total entries.
+            let first =
+                super::super::sweep_stale_schema_dirs_with_cursor(&sandbox, current_pid, &cursor);
+            assert_eq!(first.scanned, super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+            assert_eq!(first.inspected, super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+
+            // Subsequent bounded sweeps advance through the remaining entries and remove
+            // all 6 stale directories without starvation behind the 270 live entries.
+            for _ in 0..4 {
+                let step = super::super::sweep_stale_schema_dirs_with_cursor(
+                    &sandbox,
+                    current_pid,
+                    &cursor,
+                );
+                assert!(step.scanned <= super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+                assert!(step.inspected <= super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+            }
+            for stale in &stale_dirs {
+                assert!(
+                    !stale.exists(),
+                    "persistent bounded sweep must eventually remove stale dir {}",
+                    stale.display()
+                );
+            }
+
+            drop(std::fs::remove_dir_all(&sandbox));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_schema_sweep_reaches_entries_past_4096_and_counts_iterator_errors() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        use std::io;
+        use std::process::Command;
+
+        let dead_pid =
+            Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().ok().and_then(|mut child| {
+                let pid = child.id();
+                child.wait().ok().map(|_| pid)
+            });
+        assert!(dead_pid.is_some());
+        if let Some(dead_pid) = dead_pid {
+            let current_pid = std::process::id();
+            let sandbox = std::env::temp_dir().join(format!(
+                "symbiote-schema-sweep-over-4096-{current_pid}-{}",
+                super::super::NEXT_CODEX_SCHEMA_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            assert!(std::fs::create_dir(&sandbox).is_ok());
+
+            // Build an iterator with 4,150 unrelated entries + 4 injected read errors
+            // followed by a real stale directory at index 4,154 (past the old 4,096 wrap).
+            let stale = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-99"));
+            assert!(std::fs::create_dir(&stale).is_ok());
+            assert!(std::fs::write(stale.join("provider-response.schema.json"), "{}").is_ok());
+
+            let mut synthetic_entries: Vec<io::Result<(OsString, std::path::PathBuf)>> =
+                Vec::with_capacity(4_155);
+            for idx in 0..4_150usize {
+                if idx % 1_000 == 0 && idx > 0 {
+                    synthetic_entries.push(Err(io::Error::other("simulated readdir error")));
+                }
+                let name = format!("unrelated-{idx}.tmp");
+                synthetic_entries.push(Ok((OsString::from(&name), sandbox.join(&name))));
+            }
+            synthetic_entries.push(Ok((
+                OsString::from(format!("symbiote-codex-schema-{dead_pid}-99")),
+                stale.clone(),
+            )));
+
+            let mut iter = synthetic_entries.into_iter();
+            let mut total_scanned = 0usize;
+            let mut total_inspected = 0usize;
+            let mut total_removed = 0usize;
+            let mut hit_eof = false;
+            for _ in 0..20 {
+                let mut stats = super::super::SchemaSweepStats::default();
+                let mut cache = BTreeMap::new();
+                hit_eof = super::super::sweep_stale_schema_entries(
+                    &mut iter,
+                    current_pid,
+                    super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES,
+                    &mut cache,
+                    &mut stats,
+                );
+                assert!(stats.scanned <= super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+                assert!(stats.inspected <= stats.scanned);
+                total_scanned += stats.scanned;
+                total_inspected += stats.inspected;
+                total_removed += stats.removed;
+                if hit_eof {
+                    break;
+                }
+            }
+            assert!(hit_eof, "bounded traversal must reach EOF past 4,096 entries");
+            assert_eq!(total_scanned, 4_155);
+            assert_eq!(total_inspected, 4_151);
+            assert_eq!(total_removed, 1);
+            assert!(!stale.exists(), "stale schema dir past 4,096 must be removed");
+
+            // Also verify real ReadDir cursor persistence across multiple bounded pages.
+            let paged_sandbox = std::env::temp_dir().join(format!(
+                "symbiote-schema-fs-paged-{current_pid}-{}",
+                super::super::NEXT_CODEX_SCHEMA_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            assert!(std::fs::create_dir(&paged_sandbox).is_ok());
+            for idx in 0..600usize {
+                assert!(std::fs::write(paged_sandbox.join(format!("u-{idx:04}")), b"").is_ok());
+            }
+            let fs_stale = paged_sandbox.join(format!("symbiote-codex-schema-{dead_pid}-600"));
+            assert!(std::fs::create_dir(&fs_stale).is_ok());
+            assert!(std::fs::write(fs_stale.join("provider-response.schema.json"), "{}").is_ok());
+
+            let cursor = super::super::SchemaSweepCursor::new();
+            for _ in 0..5 {
+                let step = super::super::sweep_stale_schema_dirs_with_cursor(
+                    &paged_sandbox,
+                    current_pid,
+                    &cursor,
+                );
+                assert!(step.scanned <= super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+                if !fs_stale.exists() {
+                    break;
+                }
+            }
+            assert!(
+                !fs_stale.exists(),
+                "persistent ReadDir cursor must sweep stale dir across bounded pages"
+            );
+
+            drop(std::fs::remove_dir_all(&sandbox));
+            drop(std::fs::remove_dir_all(&paged_sandbox));
+        }
+    }
+
+    #[test]
+    fn codex_threaded_cancel_keeps_output_schema_alive_until_worker_thread_exits() {
+        use std::path::PathBuf;
+
+        #[derive(Clone)]
+        struct GatedSchemaRunner {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            captured: Arc<Mutex<Option<PathBuf>>>,
+            existed_at_end: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl ProcessRunner for GatedSchemaRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                let schema_path = spec.args.windows(2).find_map(|pair| {
+                    (pair[0] == "--output-schema").then(|| PathBuf::from(&pair[1]))
+                });
+                if let Ok(mut guard) = self.captured.lock() {
+                    *guard = schema_path.clone();
+                }
+                let _ = self.entered.wait();
+                let _ = self.release.wait();
+                if let Some(path) = schema_path {
+                    self.existed_at_end.store(path.is_file(), std::sync::atomic::Ordering::Release);
+                }
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()))
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let captured = Arc::new(Mutex::new(None));
+        let existed_at_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = GatedSchemaRunner {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            captured: Arc::clone(&captured),
+            existed_at_end: Arc::clone(&existed_at_end),
+        };
+
+        let mut port =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::codex(), runner, Vec::new());
+        let job_id = JobId::const_new::<88>();
+        assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+        // Wait until the worker thread is actively inside runner.run().
+        let _ = entered.wait();
+
+        // Cancel while the background thread is still executing: capacity and
+        // ownership MUST stay held and no CancelAcknowledged/Failed may be emitted
+        // until the worker thread actually exits.
+        port.send_cancel(job_id);
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+            assert_eq!(
+                port.retention_state(),
+                symbiote_runtime::WorkerRetentionState::RetainingWork
+            );
+        }
+
+        // Schema file MUST still exist on disk while the worker thread is running.
+        let schema_path = captured.lock().ok().and_then(|g| g.clone());
+        assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
+
+        // Release the worker thread: once it exits, cancellation completes and
+        // releases capacity, and the retained schema file/directory are already gone.
+        let _ = release.wait();
+        assert_eq!(
+            poll_next_report(&mut port, Duration::from_secs(5)),
+            Some(WorkerReport::CancelAcknowledged { job: job_id })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+        assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+        if let Some(path) = schema_path {
+            assert!(existed_at_end.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!path.exists());
+            assert!(path.parent().is_some_and(|dir| !dir.exists()));
+        }
+    }
+
+    #[test]
+    fn from_runner_with_fake_process_runner_advances_scripted_queue_and_records_calls() {
+        let mut fake = FakeProcessRunner::new();
+        fake.push_stdout(
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"A\"]}"}"#,
+        );
+        fake.push_stdout(
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"B\"]}"}"#,
+        );
+        let sync_fake = fake.clone();
+
+        let mut concurrent =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), fake, Vec::new());
+        let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), sync_fake, Vec::new());
+
+        for (raw_id, expected_item) in [(1u64, "A"), (2u64, "B")] {
+            let job_id = JobId::try_new(raw_id).unwrap_or(JobId::const_new::<1>());
+            let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![]);
+
+            assert_eq!(concurrent.dispatch(job.clone()), Ok(()));
+            assert_eq!(concurrent.poll_report(), Some(WorkerReport::Started { job: job_id }));
+            assert_eq!(
+                poll_next_report(&mut concurrent, Duration::from_secs(5)),
+                Some(WorkerReport::Succeeded {
+                    job: job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![expected_item.to_owned()],
+                    expansion: None,
+                })
+            );
+
+            assert_eq!(sync_port.dispatch(job), Ok(()));
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    job: job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![expected_item.to_owned()],
+                    expansion: None,
+                })
+            );
+        }
+
+        assert_eq!(concurrent.spawner().runner().remaining(), 0);
+        assert_eq!(concurrent.spawner().runner().recorded().len(), 2);
+        assert_eq!(sync_port.runner().remaining(), 0);
+        assert_eq!(sync_port.runner().recorded().len(), 2);
+    }
+
+    #[test]
+    fn concurrent_port_retains_unacknowledged_reports_and_tracks_job_ownership() {
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"conc-ok\"]}"}"#,
+        );
+        let mut port =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), runner, Vec::new());
+        let j1 = JobId::const_new::<1>();
+        let other = JobId::const_new::<77>();
+
+        assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+        assert_eq!(port.poll_durable_report(), None);
+        port.acknowledge_report(j1);
+
+        assert_eq!(
+            port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"])),
+            Ok(())
+        );
+        assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+        assert_eq!(port.job_ownership(other), WorkerJobOwnership::Unknown);
+
+        let started = WorkerReport::Started { job: j1 };
+        assert_eq!(port.poll_durable_report(), Some(started.clone()));
+        assert_eq!(port.poll_durable_report(), Some(started.clone()));
+        port.acknowledge_report(other);
+        assert_eq!(port.poll_durable_report(), Some(started));
+        port.acknowledge_report(j1);
+        assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let terminal = loop {
+            if let Some(report) = port.poll_durable_report() {
+                break report;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for concurrent report");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(matches!(terminal, WorkerReport::Succeeded { job, .. } if job == j1));
+        assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+        assert_eq!(port.poll_durable_report(), Some(terminal.clone()));
+        assert_eq!(port.poll_report(), Some(terminal));
+        assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+        assert_eq!(port.poll_durable_report(), None);
+    }
+
+    #[test]
+    fn both_cli_ports_bind_session_once_and_reject_mismatches() {
+        let b_a = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<41>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"cli-a"),
+        );
+        let b_b = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<42>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"cli-b"),
+        );
+
+        let mut sync_port =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        assert_eq!(sync_port.session_binding(), None);
+        assert_eq!(sync_port.bind_session(b_a), Ok(()));
+        assert_eq!(sync_port.session_binding(), Some(b_a));
+        assert_eq!(sync_port.bind_session(b_a), Ok(()));
+        assert_eq!(
+            sync_port.bind_session(b_b),
+            Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+        );
+        assert_eq!(sync_port.session_binding(), Some(b_a));
+
+        let mut dirty_sync =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        assert_eq!(
+            dirty_sync.dispatch(make_job(
+                JobId::const_new::<1>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            dirty_sync.bind_session(b_a),
+            Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
+        );
+        assert_eq!(dirty_sync.session_binding(), None);
+
+        let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+            CliProviderConfig::agy(),
+            FakeProcessRunner::new(),
+            Vec::new(),
+        );
+        assert_eq!(conc_port.session_binding(), None);
+        assert_eq!(conc_port.bind_session(b_a), Ok(()));
+        assert_eq!(conc_port.session_binding(), Some(b_a));
+        assert_eq!(conc_port.bind_session(b_a), Ok(()));
+        assert_eq!(
+            conc_port.bind_session(b_b),
+            Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+        );
+        assert_eq!(conc_port.session_binding(), Some(b_a));
+
+        let mut dirty_conc = ConcurrentCliWorkerPort::from_runner(
+            CliProviderConfig::agy(),
+            FakeProcessRunner::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            dirty_conc.dispatch(make_job(
+                JobId::const_new::<1>(),
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            dirty_conc.bind_session(b_a),
+            Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
+        );
+        assert_eq!(dirty_conc.session_binding(), None);
+    }
+
+    #[test]
+    fn drained_cli_ports_report_clean_after_failures_and_unknown_cancels() {
+        let mut sync_runner = FakeProcessRunner::new();
+        sync_runner.push_error(ProcessError::IoFailed("boom".to_owned()));
+        let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), sync_runner, Vec::new());
+
+        // Unknown cancels must not dirty retention_state or accumulate unbounded state.
+        for raw in 1_000u64..1_050 {
+            if let Ok(unknown) = JobId::try_new(raw) {
+                sync_port.send_cancel(unknown);
+            }
+        }
+        assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+        // Failed job leaves diagnostic cached, but once drained retention_state is Clean.
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(
+            sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(
+            sync_port.retention_state(),
+            symbiote_runtime::WorkerRetentionState::RetainingWork
+        );
+        assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(sync_port.poll_report(), None);
+        assert!(sync_port.failure_diagnostic(j1).is_some());
+        assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+        // Post-completion cancel is also ignored and keeps retention_state Clean.
+        sync_port.send_cancel(j1);
+        assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+        // Concurrent port likewise reports Clean after draining failed/cancelled jobs.
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Err(ProcessError::SpawnFailed {
+            program: "agy".to_owned(),
+            detail: "missing".to_owned(),
+        }));
+        let mut conc_port =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(
+            conc_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(conc_port.poll_report(), None);
+        assert!(conc_port.failure_diagnostic(j2).is_some());
+        assert_eq!(conc_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn sync_and_concurrent_ports_report_timed_out_class_and_kill_at_deadline() {
+        let timeout = CliTimeoutSecs::const_new::<2>();
+
+        // Sync port maps ProcessError::TimedOut to FailureKind::TimedOut + CliFailureClass::TimedOut.
+        let mut runner = FakeProcessRunner::new();
+        runner.push_error(ProcessError::TimedOut { timeout });
+        let mut sync_port = CliWorkerPort::new(
+            CliProviderConfig::agy().with_timeout_secs(timeout),
+            runner,
+            Vec::new(),
+        );
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(
+            sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(
+            sync_port.failure_diagnostic(j1).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::TimedOut)
+        );
+
+        // Concurrent port enforces wall-clock deadline deterministically via ManualClock.
+        let clock = Arc::new(ManualClock::new());
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed))));
+        let mut conc_port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(timeout),
+            spawner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        assert_eq!(conc_port.clock().now(), MonotonicInstant::ZERO);
+
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(
+            conc_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+
+        assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+        assert_eq!(conc_port.poll_report(), None);
+        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(conc_port.in_flight_count(), 1);
+
+        assert_eq!(clock.advance_millis(1), MonotonicInstant::from_millis(2_000));
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+        );
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(conc_port.in_flight_count(), 0);
+        assert_eq!(
+            conc_port.failure_diagnostic(j2).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::TimedOut)
+        );
+    }
+
+    #[test]
+    fn send_cancel_does_not_overwrite_stopping_timed_out_state() {
+        let timeout = CliTimeoutSecs::const_new::<1>();
+        let clock = Arc::new(ManualClock::new());
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handle = ScriptedHandle::new(None, Arc::clone(&killed));
+        handle.kill_results.push_back(Err(ProcessError::IoFailed("EPERM".to_owned())));
+        handle.kill_results.push_back(Ok(()));
+
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(handle));
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(timeout),
+            spawner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Timeout fires and initial kill fails -> Stopping(TimedOut).
+        assert_eq!(clock.advance_millis(1_000), MonotonicInstant::from_millis(1_000));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Late cancel MUST NOT overwrite Stopping(TimedOut) with Cancelled.
+        port.send_cancel(job);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::TimedOut)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_stop_uses_poll_stop_status_to_release_capacity_without_extra_kills() {
+        use crate::runner::{CliTimeoutSecs, ProcessStopStatus};
+
+        #[derive(Clone)]
+        struct StopStatusHandle {
+            kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+            try_wait_calls: Arc<std::sync::atomic::AtomicUsize>,
+            status: Arc<Mutex<ProcessStopStatus>>,
+        }
+        impl SpawnedProcess for StopStatusHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                let _ = self.try_wait_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() })
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                self.status.lock().map_or(ProcessStopStatus::Inconclusive, |guard| guard.clone())
+            }
+        }
+        struct StopStatusSpawner(Option<StopStatusHandle>);
+        impl ProcessSpawner for StopStatusSpawner {
+            type Handle = StopStatusHandle;
+            fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let try_wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
+        let clock = Arc::new(ManualClock::new());
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            StopStatusSpawner(Some(StopStatusHandle {
+                kill_calls: Arc::clone(&kill_calls),
+                try_wait_calls: Arc::clone(&try_wait_calls),
+                status: Arc::clone(&status),
+            })),
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+
+        let job = JobId::const_new::<191>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Exhaust 1 + MAX_STOPPING_KILL_ATTEMPTS kill failures and enter UnconfirmedStop.
+        port.send_cancel(job);
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 6 {
+            assert_eq!(port.poll_report(), None);
+        }
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(
+            try_wait_calls.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "Stopping and UnconfirmedStop must inspect poll_stop_status instead of try_wait"
+        );
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Inconclusive inspection keeps capacity held without extra kills.
+        if let Ok(mut guard) = status.lock() {
+            *guard = ProcessStopStatus::Inconclusive;
+        }
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+
+        // Advance past deadline and mark confirmed stopped (e.g. reaped TimedOut):
+        // UnconfirmedStop recognizes ConfirmedStopped, emits TimedOut, and frees capacity.
+        assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+        if let Ok(mut guard) = status.lock() {
+            *guard = ProcessStopStatus::ConfirmedStopped(
+                crate::runner::ConfirmedTermination::from_reaped_group(
+                    crate::runner::ContainmentTier::ProcessGroupOnly,
+                    crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                ),
+            );
+        }
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(try_wait_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn poll_crossing_deadline_classifies_late_cli_output_as_timed_out_without_extra_kill() {
+        use crate::runner::CliTimeoutSecs;
+
+        struct ClockAdvancingHandle {
+            clock: Arc<ManualClock>,
+            advance_ms: u64,
+            kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+            return_output: bool,
+        }
+        impl SpawnedProcess for ClockAdvancingHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                let _ = self.clock.advance_millis(self.advance_ms);
+                if self.return_output {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                        String::new(),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            }
+        }
+        struct ClockAdvancingSpawner(VecDeque<ClockAdvancingHandle>);
+        impl ProcessSpawner for ClockAdvancingSpawner {
+            type Handle = ClockAdvancingHandle;
+            fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.pop_front().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        // Case 1: try_wait starts 1ms before deadline and crosses deadline while returning
+        // Ok(Some(output)) -> classifies as TimedOut without invoking kill().
+        let clock = Arc::new(ManualClock::new());
+        let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            ClockAdvancingSpawner(VecDeque::from([ClockAdvancingHandle {
+                clock: Arc::clone(&clock),
+                advance_ms: 5,
+                kill_calls: Arc::clone(&kill_calls),
+                return_output: true,
+            }])),
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        let j1 = JobId::const_new::<194>();
+        assert_eq!(port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Case 2: First in-flight job advances clock across second job's deadline during
+        // poll_report traversal -> second job sees fresh clock and times out immediately.
+        let clock2 = Arc::new(ManualClock::new());
+        let kills_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kills_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut port2 = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            ClockAdvancingSpawner(VecDeque::from([
+                ClockAdvancingHandle {
+                    clock: Arc::clone(&clock2),
+                    advance_ms: 10,
+                    kill_calls: Arc::clone(&kills_a),
+                    return_output: false,
+                },
+                ClockAdvancingHandle {
+                    clock: Arc::clone(&clock2),
+                    advance_ms: 0,
+                    kill_calls: Arc::clone(&kills_b),
+                    return_output: true,
+                },
+            ])),
+            Arc::clone(&clock2),
+            Vec::new(),
+        );
+        let ja = JobId::const_new::<195>();
+        let jb = JobId::const_new::<196>();
+        assert_eq!(port2.dispatch(make_job(ja, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port2.dispatch(make_job(jb, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: ja }));
+        assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: jb }));
+        assert_eq!(clock2.advance_millis(1_995), MonotonicInstant::from_millis(1_995));
+        assert_eq!(
+            port2.poll_report(),
+            Some(WorkerReport::Failed { job: jb, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(kills_b.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn next_job_deadline_returns_none_for_synthetic_routes_and_some_for_cli_routes() {
+        use symbiote_kernel::EpochMillis;
+
+        use crate::runner::CliTimeoutSecs;
+
+        let syn_transition = TransitionId::const_new::<1>();
+        let syn_cap = CapabilityId::const_new::<1>();
+        let cli_transition = TransitionId::const_new::<2>();
+        let cli_cap = CapabilityId::const_new::<2>();
+
+        let mut router = CapabilityTaskRouter::new();
+        assert_eq!(
+            router.insert(
+                TaskRouteKey::root(syn_transition, syn_cap),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            router.insert(
+                TaskRouteKey::root(cli_transition, cli_cap),
+                TaskRoute::Cli(CliTaskRoute::new(None, None)),
+            ),
+            Ok(None)
+        );
+
+        let syn_target = symbiote_runtime::JobDeadlineTarget {
+            scope: ROOT_SCOPE_ID,
+            transition: syn_transition,
+            capability: syn_cap,
+        };
+        let cli_target = symbiote_runtime::JobDeadlineTarget {
+            scope: ROOT_SCOPE_ID,
+            transition: cli_transition,
+            capability: cli_cap,
+        };
+
+        let cfg = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>());
+        let sync_port = CliWorkerPort::new(cfg.clone(), FakeProcessRunner::new(), Vec::new())
+            .with_task_router(router.clone());
+        assert_eq!(sync_port.next_job_deadline(syn_target), None);
+        assert!(sync_port.next_job_deadline(cli_target).is_some());
+
+        let origin = EpochMillis::from_millis(1_700_000_000_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let conc_port = ConcurrentCliWorkerPort::with_clock(
+            cfg,
+            crate::runner::ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            clock,
+            Vec::new(),
+        )
+        .with_task_router(router);
+        assert_eq!(conc_port.next_job_deadline(syn_target), None);
+        assert_eq!(
+            conc_port.next_job_deadline(cli_target),
+            Some(origin.saturating_add_millis(5_000))
+        );
+    }
+
+    #[test]
+    fn concurrent_port_enforces_propagated_deadline_across_persistence_and_spawn_lag() {
+        use symbiote_kernel::EpochMillis;
+        use symbiote_runtime::JobDeadlineTarget;
+
+        use crate::runner::CliTimeoutSecs;
+
+        struct SlowSpawnHandle {
+            output: Option<ProcessOutput>,
+            killed: bool,
+        }
+
+        impl SpawnedProcess for SlowSpawnHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(self.output.take())
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.killed = true;
+                Ok(())
+            }
+        }
+
+        struct LaggyBudgetSpawner {
+            cap: CliTimeoutSecs,
+            clock: Arc<ManualClock>,
+            spawn_lag_ms: u64,
+            observed: Vec<(CliTimeoutSecs, u64)>,
+        }
+
+        impl ProcessSpawner for LaggyBudgetSpawner {
+            type Handle = SlowSpawnHandle;
+
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                Some(self.cap)
+            }
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                let _ = self.clock.advance_millis(self.spawn_lag_ms);
+                Ok(SlowSpawnHandle {
+                    output: Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                        String::new(),
+                    )),
+                    killed: false,
+                })
+            }
+
+            fn spawn_with_budget(
+                &mut self,
+                spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<Self::Handle, ProcessError> {
+                self.observed.push((timeout, budget_ms));
+                self.spawn(spec)
+            }
+        }
+
+        let origin = EpochMillis::from_millis(1_700_000_000_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let cfg = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<10>());
+        let cap = CliTimeoutSecs::const_new::<1>();
+        let spawner = LaggyBudgetSpawner {
+            cap,
+            clock: Arc::clone(&clock),
+            spawn_lag_ms: 100,
+            observed: Vec::new(),
+        };
+        let mut port =
+            ConcurrentCliWorkerPort::with_clock(cfg, spawner, Arc::clone(&clock), Vec::new());
+
+        // T = 0 ms: durable deadline clamps 10 s config against 1 s spawner cap -> 1_000 ms.
+        let target = JobDeadlineTarget {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            capability: CapabilityId::const_new::<1>(),
+        };
+        let durable_deadline = port.next_job_deadline(target);
+        assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+
+        // T = 800 ms: persistence lag leaves 200 ms budget; spawn takes +100 ms (to 900 ms)
+        // without pushing live_deadline past 1_000 ms.
+        let _ = clock.advance_millis(800);
+        let j1 = JobId::const_new::<1>();
+        let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+        job1.deadline_epoch_ms = durable_deadline;
+        assert_eq!(port.dispatch(job1), Ok(()));
+        assert_eq!(port.spawner().observed, vec![(cap, 200)]);
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+
+        // T = 1_100 ms: past durable deadline (1_000 ms) -> TimedOut, never Succeeded.
+        let _ = clock.advance_millis(200);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+
+        // Already-expired dispatch fails TimedOut immediately without spawning.
+        let j2 = JobId::const_new::<2>();
+        let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+        job2.deadline_epoch_ms = durable_deadline;
+        assert_eq!(port.dispatch(job2), Ok(()));
+        assert_eq!(port.spawner().observed.len(), 1);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn stopping_state_kill_retries_are_bounded_and_never_fabricate_cancel_ack() {
+        // Persistent kill failure on cancel stops retrying kill() after
+        // MAX_STOPPING_KILL_ATTEMPTS while retaining ownership and capacity
+        // until the underlying process actually exits.
+        #[derive(Clone)]
+        struct CountingRefuseStopHandle {
+            kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl SpawnedProcess for CountingRefuseStopHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                if self.released.load(std::sync::atomic::Ordering::Acquire) {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::Signaled,
+                        String::new(),
+                        String::new(),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+        }
+        struct CountingRefuseSpawner(Option<CountingRefuseStopHandle>);
+        impl ProcessSpawner for CountingRefuseSpawner {
+            type Handle = CountingRefuseStopHandle;
+            fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawner = CountingRefuseSpawner(Some(CountingRefuseStopHandle {
+            kill_calls: Arc::clone(&kill_calls),
+            released: Arc::clone(&released),
+        }));
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Initial send_cancel fails kill() and enters Stopping.
+        port.send_cancel(job);
+        assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // Exhaust all MAX_STOPPING_KILL_ATTEMPTS poll retries plus extra polls:
+        // kill() stops retrying at 1 + MAX_STOPPING_KILL_ATTEMPTS, and ownership
+        // stays held without emitting a premature failure or CancelAcknowledged.
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 8 {
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(
+                port.retention_state(),
+                symbiote_runtime::WorkerRetentionState::RetainingWork
+            );
+        }
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+
+        // Once parked in UnconfirmedStop, send_cancel does not retry kill().
+        port.send_cancel(job);
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(port.in_flight_count(), 1);
+
+        // Once the process actually exits, poll_report emits the confirmed terminal
+        // report (never CancelAcknowledged) and releases capacity.
+        released.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+        assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn agy_workers_embed_standard_schema_matching_json_schema_flag() {
+        let expected = crate::envelope::provider_response_json_schema();
+        let marker = "Return only one JSON object matching this schema:\n";
+        let ok_stdout =
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"agy-ok\"]}"}"#;
+
+        let mut sync_runner = FakeProcessRunner::new();
+        sync_runner.push_stdout(ok_stdout);
+        let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), sync_runner, Vec::new());
+        let sync_job = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(sync_port.dispatch(sync_job), Ok(()));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+        let mut conc_runner = FakeProcessRunner::new();
+        conc_runner.push_stdout(ok_stdout);
+        let mut conc_port =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), conc_runner, Vec::new());
+        let conc_job = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(conc_port.dispatch(conc_job), Ok(()));
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        let conc_terminal = loop {
+            if let Some(report) = conc_port.poll_report() {
+                break report;
+            }
+            std::thread::yield_now();
+        };
+        assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+        for recorded in [sync_port.runner().recorded(), conc_port.spawner().runner().recorded()] {
+            assert_eq!(recorded.len(), 1);
+            let spec = &recorded[0];
+            let flag_schema = spec
+                .args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--json-schema").then(|| pair[1].clone()))
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            let prompt_schema = spec
+                .args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--print="))
+                .and_then(|prompt| prompt.split_once(marker))
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+
+            assert_eq!(flag_schema.as_ref(), Some(&expected));
+            assert_eq!(prompt_schema, flag_schema);
+            let input_port = prompt_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+            let required =
+                input_port.and_then(|d| d.get("required")).and_then(serde_json::Value::as_array);
+            assert_eq!(
+                required,
+                Some(&vec![serde_json::json!("place"), serde_json::json!("kind")])
+            );
+            assert_eq!(
+                input_port
+                    .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                    .and_then(serde_json::Value::as_array),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn codex_workers_embed_strict_schema_matching_output_schema_file() {
+        #[derive(Clone)]
+        struct ObservedCodexRun {
+            prompt: String,
+            file_schema: Option<serde_json::Value>,
+        }
+
+        #[derive(Clone)]
+        struct PromptAndSchemaRunner {
+            observed: Arc<Mutex<Vec<ObservedCodexRun>>>,
+        }
+
+        impl ProcessRunner for PromptAndSchemaRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                let file_schema = spec
+                    .args
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                if let Ok(mut guard) = self.observed.lock() {
+                    guard.push(ObservedCodexRun {
+                        prompt: spec.stdin.as_str().to_owned(),
+                        file_schema,
+                    });
+                }
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#,
+                    String::new(),
+                ))
+            }
+        }
+
+        let expected = crate::envelope::provider_response_openai_strict_schema();
+        let marker = "Return only one JSON object matching this schema:\n";
+
+        let sync_observed = Arc::new(Mutex::new(Vec::new()));
+        let mut sync_port = CliWorkerPort::new(
+            CliProviderConfig::codex(),
+            PromptAndSchemaRunner { observed: Arc::clone(&sync_observed) },
+            Vec::new(),
+        );
+        let sync_job = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(sync_port.dispatch(sync_job), Ok(()));
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+        let conc_observed = Arc::new(Mutex::new(Vec::new()));
+        let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+            CliProviderConfig::codex(),
+            PromptAndSchemaRunner { observed: Arc::clone(&conc_observed) },
+            Vec::new(),
+        );
+        let conc_job = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+        assert_eq!(conc_port.dispatch(conc_job), Ok(()));
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        let conc_terminal = loop {
+            if let Some(report) = conc_port.poll_report() {
+                break report;
+            }
+            std::thread::yield_now();
+        };
+        assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+        for bucket in [sync_observed, conc_observed] {
+            let entries = bucket.lock().ok().map_or_default(|g| g.clone());
+            assert_eq!(entries.len(), 1);
+            let run = &entries[0];
+            let prompt_schema = run
+                .prompt
+                .split_once(marker)
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+
+            assert_eq!(run.file_schema.as_ref(), Some(&expected));
+            assert_eq!(prompt_schema, run.file_schema);
+            let input_port = prompt_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+            let required =
+                input_port.and_then(|d| d.get("required")).and_then(serde_json::Value::as_array);
+            assert!(required.is_some_and(|req| req.contains(&serde_json::json!("guard"))));
+            assert!(
+                input_port
+                    .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|variants| {
+                        variants.iter().any(|v| v == &serde_json::json!({"type": "null"}))
+                    })
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_send_cancel_consumes_cli_stop_retry_budget() {
+        #[derive(Clone)]
+        struct CountingFailKillHandle {
+            kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SpawnedProcess for CountingFailKillHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+        }
+        struct SingleSpawner(Option<CountingFailKillHandle>);
+        impl ProcessSpawner for SingleSpawner {
+            type Handle = CountingFailKillHandle;
+            fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            SingleSpawner(Some(CountingFailKillHandle { kill_calls: Arc::clone(&kill_calls) })),
+            Vec::new(),
+        );
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 10 {
+            port.send_cancel(job);
+        }
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            kill_calls.load(std::sync::atomic::Ordering::Acquire),
+            1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+    }
+
+    #[test]
+    fn late_poll_after_deadline_rejects_succeeding_cli_output() {
+        let timeout = CliTimeoutSecs::const_new::<2>();
+        let clock = Arc::new(ManualClock::new());
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_output = ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "conversation_id": "conv-late",
+                "structured_output": { "outcome": 1, "context_delta": ["late"] }
+            })
+            .to_string(),
+            String::new(),
+        );
+        let mut spawner = ScriptedSpawner::default();
+        spawner
+            .next
+            .push_back(Ok(ScriptedHandle::new(Some(Ok(ready_output)), Arc::clone(&killed))));
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(timeout),
+            spawner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Advance past deadline before polling: even though try_wait would return
+        // a valid exit-0 receipt, hard deadline wins and kills the handle.
+        assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+        );
+        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::TimedOut)
+        );
+        assert_eq!(port.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn next_job_deadline_does_not_block_while_shared_runner_mutex_is_held() {
+        use std::sync::mpsc;
+
+        use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+        use crate::runner::{SharedProcessRunner, ThreadedProcessSpawner};
+
+        struct CappedBlockingRunner {
+            ceiling: CliTimeoutSecs,
+            gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+        }
+
+        impl ProcessRunner for CappedBlockingRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                Some(self.ceiling)
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                if let Some((entered_tx, release_rx)) = self.gate.take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "conversation_id": "conv-nonblocking",
+                        "structured_output": { "outcome": 1, "context_delta": ["done"] }
+                    })
+                    .to_string(),
+                    String::new(),
+                ))
+            }
+        }
+
+        let origin = EpochMillis::from_millis(1_700_000_000_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let shared = SharedProcessRunner::new(CappedBlockingRunner {
+            ceiling: CliTimeoutSecs::const_new::<3>(),
+            gate: Some((entered_tx, release_rx)),
+        });
+        let spawner = ThreadedProcessSpawner::new(shared.clone());
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<30>()),
+            spawner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        let sync_port = CliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<30>()),
+            shared.clone(),
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+
+        let job_a = JobId::const_new::<1>();
+        let job_b = JobId::const_new::<2>();
+        assert_eq!(port.dispatch(make_job(job_a, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+        // While Job A holds the shared execution mutex, timeout ceiling remains identical
+        // lock-free on the runner, synchronous worker, concurrent worker, and newly
+        // constructed threaded spawners.
+        let target_b = JobDeadlineTarget {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<2>(),
+            capability: CapabilityId::const_new::<2>(),
+        };
+        let expected_deadline = Some(origin.saturating_add_millis(3_000));
+        assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
+        assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+        assert_eq!(port.next_job_deadline(target_b), expected_deadline);
+        let contended_spawner = ThreadedProcessSpawner::new(shared.clone());
+        assert_eq!(contended_spawner.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
+        assert_eq!(port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_b }));
+
+        let _ = release_tx.send(());
+        let mut finished = 0usize;
+        let wait_limit = Instant::now() + Duration::from_secs(5);
+        while finished < 2 {
+            assert!(Instant::now() < wait_limit, "timed out waiting for jobs A and B");
+            if let Some(WorkerReport::Succeeded { .. }) = port.poll_report() {
+                finished += 1;
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Ceiling stays identical after releasing the execution mutex too.
+        assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<3>()));
+        assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+        assert_eq!(port.in_flight_count(), 0);
+    }
+
+    struct GatedUnconfirmedHandle(Arc<std::sync::atomic::AtomicU8>);
+
+    impl SpawnedProcess for GatedUnconfirmedHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Err(ProcessError::IoFailed("EPERM".to_owned()))
+        }
+
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            match self.0.load(std::sync::atomic::Ordering::Acquire) {
+                0 => crate::runner::ProcessStopStatus::StillRunning,
+                1 => crate::runner::ProcessStopStatus::Inconclusive,
+                _ => crate::runner::ProcessStopStatus::ConfirmedStopped(
+                    crate::runner::ConfirmedTermination::from_reaped_group(
+                        crate::runner::ContainmentTier::ProcessGroupOnly,
+                        crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    ),
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn sync_cli_worker_retains_capacity_until_unconfirmed_stop_confirms() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct UnconfirmedSyncRunner {
+            clock: Arc<ManualClock>,
+            advance_ms: u64,
+            state: Arc<AtomicU8>,
+        }
+
+        impl ProcessRunner for UnconfirmedSyncRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+                if self.advance_ms > 0 {
+                    let _ = self.clock.advance_millis(self.advance_ms);
+                }
+                Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                    crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                        Arc::clone(&self.state),
+                    ))),
+                ))
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new());
+        let state = Arc::new(AtomicU8::new(0));
+        let runner = UnconfirmedSyncRunner {
+            clock: Arc::clone(&clock),
+            advance_ms: 5_000,
+            state: Arc::clone(&state),
+        };
+        let mut sync_port = CliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            runner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        let job = JobId::const_new::<1>();
+        assert_eq!(
+            sync_port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(sync_port.poll_report(), None);
+        assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Owned);
+        assert_eq!(sync_port.retention_state(), WorkerRetentionState::RetainingWork);
+        sync_port.send_cancel(job);
+        assert_eq!(sync_port.poll_report(), None);
+        state.store(1, Ordering::Release);
+        assert_eq!(sync_port.poll_report(), None);
+        assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Owned);
+
+        state.store(2, Ordering::Release);
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Unknown);
+        assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+
+        // Non-expired UnconfirmedTermination (e.g., init cleanup failure) reports CapabilityError.
+        let state_init = Arc::new(AtomicU8::new(0));
+        let clock_init = Arc::new(ManualClock::at_epoch(
+            MonotonicInstant::ZERO,
+            symbiote_kernel::EpochMillis::from_millis(1_000),
+        ));
+        let mut init_port = CliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            UnconfirmedSyncRunner {
+                clock: Arc::clone(&clock_init),
+                advance_ms: 0,
+                state: Arc::clone(&state_init),
+            },
+            Arc::clone(&clock_init),
+            Vec::new(),
+        );
+        let job2 = JobId::const_new::<2>();
+        let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
+        dispatched2.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(3_000));
+        assert_eq!(init_port.dispatch(dispatched2), Ok(()));
+        assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
+        assert_eq!(init_port.poll_report(), None);
+        state_init.store(2, Ordering::Release);
+        assert_eq!(
+            init_port.poll_report(),
+            Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn concurrent_cli_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct InitFailSpawner {
+            state: Arc<AtomicU8>,
+        }
+
+        impl ProcessSpawner for InitFailSpawner {
+            type Handle = GatedUnconfirmedHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                Err(ProcessError::UnconfirmedTermination("init EPERM".to_owned()))
+            }
+
+            fn spawn_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+                Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::UnconfirmedTermination("init EPERM".to_owned()),
+                    crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                        Arc::clone(&self.state),
+                    ))),
+                ))
+            }
+        }
+
+        let init_state = Arc::new(AtomicU8::new(0));
+        let mut conc_port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            InitFailSpawner { state: Arc::clone(&init_state) },
+            Vec::new(),
+        );
+        let init_job = JobId::const_new::<2>();
+        assert_eq!(
+            conc_port.dispatch(make_job(init_job, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: init_job }));
+        assert_eq!(conc_port.in_flight_count(), 1);
+        assert_eq!(conc_port.job_ownership(init_job), WorkerJobOwnership::Owned);
+        assert_eq!(conc_port.retention_state(), WorkerRetentionState::RetainingWork);
+        conc_port.send_cancel(init_job);
+        assert_eq!(conc_port.poll_report(), None);
+
+        init_state.store(2, Ordering::Release);
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Failed { job: init_job, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(conc_port.in_flight_count(), 0);
+        assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn sync_cli_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct IoPipeWithHandleRunner {
+            state: Arc<AtomicU8>,
+            terminal_unconfirmed: bool,
+        }
+
+        impl ProcessRunner for IoPipeWithHandleRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::IoFailed("pipe".to_owned()))
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+                if self.terminal_unconfirmed {
+                    Err(crate::runner::ProcessFailure::Terminal(
+                        ProcessError::UnconfirmedTermination("direct terminal".to_owned()),
+                    ))
+                } else {
+                    Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::IoFailed("pipe".to_owned()),
+                        crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                            Arc::clone(&self.state),
+                        ))),
+                    ))
+                }
+            }
+        }
+
+        let sync_state = Arc::new(AtomicU8::new(0));
+        let mut sync_port = CliWorkerPort::new(
+            CliProviderConfig::agy(),
+            IoPipeWithHandleRunner { state: Arc::clone(&sync_state), terminal_unconfirmed: false },
+            Vec::new(),
+        );
+        let sync_job = JobId::const_new::<10>();
+        assert_eq!(
+            sync_port.dispatch(make_job(sync_job, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: sync_job }));
+        assert_eq!(sync_port.poll_report(), None);
+        assert_eq!(sync_port.job_ownership(sync_job), WorkerJobOwnership::Owned);
+        assert_eq!(sync_port.retention_state(), WorkerRetentionState::RetainingWork);
+        sync_state.store(2, Ordering::Release);
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Failed { job: sync_job, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(sync_port.job_ownership(sync_job), WorkerJobOwnership::Unknown);
+        assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+
+        let mut conservative_sync = CliWorkerPort::new(
+            CliProviderConfig::agy(),
+            IoPipeWithHandleRunner {
+                state: Arc::new(AtomicU8::new(0)),
+                terminal_unconfirmed: true,
+            },
+            Vec::new(),
+        );
+        let direct_job = JobId::const_new::<11>();
+        assert_eq!(
+            conservative_sync.dispatch(make_job(
+                direct_job,
+                CapabilityId::const_new::<1>(),
+                vec![]
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            conservative_sync.poll_report(),
+            Some(WorkerReport::Started { job: direct_job })
+        );
+        assert_eq!(conservative_sync.poll_report(), None);
+        assert_eq!(conservative_sync.job_ownership(direct_job), WorkerJobOwnership::Owned);
+        assert_eq!(conservative_sync.retention_state(), WorkerRetentionState::RetainingWork);
+    }
+
+    #[test]
+    fn concurrent_cli_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct IoPipeWithHandleSpawner {
+            state: Arc<AtomicU8>,
+        }
+
+        impl ProcessSpawner for IoPipeWithHandleSpawner {
+            type Handle = GatedUnconfirmedHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                Err(ProcessError::IoFailed("pipe".to_owned()))
+            }
+
+            fn spawn_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+                Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::IoFailed("pipe".to_owned()),
+                    crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                        Arc::clone(&self.state),
+                    ))),
+                ))
+            }
+        }
+
+        let conc_state = Arc::new(AtomicU8::new(0));
+        let mut conc_port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::agy(),
+            IoPipeWithHandleSpawner { state: Arc::clone(&conc_state) },
+            Vec::new(),
+        );
+        let conc_job = JobId::const_new::<12>();
+        assert_eq!(
+            conc_port.dispatch(make_job(conc_job, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: conc_job }));
+        assert_eq!(conc_port.in_flight_count(), 1);
+        assert_eq!(conc_port.job_ownership(conc_job), WorkerJobOwnership::Owned);
+        assert_eq!(conc_port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(conc_port.poll_report(), None);
+        conc_state.store(2, Ordering::Release);
+        assert_eq!(
+            conc_port.poll_report(),
+            Some(WorkerReport::Failed { job: conc_job, reason: FailureKind::CapabilityError })
+        );
+        assert_eq!(conc_port.in_flight_count(), 0);
+        assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn concurrent_cli_worker_retains_capacity_on_threaded_unconfirmed_without_handle() {
+        use std::sync::mpsc;
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        #[derive(Clone)]
+        struct WorkerDropSignal(Option<mpsc::SyncSender<()>>);
+
+        impl Drop for WorkerDropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct DropSignalingUnconfirmedRunner {
+            worker_done_tx: Option<mpsc::SyncSender<()>>,
+            _drop_signal: WorkerDropSignal,
+        }
+
+        impl ProcessRunner for DropSignalingUnconfirmedRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::UnconfirmedTermination("no stop handle".to_owned()))
+            }
+
+            fn prepare_threaded(&mut self, _spec: &CommandSpec) -> Self {
+                Self {
+                    worker_done_tx: None,
+                    _drop_signal: WorkerDropSignal(self.worker_done_tx.take()),
+                }
+            }
+        }
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let runner = DropSignalingUnconfirmedRunner {
+            worker_done_tx: Some(done_tx),
+            _drop_signal: WorkerDropSignal(None),
+        };
+        let mut port =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), runner, Vec::new());
+        let job = JobId::const_new::<7>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Wait deterministically until the background worker has sent the outcome and exited.
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(port.in_flight_count(), 1);
+
+        port.send_cancel(job);
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(port.in_flight_count(), 1);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ClockReadKind {
+        Mono,
+        Epoch,
+    }
+
+    struct ScriptedClock {
+        steps: Mutex<VecDeque<(ClockReadKind, u64)>>,
+        transcript: Mutex<Vec<ClockReadKind>>,
+    }
+
+    impl ScriptedClock {
+        fn new(steps: impl IntoIterator<Item = (ClockReadKind, u64)>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into_iter().collect()),
+                transcript: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn next_value(&self, expected: ClockReadKind) -> u64 {
+            if let Ok(mut log) = self.transcript.lock() {
+                log.push(expected);
+            }
+            self.steps
+                .lock()
+                .ok()
+                .and_then(|mut q| {
+                    let (kind, value) = q.front().copied()?;
+                    if kind != expected {
+                        return None;
+                    }
+                    if q.len() > 1 {
+                        let _ = q.pop_front();
+                    }
+                    Some(value)
+                })
+                .unwrap_or(0)
+        }
+
+        fn transcript(&self) -> Vec<ClockReadKind> {
+            self.transcript.lock().map_or_default(|log| log.clone())
+        }
+    }
+
+    impl ClockPort for ScriptedClock {
+        fn now(&self) -> MonotonicInstant {
+            MonotonicInstant::from_millis(self.next_value(ClockReadKind::Mono))
+        }
+
+        fn now_epoch_millis(&self) -> symbiote_runtime::EpochMillis {
+            symbiote_runtime::EpochMillis::from_millis(self.next_value(ClockReadKind::Epoch))
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    #[test]
+    fn concurrent_cli_worker_rejects_result_after_durable_deadline_and_anchors_monotonic_first() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use symbiote_runtime::EpochMillis;
+
+        let valid_output = ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "conversation_id": "conv-durable",
+                "structured_output": { "outcome": 1, "context_delta": ["late"] }
+            })
+            .to_string(),
+            String::new(),
+        );
+
+        // Case 1 (Pass 41 table): durable=1000, dispatch mono=800 then epoch=800,
+        // poll mono=950 then epoch=1050 -> MUST reject as TimedOut even though mono < 1000.
+        let clock1 = Arc::new(ScriptedClock::new([
+            (ClockReadKind::Mono, 800),
+            (ClockReadKind::Epoch, 800),
+            (ClockReadKind::Mono, 950),
+            (ClockReadKind::Epoch, 1_050),
+        ]));
+        let killed1 = Arc::new(AtomicBool::new(false));
+        let mut spawner1 = ScriptedSpawner::default();
+        spawner1.next.push_back(Ok(ScriptedHandle::new(
+            Some(Ok(valid_output.clone())),
+            Arc::clone(&killed1),
+        )));
+        let mut port1 = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
+            spawner1,
+            Arc::clone(&clock1),
+            Vec::new(),
+        );
+        let mut job1 = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        job1.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+        assert_eq!(port1.dispatch(job1), Ok(()));
+        assert_eq!(
+            port1.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port1.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<1>(),
+                reason: FailureKind::TimedOut,
+            })
+        );
+        assert!(killed1.load(Ordering::Acquire));
+        assert_eq!(
+            clock1.transcript(),
+            vec![
+                ClockReadKind::Mono,
+                ClockReadKind::Epoch,
+                ClockReadKind::Mono,
+                ClockReadKind::Epoch,
+            ]
+        );
+
+        // Case 2: Preemption between monotonic anchor (800) and epoch sample (950) with
+        // durable=1000 anchors live_deadline=850 (800 + 50), so poll at mono=900
+        // rejects immediately on the monotonic deadline and proves monotonic-before-epoch order.
+        let clock2 = Arc::new(ScriptedClock::new([
+            (ClockReadKind::Mono, 800),
+            (ClockReadKind::Epoch, 950),
+            (ClockReadKind::Mono, 900),
+        ]));
+        let killed2 = Arc::new(AtomicBool::new(false));
+        let mut spawner2 = ScriptedSpawner::default();
+        spawner2
+            .next
+            .push_back(Ok(ScriptedHandle::new(Some(Ok(valid_output)), Arc::clone(&killed2))));
+        let mut port2 = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>()),
+            spawner2,
+            Arc::clone(&clock2),
+            Vec::new(),
+        );
+        let mut job2 = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+        job2.deadline_epoch_ms = Some(EpochMillis::from_millis(1_000));
+        assert_eq!(port2.dispatch(job2), Ok(()));
+        assert_eq!(
+            port2.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        assert_eq!(
+            port2.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<2>(),
+                reason: FailureKind::TimedOut,
+            })
+        );
+        assert!(killed2.load(Ordering::Acquire));
+        assert_eq!(
+            clock2.transcript(),
+            vec![ClockReadKind::Mono, ClockReadKind::Epoch, ClockReadKind::Mono]
+        );
+    }
+
+    #[test]
+    fn cancel_retry_succeeding_past_deadline_reports_timed_out_consistently() {
+        struct RetryKillHandle {
+            kills: VecDeque<Result<(), ProcessError>>,
+        }
+
+        impl SpawnedProcess for RetryKillHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.kills.pop_front().unwrap_or(Ok(()))
+            }
+        }
+
+        struct RetryKillSpawner(VecDeque<RetryKillHandle>);
+
+        impl ProcessSpawner for RetryKillSpawner {
+            type Handle = RetryKillHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.pop_front().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        // Case 1: poll_stopping retry succeeds at 1,001 ms (deadline 1,000 ms) -> TimedOut.
+        let clock1 = Arc::new(ManualClock::new());
+        let mut port1 = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+            RetryKillSpawner(VecDeque::from([RetryKillHandle {
+                kills: VecDeque::from([Err(ProcessError::IoFailed("EPERM".to_owned())), Ok(())]),
+            }])),
+            Arc::clone(&clock1),
+            Vec::new(),
+        );
+        let job1 = JobId::const_new::<1>();
+        assert_eq!(port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
+        assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
+        port1.send_cancel(job1);
+        assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
+        assert_eq!(
+            port1.poll_report(),
+            Some(WorkerReport::Failed { job: job1, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port1.poll_report(), None);
+
+        // Case 2: send_cancel retry succeeds at 1,001 ms (deadline 1,000 ms) -> TimedOut.
+        let clock2 = Arc::new(ManualClock::new());
+        let mut port2 = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+            RetryKillSpawner(VecDeque::from([RetryKillHandle {
+                kills: VecDeque::from([Err(ProcessError::IoFailed("EPERM".to_owned())), Ok(())]),
+            }])),
+            Arc::clone(&clock2),
+            Vec::new(),
+        );
+        let job2 = JobId::const_new::<2>();
+        assert_eq!(port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
+        assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
+        port2.send_cancel(job2);
+        assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
+        port2.send_cancel(job2);
+        assert_eq!(
+            port2.poll_report(),
+            Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port2.poll_report(), None);
+    }
+
+    #[test]
+    fn queued_sync_cli_job_preserves_dispatched_route_across_router_mutation() {
+        use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+        use crate::routing::{
+            CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+        };
+
+        let origin = EpochMillis::from_millis(1_700_000_000_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let key_syn = TaskRouteKey::new(
+            ROOT_SCOPE_ID,
+            TransitionId::const_new::<1>(),
+            CapabilityId::const_new::<1>(),
+        );
+        let key_cli = TaskRouteKey::new(
+            ROOT_SCOPE_ID,
+            TransitionId::const_new::<2>(),
+            CapabilityId::const_new::<2>(),
+        );
+        let syn_outcome = SyntheticOutcome::new(
+            GuardTag::const_new::<7>(),
+            Context::try_new(vec!["syn-ok".to_owned()]).unwrap_or_default(),
+        );
+        let mut router = CapabilityTaskRouter::new();
+        drop(router.insert(key_syn, TaskRoute::Synthetic(syn_outcome.clone())));
+        drop(router.insert(key_cli, TaskRoute::Cli(CliTaskRoute::new(None, None))));
+
+        let mut port = CliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+            FakeProcessRunner::new(),
+            Arc::clone(&clock),
+            Vec::new(),
+        )
+        .with_task_router(router);
+
+        let syn_deadline = port.next_job_deadline(JobDeadlineTarget {
+            scope: key_syn.scope(),
+            transition: key_syn.transition(),
+            capability: key_syn.capability(),
+        });
+        assert_eq!(syn_deadline, None);
+        let mut job_syn = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+        job_syn.transition = TransitionId::const_new::<1>();
+        job_syn.deadline_epoch_ms = syn_deadline;
+        assert_eq!(port.dispatch(job_syn), Ok(()));
+
+        let cli_deadline = port.next_job_deadline(JobDeadlineTarget {
+            scope: key_cli.scope(),
+            transition: key_cli.transition(),
+            capability: key_cli.capability(),
+        });
+        assert_eq!(cli_deadline, Some(origin.saturating_add_millis(2_000)));
+        let mut job_cli = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<2>(), vec![]);
+        job_cli.transition = TransitionId::const_new::<2>();
+        job_cli.deadline_epoch_ms = cli_deadline;
+        assert_eq!(port.dispatch(job_cli), Ok(()));
+
+        // Swap both routes after dispatch and advance past the CLI deadline.
+        drop(port.task_router_mut().insert(key_syn, TaskRoute::Cli(CliTaskRoute::new(None, None))));
+        drop(port.task_router_mut().insert(key_cli, TaskRoute::Synthetic(syn_outcome)));
+        assert_eq!(clock.advance_millis(3_000), MonotonicInstant::from_millis(3_000));
+
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+        );
+        // Job 1 still resolves synthetically without invoking the runner.
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Succeeded {
+                job: JobId::const_new::<1>(),
+                outcome: GuardTag::const_new::<7>(),
+                context_delta: vec!["syn-ok".to_owned()],
+                expansion: None,
+            })
+        );
+        // Job 2 still executes as its originally dispatched CLI route and times out.
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed {
+                job: JobId::const_new::<2>(),
+                reason: FailureKind::TimedOut,
+            })
+        );
+        assert_eq!(port.runner().recorded(), []);
+    }
+
+    #[test]
+    fn cancelled_cli_job_exiting_with_output_past_deadline_reports_timed_out() {
+        use crate::runner::ProcessStopStatus;
+
+        struct LateExitOnStopHandle {
+            output: Option<ProcessOutput>,
+        }
+
+        impl SpawnedProcess for LateExitOnStopHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                self.output.take().map_or(
+                    ProcessStopStatus::StillRunning,
+                    ProcessStopStatus::confirmed_with_output,
+                )
+            }
+        }
+
+        struct LateExitOnStopSpawner(Option<LateExitOnStopHandle>);
+
+        impl ProcessSpawner for LateExitOnStopSpawner {
+            type Handle = LateExitOnStopHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.0.take().ok_or(ProcessError::NoScriptedResponse)
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new());
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+            LateExitOnStopSpawner(Some(LateExitOnStopHandle {
+                output: Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"status":"SUCCESS","conversation_id":"c1","structured_output":{"outcome":1,"context_delta":[]}}"#,
+                    String::new(),
+                )),
+            })),
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(clock.advance_millis(500), MonotonicInstant::from_millis(500));
+        port.send_cancel(job);
+        assert_eq!(clock.advance_millis(600), MonotonicInstant::from_millis(1_100));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(port.poll_report(), None);
+    }
+}

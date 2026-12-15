@@ -42,5 +42,9 @@ proptest           = { version = "1.6", default-features = false, features = ["s
 symbiote-event-log = { path = "../symbiote-event-log", features = ["serde"] }
 symbiote-scheduler = { path = "../symbiote-scheduler" }
 
+[[test]]
+name = "adapter_cli_scenarios"
+path = "tests/integration/adapter_cli_scenarios.rs"
+
 [lints]
 workspace = true

@@ -1,0 +1,879 @@
+use core::str::FromStr;
+
+use proptest::prelude::*;
+
+use super::{
+    CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, ChildEnvPolicy, ChildEnvPolicyError, EnvVarName,
+    EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, MAX_OPERATIONAL_ENV_PROFILES,
+    MAX_OPERATIONAL_ENV_VARS, MAX_SECRET_ENV_VARS, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+    OperationalEnvVarName, OperationalEnvVarNameError, SecretEnvVarName,
+};
+
+mod child_env_policy_error {
+    use super::*;
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn displays_actual_and_limit_for_every_variant(actual in 1usize..=128) {
+                        let p = ChildEnvPolicyError::TooManyProfiles { actual };
+                        prop_assert!(p.to_string().contains(&actual.to_string()));
+                        let o = ChildEnvPolicyError::TooManyOperationalVars { actual };
+                        prop_assert!(o.to_string().contains(&actual.to_string()));
+                        let s = ChildEnvPolicyError::TooManySecretVars { actual };
+                        prop_assert!(s.to_string().contains(&actual.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod child_env_policy {
+    use super::*;
+
+    mod default {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn never_allows_any_secret_name(
+                prefix in "[A-Za-z_][A-Za-z0-9_]{0,6}",
+                token_idx in 0usize..5,
+            ) {
+                const TOKENS: [&str; 5] = ["KEY", "SECRET", "TOKEN", "PASSWORD", "AUTH"];
+                let policy = ChildEnvPolicy::default();
+                let name = format!("{prefix}_{}", TOKENS[token_idx]);
+                if let Ok(parsed) = EnvVarName::try_new(name) {
+                    prop_assert!(!policy.allows_env_var(&parsed));
+                }
+                prop_assert!(!policy.allows_any_secret());
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clone_equals_original(profile_idx in 0usize..3) {
+                let profile = OperationalEnvProfile::members()[profile_idx];
+                let policy = ChildEnvPolicy::minimal().with_profile(profile);
+                prop_assert_eq!(policy.clone(), policy);
+            }
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn canonicalizes_order_and_rejects_oversized_raw_inputs(
+                extra_profiles in 1usize..=4,
+                extra_ops in 1usize..=4,
+                extra_secs in 1usize..=4,
+            ) {
+                let p1 = ChildEnvPolicy::try_new(
+                    vec![
+                        OperationalEnvProfile::CodexConfig,
+                        OperationalEnvProfile::NetworkProxy,
+                    ],
+                    vec![],
+                    vec![],
+                );
+                let p2 = ChildEnvPolicy::try_new(
+                    vec![
+                        OperationalEnvProfile::NetworkProxy,
+                        OperationalEnvProfile::CodexConfig,
+                    ],
+                    vec![],
+                    vec![],
+                );
+                prop_assert_eq!(p1, p2);
+
+                prop_assert_eq!(
+                    ChildEnvPolicy::try_new(
+                        vec![
+                            OperationalEnvProfile::NetworkProxy;
+                            MAX_OPERATIONAL_ENV_PROFILES + extra_profiles
+                        ],
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    Err(ChildEnvPolicyError::TooManyProfiles {
+                        actual: MAX_OPERATIONAL_ENV_PROFILES + extra_profiles
+                    })
+                );
+
+                if let Ok(op) = OperationalEnvVarName::try_new("CUSTOM_DIR") {
+                    prop_assert_eq!(
+                        ChildEnvPolicy::try_new(
+                            Vec::new(),
+                            vec![op; MAX_OPERATIONAL_ENV_VARS + extra_ops],
+                            Vec::new(),
+                        ),
+                        Err(ChildEnvPolicyError::TooManyOperationalVars {
+                            actual: MAX_OPERATIONAL_ENV_VARS + extra_ops
+                        })
+                    );
+                }
+
+                if let Ok(sec) = SecretEnvVarName::try_new("OPENAI_API_KEY") {
+                    prop_assert_eq!(
+                        ChildEnvPolicy::try_new(
+                            Vec::new(),
+                            Vec::new(),
+                            vec![sec; MAX_SECRET_ENV_VARS + extra_secs],
+                        ),
+                        Err(ChildEnvPolicyError::TooManySecretVars {
+                            actual: MAX_SECRET_ENV_VARS + extra_secs
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod try_with_operational_var {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn insertion_is_idempotent_and_order_independent(a in 0u8..16, b in 0u8..16) {
+                let name_a = format!("CUSTOM_DIR_{a:02}");
+                let name_b = format!("CUSTOM_DIR_{b:02}");
+                if let (Ok(va), Ok(vb)) = (
+                    OperationalEnvVarName::try_new(name_a),
+                    OperationalEnvVarName::try_new(name_b),
+                ) {
+                    let p1 = ChildEnvPolicy::minimal()
+                        .try_with_operational_var(va.clone())
+                        .and_then(|p| p.try_with_operational_var(vb.clone()));
+                    let p2 = ChildEnvPolicy::minimal()
+                        .try_with_operational_var(vb)
+                        .and_then(|p| p.try_with_operational_var(va));
+                    prop_assert_eq!(p1, p2);
+                }
+            }
+        }
+    }
+
+    mod try_with_secret_var {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn insertion_is_idempotent_and_order_independent(a in 0u8..16, b in 0u8..16) {
+                let name_a = format!("PROVIDER_{a:02}_API_KEY");
+                let name_b = format!("PROVIDER_{b:02}_API_KEY");
+                if let (Ok(va), Ok(vb)) = (
+                    SecretEnvVarName::try_new(name_a),
+                    SecretEnvVarName::try_new(name_b),
+                ) {
+                    let p1 = ChildEnvPolicy::minimal()
+                        .try_with_secret_var(va.clone())
+                        .and_then(|p| p.try_with_secret_var(vb.clone()));
+                    let p2 = ChildEnvPolicy::minimal()
+                        .try_with_secret_var(vb)
+                        .and_then(|p| p.try_with_secret_var(va));
+                    prop_assert_eq!(p1, p2);
+                }
+            }
+        }
+    }
+
+    mod profiles {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_has_profile_for_every_member(mask in 0u8..8) {
+                let mut policy = ChildEnvPolicy::minimal();
+                for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                    if (mask & (1u8 << idx)) != 0 {
+                        policy = policy.with_profile(profile);
+                    }
+                }
+                let listed = policy.profiles();
+                for &profile in OperationalEnvProfile::members() {
+                    prop_assert_eq!(listed.contains(&profile), policy.has_profile(profile));
+                }
+            }
+        }
+    }
+
+    mod allows_env_var {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn isolates_provider_a_secret_from_provider_b(
+                id_a in 0u8..8,
+                id_b in 8u8..16,
+            ) {
+                let key_a = format!("PROVIDER_{id_a:02}_API_KEY");
+                let key_b = format!("PROVIDER_{id_b:02}_API_KEY");
+                if let (Ok(sa), Ok(sb), Ok(ea), Ok(eb)) = (
+                    SecretEnvVarName::try_new(key_a.clone()),
+                    SecretEnvVarName::try_new(key_b.clone()),
+                    EnvVarName::try_new(key_a),
+                    EnvVarName::try_new(key_b),
+                ) {
+                    let policy_a = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sa);
+                    let policy_b = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sb);
+                    if let (Ok(pa), Ok(pb)) = (policy_a, policy_b) {
+                        prop_assert!(pa.allows_env_var(&ea));
+                        prop_assert!(!pa.allows_env_var(&eb));
+                        prop_assert!(pb.allows_env_var(&eb));
+                        prop_assert!(!pb.allows_env_var(&ea));
+                    }
+                }
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod serialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn serializes_cleanly_for_any_profile_subset(mask in 0u8..8) {
+                    let mut policy = ChildEnvPolicy::minimal();
+                    for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                        if (mask & (1u8 << idx)) != 0 {
+                            policy = policy.with_profile(profile);
+                        }
+                    }
+                    prop_assert!(serde_json::to_string(&policy).is_ok());
+                }
+            }
+        }
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_any_profile_subset(mask in 0u8..8) {
+                    let mut policy = ChildEnvPolicy::minimal();
+                    for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                        if (mask & (1u8 << idx)) != 0 {
+                            policy = policy.with_profile(profile);
+                        }
+                    }
+                    if let Ok(json) = serde_json::to_string(&policy) {
+                        prop_assert_eq!(serde_json::from_str::<ChildEnvPolicy>(&json).ok(), Some(policy));
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod secret_env_var_name {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_valid_posix_names_and_rejects_leading_digits(
+                valid in valid_posix_env_strategy(),
+                digit in b'0'..=b'9',
+            ) {
+                let ok = SecretEnvVarName::try_new(valid.clone());
+                prop_assert_eq!(ok.as_ref().map(SecretEnvVarName::as_str), Ok(valid.as_str()));
+                prop_assert_eq!(
+                    ok.as_ref().map(|v| v.as_env_var_name().as_str()),
+                    Ok(valid.as_str())
+                );
+
+                let bad = format!("{}KEY", char::from(digit));
+                prop_assert_eq!(
+                    SecretEnvVarName::try_new(bad),
+                    Err(EnvVarNameError::LeadingDigit)
+                );
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clone_equals_original(valid in valid_posix_env_strategy()) {
+                if let Ok(secret) = SecretEnvVarName::try_new(valid) {
+                    let cloned = secret.clone();
+                    prop_assert_eq!(cloned.as_str(), secret.as_str());
+                    prop_assert_eq!(cloned, secret);
+                }
+            }
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn display_matches_as_str(valid in valid_posix_env_strategy()) {
+                        if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
+                            prop_assert_eq!(secret.to_string(), valid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_try_new(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                prop_assert_eq!(SecretEnvVarName::from_str(&valid), SecretEnvVarName::try_new(valid));
+                let bad = format!("{}X", char::from(digit));
+                prop_assert_eq!(SecretEnvVarName::from_str(&bad), Err(EnvVarNameError::LeadingDigit));
+            }
+        }
+    }
+
+    mod try_from {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_from_str(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                    prop_assert_eq!(
+                        SecretEnvVarName::try_from(valid.as_str()),
+                        SecretEnvVarName::from_str(&valid)
+                    );
+                    let bad = format!("{}Y", char::from(digit));
+                    prop_assert_eq!(
+                        SecretEnvVarName::try_from(bad.as_str()),
+                        Err(EnvVarNameError::LeadingDigit)
+                    );
+                }
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod serialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn serializes_to_exact_json_string(valid in valid_posix_env_strategy()) {
+                    if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
+                        prop_assert_eq!(
+                            serde_json::to_string(&secret).ok(),
+                            Some(format!("\"{valid}\""))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_valid_and_rejects_invalid(
+                    valid in valid_posix_env_strategy(),
+                    digit in b'0'..=b'9',
+                ) {
+                    let json = format!("\"{valid}\"");
+                    let decoded = serde_json::from_str::<SecretEnvVarName>(&json).ok();
+                    prop_assert_eq!(
+                        decoded.as_ref().map(SecretEnvVarName::as_str),
+                        Some(valid.as_str())
+                    );
+                    let bad = format!("\"{}Z\"", char::from(digit));
+                    prop_assert!(serde_json::from_str::<SecretEnvVarName>(&bad).is_err());
+                }
+            }
+        }
+    }
+}
+
+mod operational_env_var_name_error {
+    use super::*;
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn formats_both_variants_non_empty(actual in 0usize..=256) {
+                        let inv = OperationalEnvVarNameError::InvalidName(
+                            EnvVarNameError::ByteLen { actual },
+                        );
+                        prop_assert!(inv.to_string().contains(&actual.to_string()));
+                        prop_assert!(
+                            OperationalEnvVarNameError::SecretLikeName
+                                .to_string()
+                                .contains("secret")
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod operational_env_var_name {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_clean_names_and_rejects_secret_or_invalid_names(
+                clean_idx in 0usize..6,
+                token_idx in 0usize..5,
+                digit in b'0'..=b'9',
+            ) {
+                const CLEAN: [&str; 6] = [
+                    "CODEX_HOME",
+                    "HTTP_PROXY",
+                    "SSL_CERT_FILE",
+                    "CURL_CA_BUNDLE",
+                    "NODE_EXTRA_CA_CERTS",
+                    "CUSTOM_DIR_1",
+                ];
+                const SECRETS: [&str; 5] = [
+                    "OPENAI_API_KEY",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "GITHUB_TOKEN",
+                    "DB_PASSWORD",
+                    "PROXY_AUTH",
+                ];
+
+                let ok = OperationalEnvVarName::try_new(CLEAN[clean_idx]);
+                prop_assert_eq!(ok.as_ref().map(OperationalEnvVarName::as_str), Ok(CLEAN[clean_idx]));
+                prop_assert_eq!(
+                    ok.as_ref().map(|v| v.as_env_var_name().as_str()),
+                    Ok(CLEAN[clean_idx])
+                );
+
+                prop_assert_eq!(
+                    OperationalEnvVarName::try_new(SECRETS[token_idx]),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+                let bad = format!("{}X", char::from(digit));
+                prop_assert_eq!(
+                    OperationalEnvVarName::try_new(bad),
+                    Err(OperationalEnvVarNameError::InvalidName(EnvVarNameError::LeadingDigit))
+                );
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clone_equals_original(idx in 0usize..4) {
+                const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                    let cloned = op.clone();
+                    prop_assert_eq!(cloned.as_str(), op.as_str());
+                    prop_assert_eq!(cloned, op);
+                }
+            }
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn display_matches_as_str(idx in 0usize..4) {
+                        const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                        if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                            prop_assert_eq!(op.to_string(), CLEAN[idx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_try_new(idx in 0usize..4) {
+                const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                prop_assert_eq!(
+                    OperationalEnvVarName::from_str(CLEAN[idx]),
+                    OperationalEnvVarName::try_new(CLEAN[idx])
+                );
+                prop_assert_eq!(
+                    OperationalEnvVarName::from_str("API_KEY"),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+            }
+        }
+    }
+
+    mod try_from {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_from_str(idx in 0usize..4) {
+                    const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                    prop_assert_eq!(
+                        OperationalEnvVarName::try_from(CLEAN[idx]),
+                        OperationalEnvVarName::from_str(CLEAN[idx])
+                    );
+                    prop_assert_eq!(
+                        OperationalEnvVarName::try_from("SECRET_VAL"),
+                        Err(OperationalEnvVarNameError::SecretLikeName)
+                    );
+                }
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod serialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn serializes_to_exact_json_string(idx in 0usize..4) {
+                    const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                    if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                        prop_assert_eq!(
+                            serde_json::to_string(&op).ok(),
+                            Some(format!("\"{}\"", CLEAN[idx]))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_clean_and_rejects_secret_names(idx in 0usize..4) {
+                    const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                    let json = format!("\"{}\"", CLEAN[idx]);
+                    let decoded = serde_json::from_str::<OperationalEnvVarName>(&json).ok();
+                    prop_assert_eq!(
+                        decoded.as_ref().map(OperationalEnvVarName::as_str),
+                        Some(CLEAN[idx])
+                    );
+                    prop_assert!(
+                        serde_json::from_str::<OperationalEnvVarName>("\"OPENAI_API_KEY\"")
+                            .is_err()
+                    );
+                }
+            }
+        }
+    }
+}
+
+mod operational_env_profile {
+    use super::*;
+
+    mod env_vars {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_expected_non_secret_slice_and_round_trips_wire(idx in 0usize..3) {
+                let profile = OperationalEnvProfile::members()[idx];
+                let expected = match profile {
+                    OperationalEnvProfile::NetworkProxy => NETWORK_PROXY_ENV_VARS,
+                    OperationalEnvProfile::CaBundle => CA_BUNDLE_ENV_VARS,
+                    OperationalEnvProfile::CodexConfig => CODEX_CONFIG_ENV_VARS,
+                };
+                prop_assert_eq!(profile.env_vars(), expected);
+                prop_assert_eq!(OperationalEnvProfile::parse(profile.as_str()), Ok(profile));
+                for &key in profile.env_vars() {
+                    let parsed = EnvVarName::try_new(key);
+                    prop_assert_eq!(parsed.as_ref().map(EnvVarName::is_secret_like), Ok(false));
+                }
+            }
+        }
+    }
+}
+
+fn valid_posix_env_strategy() -> impl Strategy<Value = String> {
+    "[A-Za-z_][A-Za-z0-9_]{0,63}"
+}
+
+mod env_var_name_error {
+    use super::*;
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn displays_non_empty_reason_for_every_variant(actual in 0usize..=256) {
+                        let byte_len = EnvVarNameError::ByteLen { actual };
+                        prop_assert!(byte_len.to_string().contains(&actual.to_string()));
+                        prop_assert!(EnvVarNameError::InvalidChar.to_string().contains("ASCII"));
+                        prop_assert!(EnvVarNameError::LeadingDigit.to_string().contains("digit"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod env_var_name {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn validates_posix_grammar(
+                valid in valid_posix_env_strategy(),
+                digit in b'0'..=b'9',
+                suffix in "[A-Za-z0-9_]{0,16}",
+                bad_char in prop_oneof![Just('='), Just(' '), Just('-'), Just('.'), Just('\n'), Just('\0')],
+                extra_len in 1usize..=16,
+            ) {
+                let parsed = EnvVarName::try_new(valid.clone());
+                prop_assert_eq!(parsed.as_ref().map(EnvVarName::as_str), Ok(valid.as_str()));
+
+                let leading_digit = format!("{}{}", char::from(digit), suffix);
+                prop_assert_eq!(
+                    EnvVarName::try_new(leading_digit),
+                    Err(EnvVarNameError::LeadingDigit)
+                );
+
+                let invalid_char = format!("A{bad_char}B");
+                prop_assert_eq!(
+                    EnvVarName::try_new(invalid_char),
+                    Err(EnvVarNameError::InvalidChar)
+                );
+
+                prop_assert_eq!(
+                    EnvVarName::try_new(""),
+                    Err(EnvVarNameError::ByteLen { actual: 0 })
+                );
+                let too_long = "A".repeat(MAX_ENV_VAR_NAME_BYTES + extra_len);
+                prop_assert_eq!(
+                    EnvVarName::try_new(too_long),
+                    Err(EnvVarNameError::ByteLen { actual: MAX_ENV_VAR_NAME_BYTES + extra_len })
+                );
+            }
+
+            #[test]
+            fn detects_every_secret_token_case_insensitively_and_rejects_clean_names(
+                prefix in "[A-Za-z_][A-Za-z0-9_]{0,6}",
+                suffix in "[A-Za-z0-9_]{0,6}",
+                token_idx in 0usize..11,
+                lowercase in any::<bool>(),
+                clean_idx in 0usize..10,
+            ) {
+                const TOKENS: [&str; 11] = [
+                    "KEY",
+                    "SECRET",
+                    "TOKEN",
+                    "PASSWORD",
+                    "PASSWD",
+                    "CREDENTIAL",
+                    "AUTH",
+                    "COOKIE",
+                    "PRIVATE",
+                    "PASSPHRASE",
+                    "BEARER",
+                ];
+                const CLEAN: [&str; 10] = [
+                    "A",
+                    "PATH",
+                    "HOME",
+                    "HTTP_PROXY",
+                    "https_proxy",
+                    "NO_PROXY",
+                    "SSL_CERT_FILE",
+                    "SSL_CERT_DIR",
+                    "CURL_CA_BUNDLE",
+                    "CODEX_HOME",
+                ];
+
+                let tok = if lowercase {
+                    TOKENS[token_idx].to_ascii_lowercase()
+                } else {
+                    TOKENS[token_idx].to_owned()
+                };
+                let with_tok = format!("{prefix}_{tok}_{suffix}");
+                let parsed_secret = EnvVarName::try_new(with_tok);
+                prop_assert_eq!(parsed_secret.as_ref().map(EnvVarName::is_secret_like), Ok(true));
+
+                let parsed_clean = EnvVarName::try_new(CLEAN[clean_idx]);
+                prop_assert_eq!(parsed_clean.as_ref().map(EnvVarName::is_secret_like), Ok(false));
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clone_equals_original(valid in valid_posix_env_strategy()) {
+                if let Ok(name) = EnvVarName::try_new(valid) {
+                    let cloned = name.clone();
+                    prop_assert_eq!(cloned.as_str(), name.as_str());
+                    prop_assert_eq!(cloned, name);
+                }
+            }
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn display_matches_as_str(valid in valid_posix_env_strategy()) {
+                        if let Ok(name) = EnvVarName::try_new(valid.clone()) {
+                            prop_assert_eq!(name.to_string(), valid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_try_new(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                prop_assert_eq!(EnvVarName::from_str(&valid), EnvVarName::try_new(valid));
+                let bad = format!("{}X", char::from(digit));
+                prop_assert_eq!(EnvVarName::from_str(&bad), Err(EnvVarNameError::LeadingDigit));
+            }
+        }
+    }
+
+    mod try_from {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_from_str(valid in valid_posix_env_strategy(), digit in b'0'..=b'9') {
+                    prop_assert_eq!(EnvVarName::try_from(valid.as_str()), EnvVarName::from_str(&valid));
+                    let bad = format!("{}Y", char::from(digit));
+                    prop_assert_eq!(EnvVarName::try_from(bad.as_str()), Err(EnvVarNameError::LeadingDigit));
+                }
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod serialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn serializes_to_exact_json_string(valid in valid_posix_env_strategy()) {
+                    if let Ok(name) = EnvVarName::try_new(valid.clone()) {
+                        let encoded = serde_json::to_string(&name).ok();
+                        prop_assert_eq!(encoded, Some(format!("\"{valid}\"")));
+                    }
+                }
+            }
+        }
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_valid_and_rejects_leading_digit(
+                    valid in valid_posix_env_strategy(),
+                    digit in b'0'..=b'9',
+                ) {
+                    let json = format!("\"{valid}\"");
+                    let decoded = serde_json::from_str::<EnvVarName>(&json).ok();
+                    prop_assert_eq!(decoded.as_ref().map(EnvVarName::as_str), Some(valid.as_str()));
+
+                    let bad = format!("\"{}Z\"", char::from(digit));
+                    prop_assert!(serde_json::from_str::<EnvVarName>(&bad).is_err());
+                }
+            }
+        }
+    }
+}

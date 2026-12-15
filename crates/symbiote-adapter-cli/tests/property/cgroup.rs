@@ -1,0 +1,235 @@
+use core::num::NonZeroU32;
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+
+use proptest::prelude::*;
+
+use super::{
+    CgroupControlFile, CgroupLeafName, CgroupLeafState, CgroupProcsState, CgroupV2Error,
+    CgroupV2Fs, CgroupV2Leaf, CgroupV2Root, is_delegated_cgroup_v2_root_ready,
+};
+use crate::runner::ContainmentTier;
+
+#[derive(Debug, Default)]
+struct PropCgroupFs {
+    has_procs: bool,
+    has_kill: bool,
+    pids: Mutex<Vec<u32>>,
+}
+
+impl PropCgroupFs {
+    fn new(has_procs: bool, has_kill: bool) -> Self {
+        Self { has_procs, has_kill, pids: Mutex::new(Vec::new()) }
+    }
+}
+
+impl CgroupV2Fs for PropCgroupFs {
+    fn create_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn remove_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
+        match file {
+            CgroupControlFile::Procs => self.has_procs,
+            CgroupControlFile::Kill => self.has_kill,
+        }
+    }
+
+    fn write_control_file(
+        &self,
+        _leaf_dir: &Path,
+        file: CgroupControlFile,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let mut guard =
+            self.pids.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        match file {
+            CgroupControlFile::Procs => {
+                let pid = core::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad pid"))?;
+                guard.push(pid);
+                Ok(())
+            }
+            CgroupControlFile::Kill => {
+                guard.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn read_control_file(&self, _leaf_dir: &Path, _file: CgroupControlFile) -> io::Result<String> {
+        let guard = self.pids.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        Ok(guard.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+mod cgroup_procs_state {
+    use super::*;
+
+    mod is_empty {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_empty_variant_for_every_member(idx in 0usize..2) {
+                let state = CgroupProcsState::members()[idx];
+                prop_assert_eq!(state.is_empty(), state == CgroupProcsState::Empty);
+                prop_assert_eq!(CgroupProcsState::parse(state.as_str()), Ok(state));
+            }
+        }
+    }
+}
+
+mod cgroup_leaf_state {
+    use super::*;
+
+    mod is_active_containment {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn active_and_cleaned_up_are_always_disjoint(idx in 0usize..4) {
+                let state = CgroupLeafState::members()[idx];
+                prop_assert!(!(state.is_active_containment() && state.is_cleaned_up()));
+            }
+        }
+    }
+
+    mod is_cleaned_up {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_cleaned_up_variant_for_every_member(idx in 0usize..4) {
+                let state = CgroupLeafState::members()[idx];
+                prop_assert_eq!(state.is_cleaned_up(), state == CgroupLeafState::CleanedUp);
+            }
+        }
+    }
+}
+
+mod cgroup_v2_root {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_valid_absolute_paths_and_rejects_relative(seg in "[a-zA-Z0-9._-]{1,16}") {
+                prop_assume!(seg != "." && seg != "..");
+                let abs = format!("/sys/fs/cgroup/{seg}");
+                let parsed = CgroupV2Root::try_new(abs.clone());
+                prop_assert!(parsed.is_ok());
+                if let Ok(root) = parsed {
+                    prop_assert_eq!(root.as_str(), abs.as_str());
+                    prop_assert_eq!(root.as_path(), Path::new(abs.as_str()));
+                }
+                prop_assert!(CgroupV2Root::try_new(seg).is_err());
+            }
+        }
+    }
+}
+
+mod cgroup_leaf_name {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_safe_ascii_leaf_names_and_rejects_slashes(seg in "[a-zA-Z0-9_-]{1,24}") {
+                let parsed = CgroupLeafName::try_new(seg.clone());
+                prop_assert!(parsed.is_ok());
+                if let Ok(name) = parsed {
+                    prop_assert_eq!(name.as_str(), seg.as_str());
+                }
+                let with_slash = format!("{seg}/child");
+                prop_assert!(CgroupLeafName::try_new(with_slash).is_err());
+            }
+        }
+    }
+
+    mod for_spawn {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_produces_round_trip_valid_leaf_name(raw_pid in 1u32..100_000, seq in any::<u64>()) {
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let leaf = CgroupLeafName::for_spawn(pid, seq);
+                prop_assert_eq!(CgroupLeafName::try_new(leaf.as_str()), Ok(leaf));
+            }
+        }
+    }
+}
+
+mod is_delegated_cgroup_v2_root_ready {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn ready_iff_both_procs_and_kill_exist(has_procs in any::<bool>(), has_kill in any::<bool>()) {
+            let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                return Ok(());
+            };
+            let fs = PropCgroupFs::new(has_procs, has_kill);
+            prop_assert_eq!(is_delegated_cgroup_v2_root_ready(&root, &fs), has_procs && has_kill);
+        }
+    }
+}
+
+mod cgroup_v2_leaf {
+    use super::*;
+
+    mod prepare {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn full_lifecycle_empties_procs_and_cleans_up_for_any_pid(
+                raw_pid in 1u32..50_000,
+                seq in 0u64..1_000,
+                has_kill in any::<bool>(),
+            ) {
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, seq);
+                let fs = PropCgroupFs::new(true, has_kill);
+                let res = CgroupV2Leaf::prepare(&root, &name, fs);
+                if !has_kill {
+                    let unsupported =
+                        matches!(res, Err(CgroupV2Error::KillControlUnsupported { .. }));
+                    prop_assert!(unsupported);
+                    return Ok(());
+                }
+                prop_assert!(res.is_ok());
+                if let Ok(mut leaf) = res {
+                    prop_assert_eq!(leaf.state(), CgroupLeafState::Prepared);
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                    prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+                    prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                }
+            }
+        }
+    }
+}
