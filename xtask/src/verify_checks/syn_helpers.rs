@@ -356,6 +356,46 @@ pub(super) fn resolve_out_of_line_mod_file(
     None
 }
 
+fn visit_macro_rules_in_tokens(stream: TokenStream, on_rule: &mut impl FnMut(&str, TokenStream)) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [
+                TokenTree::Ident(kw),
+                TokenTree::Punct(bang),
+                TokenTree::Ident(name),
+                TokenTree::Group(rules_group),
+                ..,
+            ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
+                on_rule(&unraw_ident(name), rules_group.stream());
+                idx += 4;
+                continue;
+            }
+            [TokenTree::Group(group), ..] => {
+                visit_macro_rules_in_tokens(group.stream(), on_rule);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+pub(super) fn visit_item_macro_rules(
+    item: &syn::Item,
+    on_rule: &mut impl FnMut(&str, TokenStream),
+) {
+    if let syn::Item::Macro(m) = item {
+        if is_macro_rules_path(&m.mac.path)
+            && let Some(ident) = &m.ident
+        {
+            on_rule(&unraw_ident(ident), m.mac.tokens.clone());
+        } else if !is_inert_macro_path(&m.mac.path) {
+            visit_macro_rules_in_tokens(m.mac.tokens.clone(), on_rule);
+        }
+    }
+}
+
 pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     match item {
         syn::Item::Const(i) => &i.attrs,

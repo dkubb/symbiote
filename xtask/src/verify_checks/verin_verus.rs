@@ -13,7 +13,7 @@ use super::syn_helpers::{
     SynUseBinding, collect_item_use_bindings, collect_matcher_metavars, collect_token_use_bindings,
     extract_macro_rules_arms, extract_macro_rules_expansion_bodies, extract_mod_path_attr,
     is_inert_macro_path, is_macro_rules_path, items_affect_local_scope, module_search_dirs,
-    resolve_out_of_line_mod_file, rewrite_dollar_crate_tokens, unraw_ident,
+    resolve_out_of_line_mod_file, rewrite_dollar_crate_tokens, unraw_ident, visit_item_macro_rules,
 };
 use super::verin_pin::parse_crate_verus_manifest;
 
@@ -195,41 +195,8 @@ impl VerinScopeGraph {
             .or_insert(forwards);
     }
 
-    fn record_macro_rules_in_tokens(&mut self, stream: TokenStream) {
-        let tokens: Vec<TokenTree> = stream.into_iter().collect();
-        let mut idx = 0;
-        while idx < tokens.len() {
-            match &tokens[idx..] {
-                [
-                    TokenTree::Ident(kw),
-                    TokenTree::Punct(bang),
-                    TokenTree::Ident(name),
-                    TokenTree::Group(rules_group),
-                    ..,
-                ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
-                    self.record_macro_rules(&unraw_ident(name), rules_group.stream());
-                    idx += 4;
-                    continue;
-                }
-                [TokenTree::Group(group), ..] => {
-                    self.record_macro_rules_in_tokens(group.stream());
-                }
-                _ => {}
-            }
-            idx += 1;
-        }
-    }
-
     fn record_item_macro_rules(&mut self, item: &syn::Item) {
-        if let syn::Item::Macro(m) = item {
-            if is_macro_rules_path(&m.mac.path)
-                && let Some(ident) = &m.ident
-            {
-                self.record_macro_rules(&unraw_ident(ident), m.mac.tokens.clone());
-            } else if !is_inert_macro_path(&m.mac.path) {
-                self.record_macro_rules_in_tokens(m.mac.tokens.clone());
-            }
-        }
+        visit_item_macro_rules(item, &mut |name, body| self.record_macro_rules(name, body));
     }
 
     fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
