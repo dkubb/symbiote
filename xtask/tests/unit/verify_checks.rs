@@ -946,6 +946,16 @@ fn verin_verus_ratchet_enforces_metadata_and_rejects_stale_allowlist() -> Result
     );
     assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
 
+    // `xtask` defining `#[verin::...]` types must also enable Verus verification.
+    dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\n")?;
+    dir.write("xtask/src/main.rs", "#[verin::closed_set]\nenum Mode { A }\n")?;
+    assert!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err());
+    dir.write(
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+
     Ok(())
 }
 

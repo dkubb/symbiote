@@ -1845,6 +1845,28 @@ fn tcb_manifest_verifies_zero_escape_policy_crate_parity_and_linkage_tiers() -> 
     let dup_crate = super::check_tcb_manifest(&dir.path);
     assert!(dup_crate.as_ref().is_err_and(|m| m.contains("duplicate crate")));
 
+    // Verus-enabled `xtask/Cargo.toml` must also be listed in TCB manifest.
+    dir.write(
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    assert_eq!(super::discover_xtask_verus_enabled(&dir.path), Ok(true));
+    dir.write(
+        "docs/verification.md",
+        &sample_valid_tcb_manifest(
+            "| `symbiote-a` | Bounded domain proofs. | `exec ensures` (`lib.rs`). |",
+        ),
+    )?;
+    let missing_xtask = super::check_tcb_manifest(&dir.path);
+    assert!(missing_xtask.as_ref().is_err_and(|m| m.contains("xtask") && m.contains("missing")));
+    dir.write(
+        "docs/verification.md",
+        &sample_valid_tcb_manifest(
+            "| `symbiote-a` | Bounded domain proofs. | `exec ensures` (`lib.rs`). |\n| `xtask` | Xtask proofs. | `exec ensures` (`domain.rs`). |",
+        ),
+    )?;
+    assert_eq!(super::check_tcb_manifest(&dir.path), Ok(()));
+
     Ok(())
 }
 

@@ -5,7 +5,7 @@ verification strategy for `symbiote`.
 
 ## 1. Zero-Escape Policy
 
-Every crate in `crates/` and `apps/` enforces:
+Every crate in `crates/`, `apps/`, and `xtask/` enforces:
 
 - `#![forbid(unsafe_code)]` across all targets.
 - Zero `#[coverage(off)]` annotations.
@@ -39,6 +39,7 @@ or specialized mirror, bridged to runtime code via tests and DST).
 | `symbiote-provider-contract` | Bounded `PromptText` (`1..=MAX_PROMPT_BYTES`) and closed-set `ResponseSchemaProfile` wire domains shared across provider adapters. | `exec ensures` (`prompt.rs`, `envelope.rs`). |
 | `symbiote-adapter-cli` | Bounded CLI timeout, output, command, argument, and cgroup domains and closed sets, `ChildEnvPolicy` allowlist/denylist and per-provider secret isolation invariants, `CgroupPath`/`CgroupPolicy` path and cleanup invariants, and process-group/session termination witness transitions. | `exec ensures` (`runner.rs`, `env_policy.rs`, `provider.rs`, `cgroup.rs`, `routing.rs`, `worker.rs`). |
 | `symbiote-sim` | Bounded `Percent` fault-profile domain (`0..=100`) and `FaultProfile` constructors and predicates. | `exec ensures` (`fault.rs`). |
+| `xtask` | Closed-set command, coverage-mode, primitive-audit, and verifier-directive domains (`main.rs`, `coverage.rs`, `primitive_audit.rs`). | `exec ensures` (`main.rs`, `coverage.rs`, `primitive_audit.rs`). |
 
 ## 3. TCB Boundaries
 

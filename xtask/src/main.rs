@@ -1271,6 +1271,18 @@ fn discover_all_verus_package_names(repo_root: &Path) -> Result<BTreeSet<String>
             }
         }
     }
+    let xtask_manifest = repo_root.join("xtask/Cargo.toml");
+    if xtask_manifest.is_file() {
+        let content = fs::read_to_string(&xtask_manifest)
+            .map_err(|err| format!("failed to read `{}`: {err}", xtask_manifest.display()))?;
+        let table = parse_manifest_table(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", xtask_manifest.display()))?;
+        if table_has_verus_verify(&table) {
+            let name = table_package_name(&table)
+                .ok_or_else(|| format!("missing package name in `{}`", xtask_manifest.display()))?;
+            names.insert(name);
+        }
+    }
     Ok(names)
 }
 
@@ -2737,14 +2749,17 @@ fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(custom) = env::var("VERUS_BIN_DIR") {
         let dir = PathBuf::from(custom);
         if dir.join("cargo-verus").is_file() {
-            return Some(dir);
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
         }
     }
     let candidates = [
         repo_root.join(".tools/verus-arm64-macos"),
         repo_root.join("../vs-next/.tools/verus-arm64-macos"),
     ];
-    candidates.into_iter().find(|p| p.join("cargo-verus").is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.join("cargo-verus").is_file())
+        .map(|dir| fs::canonicalize(&dir).unwrap_or(dir))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2828,9 +2843,22 @@ fn parse_package_name(cargo_toml: &str) -> Option<String> {
     parse_manifest_table(cargo_toml).ok().and_then(|table| table_package_name(&table))
 }
 
+fn discover_xtask_verus_enabled(repo_root: &Path) -> Result<bool, String> {
+    let manifest_path = repo_root.join("xtask/Cargo.toml");
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+    let table = parse_manifest_table(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+    Ok(table_has_verus_verify(&table))
+}
+
 fn run_verus(repo_root: &Path) -> Result<(), String> {
     let packages = discover_verus_packages(repo_root)?;
-    if packages.is_empty() {
+    let xtask_verus_enabled = discover_xtask_verus_enabled(repo_root)?;
+    if packages.is_empty() && !xtask_verus_enabled {
         println!("verus: no crates with `[package.metadata.verus] verify = true` yet");
         return Ok(());
     }
@@ -2863,6 +2891,9 @@ fn run_verus(repo_root: &Path) -> Result<(), String> {
             }
         }
     }
+    if xtask_verus_enabled {
+        run_verus_for_manifest(repo_root, &program, &envs, "xtask/Cargo.toml", "xtask", "verus")?;
+    }
     Ok(())
 }
 
@@ -2873,15 +2904,39 @@ fn run_verus_for_features(
     pkg: &str,
     features: &str,
 ) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command.current_dir(repo_root).args([
+    let args = ["verify", "--features", features, "--no-default-features", "--package", pkg];
+    run_verus_command(repo_root, program, envs, &args, pkg, features)
+}
+
+fn run_verus_for_manifest(
+    repo_root: &Path,
+    program: &str,
+    envs: &[(&str, String)],
+    manifest_path: &str,
+    pkg: &str,
+    features: &str,
+) -> Result<(), String> {
+    let args = [
         "verify",
+        "--manifest-path",
+        manifest_path,
         "--features",
         features,
         "--no-default-features",
-        "--package",
-        pkg,
-    ]);
+    ];
+    run_verus_command(repo_root, program, envs, &args, pkg, features)
+}
+
+fn run_verus_command(
+    repo_root: &Path,
+    program: &str,
+    envs: &[(&str, String)],
+    args: &[&str],
+    pkg: &str,
+    features: &str,
+) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.current_dir(repo_root).args(args);
     for (k, v) in envs {
         command.env(k, v);
     }

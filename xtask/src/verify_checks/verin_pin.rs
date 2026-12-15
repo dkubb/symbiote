@@ -18,7 +18,11 @@ pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), Str
     let root_table: toml::Table = toml::from_str(&root_toml)
         .map_err(|err| format!("failed to parse `{}`: {err}", root_manifest.display()))?;
     let workspace_deps = crate::parse_workspace_dependencies(&root_toml)?;
-    let manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
+    let mut manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
+    let xtask_manifest = repo_root.join("xtask/Cargo.toml");
+    if xtask_manifest.is_file() && !manifest_paths.contains(&xtask_manifest) {
+        manifest_paths.push(xtask_manifest);
+    }
 
     let mut manifests = Vec::new();
     let mut verified_crates: BTreeSet<String> =

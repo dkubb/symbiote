@@ -41,6 +41,7 @@ pub(super) fn check_verin_crates_enable_verus_with_allowlist(
     let allowlist_set: BTreeSet<&str> = allowlist.iter().copied().collect();
     let mut observed_debt = BTreeSet::new();
 
+    let mut pkg_targets: Vec<(String, PathBuf)> = Vec::new();
     for root in ["crates", "apps"] {
         let root_dir = repo_root.join(root);
         if !root_dir.is_dir() {
@@ -62,29 +63,36 @@ pub(super) fn check_verin_crates_enable_verus_with_allowlist(
             let Some(dir_name) = pkg_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let rel_key = format!("{root}/{dir_name}");
-            let src_dir = pkg_dir.join("src");
-            let uses_verin = crate_src_uses_verin_macros(&src_dir)?;
+            pkg_targets.push((format!("{root}/{dir_name}"), pkg_dir));
+        }
+    }
+    let xtask_dir = repo_root.join("xtask");
+    if xtask_dir.is_dir() && xtask_dir.join("Cargo.toml").is_file() {
+        pkg_targets.push(("xtask".to_owned(), xtask_dir));
+    }
 
-            if !uses_verin {
-                continue;
-            }
+    for (rel_key, pkg_dir) in pkg_targets {
+        let src_dir = pkg_dir.join("src");
+        let uses_verin = crate_src_uses_verin_macros(&src_dir)?;
 
-            let manifest_path = pkg_dir.join("Cargo.toml");
-            let manifest_content = fs::read_to_string(&manifest_path)
-                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-            let parsed = parse_crate_verus_manifest(&manifest_content, &toml::Table::new())
-                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if !uses_verin {
+            continue;
+        }
 
-            if !parsed.verus_verified {
-                if allowlist_set.contains(rel_key.as_str()) {
-                    observed_debt.insert(rel_key);
-                } else {
-                    return Err(format!(
-                        "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
-                        manifest_path.display(),
-                    ));
-                }
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        let manifest_content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let parsed = parse_crate_verus_manifest(&manifest_content, &toml::Table::new())
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+
+        if !parsed.verus_verified {
+            if allowlist_set.contains(rel_key.as_str()) {
+                observed_debt.insert(rel_key);
+            } else {
+                return Err(format!(
+                    "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
+                    manifest_path.display(),
+                ));
             }
         }
     }

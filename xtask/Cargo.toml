@@ -7,11 +7,18 @@ publish      = false
 autotests    = false
 license      = "MIT OR Apache-2.0"
 
+[package.metadata.verus]
+verify = true
+
+[features]
+verus = ["verin/verus", "dep:vstd"]
+
 [dependencies]
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 syn         = { version = "3.0", features = ["full", "visit"] }
 toml        = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 verin       = { git = "https://github.com/dkubb/verin.git", rev = "125026ed390ff25d6d20344377719a699ed61cb8", default-features = false }
+vstd        = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 yaml-rust2  = { version = "0.10", default-features = false }
 
 [lints.rust]
@@ -22,6 +29,7 @@ let_underscore_drop     = "deny"
 unused                  = { level = "deny", priority = -1 }
 rust_2018_idioms        = { level = "deny", priority = -1 }
 rust_2024_compatibility = { level = "deny", priority = -1 }
+unexpected_cfgs         = { level = "deny", check-cfg = ['cfg(kani)', 'cfg(verus_only)', 'cfg(verus_keep_ghost)'] }
 
 [lints.clippy]
 all                             = { level = "deny", priority = -1 }
