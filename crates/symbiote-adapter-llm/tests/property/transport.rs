@@ -1,0 +1,601 @@
+use core::str::FromStr;
+
+use proptest::prelude::*;
+use symbiote_adapter_cli::FakeProcessRunner;
+
+use super::{
+    CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest,
+    HttpResponse, HttpStatusCode, HttpTransport, TransportError,
+};
+use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
+
+mod http_status_code {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn try_new_and_classification_match_http_ranges(raw in any::<u16>()) {
+            let parsed = HttpStatusCode::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), (100..=599).contains(&raw));
+            if let Ok(code) = parsed {
+                prop_assert_eq!(code.as_u16(), raw);
+                prop_assert_eq!(code.is_success(), (200..=299).contains(&raw));
+                prop_assert_eq!(code.is_timeout(), raw == 408);
+            }
+        }
+    }
+}
+
+mod fake_http_transport {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn replays_all_responses_in_fifo_order(
+            raw_statuses in prop::collection::vec(100u16..=599, 0..=8)
+        ) {
+            if let (Ok(url), Ok(body)) = (
+                EndpointUrl::from_str("https://api.example.com/responses"),
+                HttpBody::from_str("{}"),
+            ) {
+                let mut transport = FakeHttpTransport::new();
+                let statuses: Vec<HttpStatusCode> = raw_statuses
+                    .into_iter()
+                    .filter_map(|raw| HttpStatusCode::try_new(raw).ok())
+                    .collect();
+                for &status_code in &statuses {
+                    transport.push_response(HttpResponse {
+                        status_code,
+                        body: format!("status-{}", status_code.as_u16()),
+                    });
+                }
+                prop_assert_eq!(transport.remaining(), statuses.len());
+
+                for &status_code in &statuses {
+                    let req = HttpRequest {
+                        url: url.clone(),
+                        headers: HttpHeaders::empty(),
+                        body: body.clone(),
+                        timeout_secs: TimeoutSecs::const_new::<10>(),
+                    };
+                    prop_assert_eq!(
+                        transport.post_json(&req),
+                        Ok(HttpResponse {
+                            status_code,
+                            body: format!("status-{}", status_code.as_u16()),
+                        })
+                    );
+                }
+
+                let extra_req = HttpRequest {
+                    url,
+                    headers: HttpHeaders::empty(),
+                    body,
+                    timeout_secs: TimeoutSecs::const_new::<10>(),
+                };
+                prop_assert_eq!(
+                    transport.post_json(&extra_req),
+                    Err(TransportError::NoScriptedResponse)
+                );
+                prop_assert_eq!(transport.recorded().len(), statuses.len() + 1);
+            }
+        }
+    }
+}
+
+mod curl_http_transport {
+    use symbiote_adapter_cli::{ChildEnvPolicy, ProgramName};
+
+    use super::*;
+
+    mod env_policy {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_network_proxy_and_ca_without_secrets_for_any_program(
+                suffix in "[a-z0-9_-]{1,12}",
+            ) {
+                let raw = format!("curl-{suffix}");
+                if let Ok(program) = ProgramName::from_str(&raw) {
+                    let transport = CurlHttpTransport::with_program(program, FakeProcessRunner::new());
+                    let policy = transport.env_policy();
+                    prop_assert_eq!(policy.clone(), ChildEnvPolicy::network_proxy_and_ca());
+                    prop_assert!(!policy.allows_any_secret());
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn never_places_authorization_secret_in_argv_and_parses_valid_status(
+            secret in "tok-[A-Za-z0-9]{8,24}",
+            raw_status in 100u16..=599,
+            body in "[a-zA-Z0-9_{}\":, \\n-]{0,32}",
+        ) {
+            if let (Ok(url), Ok(token), Ok(req_body), Ok(status_code)) = (
+                EndpointUrl::from_str("https://api.example.com/v1/responses"),
+                BearerToken::try_new(secret.clone()),
+                HttpBody::from_str("{\"ok\":true}"),
+                HttpStatusCode::try_new(raw_status),
+            ) && let Ok(headers) = HttpHeaders::try_new(vec![HttpHeader::authorization_bearer(token)])
+            {
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(format!("{body}\n{raw_status}"));
+                let mut transport = CurlHttpTransport::new(runner);
+
+                let req = HttpRequest {
+                    url,
+                    headers,
+                    body: req_body,
+                    timeout_secs: TimeoutSecs::const_new::<15>(),
+                };
+                let resp = transport.post_json(&req);
+                prop_assert_eq!(resp, Ok(HttpResponse { status_code, body }));
+
+                let spec = &transport.runner().recorded()[0];
+                prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
+                prop_assert!(spec.stdin.contains(&secret));
+                prop_assert_eq!(
+                    transport.runner().recorded_env_policies(),
+                    &[ChildEnvPolicy::network_proxy_and_ca()]
+                );
+                let dbg_transport = format!("{transport:?}");
+                let dbg_req = format!("{req:?}");
+                prop_assert!(!dbg_transport.contains(&secret));
+                prop_assert!(!dbg_req.contains(&secret));
+            }
+        }
+    }
+}
+
+mod boxed_spawned_http_request {
+    use super::super::{BoxedSpawnedHttpRequest, HttpStopStatus, SpawnedHttpRequest};
+    use super::*;
+
+    struct PropHttpHandle {
+        body: String,
+        cancel_ok: bool,
+        status_idx: u8,
+    }
+
+    impl SpawnedHttpRequest for PropHttpHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() }))
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            if self.cancel_ok {
+                Ok(())
+            } else {
+                Err(TransportError::IoFailed("blocked".to_owned()))
+            }
+        }
+
+        fn poll_stop_status(&mut self) -> HttpStopStatus {
+            match self.status_idx % 3 {
+                0 => HttpStopStatus::StillRunning,
+                1 => HttpStopStatus::Inconclusive,
+                _ => HttpStopStatus::ConfirmedStopped,
+            }
+        }
+    }
+
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn wraps_any_handle_and_formats_debug(body in "[a-z0-9]{0,16}") {
+                let boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                    body,
+                    cancel_ok: true,
+                    status_idx: 0,
+                }));
+                let debug_text = format!("{boxed:?}");
+                prop_assert!(debug_text.contains("BoxedSpawnedHttpRequest"));
+            }
+        }
+    }
+
+    mod spawned_http_request {
+        use super::*;
+
+        mod try_poll {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_try_poll_response(body in "[a-z0-9]{0,16}") {
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                        body: body.clone(),
+                        cancel_ok: true,
+                        status_idx: 0,
+                    }));
+                    let polled = boxed.try_poll();
+                    prop_assert_eq!(
+                        polled.as_ref().ok().and_then(|r| r.as_ref()).map(|r| r.body.as_str()),
+                        Some(body.as_str())
+                    );
+                }
+            }
+        }
+
+        mod cancel {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_cancel_outcome(cancel_ok in any::<bool>()) {
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                        body: String::new(),
+                        cancel_ok,
+                        status_idx: 0,
+                    }));
+                    prop_assert_eq!(boxed.cancel().is_ok(), cancel_ok);
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_stop_status(status_idx in 0u8..9) {
+                    let mut boxed = BoxedSpawnedHttpRequest::new(Box::new(PropHttpHandle {
+                        body: String::new(),
+                        cancel_ok: true,
+                        status_idx,
+                    }));
+                    let expected_status = match status_idx % 3 {
+                        0 => HttpStopStatus::StillRunning,
+                        1 => HttpStopStatus::Inconclusive,
+                        _ => HttpStopStatus::ConfirmedStopped,
+                    };
+                    prop_assert_eq!(boxed.poll_stop_status(), expected_status);
+                }
+            }
+        }
+    }
+}
+
+mod transport_failure {
+    use super::super::{BoxedSpawnedHttpRequest, SpawnedHttpRequest, TransportFailure};
+    use super::*;
+
+    struct NoopPropHttpHandle;
+
+    impl SpawnedHttpRequest for NoopPropHttpHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    mod from_error {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_error_and_omits_stop_handle(
+                detail in "[a-z0-9 ]{0,24}",
+                is_unconfirmed in any::<bool>(),
+            ) {
+                if is_unconfirmed {
+                    let err = TransportError::UnconfirmedTermination(detail);
+                    let failure = TransportFailure::from_error(err.clone());
+                    let is_unconfirmed_failure = matches!(
+                        failure,
+                        TransportFailure::Unconfirmed { error, stop_handle: None }
+                            if error == err
+                    );
+                    prop_assert!(is_unconfirmed_failure);
+                } else {
+                    let err = TransportError::IoFailed(detail);
+                    let failure = TransportFailure::from_error(err.clone());
+                    let is_terminal = matches!(
+                        failure,
+                        TransportFailure::Terminal(error) if error == err
+                    );
+                    prop_assert!(is_terminal);
+                }
+            }
+        }
+    }
+
+    mod with_unconfirmed_stop {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_error_and_retains_stop_handle(
+                detail in "[a-z0-9 ]{0,24}",
+                is_io in any::<bool>(),
+            ) {
+                let err = if is_io {
+                    TransportError::IoFailed(detail)
+                } else {
+                    TransportError::UnconfirmedTermination(detail)
+                };
+                let failure = TransportFailure::with_unconfirmed_stop(
+                    err.clone(),
+                    BoxedSpawnedHttpRequest::new(Box::new(NoopPropHttpHandle)),
+                );
+                let retains_handle = matches!(
+                    failure,
+                    TransportFailure::Unconfirmed { error, stop_handle: Some(_) }
+                        if error == err
+                );
+                prop_assert!(retains_handle);
+            }
+        }
+    }
+}
+
+mod shared_http_transport {
+    use std::sync::atomic::AtomicBool;
+
+    use super::super::SharedHttpTransport;
+    use super::*;
+
+    struct PropCappedTransport {
+        ceiling: Option<TimeoutSecs>,
+        inner: FakeHttpTransport,
+    }
+
+    impl HttpTransport for PropCappedTransport {
+        fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+            self.ceiling
+        }
+
+        fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.inner.post_json(request)
+        }
+    }
+
+    fn prop_http_request() -> Option<HttpRequest> {
+        let url = EndpointUrl::from_str("https://api.example.com/v1/responses").ok()?;
+        let body = HttpBody::from_str("{}").ok()?;
+        Some(HttpRequest {
+            url,
+            headers: HttpHeaders::empty(),
+            body,
+            timeout_secs: TimeoutSecs::const_new::<10>(),
+        })
+    }
+
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn ceiling_matches_while_mutex_held_or_released(raw in prop::option::of(1u16..=600)) {
+                let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                let shared = SharedHttpTransport::new(PropCappedTransport {
+                    ceiling,
+                    inner: FakeHttpTransport::new(),
+                });
+                let clone = shared.clone();
+                prop_assert_eq!(shared.inspect(|_| clone.max_timeout_secs()), Ok(ceiling));
+                prop_assert_eq!(clone.max_timeout_secs(), ceiling);
+            }
+        }
+    }
+
+    mod inspect {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn observes_queued_response_count_read_only(count in 0usize..=8) {
+                let mut fake = FakeHttpTransport::new();
+                for idx in 0..count {
+                    fake.push_json_ok(format!(r#"{{"i":{idx}}}"#));
+                }
+                let shared = SharedHttpTransport::new(fake);
+                prop_assert_eq!(shared.inspect(FakeHttpTransport::remaining), Ok(count));
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI mirrors trait and method path Clone::clone"
+        )]
+        mod clone {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=600)) {
+                    let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                    let shared = SharedHttpTransport::new(PropCappedTransport {
+                        ceiling,
+                        inner: FakeHttpTransport::new(),
+                    });
+                    let cloned = shared.clone();
+                    prop_assert_eq!(cloned.max_timeout_secs(), ceiling);
+                }
+            }
+        }
+    }
+
+    mod http_transport {
+        use super::*;
+
+        mod max_timeout_secs {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_captured_ceiling_for_any_timeout(raw in prop::option::of(1u16..=600)) {
+                    let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                    let shared = SharedHttpTransport::new(PropCappedTransport {
+                        ceiling,
+                        inner: FakeHttpTransport::new(),
+                    });
+                    prop_assert_eq!(shared.max_timeout_secs(), ceiling);
+                }
+            }
+        }
+
+        mod post_json {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn delegates_post_json_response(payload in "[a-z0-9]{0,16}") {
+                    if let Some(req) = prop_http_request() {
+                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(body.clone());
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let resp = shared.post_json(&req);
+                        prop_assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(body.as_str()));
+                    }
+                }
+            }
+        }
+
+        mod post_json_with_budget {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn rejects_zero_budget_and_forwards_positive_budget(
+                    payload in "[a-z0-9]{0,16}",
+                    budget_ms in 0u64..=5_000,
+                ) {
+                    if let Some(req) = prop_http_request() {
+                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(body.clone());
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let resp = shared.post_json_with_budget(&req, budget_ms);
+                        if budget_ms == 0 {
+                            let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
+                            prop_assert!(is_timeout);
+                        } else {
+                            prop_assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(body.as_str()));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod post_json_cancellable {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn honors_cancellation_flag(
+                    payload in "[a-z0-9]{0,16}",
+                    is_cancelled in any::<bool>(),
+                ) {
+                    if let Some(req) = prop_http_request() {
+                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(body.clone());
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let resp = shared.post_json_cancellable(&req, &AtomicBool::new(is_cancelled));
+                        if is_cancelled {
+                            prop_assert_eq!(resp, Ok(None));
+                        } else {
+                            prop_assert_eq!(
+                                resp.as_ref().map(|r| r.as_ref().map(|v| v.body.as_str())),
+                                Ok(Some(body.as_str()))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod post_json_cancellable_with_budget {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_zero_budget_and_cancellation(
+                    payload in "[a-z0-9]{0,16}",
+                    budget_ms in 0u64..=5_000,
+                    is_cancelled in any::<bool>(),
+                ) {
+                    if let Some(req) = prop_http_request() {
+                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(body.clone());
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let resp = shared.post_json_cancellable_with_budget(
+                            &req,
+                            budget_ms,
+                            &AtomicBool::new(is_cancelled),
+                        );
+                        if is_cancelled {
+                            prop_assert_eq!(resp, Ok(None));
+                        } else if budget_ms == 0 {
+                            let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
+                            prop_assert!(is_timeout);
+                        } else {
+                            prop_assert_eq!(
+                                resp.as_ref().map(|r| r.as_ref().map(|v| v.body.as_str())),
+                                Ok(Some(body.as_str()))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod post_json_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_zero_budget_and_cancellation(
+                    payload in "[a-z0-9]{0,16}",
+                    budget_ms in prop::option::of(0u64..=5_000),
+                    is_cancelled in any::<bool>(),
+                ) {
+                    if let Some(req) = prop_http_request() {
+                        let body = format!(r#"{{"v":"{payload}"}}"#);
+                        let mut fake = FakeHttpTransport::new();
+                        fake.push_json_ok(body.clone());
+                        let mut shared = SharedHttpTransport::new(fake);
+                        let flag = AtomicBool::new(is_cancelled);
+                        let resp = shared.post_json_with_stop_handle(
+                            &req,
+                            budget_ms,
+                            Some(&flag),
+                        );
+                        if is_cancelled {
+                            let is_none = matches!(resp, Ok(None));
+                            prop_assert!(is_none);
+                        } else if budget_ms == Some(0) {
+                            let is_timeout = matches!(
+                                resp,
+                                Err(crate::transport::TransportFailure::Terminal(
+                                    TransportError::TimedOut(_)
+                                ))
+                            );
+                            prop_assert!(is_timeout);
+                        } else {
+                            prop_assert_eq!(
+                                resp.as_ref().ok().and_then(|o| o.as_ref()).map(|v| v.body.as_str()),
+                                Some(body.as_str())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

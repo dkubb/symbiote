@@ -27,5 +27,9 @@ symbiote-context   = { path = "../symbiote-context", features = ["serde"] }
 symbiote-petri     = { path = "../symbiote-petri", features = ["serde", "schemars"] }
 symbiote-scheduler = { path = "../symbiote-scheduler" }
 
+[[test]]
+name = "adapter_llm_scenarios"
+path = "tests/integration/adapter_llm_scenarios.rs"
+
 [lints]
 workspace = true
