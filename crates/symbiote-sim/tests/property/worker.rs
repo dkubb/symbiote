@@ -1,0 +1,378 @@
+use proptest::prelude::*;
+use symbiote_context::{Context, EffectiveInput};
+use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
+use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
+
+use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
+use crate::fault::FaultProfile;
+use crate::rng::SimSeed;
+
+mod sim_worker {
+    use super::*;
+
+    mod register_context_outcome {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn selects_matching_marker_or_conflict_sentinel(
+                has_alpha in any::<bool>(),
+                has_beta in any::<bool>(),
+                tag_a_raw in 2u16..=500,
+                tag_b_raw in 501u16..=1000,
+            ) {
+                if let (Ok(tag_a), Ok(tag_b)) = (
+                    GuardTag::try_new(tag_a_raw),
+                    GuardTag::try_new(tag_b_raw),
+                ) {
+                    let cap = CapabilityId::const_new::<7>();
+                    let mut worker = SimWorker::new(SimSeed(9), FaultProfile::clean());
+                    let _ = worker
+                        .register_capability(cap, CapabilityBehavior::ok("step"))
+                        .register_context_outcome(cap, "alpha", tag_a)
+                        .register_context_outcome(cap, "beta", tag_b);
+
+                    let mut items = Vec::new();
+                    if has_alpha {
+                        items.push("alpha".to_owned());
+                    }
+                    if has_beta {
+                        items.push("beta".to_owned());
+                    }
+                    let ctx = Context::try_new(items).unwrap_or_default();
+                    let job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap, ctx),
+                        deadline_epoch_ms: None,
+                    };
+                    prop_assert_eq!(worker.dispatch(job), Ok(()));
+                    let _ = worker.step_delivery();
+                    drop(worker.poll_report());
+                    let _ = worker.step_delivery();
+                    let expected = match (has_alpha, has_beta) {
+                        (true, true) => GuardTag::const_new::<1024>(),
+                        (true, false) => tag_a,
+                        (false, true) => tag_b,
+                        (false, false) => GuardTag::const_new::<1>(),
+                    };
+                    prop_assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<1>(),
+                            outcome: expected,
+                            context_delta: vec!["step".to_owned()],
+                            expansion: None,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod register_scope_expansion {
+        use symbiote_atlas::sequence;
+        use symbiote_kernel::ScopeInstanceId;
+        use symbiote_runtime::ExpansionProposal;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn emits_expansion_for_each_distinct_scope_exactly_once(
+                scope_a_raw in 1u64..=100,
+                scope_b_raw in 1u64..=100,
+            ) {
+                if let (Ok(scope_a), Ok(scope_b), Ok(wf)) = (
+                    ScopeInstanceId::try_new(scope_a_raw),
+                    ScopeInstanceId::try_new(scope_b_raw),
+                    sequence(vec![CapabilityId::const_new::<9>()]),
+                ) {
+                    let cap = CapabilityId::const_new::<6>();
+                    let mut worker = SimWorker::new(SimSeed(5), FaultProfile::clean());
+                    let _ = worker
+                        .register_capability(cap, CapabilityBehavior::ok("inner"))
+                        .register_scope_expansion(cap, ExpansionProposal::Inline(wf.clone()));
+
+                    let first = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: scope_a,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap, Context::empty()),
+                        deadline_epoch_ms: None,
+                    };
+                    let second = DispatchedJob {
+                        job_id: JobId::const_new::<2>(),
+                        scope: scope_b,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap, Context::empty()),
+                        deadline_epoch_ms: None,
+                    };
+                    prop_assert_eq!(worker.dispatch(first), Ok(()));
+                    prop_assert_eq!(worker.dispatch(second), Ok(()));
+                    let _ = worker.step_delivery();
+                    drop(worker.poll_report());
+                    drop(worker.poll_report());
+                    let _ = worker.step_delivery();
+
+                    let first_rep = worker.poll_report();
+                    let second_rep = worker.poll_report();
+                    let first_expanded = matches!(
+                        first_rep,
+                        Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                    );
+                    let second_expanded = matches!(
+                        second_rep,
+                        Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                    );
+                    prop_assert!(first_expanded);
+                    prop_assert_eq!(second_expanded, scope_a != scope_b);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn produces_identical_report_stream_for_identical_seed(
+            seed in any::<u64>(),
+            job_count in 1u64..=6,
+            variable_latency in any::<bool>(),
+            hostile_pct in crate::fault::arb_percent_bimodal(),
+        ) {
+            let run_once = |s: u64| {
+                let mut worker = SimWorker::new(SimSeed(s), FaultProfile::chaos())
+                    .with_variable_latency(variable_latency)
+                    .with_hostile_report_pct(hostile_pct);
+                for id in 1..=job_count {
+                    let job = DispatchedJob {
+                        job_id: JobId::try_new(id).unwrap_or(JobId::const_new::<1>()),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+                    drop(worker.dispatch(job));
+                }
+                let mut reports = Vec::new();
+                for _ in 0..8 {
+                    let _ = worker.step_delivery();
+                    while let Some(rep) = worker.poll_report() {
+                        reports.push(rep);
+                    }
+                }
+                reports
+            };
+            prop_assert_eq!(run_once(seed), run_once(seed));
+        }
+
+        #[test]
+        fn durable_poll_redelivers_until_acknowledged_for_any_job_id(raw_job in 1u64..=10_000) {
+            if let Ok(job_id) = JobId::try_new(raw_job) {
+                let mut worker = SimWorker::new(SimSeed(raw_job), FaultProfile::clean());
+                let job = DispatchedJob {
+                    job_id,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::const_new::<1>(),
+                        Context::empty(),
+                    ),
+                    deadline_epoch_ms: None,
+                };
+                prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                prop_assert_eq!(worker.dispatch(job), Ok(()));
+                prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Owned);
+                let _ = worker.step_delivery();
+                let started = worker.poll_durable_report();
+                prop_assert_eq!(started.clone(), Some(WorkerReport::Started { job: job_id }));
+                prop_assert_eq!(worker.poll_durable_report(), started);
+                worker.acknowledge_report(job_id);
+                let _ = worker.step_delivery();
+                let terminal = worker.poll_durable_report();
+                prop_assert!(terminal.is_some());
+                prop_assert_eq!(worker.poll_durable_report(), terminal);
+                prop_assert!(worker.has_pending_work());
+                prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Owned);
+                worker.acknowledge_report(job_id);
+                prop_assert!(!worker.has_pending_work());
+                prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+            }
+        }
+
+        #[test]
+        fn dispatched_send_cancel_always_honors_ack_first_after_started(
+            seed in any::<u64>(),
+            raw_job in 1u64..=10_000,
+        ) {
+            if let Ok(job_id) = JobId::try_new(raw_job) {
+                let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+                    .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                let job = DispatchedJob {
+                    job_id,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::const_new::<1>(),
+                        Context::empty(),
+                    ),
+                    deadline_epoch_ms: None,
+                };
+                prop_assert_eq!(worker.dispatch(job), Ok(()));
+                worker.send_cancel(job_id);
+                prop_assert_eq!(worker.step_delivery(), 1);
+                prop_assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                prop_assert_eq!(worker.step_delivery(), 3);
+                prop_assert_eq!(worker.observed_cancel_races(), 1);
+                prop_assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: job_id })
+                );
+                let saw_stale_success = matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == job_id
+                );
+                prop_assert!(saw_stale_success);
+                prop_assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: job_id,
+                        reason: symbiote_kernel::FailureKind::Cancelled,
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn enforces_write_once_session_binding(
+            seed in any::<u64>(),
+            sid_a_raw in 1u64..=10_000,
+            sid_b_raw in 1u64..=10_000,
+            digest_a in any::<u128>(),
+            digest_b in any::<u128>(),
+        ) {
+            if let (Ok(sid_a), Ok(sid_b)) = (
+                symbiote_kernel::SessionId::try_new(sid_a_raw),
+                symbiote_kernel::SessionId::try_new(sid_b_raw),
+            ) {
+                let b_a = symbiote_runtime::SessionBinding::new(
+                    sid_a,
+                    symbiote_runtime::SessionOriginDigest::from_u128(digest_a),
+                );
+                let b_b = symbiote_runtime::SessionBinding::new(
+                    sid_b,
+                    symbiote_runtime::SessionOriginDigest::from_u128(digest_b),
+                );
+                let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                prop_assert_eq!(worker.session_binding(), None);
+                prop_assert_eq!(worker.bind_session(b_a), Ok(()));
+                prop_assert_eq!(worker.session_binding(), Some(b_a));
+                prop_assert_eq!(worker.bind_session(b_a), Ok(()));
+                prop_assert_eq!(
+                    worker.bind_session(b_b),
+                    if b_a == b_b {
+                        Ok(())
+                    } else {
+                        Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+                    }
+                );
+                prop_assert_eq!(worker.session_binding(), Some(b_a));
+            }
+        }
+    }
+
+    mod worker_port {
+        use symbiote_event_log::EventId;
+
+        use super::*;
+
+        mod requires_cancel_token {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_returns_true_for_any_seed(seed in any::<u64>()) {
+                    let worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    prop_assert!(worker.requires_cancel_token());
+                }
+            }
+        }
+
+        mod send_cancel_with_token {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn echoes_exact_cancel_event_token_for_any_job_and_race_mode(
+                    seed in any::<u64>(),
+                    raw_job in 1u64..=10_000,
+                    producer in 1u16..=64,
+                    seq in 1u64..=10_000,
+                    ack_first in any::<bool>(),
+                ) {
+                    if let (Ok(job_id), Ok(cancel_event)) =
+                        (JobId::try_new(raw_job), EventId::try_new(producer, seq))
+                    {
+                        let mode = if ack_first {
+                            CancelRaceMode::AlwaysAckFirst
+                        } else {
+                            CancelRaceMode::AlwaysSuccessFirst
+                        };
+                        let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+                            .with_cancel_race_mode(mode);
+                        let job = DispatchedJob {
+                            job_id,
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            input: EffectiveInput::new(
+                                CapabilityId::const_new::<1>(),
+                                Context::empty(),
+                            ),
+                            deadline_epoch_ms: None,
+                        };
+                        prop_assert_eq!(worker.dispatch(job), Ok(()));
+                        worker.send_cancel_with_token(job_id, cancel_event);
+                        prop_assert_eq!(worker.step_delivery(), 1);
+                        prop_assert_eq!(
+                            worker.poll_report(),
+                            Some(WorkerReport::Started { job: job_id })
+                        );
+                        let expected_ack = WorkerReport::CancelAcknowledgedWithToken {
+                            job: job_id,
+                            cancel_event,
+                        };
+                        if ack_first {
+                            prop_assert_eq!(worker.step_delivery(), 3);
+                            prop_assert_eq!(worker.poll_report(), Some(expected_ack));
+                            let saw_stale = matches!(
+                                worker.poll_report(),
+                                Some(WorkerReport::Succeeded { job, .. }) if job == job_id
+                            );
+                            prop_assert!(saw_stale);
+                            prop_assert_eq!(
+                                worker.poll_report(),
+                                Some(WorkerReport::Failed {
+                                    job: job_id,
+                                    reason: symbiote_kernel::FailureKind::Cancelled,
+                                })
+                            );
+                        } else {
+                            prop_assert_eq!(worker.step_delivery(), 2);
+                            let saw_succ = matches!(
+                                worker.poll_report(),
+                                Some(WorkerReport::Succeeded { job, .. }) if job == job_id
+                            );
+                            prop_assert!(saw_succ);
+                            prop_assert_eq!(worker.poll_report(), Some(expected_ack));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

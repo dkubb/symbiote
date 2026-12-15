@@ -1,0 +1,68 @@
+use proptest::prelude::*;
+
+use super::{FaultProfile, Percent, arb_fault_profile_bimodal, arb_percent_bimodal};
+use crate::rng::SimRng;
+
+mod percent {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn try_new_matches_zero_through_hundred_inclusive(raw in any::<u8>()) {
+            let parsed = Percent::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), raw <= 100);
+            if let Ok(pct) = parsed {
+                prop_assert_eq!(pct.as_u8(), raw);
+                prop_assert_eq!(pct.is_zero(), raw == 0);
+                prop_assert_eq!(pct.is_nonzero(), raw > 0);
+            }
+        }
+        #[test]
+        fn arb_percent_bimodal_always_produces_valid_percent(pct in arb_percent_bimodal()) {
+            prop_assert!(pct.as_u8() <= 100);
+            prop_assert_eq!(pct.is_zero(), pct.as_u8() == 0);
+            prop_assert_eq!(pct.is_nonzero(), pct.as_u8() > 0);
+        }
+    }
+}
+
+mod fault_profile {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn arb_fault_profile_bimodal_preserves_clean_predicate(
+            profile in arb_fault_profile_bimodal(),
+        ) {
+            prop_assert_eq!(profile.has_any_fault(), !profile.is_clean());
+        }
+
+        #[test]
+        fn sample_bimodal_is_seed_deterministic(seed in any::<u64>()) {
+            let mut a = SimRng::from_u64(seed);
+            let mut b = SimRng::from_u64(seed);
+            prop_assert_eq!(
+                FaultProfile::sample_bimodal(&mut a),
+                FaultProfile::sample_bimodal(&mut b),
+            );
+        }
+
+        #[test]
+        fn try_from_raw_matches_all_five_bounds_and_clean_flag(
+            r in any::<u8>(),
+            i in any::<u8>(),
+            c in any::<u8>(),
+            m in any::<u8>(),
+            k in any::<u8>(),
+        ) {
+            let valid = r <= 100 && i <= 100 && c <= 100 && m <= 100 && k <= 100;
+            let parsed = FaultProfile::try_from_raw(r, i, c, m, k);
+            prop_assert_eq!(parsed.is_ok(), valid);
+            if let Ok(profile) = parsed {
+                let expected_clean = r == 0 && i == 0 && c == 0 && m == 0 && k == 0;
+                prop_assert_eq!(profile.is_clean(), expected_clean);
+                prop_assert_eq!(profile.has_any_fault(), !expected_clean);
+            }
+        }
+    }
+}

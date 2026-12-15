@@ -1,0 +1,665 @@
+use core::str::FromStr as _;
+use std::fs;
+use std::path::PathBuf;
+
+use symbiote_plan::{
+    PlanFilter, PlanTask, PlanYaml, TaskGraph, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
+};
+use symbiote_scheduler::{CapabilityPriorityRanker, Capacity, CausalFifoRanker};
+
+use super::{
+    PlanRunOptions, count_transitive_edges, execute_compiled_plan, run_plan_to_petri_chaos,
+    verify_causal_and_context_retention, verify_compiled_plan_metadata,
+    verify_compiled_plan_wiring,
+};
+use crate::fault::{FaultProfile, Percent};
+
+fn make_task(id_num: usize, dep_nums: &[usize]) -> Option<PlanTask> {
+    let id = TaskId::from_str(&format!("T-{id_num:02}")).ok()?;
+    let title = TaskTitle::from_str(&format!("Scale task {id_num}")).ok()?;
+    let mut deps = Vec::with_capacity(dep_nums.len());
+    for &dep in dep_nums {
+        deps.push(TaskId::from_str(&format!("T-{dep:02}")).ok()?);
+    }
+    Some(PlanTask::new(id, title, TaskStatus::Pending).with_depends_on(deps))
+}
+
+fn build_sixty_four_task_transitive_multi_diamond() -> Option<TaskGraph> {
+    let mut tasks = Vec::with_capacity(64);
+    tasks.push(make_task(0, &[])?);
+    for stage in 0..21 {
+        let hub = stage * 3;
+        let left = hub + 1;
+        let right = hub + 2;
+        let join = hub + 3;
+        tasks.push(make_task(left, &[hub])?);
+        tasks.push(make_task(right, &[hub])?);
+        tasks.push(make_task(join, &[left, right, hub])?);
+    }
+    TaskGraph::try_new(tasks).ok()
+}
+
+fn build_eighty_four_task_multi_root_scale_plan() -> Option<TaskGraph> {
+    let mut tasks = Vec::with_capacity(84);
+    // 3 roots (T-00, T-01, T-02).
+    for root in 0..3 {
+        tasks.push(make_task(root, &[])?);
+    }
+    // 21 overlapping stages of 3 tasks each (T-03..T-65) with transitive shortcuts every 3rd stage.
+    for stage in 0..21 {
+        let prev = stage * 3;
+        let base = (stage + 1) * 3;
+        let mut deps_a = vec![prev, prev + 1];
+        if stage >= 2 && stage % 3 == 2 {
+            deps_a.push((stage - 2) * 3);
+        }
+        tasks.push(make_task(base, &deps_a)?);
+        tasks.push(make_task(base + 1, &[prev + 1, prev + 2])?);
+        tasks.push(make_task(base + 2, &[prev + 2, prev])?);
+    }
+    // 18 leaves (T-66..T-83) fanning out from the final stage (T-63, T-64, T-65).
+    for leaf_offset in 0..18 {
+        let parent = 63 + (leaf_offset % 3);
+        tasks.push(make_task(66 + leaf_offset, &[parent])?);
+    }
+    TaskGraph::try_new(tasks).ok()
+}
+
+fn build_sixty_four_task_overlapping_diamond_ladder() -> Option<TaskGraph> {
+    let mut tasks = Vec::with_capacity(64);
+    tasks.push(make_task(0, &[])?);
+    tasks.push(make_task(1, &[0])?);
+    tasks.push(make_task(2, &[0])?);
+    for step in 1..31 {
+        let prev_left = step * 2 - 1;
+        let prev_right = step * 2;
+        tasks.push(make_task(step * 2 + 1, &[prev_left, prev_right])?);
+        tasks.push(make_task(step * 2 + 2, &[prev_right])?);
+    }
+    tasks.push(make_task(63, &[61, 62])?);
+    TaskGraph::try_new(tasks).ok()
+}
+
+fn assert_plan_scales_across_capacities(
+    graph: &TaskGraph,
+    task_outputs: usize,
+    seed: u64,
+) -> usize {
+    let compiled_res = graph.compile(PlanFilter::All);
+    assert!(compiled_res.is_ok(), "compile failed: {compiled_res:?}");
+    if let Ok(compiled) = compiled_res {
+        assert!(verify_compiled_plan_metadata(graph, &compiled));
+        let cap1 = execute_compiled_plan(
+            &compiled,
+            &CausalFifoRanker,
+            &PlanRunOptions {
+                seed,
+                capacity: Capacity::const_new::<1>(),
+                profile: FaultProfile::clean(),
+                hostile_pct: Percent::ZERO,
+                clean: true,
+                task_outputs,
+            },
+        );
+        assert!(cap1.is_ok(), "capacity-1 run failed: {cap1:?}");
+        let cap4 = execute_compiled_plan(
+            &compiled,
+            &CapabilityPriorityRanker,
+            &PlanRunOptions {
+                seed,
+                capacity: Capacity::const_new::<4>(),
+                profile: FaultProfile::clean(),
+                hostile_pct: Percent::ZERO,
+                clean: true,
+                task_outputs,
+            },
+        );
+        assert!(cap4.is_ok(), "capacity-4 run failed: {cap4:?}");
+        if let (Ok(run1), Ok(run4)) = (cap1, cap4) {
+            assert_eq!(run1.final_context_items, run4.final_context_items);
+            let synth = compiled.bindings().len() - compiled.task_order().len();
+            assert_eq!(
+                run1.final_context_items.len(),
+                1 + compiled.task_order().len() * task_outputs + synth
+            );
+            assert!(run1.confluence_trials_passed >= 4);
+            assert!(run4.confluence_trials_passed >= 4);
+        }
+        count_transitive_edges(&compiled)
+    } else {
+        0
+    }
+}
+
+mod run_plan_to_petri_chaos {
+    use super::*;
+
+    #[test]
+    fn forty_random_plans_compile_and_converge_across_filters_and_capacities() {
+        let mut saw_all = false;
+        let mut saw_runnable = false;
+        let mut saw_pending = false;
+        let mut saw_fork = false;
+        let mut saw_join = false;
+        let mut total_transitive_edges = 0usize;
+        let mut total_crashes = 0usize;
+        let mut total_store_faults = 0usize;
+        let mut total_refused = 0usize;
+
+        for seed in 1u64..=40 {
+            let res = run_plan_to_petri_chaos(seed);
+            assert!(res.is_ok(), "plan chaos seed {seed} failed: {res:?}");
+            if let Ok(rep) = res {
+                assert!(rep.differential_capacity_verified);
+                assert!(rep.compiled_tasks >= 1);
+                assert!(rep.yaml_faults_rejected >= 34);
+                assert_eq!(rep.graph_faults_rejected, 3);
+                assert!(rep.confluence_trials_passed >= 14);
+                match rep.filter {
+                    PlanFilter::All => saw_all = true,
+                    PlanFilter::Runnable => saw_runnable = true,
+                    PlanFilter::PendingOnly => saw_pending = true,
+                }
+                if rep.has_plan_fork {
+                    saw_fork = true;
+                }
+                if rep.has_plan_join {
+                    saw_join = true;
+                }
+                total_transitive_edges += rep.transitive_edges;
+                total_crashes += rep.crashes_recovered;
+                total_store_faults += rep.store_faults_recovered;
+                total_refused += rep.reports_refused;
+            }
+        }
+
+        assert!(saw_all);
+        assert!(saw_runnable);
+        assert!(saw_pending);
+        assert!(saw_fork);
+        assert!(saw_join);
+        assert!(total_transitive_edges > 0);
+        assert!(total_crashes > 0);
+        assert!(total_store_faults > 0);
+        assert!(total_refused > 0);
+    }
+
+    fn miswire_task_input_producer(
+        compiled: &symbiote_plan::CompiledPlan,
+        old_producer: &str,
+        new_producer: &str,
+        consumer: &str,
+    ) -> Option<symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>>
+    {
+        use symbiote_petri::{PetriNet, PlaceId, Transition, WorkflowNet};
+
+        let tr_old =
+            compiled.binding_for_task(&TaskId::from_str(old_producer).ok()?)?.transition_id();
+        let tr_new =
+            compiled.binding_for_task(&TaskId::from_str(new_producer).ok()?)?.transition_id();
+        let tr_dst = compiled.binding_for_task(&TaskId::from_str(consumer).ok()?)?.transition_id();
+        let orig_wf = compiled.workflow();
+        let dst_in = orig_wf.net().transition(tr_dst)?.inputs()[0].place();
+        let mut mutated_trs = Vec::new();
+        for tr in orig_wf.net().transitions() {
+            if tr.id() == tr_old {
+                let outs: Vec<PlaceId> =
+                    tr.outputs().iter().copied().filter(|&p| p != dst_in).collect();
+                let cap = compiled.binding_for_transition(tr.id())?.capability_id();
+                mutated_trs
+                    .push(Transition::try_atomic(tr.id(), tr.inputs().to_vec(), outs, cap).ok()?);
+            } else if tr.id() == tr_new {
+                let mut outs = tr.outputs().to_vec();
+                outs.push(dst_in);
+                let cap = compiled.binding_for_transition(tr.id())?.capability_id();
+                mutated_trs
+                    .push(Transition::try_atomic(tr.id(), tr.inputs().to_vec(), outs, cap).ok()?);
+            } else {
+                mutated_trs.push(tr.clone());
+            }
+        }
+        let net = PetriNet::try_new(orig_wf.net().places().to_vec(), mutated_trs).ok()?;
+        WorkflowNet::try_new(net, orig_wf.entry(), orig_wf.exit(), Vec::new()).ok()
+    }
+
+    #[test]
+    fn miswired_dependency_from_sibling_fails_both_wiring_and_ancestor_oracles() {
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::SessionId;
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::{
+            Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickOutcome,
+        };
+        use symbiote_scheduler::SchedulerPolicy;
+
+        let checked = (|| -> Option<()> {
+            let graph = TaskGraph::try_new(vec![
+                make_task(0, &[])?,
+                make_task(1, &[0])?,
+                make_task(2, &[1])?,
+                make_task(3, &[0])?,
+            ])
+            .ok()?;
+            let compiled = graph.compile(PlanFilter::All).ok()?;
+            assert!(verify_compiled_plan_metadata(&graph, &compiled));
+
+            let mutated_wf = miswire_task_input_producer(&compiled, "T-00", "T-01", "T-03")?;
+            let expected_leaves = super::super::expected_plan_leaves(&graph);
+            assert!(!verify_compiled_plan_wiring(&mutated_wf, &compiled, &expected_leaves));
+
+            let worker = super::super::build_plan_worker(
+                &compiled,
+                11,
+                FaultProfile::clean(),
+                Percent::ZERO,
+                true,
+                1,
+            );
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<88>(),
+                        mutated_wf,
+                        Context::try_new(vec!["plan-root".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            let mut exit_tokens = Vec::new();
+            for _ in 0..128 {
+                match coord.tick().ok()? {
+                    TickOutcome::Completed(tokens) => {
+                        exit_tokens = tokens;
+                        break;
+                    }
+                    TickOutcome::Blocked(_) => {
+                        let _ = coord.worker_mut().step_delivery();
+                    }
+                    TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+                    TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                }
+            }
+            assert_eq!(exit_tokens.len(), 1);
+            let final_items = coord.contexts().get(*exit_tokens[0].data())?.items().to_vec();
+            let snap = coord.store().load_snapshot().ok()?;
+            assert_eq!(
+                verify_causal_and_context_retention(
+                    &compiled,
+                    &snap,
+                    coord.contexts(),
+                    &final_items,
+                    1,
+                ),
+                Err(crate::oracle::OracleError::StateMismatch {
+                    field: "plan_task_input_exact_ancestors",
+                })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn transitive_shortcut_retains_direct_ancestor_data_after_control_input_splice() {
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{CapabilityId, SessionId};
+        use symbiote_petri::{
+            GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+        };
+        use symbiote_runtime::{
+            Coordinator, DeterministicEnv, ExpansionProposal, InMemoryEventLogStore, TickOutcome,
+        };
+        use symbiote_scheduler::SchedulerPolicy;
+
+        use crate::rng::SimSeed;
+        use crate::worker::{CapabilityBehavior, SimWorker};
+
+        let checked = (|| -> Option<()> {
+            // Compile A -> B -> C plus transitive shortcut A -> C.
+            let graph = TaskGraph::try_new(vec![
+                make_task(0, &[])?,
+                make_task(1, &[0])?,
+                make_task(2, &[0, 1])?,
+            ])
+            .ok()?;
+            let compiled = graph.compile(PlanFilter::All).ok()?;
+            let cap_a = compiled.binding_for_task(&TaskId::from_str("T-00").ok()?)?.capability_id();
+            let cap_b = compiled.binding_for_task(&TaskId::from_str("T-01").ok()?)?.capability_id();
+            let cap_c = compiled.binding_for_task(&TaskId::from_str("T-02").ok()?)?.capability_id();
+            let cap_child = CapabilityId::const_new::<900>();
+
+            // Child workflow whose sole input is PortKind::Control so it resets B's lineage to [x].
+            let p_in = PlaceId::const_new::<1>();
+            let p_out = PlaceId::const_new::<2>();
+            let child_tr = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::control(p_in, None)],
+                vec![p_out],
+                cap_child,
+            )
+            .ok()?;
+            let child_net = PetriNet::try_new(vec![p_in, p_out], vec![child_tr]).ok()?;
+            let child_wf = WorkflowNet::try_new(child_net, p_in, p_out, Vec::new()).ok()?;
+
+            let g1 = GuardTag::const_new::<1>();
+            let mut worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+            let _ = worker.register_capability(cap_a, CapabilityBehavior::ok("a"));
+            let _ = worker.register_capability(
+                cap_b,
+                CapabilityBehavior {
+                    expansion: Some(ExpansionProposal::Inline(child_wf)),
+                    ..CapabilityBehavior::ok("b")
+                },
+            );
+            let _ = worker.register_capability(cap_child, CapabilityBehavior::ok("x"));
+            let _ = worker.register_capability(cap_c, CapabilityBehavior::ok("c"));
+
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<99>(),
+                        compiled.workflow().clone(),
+                        Context::empty(),
+                        g1,
+                    )
+                    .ok()?,
+            );
+
+            let mut exit_tokens = Vec::new();
+            for _ in 0..64 {
+                match coord.tick().ok()? {
+                    TickOutcome::Completed(tokens) => {
+                        exit_tokens = tokens;
+                        break;
+                    }
+                    TickOutcome::Blocked(_) => {
+                        let _ = coord.worker_mut().step_delivery();
+                    }
+                    TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+                    TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                }
+            }
+            assert_eq!(exit_tokens.len(), 1);
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            // C must retain A's direct dependency item `a` alongside spliced child's `x` and own `c`.
+            assert_eq!(final_ctx.items(), &["a", "x", "c"]);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn sixty_four_task_transitive_multi_diamond_scales_without_context_explosion() {
+        let graph = build_sixty_four_task_transitive_multi_diamond();
+        assert!(graph.is_some());
+        if let Some(dag) = graph {
+            assert_eq!(dag.len(), 64);
+            let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 101);
+            let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 102);
+            assert_eq!(control_w1, 21);
+            assert_eq!(control_w2, 21);
+        }
+    }
+
+    #[test]
+    fn sixty_four_task_overlapping_nontransitive_diamond_scales_without_explosion() {
+        let graph = build_sixty_four_task_overlapping_diamond_ladder();
+        assert!(graph.is_some());
+        if let Some(dag) = graph {
+            assert_eq!(dag.len(), 64);
+            let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 201);
+            let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 202);
+            assert_eq!(control_w1, 0);
+            assert_eq!(control_w2, 0);
+        }
+    }
+
+    #[test]
+    fn eighty_four_task_multi_root_fixture_scales_across_width_one_and_two() {
+        let graph = build_eighty_four_task_multi_root_scale_plan();
+        assert!(graph.is_some());
+        if let Some(dag) = graph {
+            assert_eq!(dag.len(), 84);
+            let transitive_w1 = assert_plan_scales_across_capacities(&dag, 1, 301);
+            let transitive_w2 = assert_plan_scales_across_capacities(&dag, 2, 302);
+            assert!(transitive_w1 > 0);
+            assert_eq!(transitive_w1, transitive_w2);
+        }
+    }
+
+    #[test]
+    fn live_repository_plan_yaml_executes_without_context_explosion_across_capacities() {
+        let plan_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plan.yaml");
+        let raw_yaml = fs::read_to_string(&plan_path);
+        assert!(raw_yaml.is_ok(), "failed to read live plan.yaml: {raw_yaml:?}");
+        if let Ok(raw) = raw_yaml {
+            let plan_yaml = PlanYaml::try_new(raw);
+            assert!(plan_yaml.is_ok());
+            if let Ok(yaml) = plan_yaml {
+                let graph = parse_plan_yaml(&yaml);
+                assert!(graph.is_ok(), "failed to parse live plan.yaml: {graph:?}");
+                if let Ok(dag) = graph {
+                    assert!(dag.len() >= 40);
+                    let within_budget = dag.compiled_budget().is_some();
+                    match dag.compile(PlanFilter::All) {
+                        Ok(compiled) => {
+                            assert!(
+                                within_budget,
+                                "compile succeeded when compiled_budget() returned None"
+                            );
+                            let synth = compiled.bindings().len() - compiled.task_order().len();
+                            if 1 + dag.len() + synth <= symbiote_context::MAX_CONTEXT_ITEMS {
+                                let transitive_w1 =
+                                    assert_plan_scales_across_capacities(&dag, 1, 303);
+                                assert!(transitive_w1 > 0);
+                            }
+                        }
+                        Err(
+                            err @ (symbiote_plan::CompileError::PlaceLimitExceeded { .. }
+                            | symbiote_plan::CompileError::TransitionLimitExceeded { .. }
+                            | symbiote_plan::CompileError::InputPortLimitExceeded { .. }
+                            | symbiote_plan::CompileError::OutputPortLimitExceeded { .. }),
+                        ) => {
+                            assert!(
+                                !within_budget,
+                                "unexpected capacity failure when compiled_budget() succeeded: {err:?}"
+                            );
+                        }
+                        Err(
+                            err @ (symbiote_plan::CompileError::EmptySubgraph { .. }
+                            | symbiote_plan::CompileError::Transition(_)
+                            | symbiote_plan::CompileError::PetriNet(_)
+                            | symbiote_plan::CompileError::WorkflowNet(_)),
+                        ) => {
+                            assert_eq!(
+                                format!("unexpected live plan.yaml compile failure: {err:?}"),
+                                ""
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wiring_oracle_rejects_reversed_plan_join_input_port_order() {
+        let yaml = "\
+tasks:
+- id: T-LEFT
+  title: Left leaf
+  status: pending
+- id: T-RIGHT
+  title: Right leaf
+  status: pending
+";
+        let parsed = yaml.parse::<symbiote_plan::TaskGraph>();
+        assert!(parsed.is_ok());
+        if let Ok(graph) = parsed {
+            let compiled = graph.compile(PlanFilter::All);
+            assert!(compiled.is_ok());
+            if let Ok(compiled) = compiled {
+                assert!(compiled.has_plan_join());
+                let expected_leaves = super::super::expected_plan_leaves(&graph);
+                assert!(super::super::verify_compiled_plan_wiring(
+                    compiled.workflow(),
+                    &compiled,
+                    &expected_leaves,
+                ));
+                // Reversing the graph-derived leaf order fails even when binding and ports agree.
+                let mut reversed_expected = expected_leaves.clone();
+                reversed_expected.reverse();
+                assert!(!super::super::verify_compiled_plan_wiring(
+                    compiled.workflow(),
+                    &compiled,
+                    &reversed_expected,
+                ));
+
+                let join_info = compiled
+                    .bindings()
+                    .values()
+                    .find(|b| b.kind() == symbiote_plan::PlanStepKind::PlanJoin)
+                    .map(|b| (b.transition_id(), b.capability_id()));
+                assert!(join_info.is_some());
+                if let Some((join_tr_id, join_cap)) = join_info {
+                    let net = compiled.workflow().net();
+                    let mut mutated_transitions = Vec::new();
+                    for tr in net.transitions() {
+                        if tr.id() == join_tr_id {
+                            let mut reversed_inputs = tr.inputs().to_vec();
+                            reversed_inputs.reverse();
+                            let rebuilt = symbiote_petri::Transition::try_atomic(
+                                tr.id(),
+                                reversed_inputs,
+                                tr.outputs().to_vec(),
+                                join_cap,
+                            );
+                            assert!(rebuilt.is_ok());
+                            if let Ok(rebuilt) = rebuilt {
+                                mutated_transitions.push(rebuilt);
+                            }
+                        } else {
+                            mutated_transitions.push(tr.clone());
+                        }
+                    }
+                    let mutated_net = symbiote_petri::PetriNet::try_new(
+                        net.places().to_vec(),
+                        mutated_transitions,
+                    );
+                    assert!(mutated_net.is_ok());
+                    if let Ok(mutated_net) = mutated_net {
+                        let mutated_wf = symbiote_petri::WorkflowNet::try_new(
+                            mutated_net,
+                            compiled.workflow().entry(),
+                            compiled.workflow().exit(),
+                            Vec::new(),
+                        );
+                        assert!(mutated_wf.is_ok());
+                        if let Ok(mutated_wf) = mutated_wf {
+                            assert!(!super::super::verify_compiled_plan_wiring(
+                                &mutated_wf,
+                                &compiled,
+                                &expected_leaves,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_trip_equality_detects_single_field_title_mutation() {
+        let graph = super::super::generate_random_task_graph(7);
+        assert!(graph.is_some());
+        if let Some(original) = graph {
+            let yaml = super::super::render_task_graph_yaml(&original, 7);
+            let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
+            assert_eq!(parsed.as_ref().ok(), Some(&original));
+
+            let mutated = yaml.replacen("Plan task 0", "Mutated task 0", 1);
+            assert_ne!(mutated, yaml);
+            let mutated_parsed: Result<symbiote_plan::TaskGraph, _> = mutated.parse();
+            assert!(mutated_parsed.as_ref().is_ok_and(|g| g != &original));
+        }
+    }
+
+    #[test]
+    fn round_trips_null_tokens_and_unicode_line_separators_across_all_fields() {
+        use core::str::FromStr as _;
+        use symbiote_plan::{
+            PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus,
+            TaskTitle, TaskWorktreePath,
+        };
+
+        let built = (|| -> Option<TaskGraph> {
+            let id_null = TaskId::from_str("null").ok()?;
+            let id_title_null = TaskId::from_str("Null").ok()?;
+            let id_upper_null = TaskId::from_str("NULL").ok()?;
+
+            let t1 = PlanTask::new(
+                id_null.clone(),
+                TaskTitle::from_str("null").ok()?,
+                TaskStatus::Pending,
+            )
+            .with_description(
+                TaskDescription::from_str("a\u{0085}b\u{2028}c\u{2029}d\r\ne\tf\\\"q").ok()?,
+            )
+            .with_git_branch(TaskBranch::from_str("null").ok()?)
+            .with_git_worktree_path(TaskWorktreePath::from_str("~").ok()?)
+            .with_assignee(TaskAssignee::from_str("NULL").ok()?);
+
+            let t2 = PlanTask::new(
+                id_title_null.clone(),
+                TaskTitle::from_str("feat: build # ok").ok()?,
+                TaskStatus::Active,
+            )
+            .with_description(TaskDescription::from_str("null").ok()?)
+            .with_depends_on(vec![id_null.clone()])
+            .with_git_branch(TaskBranch::from_str("Null").ok()?)
+            .with_git_worktree_path(TaskWorktreePath::from_str("NULL").ok()?)
+            .with_assignee(TaskAssignee::from_str("~").ok()?);
+
+            let t3 =
+                PlanTask::new(id_upper_null, TaskTitle::from_str("~").ok()?, TaskStatus::Error)
+                    .with_description(TaskDescription::from_str("line1\rline2").ok()?)
+                    .with_depends_on(vec![id_null, id_title_null])
+                    .with_git_branch(TaskBranch::from_str("feat: a # b").ok()?)
+                    .with_git_worktree_path(TaskWorktreePath::from_str("wt/a: b").ok()?)
+                    .with_assignee(TaskAssignee::from_str("user: 1").ok()?);
+
+            TaskGraph::try_new(vec![t1, t2, t3]).ok()
+        })();
+
+        assert!(built.is_some());
+        if let Some(original) = built {
+            for seed in 0u64..32 {
+                let yaml = super::super::render_task_graph_yaml(&original, seed);
+                let parsed: Result<TaskGraph, _> = yaml.parse();
+                assert_eq!(
+                    parsed.as_ref().ok(),
+                    Some(&original),
+                    "round-trip failed for seed {seed}: {parsed:?}\n{yaml}"
+                );
+            }
+        }
+    }
+}
