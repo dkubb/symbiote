@@ -57,5 +57,10 @@ proptest = { version = "1.6", default-features = false, features = ["std"] }
 name = "runtime_scenarios"
 path = "tests/integration/runtime_scenarios.rs"
 
+[[test]]
+name              = "persisted_shape_snapshot"
+path              = "tests/integration/persisted_shape_snapshot.rs"
+required-features = ["serde"]
+
 [lints]
 workspace = true

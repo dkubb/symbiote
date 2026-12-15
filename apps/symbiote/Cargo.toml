@@ -28,6 +28,10 @@ path = "tests/integration/app_scenarios.rs"
 name = "resume_base_path"
 path = "tests/integration/resume_base_path.rs"
 
+[[test]]
+name = "persisted_shape_snapshot"
+path = "tests/integration/persisted_shape_snapshot.rs"
+
 [dependencies]
 clap                 = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde                = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
