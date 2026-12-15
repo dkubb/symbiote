@@ -1,0 +1,422 @@
+//! Subprocess runner and workspace Cargo / docs / deny / RTI command drivers.
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::coverage;
+
+fn resolve_rti_mutants_bin(repo_root: &Path, override_value: Option<String>) -> Option<String> {
+    if let Some(value) = override_value.filter(|value| !value.trim().is_empty()) {
+        return Some(value);
+    }
+    let parent = repo_root.parent()?;
+    for profile in ["release", "debug"] {
+        let candidate =
+            parent.join("verus-mutants/target").join(profile).join("cargo-verus-mutants");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn rti_env_vars_with(
+    toolchain_override: Option<String>,
+    mutants_bin: Option<String>,
+) -> Vec<(&'static str, String)> {
+    // Out-of-line `#[path = "../tests/property/<mod>.rs"]` modules make
+    // `proptest`'s default `SourceParallel` failure persistence resolve
+    // `proptest-regressions/../tests/property/<mod>.txt`, writing files into
+    // `tests/property/` whenever a property test kills a mutant and causing
+    // `rti`'s workspace watcher to abort as superseded.
+    //
+    // Also default `RTI_COVERAGE_TOOLCHAIN` to the workspace's pinned nightly
+    // coverage toolchain (`>= 1.100.1` MSRV) so `rti`'s instrumented build does
+    // not fall back to an older host nightly rejected by `rust-version`.
+    let coverage_toolchain = toolchain_override
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| coverage::DEFAULT_COVERAGE_TOOLCHAIN.to_owned());
+    let mut envs = vec![
+        ("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned()),
+        ("RTI_COVERAGE_TOOLCHAIN", coverage_toolchain),
+    ];
+    if let Some(bin) = mutants_bin.filter(|value| !value.trim().is_empty()) {
+        envs.push(("RTI_MUTANTS", bin));
+    }
+    envs
+}
+
+fn rti_env_vars(repo_root: &Path) -> Vec<(&'static str, String)> {
+    let toolchain_override = env::var("RTI_COVERAGE_TOOLCHAIN").ok();
+    let mutants_bin = resolve_rti_mutants_bin(repo_root, env::var("RTI_MUTANTS").ok());
+    rti_env_vars_with(toolchain_override, mutants_bin)
+}
+
+pub(crate) fn run_rti(
+    repo_root: &Path,
+    all_functions: bool,
+    extra_args: &[String],
+) -> Result<(), String> {
+    let rti_bin = env::var("RTI_BIN").unwrap_or_else(|_| "rti".to_owned());
+    let mut owned_args = vec!["--coverage".to_owned(), "--mutate".to_owned()];
+    if all_functions {
+        owned_args.push("--all-functions".to_owned());
+    }
+    owned_args.extend(extra_args.iter().cloned());
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let envs = rti_env_vars(repo_root);
+    run_status(repo_root, &rti_bin, &arg_refs, &envs)
+}
+
+pub(crate) fn run_status(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.current_dir(repo_root).args(args).stdin(Stdio::inherit());
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let status = command.status().map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+    if !status.success() {
+        return Err(format!("`{program} {}` exited with {status}", args.join(" ")));
+    }
+    Ok(())
+}
+
+pub(crate) const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars", "routing"];
+pub(crate) const ISOLATED_LIB_CHECK_FEATURES: &[&str] = &["serde", "schemars", "routing"];
+
+pub(crate) fn run_check(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
+    let unified_features = discover_unified_check_features(repo_root)?;
+    if !unified_features.is_empty() {
+        let joined = unified_features.join(",");
+        run_status(
+            repo_root,
+            "cargo",
+            &["check", "--workspace", "--all-targets", "--features", &joined],
+            &[],
+        )?;
+    }
+    for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
+        run_status(
+            repo_root,
+            "cargo",
+            &["check", "-p", &package, "--lib", "--no-default-features", "--features", feature],
+            &[],
+        )?;
+    }
+    run_status(
+        repo_root,
+        "cargo",
+        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
+        &[],
+    )
+}
+
+pub(crate) fn discover_isolated_lib_feature_checks(
+    repo_root: &Path,
+) -> Result<Vec<(String, &'static str)>, String> {
+    let mut checks = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let pkg_dir = entry.path();
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            if !manifest_path.is_file() || !pkg_dir.join("src/lib.rs").is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            checks
+                .extend(collect_isolated_manifest_features(&content, ISOLATED_LIB_CHECK_FEATURES)?);
+        }
+    }
+    checks.sort();
+    Ok(checks)
+}
+
+pub(crate) fn discover_isolated_schemars_test_packages(
+    repo_root: &Path,
+) -> Result<Vec<String>, String> {
+    let mut packages = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let pkg_dir = entry.path();
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            let has_schema_tests = pkg_dir.join("tests/integration/schema_tests.rs").is_file()
+                || pkg_dir.join("tests/schema_tests.rs").is_file();
+            if !manifest_path.is_file() || !has_schema_tests {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            let table = parse_manifest_table(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+            if table_has_feature(&table, "schemars") {
+                let name = table_package_name(&table).ok_or_else(|| {
+                    format!("missing package name in `{}`", manifest_path.display())
+                })?;
+                packages.push(name);
+            }
+        }
+    }
+    packages.sort();
+    Ok(packages)
+}
+
+pub(crate) fn collect_isolated_manifest_features(
+    cargo_toml: &str,
+    feature_names: &[&'static str],
+) -> Result<Vec<(String, &'static str)>, String> {
+    let table = parse_manifest_table(cargo_toml)?;
+    let matching: Vec<&'static str> = feature_names
+        .iter()
+        .copied()
+        .filter(|&feature| table_has_feature(&table, feature))
+        .collect();
+    if matching.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = table_package_name(&table)
+        .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
+    Ok(matching.into_iter().map(|feature| (name.clone(), feature)).collect())
+}
+
+pub(crate) fn discover_unified_check_features(repo_root: &Path) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let manifest_path = entry.path().join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            flags.extend(collect_manifest_feature_flags(&content, UNIFIED_CHECK_FEATURES)?);
+        }
+    }
+    flags.sort();
+    Ok(flags)
+}
+
+pub(crate) fn collect_manifest_feature_flags(
+    cargo_toml: &str,
+    feature_names: &[&str],
+) -> Result<Vec<String>, String> {
+    let table = parse_manifest_table(cargo_toml)?;
+    let matching: Vec<&str> = feature_names
+        .iter()
+        .copied()
+        .filter(|&feature| table_has_feature(&table, feature))
+        .collect();
+    if matching.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = table_package_name(&table)
+        .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
+    Ok(matching.into_iter().map(|feature| format!("{name}/{feature}")).collect())
+}
+
+pub(crate) fn run_fmt_check(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
+    run_status(
+        repo_root,
+        "cargo",
+        &["fmt", "--manifest-path", "xtask/Cargo.toml", "--", "--check"],
+        &[],
+    )
+}
+
+pub(crate) fn run_lint(repo_root: &Path) -> Result<(), String> {
+    run_status(
+        repo_root,
+        "cargo",
+        &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+        &[],
+    )?;
+    run_status(
+        repo_root,
+        "cargo",
+        &["clippy", "--manifest-path", "xtask/Cargo.toml", "--all-targets", "--", "-D", "warnings"],
+        &[],
+    )
+}
+
+fn has_library_crates(repo_root: &Path) -> bool {
+    let crates_dir = repo_root.join("crates");
+    fs::read_dir(&crates_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| entry.path().join("src/lib.rs").is_file())
+    })
+}
+
+pub(crate) fn plan_test_invocations(
+    unified_features: &[String],
+    isolated_schemars_packages: &[String],
+    has_libs: bool,
+) -> Vec<Vec<String>> {
+    let mut commands = vec![vec![
+        "nextest".to_owned(),
+        "run".to_owned(),
+        "--workspace".to_owned(),
+        "--all-targets".to_owned(),
+    ]];
+    if !unified_features.is_empty() {
+        let joined = unified_features.join(",");
+        commands.push(vec![
+            "nextest".to_owned(),
+            "run".to_owned(),
+            "--workspace".to_owned(),
+            "--all-targets".to_owned(),
+            "--features".to_owned(),
+            joined,
+        ]);
+    }
+    for package in isolated_schemars_packages {
+        commands.push(vec![
+            "nextest".to_owned(),
+            "run".to_owned(),
+            "-p".to_owned(),
+            package.clone(),
+            "--no-default-features".to_owned(),
+            "--features".to_owned(),
+            "schemars".to_owned(),
+            "--test".to_owned(),
+            "schema_tests".to_owned(),
+        ]);
+    }
+    if has_libs {
+        commands.push(vec!["test".to_owned(), "--workspace".to_owned(), "--doc".to_owned()]);
+        if !unified_features.is_empty() {
+            let joined = unified_features.join(",");
+            commands.push(vec![
+                "test".to_owned(),
+                "--workspace".to_owned(),
+                "--doc".to_owned(),
+                "--features".to_owned(),
+                joined,
+            ]);
+        }
+    }
+    commands.push(vec![
+        "nextest".to_owned(),
+        "run".to_owned(),
+        "--manifest-path".to_owned(),
+        "xtask/Cargo.toml".to_owned(),
+        "--config-file".to_owned(),
+        ".config/nextest.toml".to_owned(),
+    ]);
+    commands
+}
+
+pub(crate) fn run_test(repo_root: &Path) -> Result<(), String> {
+    let unified_features = discover_unified_check_features(repo_root)?;
+    let isolated_schemars = discover_isolated_schemars_test_packages(repo_root)?;
+    let has_libs = has_library_crates(repo_root);
+    for args in plan_test_invocations(&unified_features, &isolated_schemars, has_libs) {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_status(repo_root, "cargo", &arg_refs, &[])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_docs(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "mado", &["check", "."], &[])
+}
+
+pub(crate) fn run_doc_build(repo_root: &Path) -> Result<(), String> {
+    run_status(
+        repo_root,
+        "cargo",
+        &["doc", "--no-deps", "--workspace"],
+        &[("RUSTDOCFLAGS", "-D warnings".to_owned())],
+    )
+}
+
+const DENY_INVOCATIONS: &[&[&str]] = &[
+    &["deny", "check"],
+    &["deny", "--manifest-path", "xtask/Cargo.toml", "--config", ".cargo/deny.toml", "check"],
+];
+
+pub(crate) fn run_deny(repo_root: &Path) -> Result<(), String> {
+    run_deny_with(repo_root, run_status)
+}
+
+pub(crate) fn run_deny_with<F>(repo_root: &Path, mut runner: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &str, &[&str], &[(&str, String)]) -> Result<(), String>,
+{
+    for args in DENY_INVOCATIONS {
+        runner(repo_root, "cargo", args, &[])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_manifest_table(cargo_toml: &str) -> Result<toml::Table, String> {
+    toml::from_str(cargo_toml).map_err(|err| format!("invalid Cargo.toml: {err}"))
+}
+
+pub(crate) fn table_package_name(table: &toml::Table) -> Option<String> {
+    table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn table_has_feature(table: &toml::Table, feature_name: &str) -> bool {
+    table
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|features| features.contains_key(feature_name))
+}
+
+pub(crate) fn table_has_verus_verify(table: &toml::Table) -> bool {
+    table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(toml::Value::as_table)
+        .and_then(|meta| meta.get("verus"))
+        .and_then(toml::Value::as_table)
+        .and_then(|verus| verus.get("verify"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+}
+
+#[cfg(test)]
+pub(crate) fn has_manifest_feature(cargo_toml: &str, feature_name: &str) -> bool {
+    parse_manifest_table(cargo_toml).is_ok_and(|table| table_has_feature(&table, feature_name))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_package_name(cargo_toml: &str) -> Option<String> {
+    parse_manifest_table(cargo_toml).ok().and_then(|table| table_package_name(&table))
+}
