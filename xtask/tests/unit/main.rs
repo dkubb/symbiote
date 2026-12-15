@@ -145,13 +145,20 @@ fn discovers_verus_packages_via_structured_toml_metadata() -> Result<(), String>
             "crates/disabled/Cargo.toml",
             "[package]\nname = \"symbiote-disabled\"\n[package.metadata.verus]\nverify = false\n[package.metadata.other]\nverify = true\n",
         )?;
+    dir.write(
+        "apps/symbiote/Cargo.toml",
+        "[package]\nname = \"symbiote\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
     assert_eq!(
         discover_verus_packages(&dir.path),
-        Ok(vec![VerusPackage {
-            name: "symbiote-dotted".to_owned(),
-            has_serde: true,
-            has_routing: false,
-        }])
+        Ok(vec![
+            VerusPackage { name: "symbiote".to_owned(), has_serde: false, has_routing: false },
+            VerusPackage {
+                name: "symbiote-dotted".to_owned(),
+                has_serde: true,
+                has_routing: false,
+            },
+        ])
     );
 
     dir.write("crates/broken/Cargo.toml", "[package\nname = \"oops\"\n")?;

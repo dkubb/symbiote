@@ -2842,29 +2842,32 @@ fn table_has_verus_verify(table: &toml::Table) -> bool {
 }
 
 fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
-    let crates_dir = repo_root.join("crates");
-    if !crates_dir.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut packages = Vec::new();
-    let entries = fs::read_dir(&crates_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", crates_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
-        let manifest_path = entry.path().join("Cargo.toml");
-        if !manifest_path.is_file() {
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
             continue;
         }
-        let content = fs::read_to_string(&manifest_path)
-            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-        let table = parse_manifest_table(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
-        if table_has_verus_verify(&table) {
-            let name = table_package_name(&table)
-                .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
-            let has_serde = table_has_feature(&table, "serde");
-            let has_routing = table_has_feature(&table, "routing");
-            packages.push(VerusPackage { name, has_serde, has_routing });
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let manifest_path = entry.path().join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            let table = parse_manifest_table(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+            if table_has_verus_verify(&table) {
+                let name = table_package_name(&table).ok_or_else(|| {
+                    format!("missing package name in `{}`", manifest_path.display())
+                })?;
+                let has_serde = table_has_feature(&table, "serde");
+                let has_routing = table_has_feature(&table, "routing");
+                packages.push(VerusPackage { name, has_serde, has_routing });
+            }
         }
     }
     packages.sort();
