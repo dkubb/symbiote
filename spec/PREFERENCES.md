@@ -208,12 +208,24 @@ Verus gates over time. Every ratified entry carries structured provenance
     process runners and spawners, HTTP transports, and file-backed stores) to an
     explicit allowlist of composition roots. Non-root library and application
     code must accept injected port traits, enforced mechanically by
-    `cargo xtask verify`.
-    - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`).
-    - `enforcement_owner`: `xtask verify` (`check_port_parity`,
+    `cargo xtask verify`. Intra-crate internal ports (`OsCgroupV2Fs` confined to
+    `pub(crate)` with a private unit field and private constructor in
+    `crates/symbiote-adapter-cli/src/cgroup.rs`, plus the five spawned-handle
+    concrete ports with private fields and zero public constructors) are
+    enforced directly by `rustc`; cross-crate concrete ports constructed by
+    `apps/symbiote` and `crates/symbiote-sim` cannot be isolated solely via
+    module visibility or sealed tokens because Rust lacks cross-crate friend
+    visibility and Cargo unifies feature flags across workspace members, so
+    `syn`-based scanning in `xtask/src/verify_checks/composition_root/` remains
+    required.
+    - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`; visibility
+      and sealed-token trial settled in
+      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`).
+    - `enforcement_owner`: `type` (intra-crate visibility on `OsCgroupV2Fs` and
+      private handle constructors) and `xtask verify` (`check_port_parity`,
       `check_composition_root_isolation`) (`active`).
-    - `Revisit when:` Rust module visibility or sealed composition-root tokens
-      make concrete port construction outside composition roots a compile error.
+    - `Revisit when:` Rust adds cross-crate visibility scoping (friend crates)
+      or composition roots absorb all concrete real-world port implementations.
 
 ## 3. Code Quality and Tooling
 
@@ -237,15 +249,23 @@ Verus gates over time. Every ratified entry carries structured provenance
       (`active`).
     - `Revisit when:` Symbiote intentionally diverges from `vs-next` repo
       conventions and ratifies a standalone baseline.
-- **Automate preferences via `dylint`:** Candidate custom rules observed during
-    execution are logged in task handoffs and promoted into `dylint` lints with
-    auto-fixes wherever safe.
+- **Automate preferences via `xtask verify`, Clippy, and `ast-grep` (`dylint`
+    retired):** Candidate custom rules observed during execution are logged in
+    task handoffs and promoted into built-in Clippy lints, `cargo xtask verify`
+    (`syn` AST, manifest, and documentation ratchets), or
+    `cargo xtask primitive-audit` (`ast-grep` structural rules). `dylint` was
+    formally retired in `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION` because
+    custom `rustc_private` dynamic-library lints add nightly ABI pinning and
+    cross-platform build overhead that `xtask verify`, Clippy, and `ast-grep`
+    already enforce deterministically on the pinned stable MSRV.
     - `origin_task`: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`
-      (ratified in `20f0b849`).
-    - `enforcement_owner`: `prose/rubric` (`active`); workspace `dylint` harness
-      (`planned (T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION)`).
-    - `Revisit when:` `dylint` is either adopted in CI or formally retired in
-      favor of `xtask verify` and built-in Clippy lints.
+      (ratified in `20f0b849`; `dylint` formally retired in
+      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`).
+    - `enforcement_owner`: `clippy`, `xtask verify`, `xtask primitive-audit`,
+      and `prose/rubric` (`active`).
+    - `Revisit when:` a workspace-wide rule genuinely requires `rustc` type- or
+      HIR-resolution information that `syn`, `ast-grep`, and built-in Clippy
+      lints cannot express cleanly.
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
     Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
     fail automatically once the underlying issue is removed.
