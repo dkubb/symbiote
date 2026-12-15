@@ -1,8 +1,5 @@
 //! Bounded `verin` domain types for `symbiote-scheduler`.
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::View;
-
 /// Maximum admitted in-flight `Job` count per `Session` in `1..=1024`.
 ///
 /// Zero is invalid because a `Session` must admit at least one `Job` to make

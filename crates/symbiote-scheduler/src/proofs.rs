@@ -2,10 +2,8 @@
 //! for `symbiote-scheduler`.
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{View, int};
+use vstd::prelude::int;
 
-#[cfg(verus_keep_ghost)]
-use crate::domain::BlockedCounts;
 use crate::domain::{
     AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
     DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
@@ -284,7 +282,7 @@ verin::verus! {
     {
     }
 
-    /// Prove that `DispositionKind::Blocked` guarantees non-empty [`BlockedCounts`] preconditions.
+    /// Prove that `DispositionKind::Blocked` guarantees non-empty [`crate::domain::BlockedCounts`] preconditions.
     pub proof fn blocked_disposition_guarantees_non_empty_counts(
         created_queue: CreatedQueueState,
         available_capacity: int,
@@ -304,7 +302,7 @@ verin::verus! {
                 ready_work,
             ) == DispositionKind::Blocked,
         ensures
-            BlockedCounts::spec_non_empty(admitted, created),
+            crate::domain::BlockedCounts::spec_non_empty(admitted, created),
     {
     }
 
