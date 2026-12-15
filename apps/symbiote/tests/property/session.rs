@@ -37,6 +37,79 @@ mod cli_exit_code {
     }
 }
 
+mod app_error {
+    use super::*;
+    use crate::cli::CliParseError;
+    use crate::session::BudgetStopResumability;
+
+    mod cli_exit_code {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_returns_non_success_code_matching_resumability(
+                resumable in any::<bool>(),
+                is_tick in any::<bool>(),
+                ticks in 1usize..=10_000,
+                polls in 1usize..=172_800,
+            ) {
+                let resumability = if resumable {
+                    BudgetStopResumability::Resumable
+                } else {
+                    BudgetStopResumability::Transient
+                };
+                let expected = if resumable {
+                    CliExitCode::ResumableStop
+                } else {
+                    CliExitCode::Failure
+                };
+                if is_tick {
+                    if let Some(Ok(limit)) =
+                        core::num::NonZeroUsize::new(ticks).map(MaxTicks::try_new)
+                    {
+                        let err = AppError::TickBudgetExceeded { limit, resumability };
+                        prop_assert_eq!(err.cli_exit_code(), expected);
+                        prop_assert!(!err.cli_exit_code().is_success());
+                    }
+                } else if let Some(Ok(limit)) = core::num::NonZeroUsize::new(polls)
+                    .map(crate::cli::MaxBlockedPolls::try_new)
+                {
+                    let err = AppError::BlockedPollBudgetExceeded { limit, resumability };
+                    prop_assert_eq!(err.cli_exit_code(), expected);
+                    prop_assert!(!err.cli_exit_code().is_success());
+                }
+                let parse_err = AppError::from(CliParseError::MissingSubcommand);
+                prop_assert_eq!(parse_err.cli_exit_code(), CliExitCode::Usage);
+                let in_doubt = AppError::JobsInDoubt(crate::plan_runner::InDoubtJobList::default());
+                prop_assert_eq!(in_doubt.cli_exit_code(), CliExitCode::InDoubt);
+                let halted = AppError::SessionHalted(HaltKind::Idle);
+                prop_assert_eq!(halted.cli_exit_code(), CliExitCode::Failure);
+            }
+        }
+    }
+
+    mod exit_code {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_cli_exit_code_as_u8(resumable in any::<bool>()) {
+                let resumability = if resumable {
+                    BudgetStopResumability::Resumable
+                } else {
+                    BudgetStopResumability::Transient
+                };
+                let err = AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<1>(),
+                    resumability,
+                };
+                prop_assert_eq!(err.exit_code(), err.cli_exit_code().as_u8());
+                prop_assert_ne!(err.exit_code(), 0);
+            }
+        }
+    }
+}
+
 mod event_count {
     use super::*;
 

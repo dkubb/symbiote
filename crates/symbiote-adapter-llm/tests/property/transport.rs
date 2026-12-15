@@ -30,6 +30,35 @@ mod http_status_code {
 mod fake_http_transport {
     use super::*;
 
+    mod push_json_ok {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enqueues_http_200_preserving_any_bounded_body(raw in "[a-zA-Z0-9{}:\", _-]{0,64}") {
+                if let (Ok(url), Ok(req_body), Ok(resp_body)) = (
+                    EndpointUrl::from_str("https://api.example.com/responses"),
+                    HttpBody::from_str("{}"),
+                    HttpResponseBody::try_new(raw),
+                ) {
+                    let mut transport = FakeHttpTransport::new();
+                    transport.push_json_ok(resp_body.clone());
+                    prop_assert_eq!(transport.remaining(), 1);
+                    let req = HttpRequest {
+                        url,
+                        headers: HttpHeaders::empty(),
+                        body: req_body,
+                        timeout_secs: TimeoutSecs::const_new::<10>(),
+                    };
+                    prop_assert_eq!(
+                        transport.post_json(&req),
+                        Ok(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body })
+                    );
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn replays_all_responses_in_fifo_order(

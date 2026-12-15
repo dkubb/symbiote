@@ -182,6 +182,140 @@ mod app_error {
         assert!(idle_msg.contains("idle"));
     }
 
+    mod cli_exit_code {
+        use super::*;
+        use crate::{
+            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
+            EXIT_CODE_USAGE,
+        };
+
+        #[test]
+        fn classifies_every_app_error_variant_to_its_closed_exit_code() {
+            let cases = [
+                (
+                    AppError::from(CliParseError::MissingSubcommand),
+                    CliExitCode::Usage,
+                    EXIT_CODE_USAGE,
+                ),
+                (
+                    AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<10>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    },
+                    CliExitCode::ResumableStop,
+                    EXIT_CODE_RESUMABLE_STOP,
+                ),
+                (
+                    AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<10>(),
+                        resumability: BudgetStopResumability::Transient,
+                    },
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::BlockedPollBudgetExceeded {
+                        limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    },
+                    CliExitCode::ResumableStop,
+                    EXIT_CODE_RESUMABLE_STOP,
+                ),
+                (
+                    AppError::BlockedPollBudgetExceeded {
+                        limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
+                        resumability: BudgetStopResumability::Transient,
+                    },
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::JobsInDoubt(crate::plan_runner::InDoubtJobList::default()),
+                    CliExitCode::InDoubt,
+                    EXIT_CODE_IN_DOUBT,
+                ),
+                (
+                    AppError::from(SimError::TickBudgetExceeded { limit: 4 }),
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::from(RuntimeError::Kernel(KernelError::SessionNotStarted)),
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::MissingConfig("OPENRESPONSES_MODEL"),
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::InvalidConfig { field: "base_url", detail: "bad".to_owned() },
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (AppError::SessionHalted(HaltKind::Stuck), CliExitCode::Failure, EXIT_CODE_FAILURE),
+                (
+                    AppError::from(symbiote_plan::PlanParseError::MissingTasksSection),
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::from(symbiote_plan::CompileError::EmptySubgraph {
+                        filter: symbiote_plan::PlanFilter::Runnable,
+                    }),
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+                (
+                    AppError::Io { operation: "read", detail: "err".to_owned() },
+                    CliExitCode::Failure,
+                    EXIT_CODE_FAILURE,
+                ),
+            ];
+            for (err, expected_code, expected_byte) in cases {
+                assert_eq!(err.cli_exit_code(), expected_code);
+                assert_eq!(err.exit_code(), expected_byte);
+            }
+            if let Err(ver_err) = symbiote_runtime::FormatVersion::decode_optional(
+                symbiote_runtime::PersistedArtifactKind::PlanBindings,
+                Some(2),
+            ) {
+                let err = AppError::UnsupportedFormatVersion(ver_err);
+                assert_eq!(err.cli_exit_code(), CliExitCode::Failure);
+                assert_eq!(err.exit_code(), EXIT_CODE_FAILURE);
+            }
+        }
+    }
+
+    mod exit_code {
+        use super::*;
+        use crate::{
+            EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_USAGE,
+        };
+
+        #[test]
+        fn delegates_to_cli_exit_code_as_u8() {
+            assert_eq!(
+                AppError::from(CliParseError::MissingSubcommand).exit_code(),
+                EXIT_CODE_USAGE
+            );
+            assert_eq!(
+                AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<1>(),
+                    resumability: BudgetStopResumability::Resumable,
+                }
+                .exit_code(),
+                EXIT_CODE_RESUMABLE_STOP
+            );
+            assert_eq!(
+                AppError::JobsInDoubt(crate::plan_runner::InDoubtJobList::default()).exit_code(),
+                EXIT_CODE_IN_DOUBT
+            );
+            assert_eq!(AppError::SessionHalted(HaltKind::Idle).exit_code(), EXIT_CODE_FAILURE);
+        }
+    }
+
     #[test]
     fn cli_exit_code_closed_set_and_event_count_accessors_preserve_invariants() {
         use verin::ClosedSet as _;

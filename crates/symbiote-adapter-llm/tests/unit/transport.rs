@@ -250,6 +250,27 @@ mod transport_error {
 mod fake_http_transport {
     use super::*;
 
+    mod push_json_ok {
+        use super::*;
+
+        #[test]
+        fn enqueues_http_200_response_with_bounded_body() {
+            let mut transport = FakeHttpTransport::new();
+            let checked = sample_request(vec![], r#"{"a":1}"#)
+                .zip(try_body(r#"{"id":"ok_1"}"#))
+                .map(|(req, body)| {
+                    transport.push_json_ok(body.clone());
+                    assert_eq!(transport.remaining(), 1);
+                    assert_eq!(
+                        transport.post_json(&req),
+                        Ok(HttpResponse { status_code: HttpStatusCode::OK, body })
+                    );
+                    assert_eq!(transport.remaining(), 0);
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
     #[test]
     fn replays_scripted_responses_and_records_requests() {
         let mut transport = FakeHttpTransport::new();
