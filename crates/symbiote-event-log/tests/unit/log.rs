@@ -33,6 +33,92 @@ fn compute_next_depth_handles_wide_fan_in_without_stack_overflow() {
     assert_eq!(compute_next_depth(&wide), None);
 }
 
+mod event_log {
+    mod admit_with_persist {
+        use super::super::super::{Accepted, EventLog};
+        use crate::{CausalRecord, EventId, Proposal, Refusal};
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SimpleRecord {
+            causes: Vec<EventId>,
+        }
+
+        impl CausalRecord for SimpleRecord {
+            fn causes(&self) -> &[EventId] {
+                &self.causes
+            }
+        }
+
+        fn run_once(
+            log: &mut EventLog<SimpleRecord>,
+            id: EventId,
+            causes: Vec<EventId>,
+            fail_domain: bool,
+            fail_persist: bool,
+        ) -> Result<Result<Accepted<SimpleRecord>, Refusal<&'static str>>, &'static str> {
+            log.admit_with_persist(
+                Proposal::new(id, SimpleRecord { causes }),
+                |_, _| if fail_domain { Err("domain_err") } else { Ok(()) },
+                |_| if fail_persist { Err("persist_err") } else { Ok(()) },
+            )
+        }
+
+        #[test]
+        fn exercises_all_accept_refusal_capacity_and_persist_error_paths()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let id1 = EventId::try_new(1, 1)?;
+            let id2 = EventId::try_new(1, 2)?;
+            let id3 = EventId::try_new(1, 3)?;
+            let id4 = EventId::try_new(1, 4)?;
+            let id5 = EventId::try_new(1, 5)?;
+            let missing = EventId::try_new(9, 9)?;
+
+            let mut log = EventLog::with_limits(4, 2);
+
+            assert_eq!(run_once(&mut log, id1, Vec::new(), false, true), Err("persist_err"));
+            assert!(!log.contains_accepted(id1));
+
+            assert!(matches!(run_once(&mut log, id1, Vec::new(), false, false), Ok(Ok(_))));
+            assert!(log.contains_accepted(id1));
+
+            assert_eq!(
+                run_once(&mut log, id1, Vec::new(), false, true),
+                Ok(Err(Refusal::RepeatedAcceptedId(id1)))
+            );
+
+            assert_eq!(run_once(&mut log, id2, Vec::new(), true, true), Err("persist_err"));
+            assert!(!log.contains_rejected(id2));
+
+            assert_eq!(
+                run_once(&mut log, id2, Vec::new(), true, false),
+                Ok(Err(Refusal::DomainRejected("domain_err")))
+            );
+            assert!(log.contains_rejected(id2));
+
+            assert_eq!(run_once(&mut log, id3, vec![missing], false, true), Err("persist_err"));
+            assert!(!log.contains_rejected(id3));
+
+            assert_eq!(
+                run_once(&mut log, id3, vec![missing], false, false),
+                Ok(Err(Refusal::MissingCause(missing)))
+            );
+            assert!(log.contains_rejected(id3));
+
+            assert_eq!(
+                run_once(&mut log, id4, Vec::new(), true, false),
+                Ok(Err(Refusal::CapacityExceeded))
+            );
+
+            assert_eq!(
+                run_once(&mut log, id5, vec![missing], false, false),
+                Ok(Err(Refusal::CapacityExceeded))
+            );
+
+            Ok(())
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 mod event_log_id_snapshot {
     mod deserialize {
@@ -108,6 +194,9 @@ mod event_log_id_snapshot {
                         .err()
                         .is_some_and(|e| e.to_string().contains("a sequence of at most"))
                 );
+
+                let bad_elem = r#"{"accepted":["not-an-event-id"],"rejected":[]}"#;
+                assert!(serde_json::from_str::<EventLogIdSnapshot>(bad_elem).is_err());
             }
 
             #[test]
