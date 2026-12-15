@@ -422,7 +422,7 @@ mod os_cgroup_v2_fs {
         #[test]
         fn performs_real_temp_dir_lifecycle_without_unsafe() {
             let fs = OsCgroupV2Fs::new();
-            assert_eq!(fs, OsCgroupV2Fs);
+            assert_eq!(fs, OsCgroupV2Fs::new());
             let Some(temp) = TempCgroupDir::new() else {
                 return;
             };

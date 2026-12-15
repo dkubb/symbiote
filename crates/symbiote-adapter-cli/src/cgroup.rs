@@ -668,18 +668,25 @@ pub trait CgroupV2Fs: Send + Sync {
 }
 
 /// Production [`CgroupV2Fs`] backed directly by [`std::fs`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct OsCgroupV2Fs;
+///
+/// Confined to `pub(crate)` with a private unit field and private constructor
+/// so external crates and sibling modules cannot construct real-world cgroup
+/// filesystem access outside [`crate::cgroup`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OsCgroupV2Fs(());
 
+#[cfg(any(target_os = "linux", test))]
 impl OsCgroupV2Fs {
     /// Construct the production [`OsCgroupV2Fs`] port.
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    const fn new() -> Self {
+        Self(())
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl CgroupV2Fs for OsCgroupV2Fs {
     fn create_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
         std::fs::create_dir(leaf_dir)
