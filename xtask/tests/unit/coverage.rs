@@ -1,9 +1,9 @@
 use std::ffi::{OsStr, OsString};
 
 use super::{
-    AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, build_command_specs,
-    decode_report_stdout, evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
-    resolve_coverage_toolchain,
+    AxisCounts, CoverageMode, CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN,
+    build_command_specs, decode_report_stdout, evaluate_gate, format_report, parse_llvm_cov_totals,
+    parse_mode, resolve_coverage_toolchain,
 };
 
 fn sample_json(
@@ -53,9 +53,13 @@ fn parses_strict_and_report_only_modes_and_rejects_unknown_flags() {
 
 #[test]
 fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
-    assert_eq!(resolve_coverage_toolchain(None), Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()));
     assert_eq!(
-        resolve_coverage_toolchain(Some(OsStr::new("nightly-2026-11-01"))),
+        resolve_coverage_toolchain(None).map(CoverageToolchain::into_inner),
+        Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned())
+    );
+    assert_eq!(
+        resolve_coverage_toolchain(Some(OsStr::new("nightly-2026-11-01")))
+            .map(CoverageToolchain::into_inner),
         Ok("nightly-2026-11-01".to_owned())
     );
     assert!(resolve_coverage_toolchain(Some(OsStr::new(""))).is_err());
@@ -127,16 +131,18 @@ fn passes_strict_gate_when_all_four_axes_are_non_vacuous_and_have_zero_misses() 
     let totals = parse_llvm_cov_totals(&nightly_full)?;
     assert_eq!(
         totals,
-        CoverageTotals {
-            regions: AxisCounts { count: 488, covered: 488, missed: 0 },
-            functions: AxisCounts { count: 58, covered: 58, missed: 0 },
-            lines: AxisCounts { count: 286, covered: 286, missed: 0 },
-            branches: AxisCounts { count: 42, covered: 42, missed: 0 },
-        }
+        CoverageTotals::new(
+            AxisCounts::try_new(488, 488, 0).map_err(|e| e.to_string())?,
+            AxisCounts::try_new(58, 58, 0).map_err(|e| e.to_string())?,
+            AxisCounts::try_new(286, 286, 0).map_err(|e| e.to_string())?,
+            AxisCounts::try_new(42, 42, 0).map_err(|e| e.to_string())?,
+        )
     );
     assert_eq!(evaluate_gate(totals, CoverageMode::Strict), Ok(()));
 
-    let rendered = format_report(totals, CoverageMode::Strict, DEFAULT_COVERAGE_TOOLCHAIN);
+    let toolchain = CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned())
+        .map_err(|e| e.to_string())?;
+    let rendered = format_report(totals, CoverageMode::Strict, &toolchain);
     assert!(rendered.contains("mode=strict"));
     assert!(rendered.contains(DEFAULT_COVERAGE_TOOLCHAIN));
     assert!(rendered.contains("100.00%"));
@@ -154,6 +160,8 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
         ("lines", sample_json((100, 100, 0), (20, 20), (0, 0), (10, 10, 0))),
         ("branches", sample_json((100, 100, 0), (20, 20), (80, 80), (0, 0, 0))),
     ];
+    let toolchain =
+        CoverageToolchain::try_new("nightly-2026-12-09".to_owned()).map_err(|e| e.to_string())?;
 
     for (axis_name, payload) in cases {
         let totals = parse_llvm_cov_totals(&payload)?;
@@ -166,7 +174,7 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
                 "expected vacuous failure for {axis_name} in mode={mode:?}, got: {err:?}"
             );
         }
-        let rendered = format_report(totals, CoverageMode::ReportOnly, "nightly-2026-12-09");
+        let rendered = format_report(totals, CoverageMode::ReportOnly, &toolchain);
         assert!(rendered.contains("0.00% (vacuous)"));
     }
     Ok(())

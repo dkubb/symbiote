@@ -187,7 +187,7 @@ fn collects_unified_check_features_excluding_verus() {
 }
 
 #[test]
-fn aggregates_dst_coverage_per_production_crate() {
+fn aggregates_dst_coverage_per_production_crate() -> Result<(), String> {
     let sample = "\
 Filename                                  Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover\n\
 ------------------------------------------------------------------------------------------------------------------------------------------------------------\n\
@@ -201,16 +201,14 @@ TOTAL                                         600                70    88.33%   
     assert_eq!(
         rows[0].1,
         CovCounts {
-            regions_total: 300,
-            regions_missed: 70,
-            functions_total: 30,
-            functions_missed: 7,
-            lines_total: 200,
-            lines_missed: 40,
+            regions: super::domain::AxisCounts::try_new(300, 230, 70).map_err(|e| e.to_string())?,
+            functions: super::domain::AxisCounts::try_new(30, 23, 7).map_err(|e| e.to_string())?,
+            lines: super::domain::AxisCounts::try_new(200, 160, 40).map_err(|e| e.to_string())?,
         }
     );
-    assert_eq!(CovCounts::format_pct(200, 40), "80.00%");
-    assert_eq!(CovCounts::format_pct(0, 0), "100.00%");
+    assert_eq!(rows[0].1.lines.format_dst_pct(), "80.00%");
+    assert_eq!(super::domain::AxisCounts::zero().format_dst_pct(), "100.00%");
+    Ok(())
 }
 
 fn dst_cov_base(tail: &[&str]) -> Vec<String> {

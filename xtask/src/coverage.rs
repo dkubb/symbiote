@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+pub use crate::domain::{AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals};
+
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
 pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 
@@ -23,64 +25,6 @@ pub enum CoverageMode {
     /// Print the coverage summary without failing on missed counts.
     #[verin(wire = "report-only")]
     ReportOnly,
-}
-
-/// Coverage counts for one LLVM-cov metric axis.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct AxisCounts {
-    /// Total instrumented items on this axis.
-    pub count: u64,
-    /// Covered items on this axis.
-    pub covered: u64,
-    /// Missed items on this axis (`count - covered`, or `notcovered` when higher).
-    pub missed: u64,
-}
-
-impl AxisCounts {
-    const fn add(&mut self, other: Self) {
-        self.count += other.count;
-        self.covered += other.covered;
-        self.missed += other.missed;
-    }
-
-    fn format_pct(self) -> String {
-        if self.count == 0 {
-            return "0.00% (vacuous)".to_owned();
-        }
-        let bps = u128::from(self.covered).saturating_mul(10_000) / u128::from(self.count);
-        let whole = bps / 100;
-        let frac = bps % 100;
-        format!("{whole}.{frac:02}%")
-    }
-}
-
-/// Four-axis workspace totals parsed from `cargo llvm-cov --branch --json --summary-only`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct CoverageTotals {
-    /// Region coverage totals.
-    pub regions: AxisCounts,
-    /// Function coverage totals.
-    pub functions: AxisCounts,
-    /// Line coverage totals.
-    pub lines: AxisCounts,
-    /// Branch coverage totals measured via nightly `--branch` instrumentation.
-    pub branches: AxisCounts,
-}
-
-impl CoverageTotals {
-    const fn add(&mut self, other: Self) {
-        self.regions.add(other.regions);
-        self.functions.add(other.functions);
-        self.lines.add(other.lines);
-        self.branches.add(other.branches);
-    }
-
-    const fn has_misses(self) -> bool {
-        self.regions.missed > 0
-            || self.functions.missed > 0
-            || self.lines.missed > 0
-            || self.branches.missed > 0
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,7 +162,7 @@ fn run_with_cargo(
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
 
     let (clean_spec, test_spec, report_spec) =
-        build_command_specs_with(cargo_program, &toolchain, extra_envs);
+        build_command_specs_with(cargo_program, toolchain.as_str(), extra_envs);
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
@@ -232,27 +176,22 @@ fn run_with_cargo(
     evaluate_gate(totals, mode)
 }
 
-fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<String, String> {
+fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<CoverageToolchain, String> {
     match override_value {
-        None => Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()),
+        None => CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()).map_err(|err| {
+            format!("invalid default toolchain `{DEFAULT_COVERAGE_TOOLCHAIN}`: {err}")
+        }),
         Some(raw_os) => {
             let raw = raw_os.to_str().ok_or_else(|| {
                 format!(
                     "invalid `{COVERAGE_TOOLCHAIN_ENV}` value: expected valid UTF-8 toolchain identifier"
                 )
             })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 128
-                || !trimmed
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(format!(
-                    "invalid `{COVERAGE_TOOLCHAIN_ENV}` value `{raw}`: expected non-empty toolchain identifier"
-                ));
-            }
-            Ok(trimmed.to_owned())
+            CoverageToolchain::try_new(raw.to_owned()).map_err(|err| {
+                format!(
+                    "invalid `{COVERAGE_TOOLCHAIN_ENV}` value `{raw}`: expected non-empty toolchain identifier ({err})"
+                )
+            })
         }
     }
 }
@@ -271,38 +210,34 @@ fn parse_mode(extra_args: &[String]) -> Result<CoverageMode, String> {
 }
 
 fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
-    let mut vacuous = Vec::new();
-    for (label, axis) in [
-        ("regions", totals.regions),
-        ("functions", totals.functions),
-        ("lines", totals.lines),
-        ("branches", totals.branches),
-    ] {
-        if axis.count == 0 {
-            vacuous.push(format!("{label}: 0 instrumented"));
+    if !totals.is_non_vacuous() {
+        let mut vacuous = Vec::new();
+        for &kind in CoverageAxis::members() {
+            if !totals.axis(kind).is_non_vacuous() {
+                vacuous.push(format!("{}: 0 instrumented", kind.as_str()));
+            }
         }
-    }
-    if !vacuous.is_empty() {
         return Err(format!(
             "coverage gate failed: vacuous zero-count axis detected ({}); ensure a nightly toolchain supporting `--branch` is active via `{COVERAGE_TOOLCHAIN_ENV}`",
             vacuous.join(", ")
         ));
     }
 
-    if mode == CoverageMode::ReportOnly || !totals.has_misses() {
+    if mode == CoverageMode::ReportOnly || totals.passes_strict() {
         return Ok(());
     }
 
     let mut failed = Vec::new();
-    for (label, axis) in [
-        ("regions", totals.regions),
-        ("functions", totals.functions),
-        ("lines", totals.lines),
-        ("branches", totals.branches),
-    ] {
-        if axis.missed > 0 {
-            failed
-                .push(format!("{label}: {} missed ({}/{})", axis.missed, axis.covered, axis.count));
+    for &kind in CoverageAxis::members() {
+        let axis = totals.axis(kind);
+        if axis.has_misses() {
+            failed.push(format!(
+                "{}: {} missed ({}/{})",
+                kind.as_str(),
+                axis.missed_count(),
+                axis.covered_count(),
+                axis.total_count()
+            ));
         }
     }
 
@@ -312,12 +247,17 @@ fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), Strin
     ))
 }
 
-fn format_report(totals: CoverageTotals, mode: CoverageMode, toolchain: &str) -> String {
+fn format_report(
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    toolchain: &CoverageToolchain,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "=== WORKSPACE COVERAGE SUMMARY (mode={}, toolchain={toolchain}) ===",
-        mode.as_str()
+        "=== WORKSPACE COVERAGE SUMMARY (mode={}, toolchain={}) ===",
+        mode.as_str(),
+        toolchain.as_str(),
     );
     let _ = writeln!(
         out,
@@ -325,18 +265,15 @@ fn format_report(totals: CoverageTotals, mode: CoverageMode, toolchain: &str) ->
         "Axis", "Total", "Covered", "Missed", "Cover"
     );
     let _ = writeln!(out, "{}", "-".repeat(62));
-    for (name, axis) in [
-        ("Regions", totals.regions),
-        ("Functions", totals.functions),
-        ("Lines", totals.lines),
-        ("Branches", totals.branches),
-    ] {
+    for &kind in CoverageAxis::members() {
+        let axis = totals.axis(kind);
         let _ = writeln!(
             out,
-            "{name:<12} {:>10} {:>10} {:>10} {:>16}",
-            axis.count,
-            axis.covered,
-            axis.missed,
+            "{:<12} {:>10} {:>10} {:>10} {:>16}",
+            kind.display_name(),
+            axis.total_count(),
+            axis.covered_count(),
+            axis.missed_count(),
             axis.format_pct(),
         );
     }
@@ -365,38 +302,45 @@ fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
             .get("totals")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| "missing `totals` object in llvm-cov `data` entry".to_owned())?;
-        let parsed = CoverageTotals {
-            regions: parse_axis(totals_obj, "regions")?,
-            functions: parse_axis(totals_obj, "functions")?,
-            lines: parse_axis(totals_obj, "lines")?,
-            branches: parse_axis(totals_obj, "branches")?,
-        };
-        combined.add(parsed);
+        let parsed = CoverageTotals::new(
+            parse_axis(totals_obj, CoverageAxis::Regions)?,
+            parse_axis(totals_obj, CoverageAxis::Functions)?,
+            parse_axis(totals_obj, CoverageAxis::Lines)?,
+            parse_axis(totals_obj, CoverageAxis::Branches)?,
+        );
+        combined = combined
+            .checked_add(parsed)
+            .ok_or_else(|| "llvm-cov coverage totals overflowed u64".to_owned())?;
     }
     Ok(combined)
 }
 
-fn parse_axis(totals_obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<AxisCounts, String> {
+fn parse_axis(
+    totals_obj: &BTreeMap<String, JsonValue>,
+    axis: CoverageAxis,
+) -> Result<AxisCounts, String> {
+    let key = axis.as_str();
     let axis_obj = totals_obj
         .get(key)
         .and_then(JsonValue::as_object)
         .ok_or_else(|| format!("missing `{key}` object in llvm-cov `totals`"))?;
     let count = parse_u64_field(axis_obj, key, "count")?;
     let covered = parse_u64_field(axis_obj, key, "covered")?;
-    if covered > count {
-        return Err(format!("invalid `{key}` totals: covered ({covered}) exceeds count ({count})"));
-    }
-    let derived_missed = count - covered;
-    let missed = match axis_obj.get("notcovered") {
+    match axis_obj.get("notcovered") {
         Some(raw) => {
             let notcovered = raw.as_u64().ok_or_else(|| {
                 format!("invalid non-integer `{key}.notcovered` in llvm-cov JSON")
             })?;
-            derived_missed.max(notcovered)
+            AxisCounts::try_new(count, covered, notcovered).map_err(|err| {
+                format!(
+                    "invalid `{key}` totals (count={count}, covered={covered}, notcovered={notcovered}): {err}"
+                )
+            })
         }
-        None => derived_missed,
-    };
-    Ok(AxisCounts { count, covered, missed })
+        None => AxisCounts::from_count_and_covered(count, covered).ok_or_else(|| {
+            format!("invalid `{key}` totals: covered ({covered}) exceeds count ({count})")
+        }),
+    }
 }
 
 fn parse_u64_field(

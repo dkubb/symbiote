@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod coverage;
+mod domain;
 mod primitive_audit;
 mod verify_checks;
 
@@ -457,33 +458,22 @@ fn run_doc_build(repo_root: &Path) -> Result<(), String> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CovCounts {
-    regions_total: u64,
-    regions_missed: u64,
-    functions_total: u64,
-    functions_missed: u64,
-    lines_total: u64,
-    lines_missed: u64,
+    regions: domain::AxisCounts,
+    functions: domain::AxisCounts,
+    lines: domain::AxisCounts,
 }
 
 impl CovCounts {
-    const fn add(&mut self, other: Self) {
-        self.regions_total += other.regions_total;
-        self.regions_missed += other.regions_missed;
-        self.functions_total += other.functions_total;
-        self.functions_missed += other.functions_missed;
-        self.lines_total += other.lines_total;
-        self.lines_missed += other.lines_missed;
-    }
-
-    fn format_pct(total: u64, missed: u64) -> String {
-        if total == 0 {
-            return "100.00%".to_owned();
+    fn add(&mut self, other: Self) {
+        if let Some(regions) = self.regions.checked_add(other.regions) {
+            self.regions = regions;
         }
-        let covered = total.saturating_sub(missed);
-        let bps = u128::from(covered).saturating_mul(10_000) / u128::from(total);
-        let whole = bps / 100;
-        let frac = bps % 100;
-        format!("{whole}.{frac:02}%")
+        if let Some(functions) = self.functions.checked_add(other.functions) {
+            self.functions = functions;
+        }
+        if let Some(lines) = self.lines.checked_add(other.lines) {
+            self.lines = lines;
+        }
     }
 }
 
@@ -499,12 +489,18 @@ fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, CovCounts)> {
         .next()
         .filter(|name| name.starts_with("symbiote-") && *name != "symbiote-sim")?;
     let counts = CovCounts {
-        regions_total: cols[1].parse().ok()?,
-        regions_missed: cols[2].parse().ok()?,
-        functions_total: cols[4].parse().ok()?,
-        functions_missed: cols[5].parse().ok()?,
-        lines_total: cols[7].parse().ok()?,
-        lines_missed: cols[8].parse().ok()?,
+        regions: domain::AxisCounts::from_count_and_missed(
+            cols[1].parse().ok()?,
+            cols[2].parse().ok()?,
+        )?,
+        functions: domain::AxisCounts::from_count_and_missed(
+            cols[4].parse().ok()?,
+            cols[5].parse().ok()?,
+        )?,
+        lines: domain::AxisCounts::from_count_and_missed(
+            cols[7].parse().ok()?,
+            cols[8].parse().ok()?,
+        )?,
     };
     Some((crate_name.to_owned(), counts))
 }
@@ -899,20 +895,20 @@ fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), Strin
         println!(
             "{:<24} {:>10} {:>10} {:>10}",
             name,
-            CovCounts::format_pct(counts.regions_total, counts.regions_missed),
-            CovCounts::format_pct(counts.functions_total, counts.functions_missed),
-            CovCounts::format_pct(counts.lines_total, counts.lines_missed),
+            counts.regions.format_dst_pct(),
+            counts.functions.format_dst_pct(),
+            counts.lines.format_dst_pct(),
         );
     }
     println!("{}", "-".repeat(58));
     println!(
         "{:<24} {:>10} {:>10} {:>10}  (lines: {}/{})",
         "TOTAL",
-        CovCounts::format_pct(total.regions_total, total.regions_missed),
-        CovCounts::format_pct(total.functions_total, total.functions_missed),
-        CovCounts::format_pct(total.lines_total, total.lines_missed),
-        total.lines_total.saturating_sub(total.lines_missed),
-        total.lines_total,
+        total.regions.format_dst_pct(),
+        total.functions.format_dst_pct(),
+        total.lines.format_dst_pct(),
+        total.lines.covered_count(),
+        total.lines.total_count(),
     );
     Ok(())
 }
