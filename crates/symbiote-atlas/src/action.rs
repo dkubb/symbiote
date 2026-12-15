@@ -5,9 +5,6 @@ use alloc::string::String;
 use core::fmt;
 use core::num::NonZeroU32;
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::View;
-
 /// Maximum LLM token budget permitted on one `ModelRoute` (`2_000_000`).
 pub const MAX_TOKEN_BUDGET: u32 = 2_000_000;
 

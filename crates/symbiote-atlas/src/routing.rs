@@ -5,10 +5,8 @@ use core::fmt;
 
 use symbiote_petri::{TransitionBody, WorkflowNet};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View, int, nat, seq};
+use vstd::prelude::{Seq, int, nat, seq};
 
-#[cfg(verus_keep_ghost)]
-use crate::action::NativeTransition;
 use crate::action::{
     CapabilityClass, MAX_TOKEN_BUDGET, ModelName, NativeOperation, ProviderFamily, TokenBudget,
     WorkflowAction,
@@ -340,7 +338,7 @@ verin::verus! {
         }
     }
 
-    /// Prove that converting any `WorkflowAction` at `idx` to a [`NativeTransition`]
+    /// Prove that converting any `WorkflowAction` at `idx` to a [`crate::action::NativeTransition`]
     /// preserves or strictly reduces `spec_actions_budget`.
     ///
     /// When `actions[idx]` is [`WorkflowAction::Llm`], the resulting budget is
@@ -349,7 +347,7 @@ verin::verus! {
         policy: RoutingPolicy,
         actions: Seq<WorkflowAction>,
         idx: int,
-        replacement: NativeTransition,
+        replacement: crate::action::NativeTransition,
     )
         requires
             0 <= idx < actions.len(),
