@@ -148,6 +148,15 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
     }
 }
 
+fn rti_env_vars() -> Vec<(&'static str, String)> {
+    // Out-of-line `#[path = "../tests/property/<mod>.rs"]` modules make
+    // `proptest`'s default `SourceParallel` failure persistence resolve
+    // `proptest-regressions/../tests/property/<mod>.txt`, writing files into
+    // `tests/property/` whenever a property test kills a mutant and causing
+    // `rti`'s workspace watcher to abort as superseded.
+    vec![("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned())]
+}
+
 fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Result<(), String> {
     let rti_bin = env::var("RTI_BIN").unwrap_or_else(|_| "rti".to_owned());
     let mut owned_args = vec!["--coverage".to_owned(), "--mutate".to_owned()];
@@ -156,7 +165,8 @@ fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Resu
     }
     owned_args.extend(extra_args.iter().cloned());
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    run_status(repo_root, &rti_bin, &arg_refs, &[])
+    let envs = rti_env_vars();
+    run_status(repo_root, &rti_bin, &arg_refs, &envs)
 }
 
 pub(crate) fn run_status(

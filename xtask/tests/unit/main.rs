@@ -1843,3 +1843,11 @@ fn tcb_manifest_verifies_zero_escape_policy_crate_parity_and_linkage_tiers() -> 
 
     Ok(())
 }
+
+#[test]
+fn rti_env_disables_proptest_failure_persistence() {
+    assert_eq!(
+        super::rti_env_vars(),
+        vec![("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned())]
+    );
+}
