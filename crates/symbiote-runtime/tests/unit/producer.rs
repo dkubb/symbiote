@@ -97,6 +97,27 @@ mod provider_name {
         assert!(ProviderName::try_new("bad space".to_owned()).is_err());
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserializes_valid_json_and_rejects_invalid_wire_values() {
+        assert_eq!(
+            serde_json::from_str::<ProviderName>(r#""  codex-1  ""#)
+                .ok()
+                .as_ref()
+                .map(ProviderName::as_str),
+            Some("codex-1")
+        );
+        assert_eq!(
+            serde_json::from_slice::<ProviderName>(br#""agy""#)
+                .ok()
+                .as_ref()
+                .map(ProviderName::as_str),
+            Some("agy")
+        );
+        assert!(serde_json::from_str::<ProviderName>(r#""BadProvider""#).is_err());
+        assert!(serde_json::from_str::<ProviderName>("123").is_err());
+    }
+
     mod first_byte {
         use super::*;
 
@@ -192,6 +213,13 @@ mod producer_descriptor {
                         let decoded: ProducerDescriptor =
                             serde_json::from_slice(&canonical).ok()?;
                         assert_eq!(decoded, desc);
+                        let canonical_str = core::str::from_utf8(&canonical).ok()?;
+                        assert_eq!(
+                            serde_json::from_str::<ProducerDescriptor>(canonical_str).ok().as_ref(),
+                            Some(&desc)
+                        );
+                        assert!(serde_json::from_str::<ProducerDescriptor>("{}").is_err());
+                        assert!(serde_json::from_str::<ProducerDescriptor>("not-json").is_err());
                     }
                     assert_eq!(
                         ArtifactDigest::from_bytes(&canonical).ok(),

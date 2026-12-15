@@ -56,7 +56,12 @@ mod probe_json_format_version {
                 ));
             }
 
-            for malformed in [b"{truncated".as_slice(), b"[1,2]".as_slice(), b"42".as_slice()] {
+            for malformed in [
+                b"{truncated".as_slice(),
+                b"[1,2]".as_slice(),
+                b"42".as_slice(),
+                br#"{"format_version":}"#.as_slice(),
+            ] {
                 assert!(matches!(
                     probe_json_format_version(malformed, artifact),
                     Err(FormatVersionProbeError::MalformedJson(_))

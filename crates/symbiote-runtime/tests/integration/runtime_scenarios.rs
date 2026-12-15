@@ -4518,12 +4518,16 @@ mod durable_persistence_scenarios {
             let mut mem_big = InMemoryEventLogStore::new();
             let oversized_ascii = "z".repeat(20 * 1024 * 1024);
             let oversized_ctrl = "\u{0001}".repeat(1024 * 1024);
+            let oversized_escaped = "\"\\\n\t".repeat(300 * 1024);
             let id_ascii = EventId::try_new(9, 1).ok()?;
             let id_ctrl = EventId::try_new(9, 2).ok()?;
+            let id_escaped = EventId::try_new(9, 3).ok()?;
             assert_eq!(mem_big.persist_rejected(id_ascii, &oversized_ascii), Ok(()));
             assert_eq!(file_big.persist_rejected(id_ascii, &oversized_ascii), Ok(()));
             assert_eq!(mem_big.persist_rejected(id_ctrl, &oversized_ctrl), Ok(()));
             assert_eq!(file_big.persist_rejected(id_ctrl, &oversized_ctrl), Ok(()));
+            assert_eq!(mem_big.persist_rejected(id_escaped, &oversized_escaped), Ok(()));
+            assert_eq!(file_big.persist_rejected(id_escaped, &oversized_escaped), Ok(()));
             assert_eq!(mem_big.rejected_reasons(), file_big.rejected_reasons());
             Some(())
         })();

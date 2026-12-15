@@ -217,6 +217,7 @@ mod worker_port {
         worker.reports.push_back(WorkerReport::Started { job });
 
         assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+        assert_eq!(worker.current_epoch_millis(), None);
         assert_eq!(worker.unacknowledged_report(), None);
         assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
         assert_eq!(worker.session_binding(), None);
@@ -383,6 +384,34 @@ mod per_job_report_orderer {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn exhausts_sequence_at_max_and_keeps_restore_monotonic() {
+            let job = JobId::const_new::<9>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.acknowledge(job);
+            assert_eq!(orderer.last_acknowledged_seq(job), None);
+
+            orderer.restore_job(job, JobReportSeq::MAX);
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::MAX));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.next_expected_seq(job), None);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::InDoubt { job },
+                }),
+                Err(crate::ReportOrderError::SequenceExhausted { job })
+            );
+            orderer.restore_job(job, JobReportSeq::MAX);
+            assert_eq!(orderer.next_expected_seq(job), None);
         }
     }
 
@@ -729,6 +758,9 @@ mod per_job_report_orderer {
             assert!(orderer.has_pending_for_job(j1));
             assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j1 }));
             assert!(orderer.has_pending_for_job(j1));
+            // Acknowledging a different job must leave j1's unacknowledged report intact.
+            orderer.acknowledge(j2);
+            assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::Started { job: j1 }));
             orderer.acknowledge(j1);
             assert!(orderer.has_pending_for_job(j1));
             assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: j1 }));
@@ -759,6 +791,17 @@ mod per_job_report_orderer {
             assert!(!orderer.has_any_pending());
         }
     }
+
+    mod default {
+        use super::*;
+
+        #[test]
+        fn constructs_empty_orderer() {
+            let orderer = PerJobReportOrderer::<u8>::default();
+            assert!(!orderer.has_tracked_jobs());
+            assert!(!orderer.has_any_pending());
+        }
+    }
 }
 
 mod ordered_worker_port {
@@ -774,10 +817,14 @@ mod ordered_worker_port {
         cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
         deadline: Option<symbiote_kernel::EpochMillis>,
         now_epoch: Option<symbiote_kernel::EpochMillis>,
+        reject_dispatch: bool,
     }
 
     impl WorkerPort<u8> for StubWorker {
         fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+            if self.reject_dispatch {
+                return Err(WorkerError::DispatchRejected("stub rejected".to_owned()));
+            }
             Ok(())
         }
 
@@ -1056,6 +1103,80 @@ mod ordered_worker_port {
                     let none_port = OrderedWorkerPort::new(StubWorker::default());
                     assert_eq!(none_port.current_epoch_millis(), None);
                 }
+            }
+        }
+
+        mod dispatch {
+            use super::*;
+
+            #[test]
+            fn propagates_dispatch_rejection_without_tracking_job() {
+                let job = JobId::const_new::<11>();
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
+                };
+                let mut failing = OrderedWorkerPort::new(StubWorker {
+                    reject_dispatch: true,
+                    ..StubWorker::default()
+                });
+                assert_eq!(
+                    failing.dispatch(dispatched),
+                    Err(WorkerError::DispatchRejected("stub rejected".to_owned()))
+                );
+                assert!(!failing.orderer().is_job_tracked(job));
+            }
+        }
+
+        mod send_cancel {
+            use super::*;
+
+            #[test]
+            fn forwards_cancel_and_tokenized_cancel_to_inner_worker() {
+                let job = JobId::const_new::<11>();
+                let checked = symbiote_event_log::EventId::try_new(1, 5).ok().map(|token| {
+                    let mut port = OrderedWorkerPort::new(StubWorker::default());
+                    port.send_cancel(job);
+                    port.send_cancel_with_token(job, token);
+                    assert_eq!(port.inner().cancels, vec![(job, None), (job, Some(token))]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod poll_report {
+            use super::*;
+
+            #[test]
+            fn returns_ready_report_and_acknowledges_it_immediately() {
+                let job = JobId::const_new::<11>();
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
+                };
+                let mut port = OrderedWorkerPort::new(StubWorker::default());
+                assert_eq!(port.dispatch(dispatched), Ok(()));
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(
+                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<1>(),
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                assert_eq!(port.unacknowledged_report(), None);
+                assert_eq!(
+                    port.orderer().last_acknowledged_seq(job),
+                    Some(JobReportSeq::const_new::<1>())
+                );
+                assert_eq!(port.poll_report(), None);
             }
         }
     }

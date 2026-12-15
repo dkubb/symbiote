@@ -130,6 +130,7 @@ mod clock_port {
                 EpochMillis::from_millis(1_700_000_000_000),
             ));
             let clock_ref: &ManualClock = &anchored;
+            assert_eq!(ClockPort::now(&clock_ref), MonotonicInstant::from_millis(100));
             assert_eq!(
                 ClockPort::now_epoch_millis(&anchored),
                 EpochMillis::from_millis(1_700_000_000_100)
@@ -137,6 +138,12 @@ mod clock_port {
             assert_eq!(
                 ClockPort::now_epoch_millis(&clock_ref),
                 EpochMillis::from_millis(1_700_000_000_100)
+            );
+            ClockPort::sleep(&clock_ref, Duration::from_millis(25));
+            assert_eq!(ClockPort::now(&clock_ref), MonotonicInstant::from_millis(125));
+            assert_eq!(
+                ClockPort::now_epoch_millis(&clock_ref),
+                EpochMillis::from_millis(1_700_000_000_125)
             );
         }
     }
@@ -202,6 +209,24 @@ mod manual_clock {
             assert_eq!(clock.advance_millis(400), MonotonicInstant::from_millis(500));
             assert_eq!(clock.now(), MonotonicInstant::from_millis(500));
             assert_eq!(clock.now_epoch_millis(), origin.saturating_add_millis(500));
+        }
+
+        #[test]
+        fn preserves_exact_sum_under_concurrent_advances() {
+            let clock = Arc::new(ManualClock::new());
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let shared = Arc::clone(&clock);
+                handles.push(std::thread::spawn(move || {
+                    for _ in 0..2_000 {
+                        let _ = shared.advance_millis(1);
+                    }
+                }));
+            }
+            for handle in handles {
+                assert!(handle.join().is_ok());
+            }
+            assert_eq!(clock.now(), MonotonicInstant::from_millis(8_000));
         }
     }
 

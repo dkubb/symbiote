@@ -524,4 +524,78 @@ mod in_memory_event_log_store {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn persist_accepted_rejects_causal_depth_mismatch() {
+        let checked = (|| -> Option<()> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+            let wf = Transition::try_atomic(
+                t1,
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()
+            .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+            .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+            let mut state = ExecutionState::new();
+            let start = state
+                .apply(Proposal::new(
+                    EventId::try_new(1, 1).ok()?,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .ok()?;
+            let _created = state
+                .apply(Proposal::new(
+                    EventId::try_new(1, 2).ok()?,
+                    Command::CreateJob {
+                        scope: symbiote_kernel::ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: t1,
+                        selected_indices: vec![0],
+                    },
+                ))
+                .ok()?;
+            let submitted = state
+                .apply(Proposal::new(
+                    EventId::try_new(1, 3).ok()?,
+                    Command::SubmitJob {
+                        job: JobId::const_new::<1>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                ))
+                .ok()?;
+
+            // Seed a store with a depth-0 root event carrying EventId (1, 2),
+            // which `submitted` (depth 2) declares as its causal parent.
+            let fake_parent_at_depth_0 = sample_accepted(2)?;
+            assert_eq!(start.depth().as_u32(), 0);
+            assert_eq!(submitted.depth().as_u32(), 2);
+            let mut store = InMemoryEventLogStore::new();
+            assert_eq!(store.persist_accepted(&fake_parent_at_depth_0), Ok(()));
+            assert!(matches!(
+                store.persist_accepted(&submitted),
+                Err(StoreError::Backend(ref msg)) if msg.contains("causal depth mismatch")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn bound_rejected_reason_counts_two_byte_json_escapes() {
+        let mut reason = String::from("\"\\\u{08}\u{0c}\n\r\t");
+        reason.push_str(&"x".repeat(800_000));
+        let bounded = super::super::bound_rejected_reason(&reason);
+        assert_eq!(bounded, reason.as_str());
+    }
 }

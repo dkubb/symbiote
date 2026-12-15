@@ -156,6 +156,7 @@ mod artifact_status {
             }
         }
         assert!(serde_json::from_str::<ArtifactStatus>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<ArtifactStatus>("42").is_err());
     }
 }
 
@@ -229,6 +230,7 @@ mod tick_kind {
             }
         }
         assert!(serde_json::from_str::<TickKind>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<TickKind>("42").is_err());
     }
 }
 
@@ -274,6 +276,7 @@ mod tick_mode {
             }
         }
         assert!(serde_json::from_str::<TickMode>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<TickMode>("42").is_err());
     }
 }
 
@@ -325,6 +328,7 @@ mod worker_job_ownership {
             }
         }
         assert!(serde_json::from_str::<WorkerJobOwnership>("\"other\"").is_err());
+        assert!(serde_json::from_str::<WorkerJobOwnership>("42").is_err());
     }
 }
 
@@ -734,6 +738,7 @@ mod worker_retention_state {
             }
         }
         assert!(serde_json::from_str::<WorkerRetentionState>("\"other\"").is_err());
+        assert!(serde_json::from_str::<WorkerRetentionState>("42").is_err());
     }
 }
 
@@ -771,9 +776,23 @@ mod log_tail_health {
         assert_eq!(LogTailHealth::verus_from_index(2), None);
         assert!(LogTailHealth::parse("unknown").is_err());
     }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        for &health in LogTailHealth::members() {
+            let encoded = serde_json::to_string(&health).ok();
+            let decoded = encoded.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            assert_eq!(decoded, Some(health));
+        }
+        assert!(serde_json::from_str::<LogTailHealth>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<LogTailHealth>("42").is_err());
+    }
 }
 
 mod job_report_seq {
+    use core::str::FromStr;
+
     use super::super::JobReportSeq;
 
     #[test]
@@ -784,6 +803,28 @@ mod job_report_seq {
         assert_eq!(JobReportSeq::MAX.next(), None);
         assert!(JobReportSeq::try_new(0).is_err());
         assert!(JobReportSeq::try_new(9_223_372_036_854_775_808).is_err());
+        assert_eq!(JobReportSeq::from_str("1"), Ok(JobReportSeq::INITIAL));
+        assert_eq!(JobReportSeq::from_str("9223372036854775807"), Ok(JobReportSeq::MAX));
+        assert!(JobReportSeq::from_str("0").is_err());
+        assert!(JobReportSeq::from_str("9223372036854775808").is_err());
+        assert!(JobReportSeq::from_str("not-a-number").is_err());
+    }
+}
+
+mod report_seq_disposition {
+    #[cfg(feature = "serde")]
+    use super::super::ReportSeqDisposition;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        for &disp in ReportSeqDisposition::members() {
+            let encoded = serde_json::to_string(&disp).ok();
+            let decoded = encoded.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            assert_eq!(decoded, Some(disp));
+        }
+        assert!(serde_json::from_str::<ReportSeqDisposition>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<ReportSeqDisposition>("42").is_err());
     }
 }
 
@@ -843,6 +884,18 @@ mod persisted_artifact_kind {
         assert_eq!(PersistedArtifactKind::verus_parse_bytes(b"unknown"), None);
         assert!(PersistedArtifactKind::parse("unknown").is_err());
     }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        for &kind in PersistedArtifactKind::members() {
+            let encoded = serde_json::to_string(&kind).ok();
+            let decoded = encoded.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            assert_eq!(decoded, Some(kind));
+        }
+        assert!(serde_json::from_str::<PersistedArtifactKind>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<PersistedArtifactKind>("42").is_err());
+    }
 }
 
 mod format_version {
@@ -858,6 +911,11 @@ mod format_version {
         assert!(FormatVersion::try_new(3).is_err());
         assert!(FormatVersion::try_new(99).is_err());
         assert!(FormatVersion::try_new(u16::MAX).is_err());
+        assert_eq!(FormatVersion::from_str("0"), Ok(FormatVersion::LEGACY_V0));
+        assert_eq!(FormatVersion::from_str("1"), Ok(FormatVersion::V1));
+        assert_eq!(FormatVersion::from_str("2"), Ok(FormatVersion::CURRENT));
+        assert!(FormatVersion::from_str("3").is_err());
+        assert!(FormatVersion::from_str("abc").is_err());
         let _schema = FormatVersion::schema();
     }
 
