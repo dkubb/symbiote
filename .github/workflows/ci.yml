@@ -107,7 +107,7 @@ jobs:
         run: cargo xtask deny
 
   coverage:
-    name: Coverage Report (4-axis nightly llvm-cov)
+    name: Coverage Gate (4-axis nightly llvm-cov floor)
     runs-on: ubuntu-24.04
     env:
       NEXTEST_PROFILE: ci
@@ -137,7 +137,9 @@ jobs:
         uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-nextest@0.9.152
-      # Reports 4-axis (regions, functions, lines, branches) coverage on CI;
-      # switch to strict `cargo xtask coverage` once baseline 4-axis gaps close.
-      - name: Run cargo xtask coverage (--report-only)
-        run: cargo xtask coverage --report-only
+      # Enforces the checked-in 4-axis (regions, functions, lines, branches)
+      # regression floor on CI while `T-TEST-COVERAGE-100-BURNDOWN` drives
+      # missed counts to zero; switch to strict `cargo xtask coverage` once
+      # all 4-axis gaps close.
+      - name: Run cargo xtask coverage (--floor)
+        run: cargo xtask coverage --floor
