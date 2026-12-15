@@ -1869,9 +1869,30 @@ fn tcb_manifest_verifies_zero_escape_policy_crate_parity_and_linkage_tiers() -> 
 }
 
 #[test]
-fn rti_env_disables_proptest_failure_persistence() {
+fn rti_env_disables_proptest_failure_persistence_and_pins_coverage_toolchain() {
     assert_eq!(
-        super::rti_env_vars(),
-        vec![("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned())]
+        super::rti_env_vars_with(None, None),
+        vec![
+            ("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned()),
+            ("RTI_COVERAGE_TOOLCHAIN", super::coverage::DEFAULT_COVERAGE_TOOLCHAIN.to_owned()),
+        ]
+    );
+    assert_eq!(
+        super::rti_env_vars_with(Some("   ".to_owned()), Some(" ".to_owned())),
+        vec![
+            ("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned()),
+            ("RTI_COVERAGE_TOOLCHAIN", super::coverage::DEFAULT_COVERAGE_TOOLCHAIN.to_owned()),
+        ]
+    );
+    assert_eq!(
+        super::rti_env_vars_with(
+            Some("nightly-2026-12-15".to_owned()),
+            Some("/opt/bin/cargo-verus-mutants".to_owned()),
+        ),
+        vec![
+            ("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned()),
+            ("RTI_COVERAGE_TOOLCHAIN", "nightly-2026-12-15".to_owned()),
+            ("RTI_MUTANTS", "/opt/bin/cargo-verus-mutants".to_owned()),
+        ]
     );
 }

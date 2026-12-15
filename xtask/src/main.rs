@@ -153,13 +153,51 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
     }
 }
 
-fn rti_env_vars() -> Vec<(&'static str, String)> {
+fn resolve_rti_mutants_bin(repo_root: &Path, override_value: Option<String>) -> Option<String> {
+    if let Some(value) = override_value.filter(|value| !value.trim().is_empty()) {
+        return Some(value);
+    }
+    let parent = repo_root.parent()?;
+    for profile in ["release", "debug"] {
+        let candidate =
+            parent.join("verus-mutants/target").join(profile).join("cargo-verus-mutants");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn rti_env_vars_with(
+    toolchain_override: Option<String>,
+    mutants_bin: Option<String>,
+) -> Vec<(&'static str, String)> {
     // Out-of-line `#[path = "../tests/property/<mod>.rs"]` modules make
     // `proptest`'s default `SourceParallel` failure persistence resolve
     // `proptest-regressions/../tests/property/<mod>.txt`, writing files into
     // `tests/property/` whenever a property test kills a mutant and causing
     // `rti`'s workspace watcher to abort as superseded.
-    vec![("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned())]
+    //
+    // Also default `RTI_COVERAGE_TOOLCHAIN` to the workspace's pinned nightly
+    // coverage toolchain (`>= 1.100.1` MSRV) so `rti`'s instrumented build does
+    // not fall back to an older host nightly rejected by `rust-version`.
+    let coverage_toolchain = toolchain_override
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| coverage::DEFAULT_COVERAGE_TOOLCHAIN.to_owned());
+    let mut envs = vec![
+        ("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1".to_owned()),
+        ("RTI_COVERAGE_TOOLCHAIN", coverage_toolchain),
+    ];
+    if let Some(bin) = mutants_bin.filter(|value| !value.trim().is_empty()) {
+        envs.push(("RTI_MUTANTS", bin));
+    }
+    envs
+}
+
+fn rti_env_vars(repo_root: &Path) -> Vec<(&'static str, String)> {
+    let toolchain_override = env::var("RTI_COVERAGE_TOOLCHAIN").ok();
+    let mutants_bin = resolve_rti_mutants_bin(repo_root, env::var("RTI_MUTANTS").ok());
+    rti_env_vars_with(toolchain_override, mutants_bin)
 }
 
 fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Result<(), String> {
@@ -170,7 +208,7 @@ fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Resu
     }
     owned_args.extend(extra_args.iter().cloned());
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let envs = rti_env_vars();
+    let envs = rti_env_vars(repo_root);
     run_status(repo_root, &rti_bin, &arg_refs, &envs)
 }
 
