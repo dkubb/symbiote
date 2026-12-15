@@ -290,9 +290,8 @@ Verus gates over time. Every ratified entry carries structured provenance
        `toml` for `Cargo.toml`, `yaml-rust2` for YAML and frontmatter,
        `serde_json` for JSON, and `clap` for CLI arguments). Never parse nested
        or structured syntax with regular expressions or substring loops.
-    1. **Regular token, line, or pattern extraction in `xtask`:** Once
-       `regex-lite` is added (`planned (T-REFACTOR-XTASK-REGEX-LITE)`), default
-       to `regex-lite` compiled once via `std::sync::LazyLock<Regex>` instead of
+    1. **Regular token, line, or pattern extraction in `xtask`:** Default to
+       `regex-lite` compiled once via `std::sync::LazyLock<Regex>` instead of
        hand-rolled `chars()`, `find()`, or `split()` scanning loops. Follow
        `regex-review` rules: use explicit ASCII classes (`[0-9]`,
        `[A-Za-z0-9_]`) instead of ambiguous Unicode shorthands, anchor
@@ -306,8 +305,7 @@ Verus gates over time. Every ratified entry carries structured provenance
     - `origin_task`: `T-REFACTOR-XTASK-REGEX-LITE` (ratified by Dan for `xtask`
       scanner maintainability).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc` pre-context
-      and trailing review) (`active`); `xtask` `regex-lite` adoption
-      (`planned (T-REFACTOR-XTASK-REGEX-LITE)`).
+      and trailing review) and `xtask` `regex-lite` adoption (`active`).
     - `Revisit when:` `xtask` migrates to a parser combinator or a custom
       `dylint` rule mechanically flags multi-branch hand-rolled string scanners
       in `xtask`.
