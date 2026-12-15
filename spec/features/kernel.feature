@@ -253,3 +253,13 @@ Feature: Lowered Petri execution authority and replayable kernel state
       When Job A splices C1 before a subsequent sibling Job B fires T without proposing an expansion
       Then Job B's output Token lands directly on T's original outputs without executing C1
       And nested dynamic Splices, Composite Transitions, and unmatched guarded Tokens inside isolated continuations execute and replay cleanly
+
+  Rule: Job submission preserves optional content-addressed producer provenance through replay
+
+    @KERNEL-21
+    Scenario: Job submission admits and replays an optional content-addressed producer descriptor digest while preserving legacy wire decoding
+      Given a started Session with a Created Job in execution state
+      When Job submission admits a valid content-addressed ArtifactDigest for that Job
+      Then the accepted Job-submitted Fact and the derived Job state both retain the exact ArtifactDigest
+      And kernel replay reproduces the identical ArtifactDigest on the derived Job state
+      And a legacy Job-submitted Fact serialized without a producer descriptor digest decodes cleanly with absent producer provenance

@@ -5114,7 +5114,11 @@ mod durable_persistence_scenarios {
                 transition: tr,
                 selected_indices: vec![0],
             })?;
-            apply_both(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            apply_both(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
             apply_both(Command::MarkRunning { job })?;
             apply_both(Command::ReportSuccess {
                 job,
@@ -5129,7 +5133,11 @@ mod durable_persistence_scenarios {
             transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
         })?;
-        apply_both(Command::SubmitJob { job: j4, deadline_epoch_ms: None })?;
+        apply_both(Command::SubmitJob {
+            job: j4,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?;
         apply_both(Command::MarkRunning { job: j4 })?;
         Some((mem_store, contexts))
     }

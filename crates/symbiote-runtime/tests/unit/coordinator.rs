@@ -2561,7 +2561,11 @@ pub(in crate::coordinator) mod coordinator {
         )?);
         drop(step(
             &mut state,
-            symbiote_kernel::Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+            symbiote_kernel::Command::SubmitJob {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            },
         )?);
         drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j1 })?);
         let succ1 = step(
@@ -2595,7 +2599,11 @@ pub(in crate::coordinator) mod coordinator {
         )?);
         drop(step(
             &mut state,
-            symbiote_kernel::Command::SubmitJob { job: j2, deadline_epoch_ms: None },
+            symbiote_kernel::Command::SubmitJob {
+                job: j2,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            },
         )?);
         drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j2 })?);
         drop(step(
@@ -8899,7 +8907,11 @@ pub(in crate::coordinator) mod coordinator {
                     transition: tr,
                     selected_indices: vec![0],
                 })?;
-                apply(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                apply(Command::SubmitJob {
+                    job,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                })?;
                 apply(Command::MarkRunning { job })?;
                 apply(Command::ReportSuccess {
                     job,
@@ -8918,7 +8930,11 @@ pub(in crate::coordinator) mod coordinator {
                     transition: tr,
                     selected_indices: picks,
                 })?;
-                apply(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+                apply(Command::SubmitJob {
+                    job,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                })?;
                 apply(Command::MarkRunning { job })?;
             }
             Some((store, contexts))

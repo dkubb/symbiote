@@ -69,7 +69,12 @@ fn sample_facts_for_causes(
             exit_token: tok,
             causes: vec![e1, e2],
         },
-        Fact::JobSubmitted { job, deadline_epoch_ms: None, causes: vec![e1] },
+        Fact::JobSubmitted {
+            job,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+            causes: vec![e1],
+        },
         Fact::JobRunning { job, causes: vec![e1] },
         Fact::JobInDoubt { job, causes: vec![e1] },
         Fact::RetryEvidenceRecorded {
@@ -286,16 +291,34 @@ fn command_and_fact_serde_round_trip() -> Result<(), Box<dyn std::error::Error>>
     let submitted_with_deadline = Fact::JobSubmitted {
         job: deadline_job,
         deadline_epoch_ms: Some(deadline),
+        producer_descriptor_id: None,
         causes: vec![e1],
     };
     let submitted_json = serde_json::to_string(&submitted_with_deadline)?;
     assert!(submitted_json.contains("deadline_epoch_ms"));
+    assert!(!submitted_json.contains("producer_descriptor_id"));
     assert_eq!(serde_json::from_str::<Fact>(&submitted_json)?, submitted_with_deadline);
 
-    let submitted_legacy =
-        Fact::JobSubmitted { job: deadline_job, deadline_epoch_ms: None, causes: vec![e1] };
+    let descriptor_id = crate::domain::ArtifactDigest::from_bytes(b"producer-descriptor-v1")?;
+    let submitted_with_provenance = Fact::JobSubmitted {
+        job: deadline_job,
+        deadline_epoch_ms: Some(deadline),
+        producer_descriptor_id: Some(descriptor_id),
+        causes: vec![e1],
+    };
+    let provenance_json = serde_json::to_string(&submitted_with_provenance)?;
+    assert!(provenance_json.contains("producer_descriptor_id"));
+    assert_eq!(serde_json::from_str::<Fact>(&provenance_json)?, submitted_with_provenance);
+
+    let submitted_legacy = Fact::JobSubmitted {
+        job: deadline_job,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+        causes: vec![e1],
+    };
     let legacy_json = serde_json::to_string(&submitted_legacy)?;
     assert!(!legacy_json.contains("deadline_epoch_ms"));
+    assert!(!legacy_json.contains("producer_descriptor_id"));
     assert_eq!(serde_json::from_str::<Fact>(&legacy_json)?, submitted_legacy);
     Ok(())
 }

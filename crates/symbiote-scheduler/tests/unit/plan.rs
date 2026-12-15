@@ -358,7 +358,11 @@ mod plan_submissions {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -380,7 +384,11 @@ mod plan_submissions {
                         transition: TransitionId::const_new::<3>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job: JobId::const_new::<2>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                     Command::MarkRunning { job: JobId::const_new::<2>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<2>(),
@@ -433,7 +441,11 @@ mod plan_submissions {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -461,7 +473,11 @@ mod plan_submissions {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job: JobId::const_new::<2>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                     Command::MarkRunning { job: JobId::const_new::<2>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<2>(),

@@ -61,7 +61,14 @@ fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw
             );
             assert!(
                 state
-                    .apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }))
+                    .apply(Proposal::new(
+                        e3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None
+                        }
+                    ))
                     .is_ok()
             );
             assert_eq!(state.view().admission_count(), 1);
@@ -141,7 +148,7 @@ pub(super) mod execution_state {
                             entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         }
                     } else {
-                        Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }
+                        Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }
                     };
                     let res = state.apply_with_persist(
                         Proposal::new(eid, command),
@@ -154,7 +161,7 @@ pub(super) mod execution_state {
                         prop_assert!(matches!(res, Ok(Ok(_))));
                         prop_assert_eq!(state.view().session_id(), Some(session));
                         let repeat = state.apply_with_persist(
-                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
+                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }),
                             |_| Err(()),
                         );
                         prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedAcceptedId(eid))));
@@ -165,7 +172,7 @@ pub(super) mod execution_state {
                         );
                         prop_assert!(state.event_log().contains_rejected(eid));
                         let repeat = state.apply_with_persist(
-                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
+                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }),
                             |_| Err(()),
                         );
                         prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));
@@ -288,7 +295,7 @@ pub(super) mod execution_state {
                                         transition: tid,
                                         selected_indices: vec![0],
                                     },
-                                    Command::SubmitJob { job, deadline_epoch_ms: None },
+                                    Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
                                     Command::MarkRunning { job },
                                     Command::ReportSuccess {
                                         job,
@@ -397,7 +404,7 @@ pub(super) mod execution_state {
                     } else if present_context {
                         prop_assert!(matches!(res, Ok(Ok(_))));
                         let repeat = state.apply_with_contexts_and_persist(
-                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
+                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }),
                             &store,
                             |_| Err(()),
                         );
@@ -408,7 +415,7 @@ pub(super) mod execution_state {
                             Ok(Err(Refusal::DomainRejected(KernelError::MissingContext(target_ctx))))
                         );
                         let repeat = state.apply_with_contexts_and_persist(
-                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
+                            Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }),
                             &store,
                             |_| Err(()),
                         );
@@ -538,7 +545,7 @@ pub(super) mod execution_state {
                             transition: TransitionId::const_new::<1>(),
                             selected_indices: vec![0],
                         },
-                        Command::SubmitJob { job, deadline_epoch_ms: None },
+                        Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
                         Command::MarkRunning { job },
                     ];
                     for (idx, cmd) in setup.into_iter().enumerate() {
@@ -878,7 +885,7 @@ pub(super) mod execution_state {
                         prop_assert_eq!(
                             state.apply(Proposal::new(
                                 cand_id,
-                                Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None },
+                                Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None },
                             )),
                             Err(Refusal::RepeatedRejectedId(cand_id))
                         );
@@ -1117,7 +1124,7 @@ mod execution_view {
                             selected_indices: vec![0],
                         },
                     ));
-                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
+                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
                     let running = state.apply(Proposal::new(e4, Command::MarkRunning { job }));
                     let succeeded = state.apply(Proposal::new(
                         e5,
@@ -1203,7 +1210,7 @@ mod execution_view {
                             selected_indices: vec![0],
                         },
                     ));
-                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
+                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
                     let failed = state.apply(Proposal::new(
                         e4,
                         Command::ReportFailure { job, reason: FailureKind::TimedOut },
@@ -1380,7 +1387,7 @@ mod replay_depth {
                         selected_indices: vec![0],
                     },
                 ));
-                let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
+                let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
                 prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
 
                 let valid = state.event_log().accepted();
@@ -1479,7 +1486,7 @@ mod replay_depth {
                         selected_indices: vec![0],
                     },
                 ));
-                let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
+                let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
                 prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
 
                 let events = state.event_log().accepted();
@@ -1491,6 +1498,82 @@ mod replay_depth {
                     prop_assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(max_events));
                     prop_assert_eq!(replayed, Ok(state));
                 }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn submit_job_preserves_arbitrary_producer_descriptor_id_across_replay(
+            raw_digest in prop::option::of("[0-9a-f]{32}")
+        ) {
+            let digest = raw_digest
+                .and_then(|raw| crate::domain::ArtifactDigest::try_new(raw).ok());
+            if let (Ok(e1), Ok(e2), Ok(e3)) = (
+                EventId::try_new(1, 1),
+                EventId::try_new(1, 2),
+                EventId::try_new(1, 3),
+            ) {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let Ok(tr) = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                ) else {
+                    return Ok(());
+                };
+                let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr]) else {
+                    return Ok(());
+                };
+                let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![]) else {
+                    return Ok(());
+                };
+                let job = JobId::const_new::<1>();
+                let mut state = ExecutionState::new();
+                let s1 = state.apply(Proposal::new(
+                    e1,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ));
+                let s2 = state.apply(Proposal::new(
+                    e2,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: t1,
+                        selected_indices: vec![0],
+                    },
+                ));
+                prop_assert!(s1.is_ok() && s2.is_ok());
+                let submitted = state.apply(Proposal::new(
+                    e3,
+                    Command::SubmitJob {
+                        job,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: digest.clone(),
+                    },
+                ));
+                prop_assert!(submitted.is_ok());
+                prop_assert_eq!(
+                    state.view().job(job).and_then(|rec| rec.producer_descriptor_id.clone()),
+                    digest.clone()
+                );
+                let replayed = ExecutionState::replay(state.event_log().accepted());
+                prop_assert_eq!(replayed.as_ref().ok(), Some(&state));
+                prop_assert_eq!(
+                    replayed
+                        .ok()
+                        .and_then(|s| s.view().job(job).and_then(|rec| rec.producer_descriptor_id.clone())),
+                    digest
+                );
             }
         }
     }

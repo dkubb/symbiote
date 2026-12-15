@@ -136,7 +136,11 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
                 transition: TransitionId::const_new::<1>(),
                 selected_indices: vec![0],
             },
-            Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+            Command::SubmitJob {
+                job: JobId::const_new::<1>(),
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            },
             Command::MarkRunning { job: JobId::const_new::<1>() },
             Command::ReportSuccess {
                 job: JobId::const_new::<1>(),
@@ -160,7 +164,11 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
         }
         for idx in 0..submit_count.min(branches) {
             let job = JobId::try_new((idx as u64) + 2).unwrap_or(JobId::const_new::<2>());
-            cmds.push(Command::SubmitJob { job, deadline_epoch_ms: None });
+            cmds.push(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            });
         }
         apply_all(cmds)
     })
@@ -260,7 +268,11 @@ pub(super) fn build_ready_work_state(mode: u8) -> Option<ExecutionState> {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -281,7 +293,11 @@ pub(super) fn build_ready_work_state(mode: u8) -> Option<ExecutionState> {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job: JobId::const_new::<1>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                     Command::MarkRunning { job: JobId::const_new::<1>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<1>(),
@@ -360,7 +376,11 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
         },
-        Command::SubmitJob { job: start_job, deadline_epoch_ms: None },
+        Command::SubmitJob {
+            job: start_job,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        },
         Command::MarkRunning { job: start_job },
         Command::ReportSuccess {
             job: start_job,
@@ -384,7 +404,11 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
                 transition: TransitionId::const_new::<2>(),
                 selected_indices: vec![0],
             },
-            Command::SubmitJob { job: gen_job, deadline_epoch_ms: None },
+            Command::SubmitJob {
+                job: gen_job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            },
             Command::MarkRunning { job: gen_job },
             Command::ReportSuccess {
                 job: gen_job,
@@ -412,6 +436,10 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
             created_work += 1;
         }
     }
-    apply_cmd(Command::SubmitJob { job: first_work_job?, deadline_epoch_ms: None })?;
+    apply_cmd(Command::SubmitJob {
+        job: first_work_job?,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     Some(state)
 }

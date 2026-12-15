@@ -1307,6 +1307,46 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
+    fn sample_composite_facts(
+        e1: symbiote_event_log::EventId,
+        ctx1: symbiote_context::ContextId,
+        g1: symbiote_petri::GuardTag,
+        tok: symbiote_kernel::KernelToken,
+    ) -> Vec<symbiote_kernel::Fact> {
+        use symbiote_kernel::Fact;
+
+        let t1 = symbiote_petri::TransitionId::const_new::<1>();
+        let root = symbiote_kernel::ROOT_SCOPE_ID;
+        let rev1 = symbiote_kernel::INITIAL_REVISION_ID;
+        let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
+        vec![
+            Fact::CompositeEntered {
+                parent_scope: root,
+                child_scope: child,
+                parent_revision: rev1,
+                transition: t1,
+                consumed_tokens: vec![tok],
+                entry_context_id: ctx1,
+                entry_outcome: g1,
+                causes: vec![e1],
+            },
+            Fact::CompositeEntryRejected {
+                parent_scope: root,
+                parent_revision: rev1,
+                transition: t1,
+                consumed_tokens: vec![tok],
+                reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
+                causes: vec![e1],
+            },
+            Fact::CompositeExited {
+                parent_scope: root,
+                child_scope: child,
+                exit_token: tok,
+                causes: vec![e1],
+            },
+        ]
+    }
+
     fn sample_all_facts(
         wf: &symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>,
         e1: symbiote_event_log::EventId,
@@ -1322,8 +1362,7 @@ tasks:
         let j2 = symbiote_kernel::JobId::const_new::<2>();
         let root = symbiote_kernel::ROOT_SCOPE_ID;
         let rev1 = symbiote_kernel::INITIAL_REVISION_ID;
-        let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
-        vec![
+        let mut facts = vec![
             Fact::SessionStarted {
                 session: symbiote_kernel::SessionId::const_new::<1>(),
                 workflow: wf.clone(),
@@ -1340,7 +1379,12 @@ tasks:
                 input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
                 causes: vec![e1],
             },
-            Fact::JobSubmitted { job: j1, deadline_epoch_ms: None, causes: vec![e1] },
+            Fact::JobSubmitted {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+                causes: vec![e1],
+            },
             Fact::JobRunning { job: j1, causes: vec![e1] },
             Fact::JobInDoubt { job: j1, causes: vec![e1] },
             Fact::JobSucceeded {
@@ -1384,31 +1428,9 @@ tasks:
                 reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
                 causes: vec![e1],
             },
-            Fact::CompositeEntered {
-                parent_scope: root,
-                child_scope: child,
-                parent_revision: rev1,
-                transition: t1,
-                consumed_tokens: vec![tok],
-                entry_context_id: ctx1,
-                entry_outcome: g1,
-                causes: vec![e1],
-            },
-            Fact::CompositeEntryRejected {
-                parent_scope: root,
-                parent_revision: rev1,
-                transition: t1,
-                consumed_tokens: vec![tok],
-                reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
-                causes: vec![e1],
-            },
-            Fact::CompositeExited {
-                parent_scope: root,
-                child_scope: child,
-                exit_token: tok,
-                causes: vec![e1],
-            },
-        ]
+        ];
+        facts.extend(sample_composite_facts(e1, ctx1, g1, tok));
+        facts
     }
 
     #[test]

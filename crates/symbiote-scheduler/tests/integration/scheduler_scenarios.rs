@@ -142,7 +142,11 @@ fn create_three_parallel_jobs() -> TestResult<Driver> {
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: JobId::const_new::<1>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = drv.ok(Command::MarkRunning { job: JobId::const_new::<1>() })?;
     let _ = drv.ok(Command::ReportSuccess {
         job: JobId::const_new::<1>(),
@@ -242,9 +246,17 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     let policy_cap2 = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
 
     // Move J2 -> Submitted -> InDoubt, and J3 -> Submitted -> Running -> CancelObserved.
-    let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: JobId::const_new::<2>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = drv.ok(Command::MarkInDoubt { job: JobId::const_new::<2>() })?;
-    let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<3>(), deadline_epoch_ms: None })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: JobId::const_new::<3>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = drv.ok(Command::MarkRunning { job: JobId::const_new::<3>() })?;
     let _ = drv.ok(Command::RequestCancel { job: JobId::const_new::<3>() })?;
     let _ =
@@ -275,8 +287,16 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     );
 
     // Submit both J4 and J5 under a higher capacity policy, then verify zero Created + admitted > 0 -> Blocked.
-    let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<4>(), deadline_epoch_ms: None })?;
-    let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<5>(), deadline_epoch_ms: None })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: JobId::const_new::<4>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: JobId::const_new::<5>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let policy_cap10 = SchedulerPolicy::new(Capacity::const_new::<10>(), CausalFifoRanker);
     assert_eq!(
         plan_submissions(&drv.state.view(), &policy_cap10),
@@ -370,8 +390,11 @@ fn sched_06_plan_submissions_waiting_when_quiescent_exited_or_ready_work_exists(
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    let _ =
-        exited.ok(Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None })?;
+    let _ = exited.ok(Command::SubmitJob {
+        job: JobId::const_new::<1>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = exited.ok(Command::MarkRunning { job: JobId::const_new::<1>() })?;
     let _ = exited.ok(Command::ReportSuccess {
         job: JobId::const_new::<1>(),
@@ -390,8 +413,11 @@ fn sched_06_plan_submissions_waiting_when_quiescent_exited_or_ready_work_exists(
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    let _ =
-        comp.ok(Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None })?;
+    let _ = comp.ok(Command::SubmitJob {
+        job: JobId::const_new::<1>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = comp.ok(Command::MarkRunning { job: JobId::const_new::<1>() })?;
     let _ = comp.ok(Command::ReportSuccess {
         job: JobId::const_new::<1>(),
@@ -417,8 +443,11 @@ fn sched_06_plan_submissions_waiting_when_quiescent_exited_or_ready_work_exists(
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    let _ =
-        comp.ok(Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None })?;
+    let _ = comp.ok(Command::SubmitJob {
+        job: JobId::const_new::<2>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let _ = comp.ok(Command::MarkRunning { job: JobId::const_new::<2>() })?;
     let _ = comp.ok(Command::ReportSuccess {
         job: JobId::const_new::<2>(),
@@ -494,8 +523,16 @@ fn sched_08_verify_ranked_prefix_enforces_order_and_capacity() -> TestResult {
     assert!(!verify_ranked_prefix(&view, &policy, &[unknown]));
 
     // Submit J3 and J4 to fill Capacity 2; submitting J2 now exceeds remaining capacity.
-    let _ = drv.ok(Command::SubmitJob { job: j3, deadline_epoch_ms: None })?;
-    let _ = drv.ok(Command::SubmitJob { job: j4, deadline_epoch_ms: None })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: j3,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
+    let _ = drv.ok(Command::SubmitJob {
+        job: j4,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let full_view = drv.state.view();
     assert!(verify_ranked_prefix(&full_view, &policy, &[]));
     assert!(!verify_ranked_prefix(&full_view, &policy, &[j2]));

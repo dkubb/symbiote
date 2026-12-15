@@ -110,7 +110,11 @@ mod state_fingerprint {
                 transition: tr,
                 selected_indices: vec![0],
             })?;
-            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            let _ = apply_one(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
             let _ = apply_one(Command::MarkRunning { job })?;
             let _ = apply_one(Command::ReportSuccess {
                 job,
@@ -129,7 +133,11 @@ mod state_fingerprint {
                 transition: TransitionId::const_new::<4>(),
                 selected_indices: vec![0],
             })?;
-            let _ = apply_one(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            let _ = apply_one(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
             let _ = apply_one(Command::MarkRunning { job })?;
         }
         let res_root = apply_one(Command::ReportSuccess {
@@ -493,7 +501,7 @@ mod verify_replay_confluence {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     }),
-                    (1, 3, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
+                    (1, 3, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None }),
                     (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
                     (2, 2, Command::ReportSuccess {
                         job: JobId::const_new::<1>(),
@@ -582,6 +590,7 @@ mod invariant_oracle {
                     (1, 3, Command::SubmitJob {
                         job: JobId::const_new::<1>(),
                         deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
                     }),
                     (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
                     (2, 2, Command::ReportSuccess {
@@ -686,6 +695,7 @@ mod verify_replay_confluence_with_contexts {
                 (1, 3, Command::SubmitJob {
                     job: JobId::const_new::<1>(),
                     deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
                 }),
                 (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
                 (2, 2, Command::ReportSuccess {
@@ -854,7 +864,7 @@ mod check_ranked_prefix {
                     )));
                     drop(state.apply(Proposal::new(
                         e3,
-                        Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None },
+                        Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None, producer_descriptor_id: None },
                     )));
                     drop(state.apply(Proposal::new(
                         e4,

@@ -1738,8 +1738,11 @@ where
             transition,
             capability: *input.capability(),
         });
-        let accepted =
-            self.apply_coordinator_command(Command::SubmitJob { job: job_id, deadline_epoch_ms })?;
+        let accepted = self.apply_coordinator_command(Command::SubmitJob {
+            job: job_id,
+            deadline_epoch_ms,
+            producer_descriptor_id: None,
+        })?;
         match self.worker.dispatch(DispatchedJob {
             job_id,
             scope,

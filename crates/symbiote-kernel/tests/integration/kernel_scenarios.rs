@@ -76,7 +76,7 @@ impl Driver {
         output_context_id: ContextId,
     ) -> TestResult<Accepted<Fact>> {
         self.ok(Command::CreateJob { scope, job, transition, selected_indices })?;
-        self.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        self.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         self.ok(Command::MarkRunning { job })?;
         self.ok(Command::ReportSuccess {
             job,
@@ -321,7 +321,7 @@ fn kernel_01_start_session_and_lowered_atomic_lifecycle() -> TestResult {
 
     state.apply(Proposal::new(
         ev(1, 3)?,
-        Command::SubmitJob { job: job1, deadline_epoch_ms: None },
+        Command::SubmitJob { job: job1, deadline_epoch_ms: None, producer_descriptor_id: None },
     ))?;
     assert_eq!(state.view().admission_count(), 1);
     assert_eq!(state.view().created_jobs().len(), 0);
@@ -394,7 +394,7 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
     assert_eq!(
         state.apply(Proposal::new(
             ev(1, 2)?,
-            Command::SubmitJob { job: job1, deadline_epoch_ms: None }
+            Command::SubmitJob { job: job1, deadline_epoch_ms: None, producer_descriptor_id: None }
         )),
         Err(Refusal::RepeatedAcceptedId(ev(1, 2)?))
     );
@@ -714,7 +714,11 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
         selected_indices: vec![0, 1],
     })?;
     assert_eq!(d.state.view().scope_rollup()[0].open_jobs, 1);
-    d.ok(Command::SubmitJob { job: JobId::const_new::<4>(), deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: JobId::const_new::<4>(),
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: JobId::const_new::<4>() })?;
     d.ok(Command::ReportSuccess {
         job: JobId::const_new::<4>(),
@@ -903,9 +907,9 @@ fn kernel_05_dynamic_splice_with_open_job_transport() -> TestResult {
             selected_indices: vec![0],
         })?
         .id();
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkRunning { job: j1 })?;
-    d.ok(Command::SubmitJob { job: j2, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkRunning { job: j2 })?;
 
     let result_ev = d
@@ -1032,7 +1036,7 @@ fn kernel_05_splice_rejects_terminal_in_degree_and_scope_mismatch() -> TestResul
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
     })?;
-    td.ok(Command::SubmitJob { job: j0, deadline_epoch_ms: None })?;
+    td.ok(Command::SubmitJob { job: j0, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     td.ok(Command::MarkRunning { job: j0 })?;
     let res_ev = td
         .ok(Command::ReportSuccess {
@@ -1079,7 +1083,7 @@ fn kernel_05_splice_rejects_wrong_scope_pending_expansion() -> TestResult {
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
     })?;
-    md.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    md.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     md.ok(Command::MarkRunning { job: j1 })?;
     let exp_ev = md
         .ok(Command::ReportSuccess {
@@ -1149,7 +1153,11 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
             selected_indices: vec![0],
         })?
         .id();
-    md.ok(Command::SubmitJob { job: j_child, deadline_epoch_ms: None })?;
+    md.ok(Command::SubmitJob {
+        job: j_child,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     md.ok(Command::MarkRunning { job: j_child })?;
     let child_res_ev = md
         .ok(Command::ReportSuccess {
@@ -1178,7 +1186,11 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
             selected_indices: vec![0],
         })?
         .id();
-    md.ok(Command::SubmitJob { job: j_root, deadline_epoch_ms: None })?;
+    md.ok(Command::SubmitJob {
+        job: j_root,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     md.ok(Command::MarkRunning { job: j_root })?;
     let root_res_ev = md
         .ok(Command::ReportSuccess {
@@ -1237,7 +1249,11 @@ fn kernel_05_splice_clears_prior_revision_structural_readers_after_advance() -> 
             selected_indices: vec![0],
         })?
         .id();
-    md.ok(Command::SubmitJob { job: j_rev1, deadline_epoch_ms: None })?;
+    md.ok(Command::SubmitJob {
+        job: j_rev1,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     md.ok(Command::MarkRunning { job: j_rev1 })?;
     let res_1 = md
         .ok(Command::ReportSuccess {
@@ -1271,7 +1287,11 @@ fn kernel_05_splice_clears_prior_revision_structural_readers_after_advance() -> 
             selected_indices: root_ready.selected_indices,
         })?
         .id();
-    md.ok(Command::SubmitJob { job: j_rev2, deadline_epoch_ms: None })?;
+    md.ok(Command::SubmitJob {
+        job: j_rev2,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     md.ok(Command::MarkRunning { job: j_rev2 })?;
     let res_2 = md
         .ok(Command::ReportSuccess {
@@ -1313,7 +1333,11 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
             transition: tid,
             selected_indices: vec![0],
         })?;
-        d.ok(Command::SubmitJob { job: jid, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob {
+            job: jid,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?;
         d.ok(Command::MarkRunning { job: jid })?;
     }
     assert_eq!(
@@ -1414,7 +1438,9 @@ fn kernel_06_submitted_cancel_links_job_running_for_causal_replay() -> TestResul
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    let sub_ev = d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?.id();
+    let sub_ev = d
+        .ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?
+        .id();
     let cancel_req = d.ok(Command::RequestCancel { job: j1 })?;
     assert_eq!(cancel_req.payload().causes(), &[sub_ev]);
 
@@ -1465,8 +1491,8 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
         selected_indices: vec![0],
     })?;
 
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
-    d.ok(Command::SubmitJob { job: j2, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+    d.ok(Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkInDoubt { job: j1 })?;
     let in_doubt_j2 = d.ok(Command::MarkInDoubt { job: j2 })?.id();
     assert_eq!(d.state.view().admission_count(), 2);
@@ -1542,7 +1568,7 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
     assert_eq!(d.state.view().scope_marking(ROOT_SCOPE_ID).cloned(), before);
     assert_eq!(d.state.view().late_notifications(j2), &[late_ev]);
 
-    d.ok(Command::SubmitJob { job: j3, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j3, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::RequestCancel { job: j3 })?;
     d.ok(Command::ReportFailure { job: j3, reason: FailureKind::Cancelled })?;
     assert_eq!(d.state.view().job(j3).map(|j| j.phase), Some(JobPhase::Cancelled));
@@ -1565,7 +1591,7 @@ fn kernel_07_running_mark_in_doubt_and_cancel_observed_forbids_in_doubt() -> Tes
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     let running_ev = d.ok(Command::MarkRunning { job: j1 })?.id();
     let in_doubt_ev = d.ok(Command::MarkInDoubt { job: j1 })?;
     assert_eq!(in_doubt_ev.payload().causes(), &[running_ev]);
@@ -1593,7 +1619,11 @@ fn kernel_07_running_mark_in_doubt_and_cancel_observed_forbids_in_doubt() -> Tes
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    cancel_driver.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    cancel_driver.ok(Command::SubmitJob {
+        job: j1,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     cancel_driver.ok(Command::MarkRunning { job: j1 })?;
     cancel_driver.ok(Command::RequestCancel { job: j1 })?;
     cancel_driver.ok(Command::AcknowledgeCancel { job: j1, cancel_event: None })?;
@@ -1618,7 +1648,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
     let mut d = Driver::new();
     d.start(1, wf.clone(), ctx1, tag)?;
     for cmd in [
-        Command::SubmitJob { job: unknown, deadline_epoch_ms: None },
+        Command::SubmitJob { job: unknown, deadline_epoch_ms: None, producer_descriptor_id: None },
         Command::RecordRetryEvidence {
             job: unknown,
             evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
@@ -1802,7 +1832,11 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j_splice, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: j_splice,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: j_splice })?;
     let res_ev = d
         .ok(Command::ReportSuccess {
@@ -1826,7 +1860,7 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
         transition: TransitionId::const_new::<4>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j4, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j4, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkInDoubt { job: j4 })?;
     let ev_retry = d
         .ok(Command::RecordRetryEvidence {
@@ -1836,7 +1870,7 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
         .id();
     d.ok(Command::RetryJob { superseded: j4, replacement: j5, evidence_event: ev_retry })?;
     d.ok(Command::RecordLateNotification { job: j4, detail: "late".to_owned() })?;
-    d.ok(Command::SubmitJob { job: j5, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j5, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkInDoubt { job: j5 })?;
     d.ok(Command::ReconcileRunning { job: j5 })?;
     d.ok(Command::RequestCancel { job: j5 })?;
@@ -1962,7 +1996,11 @@ fn kernel_09_replay_rejects_tampered_causal_depth() -> TestResult {
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    valid_d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    valid_d.ok(Command::SubmitJob {
+        job: j1,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     let valid_events = valid_d.state.event_log().accepted();
     assert_eq!(valid_events.len(), 3);
 
@@ -2109,6 +2147,7 @@ fn kernel_09_replay_rejects_missing_tokens_and_unknown_refs() -> TestResult {
         Fact::JobSubmitted {
             job: JobId::const_new::<77>(),
             deadline_epoch_ms: None,
+            producer_descriptor_id: None,
             causes: vec![ev(1, 1)?],
         },
     )?;
@@ -2194,7 +2233,11 @@ fn kernel_10_restore_rejected_enforces_idempotency_and_event_id_conflict() -> Te
     assert_eq!(
         replayed.apply(Proposal::new(
             rejected_id,
-            Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+            Command::SubmitJob {
+                job: JobId::const_new::<1>(),
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None
+            },
         )),
         Err(Refusal::RepeatedRejectedId(rejected_id))
     );
@@ -2247,7 +2290,11 @@ fn kernel_11_scope_workflow_exposes_active_root_child_and_spliced_nets() -> Test
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j_splice, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: j_splice,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: j_splice })?;
     let res_ev = d
         .ok(Command::ReportSuccess {
@@ -2335,6 +2382,15 @@ fn nested_multi_branch_workflow(
 }
 
 /// Bound to `spec/features/kernel.feature` (`@KERNEL-12`).
+fn assert_replay_matches_driver(d: &Driver) -> TestResult {
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rejected_id in d.state.event_log().rejected() {
+        replayed.restore_rejected(rejected_id)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
+
 #[test]
 fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestResult {
     let g1 = GuardTag::const_new::<1>();
@@ -2391,7 +2447,11 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j_side, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: j_side,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: j_side })?;
     let splice_ev = d
         .ok(Command::ReportSuccess {
@@ -2426,8 +2486,9 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
         ctx1,
     )?;
     assert_eq!(d.state.view().ready_composite_exits(), vec![(grandchild_scope, 0)]);
-    assert_eq!(d.state.view().scope_rollup()[2].output_state, ScopeOutputState::Pending);
-    assert_eq!(d.state.view().scope_rollup()[2].drain_state, ScopeDrainState::Active);
+    let gc_rollup = &d.state.view().scope_rollup()[2];
+    assert_eq!(gc_rollup.output_state, ScopeOutputState::Pending);
+    assert_eq!(gc_rollup.drain_state, ScopeDrainState::Active);
 
     d.ok(Command::ExitComposite { child_scope: grandchild_scope, exit_token_index: 0 })?;
     let rollup_final = d.state.view().scope_rollup();
@@ -2436,12 +2497,7 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
     assert_eq!(rollup_final[1].drain_state, ScopeDrainState::Active);
     assert_eq!(rollup_final[0].drain_state, ScopeDrainState::Active);
 
-    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
-    for &rejected_id in d.state.event_log().rejected() {
-        replayed.restore_rejected(rejected_id)?;
-    }
-    assert_eq!(replayed, d.state);
-    Ok(())
+    assert_replay_matches_driver(&d)
 }
 
 fn linear_chain_workflow(
@@ -2485,7 +2541,7 @@ fn kernel_13_reject_splice_clears_inadmissible_expansion_and_enforces_at_most_on
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkRunning { job: j1 })?;
     let res_ev = d
         .ok(Command::ReportSuccess {
@@ -2594,9 +2650,9 @@ fn kernel_13_reject_splice_forbids_admissible_and_handles_concurrent_overflow() 
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j_a, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j_a, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkRunning { job: j_a })?;
-    d.ok(Command::SubmitJob { job: j_b, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j_b, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkRunning { job: j_b })?;
 
     let ev_a = d
@@ -2758,7 +2814,11 @@ fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() 
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j_side, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: j_side,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: j_side })?;
     let side_ev = d
         .ok(Command::ReportSuccess {
@@ -2867,19 +2927,21 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
         entry_context_id: ctx,
     })?;
 
-    let mut propose_splice =
-        |scope: ScopeInstanceId, job: JobId, transition: TransitionId| -> TestResult<EventId> {
-            d.ok(Command::CreateJob { scope, job, transition, selected_indices: vec![0] })?;
-            d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
-            d.ok(Command::MarkRunning { job })?;
-            Ok(d.ok(Command::ReportSuccess {
-                job,
-                outcome: tag,
-                output_context_id: ctx,
-                proposed_expansion: Some(small_expansion.clone()),
-            })?
-            .id())
-        };
+    let mut propose_splice = |scope: ScopeInstanceId,
+                              job: JobId,
+                              transition: TransitionId|
+     -> TestResult<EventId> {
+        d.ok(Command::CreateJob { scope, job, transition, selected_indices: vec![0] })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+        d.ok(Command::MarkRunning { job })?;
+        Ok(d.ok(Command::ReportSuccess {
+            job,
+            outcome: tag,
+            output_context_id: ctx,
+            proposed_expansion: Some(small_expansion.clone()),
+        })?
+        .id())
+    };
     let ev_a =
         propose_splice(child_scope, JobId::const_new::<2>(), TransitionId::const_new::<1>())?;
     let ev_b =
@@ -3376,7 +3438,11 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
                 selected_indices: vec![0],
             },
         )?;
-        let _ = apply_cmd(&mut state, 1, Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        let _ = apply_cmd(
+            &mut state,
+            1,
+            Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+        )?;
         let _ = apply_cmd(&mut state, 2, Command::MarkRunning { job })?;
         let _ = apply_cmd(
             &mut state,
@@ -3830,7 +3896,7 @@ fn prepare_two_branch_state<
                 transition: tid,
                 selected_indices: vec![0],
             },
-            Command::SubmitJob { job, deadline_epoch_ms: None },
+            Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
             Command::MarkRunning { job },
             Command::ReportSuccess {
                 job,
@@ -4041,7 +4107,7 @@ fn prepare_two_branch_atomic_join_state(
             transition: tid,
             selected_indices: vec![0],
         })?;
-        apply(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        apply(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         apply(Command::MarkRunning { job })?;
         apply(Command::ReportSuccess {
             job,
@@ -4057,7 +4123,11 @@ fn prepare_two_branch_atomic_join_state(
         transition: TransitionId::const_new::<4>(),
         selected_indices: vec![0, 0],
     })?;
-    apply(Command::SubmitJob { job: join_job, deadline_epoch_ms: None })?;
+    apply(Command::SubmitJob {
+        job: join_job,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     apply(Command::MarkRunning { job: join_job })?;
     Ok((state, seq))
 }
@@ -4188,7 +4258,7 @@ fn run_atomic_step<Item: Clone + Eq + core::hash::Hash + symbiote_context::Conte
     let tag = GuardTag::const_new::<1>();
     for cmd in [
         Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition, selected_indices },
-        Command::SubmitJob { job, deadline_epoch_ms: None },
+        Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
         Command::MarkRunning { job },
     ] {
         let eid = EventId::try_new(1, *seq)?;
@@ -4483,7 +4553,7 @@ fn apply_atomic_cycle(
             transition: step.transition,
             selected_indices: step.selected_indices,
         },
-        Command::SubmitJob { job: step.job, deadline_epoch_ms: None },
+        Command::SubmitJob { job: step.job, deadline_epoch_ms: None, producer_descriptor_id: None },
         Command::MarkRunning { job: step.job },
         Command::ReportSuccess {
             job: step.job,
@@ -4722,7 +4792,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::RequestCancel { job: j1 })?;
     let in_doubt = d.ok(Command::MarkInDoubt { job: j1 })?;
     assert_eq!(
@@ -4784,7 +4854,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    d2.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d2.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d2.ok(Command::MarkInDoubt { job: j1 })?;
     let prior_evid = d2.ok(Command::RecordRetryEvidence { job: j1, evidence })?;
     d2.ok(Command::ReconcileRunning { job: j1 })?;
@@ -4840,7 +4910,7 @@ fn kernel_19_late_notifications_enforces_per_job_bound_in_apply_and_replay() -> 
             transition: tr,
             selected_indices: vec![0],
         })?;
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     }
     let j1_failed =
         d.ok(Command::ReportFailure { job: j1, reason: FailureKind::CapabilityError })?;
@@ -5023,7 +5093,7 @@ fn seed_two_running_sibling_jobs(
             transition,
             selected_indices: vec![0],
         })?;
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         d.ok(Command::MarkRunning { job })?;
     }
     Ok((ja, jb))
@@ -5078,7 +5148,7 @@ fn assert_concurrent_sibling_splices_isolated() -> TestResult {
         })?;
         let rec = d.state.view().job(job).cloned().ok_or("missing job")?;
         let input_ctx = *rec.input_tokens[0].1.data();
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         d.ok(Command::MarkRunning { job })?;
         let (out_ctx, exp) = if rec.capability == cap_a {
             assert_eq!(input_ctx, ContextId::const_new::<10>());
@@ -5327,7 +5397,11 @@ fn assert_terminal_sibling_splices_and_continuation_composite() -> TestResult {
         transition: cont_step.transition,
         selected_indices: cont_step.selected_indices,
     })?;
-    d.ok(Command::SubmitJob { job: j_cont, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob {
+        job: j_cont,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     d.ok(Command::MarkRunning { job: j_cont })?;
     let bad_grand_ev = d
         .ok(Command::ReportSuccess {
@@ -5371,7 +5445,7 @@ fn assert_continuation_unmatched_guarded_tokens() -> TestResult {
             transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0],
         })?;
-        u.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        u.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         u.ok(Command::MarkRunning { job })?;
     }
     let u_res_a = u
@@ -5547,7 +5621,7 @@ fn assert_nested_continuation_enforces_transitive_output_port_limit() -> TestRes
             transition: r.transition,
             selected_indices: r.selected_indices,
         })?;
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         d.ok(Command::MarkRunning { job })?;
         let ev = d
             .ok(Command::ReportSuccess {
@@ -5768,7 +5842,7 @@ fn seed_nested_isolated_grandchild_driver(
             transition: shared_inner_tr,
             selected_indices: vec![0],
         })?;
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         d.ok(Command::MarkRunning { job })?;
     }
     let res_g1 = d
@@ -5844,7 +5918,7 @@ fn assert_nested_isolated_grandchild_inside_continuation() -> TestResult {
             assert_eq!(rec.capability, cap_g2);
             ContextId::const_new::<132>()
         };
-        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
         d.ok(Command::MarkRunning { job })?;
         d.ok(Command::ReportSuccess {
             job,
@@ -5952,7 +6026,12 @@ fn run_checked_atomic(
         contexts,
         Command::CreateJob { scope, job, transition, selected_indices: vec![0] },
     )?;
-    apply_checked_ctx(state, seq, contexts, Command::SubmitJob { job, deadline_epoch_ms: None })?;
+    apply_checked_ctx(
+        state,
+        seq,
+        contexts,
+        Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+    )?;
     apply_checked_ctx(state, seq, contexts, Command::MarkRunning { job })?;
     apply_checked_ctx(
         state,
@@ -6025,7 +6104,7 @@ fn seed_checked_context_continuation_join()
             &mut state,
             &mut seq,
             &contexts,
-            Command::SubmitJob { job, deadline_epoch_ms: None },
+            Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
         )?;
         apply_checked_ctx(&mut state, &mut seq, &contexts, Command::MarkRunning { job })?;
     }
@@ -6233,7 +6312,11 @@ fn kernel_20_same_transition_sibling_splices_remain_isolated() -> TestResult {
         transition: t_shared,
         selected_indices: vec![0],
     })?;
-    seq_d.ok(Command::SubmitJob { job: ja, deadline_epoch_ms: None })?;
+    seq_d.ok(Command::SubmitJob {
+        job: ja,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
     seq_d.ok(Command::MarkRunning { job: ja })?;
     let seq_res_a = seq_d
         .ok(Command::ReportSuccess {
@@ -6286,7 +6369,7 @@ fn kernel_retry_evidence_per_job_cap_bounds_event_log_growth() -> TestResult {
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
     })?;
-    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::MarkInDoubt { job: j1 })?;
 
     for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB)? {
@@ -6331,7 +6414,11 @@ fn kernel_late_notifications_enforce_session_wide_cap_across_jobs() -> TestResul
     })?;
     let mut retired = Vec::new();
     for step in 1u64..=9 {
-        d.ok(Command::SubmitJob { job: current, deadline_epoch_ms: None })?;
+        d.ok(Command::SubmitJob {
+            job: current,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?;
         d.ok(Command::MarkInDoubt { job: current })?;
         let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step)?);
         let ev_id = d.ok(Command::RecordRetryEvidence { job: current, evidence: ev })?.id();
@@ -6368,5 +6455,73 @@ fn kernel_late_notifications_enforce_session_wide_cap_across_jobs() -> TestResul
         replayed.restore_rejected(id)?;
     }
     assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+/// @KERNEL-21: Job submission admits and replays an optional content-addressed
+/// `ArtifactDigest` (`Command::SubmitJob` -> `Fact::JobSubmitted` ->
+/// `JobRecord::producer_descriptor_id`) while legacy JSON without the field
+/// decodes with `producer_descriptor_id: None`.
+#[test]
+fn kernel_21_job_submission_preserves_producer_descriptor_id_and_legacy_decode() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let digest = symbiote_kernel::ArtifactDigest::from_bytes(
+        br#"{"format_version":1,"provider":"codex","model":"gpt-5"}"#,
+    )?;
+
+    let mut d = Driver::new();
+    d.ok(Command::StartSession {
+        session: SessionId::const_new::<1>(),
+        workflow: wf,
+        initial_context_id: ctx,
+        entry_outcome: tag,
+        run_salt: None,
+    })?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    assert_eq!(d.state.view().job(j1).and_then(|rec| rec.producer_descriptor_id.clone()), None);
+
+    let submitted = d.ok(Command::SubmitJob {
+        job: j1,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: Some(digest.clone()),
+    })?;
+    assert!(matches!(
+        submitted.payload(),
+        Fact::JobSubmitted { producer_descriptor_id: Some(actual), .. } if actual == &digest
+    ));
+    assert_eq!(
+        d.state.view().job(j1).and_then(|rec| rec.producer_descriptor_id.clone()),
+        Some(digest.clone())
+    );
+
+    let replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    assert_eq!(replayed, d.state);
+    assert_eq!(
+        replayed.view().job(j1).and_then(|rec| rec.producer_descriptor_id.clone()),
+        Some(digest)
+    );
+
+    #[cfg(feature = "serde")]
+    {
+        let legacy_json = r#"{"JobSubmitted":{"job":1,"causes":[{"producer":1,"seq":2}]}}"#;
+        let decoded: Fact = serde_json::from_str(legacy_json)?;
+        assert_eq!(
+            decoded,
+            Fact::JobSubmitted {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+                causes: vec![ev(1, 2)?],
+            }
+        );
+    }
     Ok(())
 }

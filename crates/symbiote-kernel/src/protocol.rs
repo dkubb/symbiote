@@ -9,8 +9,8 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId, JobPhase,
-    KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId,
+    JobPhase, KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
     ScopeOutputState, SessionId, SessionRunSalt, SpliceRejectionReason,
 };
 
@@ -82,6 +82,10 @@ pub enum Command {
         /// Optional durable wall-clock deadline recorded for crash recovery.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
         deadline_epoch_ms: Option<EpochMillis>,
+        /// Optional content-addressed [`ArtifactDigest`] referencing the `ProducerDescriptor`
+        /// stored in `ArtifactStore`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        producer_descriptor_id: Option<ArtifactDigest>,
     },
     /// Move a `Submitted` `Job` to `Running`.
     MarkRunning {
@@ -261,6 +265,10 @@ pub enum Fact {
         /// Optional durable wall-clock deadline recorded for crash recovery.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
         deadline_epoch_ms: Option<EpochMillis>,
+        /// Optional content-addressed [`ArtifactDigest`] referencing the `ProducerDescriptor`
+        /// stored in `ArtifactStore`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        producer_descriptor_id: Option<ArtifactDigest>,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
@@ -858,6 +866,9 @@ pub struct JobRecord {
     pub causal_depth: CausalDepth,
     /// Optional durable wall-clock deadline recorded on `JobSubmitted`.
     pub deadline_epoch_ms: Option<EpochMillis>,
+    /// Optional content-addressed [`ArtifactDigest`] recorded on `JobSubmitted`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub producer_descriptor_id: Option<ArtifactDigest>,
 }
 
 #[cfg(test)]

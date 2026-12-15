@@ -132,7 +132,14 @@ fn find_matching_indices_rejects_twenty_tokens_for_twenty_one_ports_without_back
         );
         assert!(
             state
-                .apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }))
+                .apply(Proposal::new(
+                    e3,
+                    Command::SubmitJob {
+                        job,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None
+                    }
+                ))
                 .is_ok()
         );
         assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
@@ -346,7 +353,11 @@ pub(super) mod execution_state {
                 let submitted = state
                     .apply(Proposal::new(
                         e3,
-                        Command::SubmitJob { job, deadline_epoch_ms: Some(deadline) },
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: Some(deadline),
+                            producer_descriptor_id: None,
+                        },
                     ))
                     .ok()?;
                 assert!(matches!(
@@ -465,7 +476,8 @@ pub(super) mod execution_state {
                         e1,
                         Command::SubmitJob {
                             job: JobId::const_new::<1>(),
-                            deadline_epoch_ms: None
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Err("reject down")
@@ -496,7 +508,8 @@ pub(super) mod execution_state {
                         e1,
                         Command::SubmitJob {
                             job: JobId::const_new::<1>(),
-                            deadline_epoch_ms: None
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Ok(Err(Refusal::RepeatedAcceptedId(e1)))
@@ -512,7 +525,8 @@ pub(super) mod execution_state {
                         e2,
                         Command::SubmitJob {
                             job: JobId::const_new::<99>(),
-                            deadline_epoch_ms: None
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Ok(Err(Refusal::DomainRejected(KernelError::UnknownJob(
@@ -528,7 +542,8 @@ pub(super) mod execution_state {
                         e2,
                         Command::SubmitJob {
                             job: JobId::const_new::<99>(),
-                            deadline_epoch_ms: None
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Ok(Err(Refusal::RepeatedRejectedId(e2)))
@@ -554,6 +569,7 @@ pub(super) mod execution_state {
                         Command::SubmitJob {
                             job: JobId::const_new::<99>(),
                             deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Ok(Err(Refusal::DomainRejected(KernelError::SessionNotStarted)))
@@ -572,6 +588,7 @@ pub(super) mod execution_state {
                         Command::SubmitJob {
                             job: JobId::const_new::<99>(),
                             deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     ),
                     Ok(Err(Refusal::CapacityExceeded))
@@ -728,7 +745,7 @@ pub(super) mod execution_state {
                     transition,
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job, deadline_epoch_ms: None },
+                Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
                 Command::MarkRunning { job },
                 Command::ReportSuccess {
                     job,
@@ -918,7 +935,14 @@ pub(super) mod execution_state {
                             selected_indices: vec![0],
                         },
                     ),
-                    (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
                     (4, Command::MarkRunning { job }),
                 ] {
                     drop(
@@ -1149,7 +1173,11 @@ pub(super) mod execution_state {
                             transition: TransitionId::const_new::<1>(),
                             selected_indices: vec![0],
                         },
-                        Command::SubmitJob { job, deadline_epoch_ms: None },
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
                         Command::MarkRunning { job },
                     ] {
                         let eid = EventId::try_new(1, seq).ok()?;
@@ -1193,51 +1221,7 @@ pub(super) mod execution_state {
         #[test]
         fn rejects_job_success_when_input_join_exceeds_limit() {
             let tag = GuardTag::const_new::<1>();
-            let p1 = PlaceId::const_new::<1>();
-            let p2 = PlaceId::const_new::<2>();
-            let p3 = PlaceId::const_new::<3>();
-            let p4 = PlaceId::const_new::<4>();
-            let p5 = PlaceId::const_new::<5>();
-            let p6 = PlaceId::const_new::<6>();
-            let wf = Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p1, None)],
-                vec![p2, p3],
-                CapabilityId::const_new::<1>(),
-            )
-            .ok()
-            .zip(
-                Transition::try_atomic(
-                    TransitionId::const_new::<2>(),
-                    vec![InputPort::dependency(p2, None)],
-                    vec![p4],
-                    CapabilityId::const_new::<2>(),
-                )
-                .ok(),
-            )
-            .zip(
-                Transition::try_atomic(
-                    TransitionId::const_new::<3>(),
-                    vec![InputPort::dependency(p3, None)],
-                    vec![p5],
-                    CapabilityId::const_new::<3>(),
-                )
-                .ok(),
-            )
-            .zip(
-                Transition::try_atomic(
-                    TransitionId::const_new::<4>(),
-                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
-                    vec![p6],
-                    CapabilityId::const_new::<4>(),
-                )
-                .ok(),
-            )
-            .and_then(|(((t1, t2), t3), t4)| {
-                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])
-                    .ok()
-                    .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
-            });
+            let wf = build_two_branch_join_workflow();
             let mut store = ContextStore::<usize>::new();
             let seed = store.intern(Context::empty()).ok();
             let left = Context::try_new((0..200).collect()).ok().and_then(|c| store.intern(c).ok());
@@ -1256,7 +1240,11 @@ pub(super) mod execution_state {
                             transition: TransitionId::const_new::<4>(),
                             selected_indices: vec![0, 0],
                         },
-                        Command::SubmitJob { job: join_job, deadline_epoch_ms: None },
+                        Command::SubmitJob {
+                            job: join_job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
                         Command::MarkRunning { job: join_job },
                     ] {
                         seq += 1;
@@ -1369,7 +1357,11 @@ pub(super) mod execution_state {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -1383,7 +1375,11 @@ pub(super) mod execution_state {
                     transition: TransitionId::const_new::<2>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<2>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<2>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<2>(),
@@ -1397,7 +1393,11 @@ pub(super) mod execution_state {
                     transition: TransitionId::const_new::<3>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<3>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<3>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<3>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<3>(),
@@ -1411,7 +1411,11 @@ pub(super) mod execution_state {
                     transition: TransitionId::const_new::<4>(),
                     selected_indices: vec![0, 0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<4>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<4>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<4>() },
             ];
             for (seq, cmd) in (1u64..).zip(cmds) {
@@ -1774,7 +1778,11 @@ pub(super) mod execution_state {
                                 transition: tid,
                                 selected_indices: vec![0],
                             },
-                            Command::SubmitJob { job, deadline_epoch_ms: None },
+                            Command::SubmitJob {
+                                job,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
                             Command::MarkRunning { job },
                             Command::ReportSuccess {
                                 job,
@@ -1859,7 +1867,14 @@ pub(super) mod execution_state {
                             selected_indices: vec![0],
                         },
                     ),
-                    (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
                     (4, Command::MarkRunning { job }),
                     (
                         5,
@@ -1937,7 +1952,14 @@ pub(super) mod execution_state {
                             selected_indices: vec![0],
                         },
                     ),
-                    (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
                     (4, Command::RequestCancel { job }),
                     (5, Command::MarkInDoubt { job }),
                 ] {
@@ -2029,7 +2051,11 @@ pub(super) mod execution_state {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job: j1,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                     Command::MarkInDoubt { job: j1 },
                 ] {
                     let ev = EventId::try_new(1, seq).ok()?;
@@ -2116,7 +2142,11 @@ pub(super) mod execution_state {
                 for step in 1u64..=9 {
                     let cur = JobId::try_new(step).ok()?;
                     let next = JobId::try_new(step + 1).ok()?;
-                    push(Command::SubmitJob { job: cur, deadline_epoch_ms: None })?;
+                    push(Command::SubmitJob {
+                        job: cur,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    })?;
                     push(Command::MarkInDoubt { job: cur })?;
                     let evidence =
                         RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
@@ -2298,7 +2328,8 @@ pub(super) mod execution_state {
                         rejected_id,
                         Command::SubmitJob {
                             job: JobId::const_new::<1>(),
-                            deadline_epoch_ms: None
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
                     )),
                     Err(Refusal::RepeatedRejectedId(rejected_id))
@@ -2398,7 +2429,7 @@ pub(super) mod execution_view {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job, deadline_epoch_ms: None },
+                Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
                 Command::MarkRunning { job },
                 Command::ReportSuccess {
                     job,
@@ -2784,7 +2815,11 @@ pub(super) mod execution_view {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -2805,7 +2840,11 @@ pub(super) mod execution_view {
                         transition: tr,
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job, deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                     Command::MarkRunning { job },
                     Command::ReportSuccess {
                         job,
@@ -2951,7 +2990,11 @@ pub(super) mod execution_view {
                     state
                         .apply(Proposal::new(
                             e3,
-                            Command::SubmitJob { job, deadline_epoch_ms: None }
+                            Command::SubmitJob {
+                                job,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None
+                            }
                         ))
                         .is_ok()
                 );
@@ -3035,7 +3078,11 @@ pub(super) mod execution_view {
                     state
                         .apply(Proposal::new(
                             e3,
-                            Command::SubmitJob { job, deadline_epoch_ms: None }
+                            Command::SubmitJob {
+                                job,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None
+                            }
                         ))
                         .is_ok()
                 );
@@ -3103,7 +3150,14 @@ pub(super) mod execution_view {
                             selected_indices: vec![0],
                         },
                     ),
-                    (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
                     (4, Command::MarkInDoubt { job }),
                 ] {
                     drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
@@ -3208,7 +3262,11 @@ pub(super) mod execution_view {
             for step in 1u64..=9 {
                 let _ = apply_next(
                     &mut state,
-                    Command::SubmitJob { job: current, deadline_epoch_ms: None },
+                    Command::SubmitJob {
+                        job: current,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
                 )?;
                 let _ = apply_next(&mut state, Command::MarkInDoubt { job: current })?;
                 let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
@@ -3325,7 +3383,14 @@ pub(super) mod execution_view {
                             selected_indices: vec![0],
                         },
                     ),
-                    (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
                     (4, Command::MarkRunning { job }),
                 ] {
                     drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
@@ -3537,7 +3602,11 @@ pub(super) mod execution_view {
                 transition: tr,
                 selected_indices: vec![0],
             })?;
-            let _ = step(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            let _ = step(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
             let _ = step(Command::MarkRunning { job })?;
             let _ = step(Command::ReportSuccess {
                 job,
@@ -3555,7 +3624,11 @@ pub(super) mod execution_view {
                 transition: TransitionId::const_new::<4>(),
                 selected_indices: vec![0],
             })?;
-            let _ = step(Command::SubmitJob { job, deadline_epoch_ms: None })?;
+            let _ = step(Command::SubmitJob {
+                job,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
             let _ = step(Command::MarkRunning { job })?;
         }
         let first_res = step(Command::ReportSuccess {
@@ -3746,7 +3819,11 @@ pub(super) mod execution_view {
                 state
                     .apply(Proposal::new(
                         e3,
-                        Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
                     ))
                     .ok()?,
             );
@@ -3901,7 +3978,11 @@ pub(super) mod execution_view {
                         state
                             .apply(Proposal::new(
                                 e3,
-                                Command::SubmitJob { job, deadline_epoch_ms: None }
+                                Command::SubmitJob {
+                                    job,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None
+                                }
                             ))
                             .is_ok()
                     );
@@ -4104,7 +4185,7 @@ pub(super) mod execution_view {
                 contexts,
                 seq,
                 1,
-                Command::SubmitJob { job, deadline_epoch_ms: None },
+                Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
             )?;
             let _ = apply_ev(state, contexts, seq, 2, Command::MarkRunning { job })?;
             apply_ev(

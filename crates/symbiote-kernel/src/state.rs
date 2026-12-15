@@ -18,8 +18,8 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
-    INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
+    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState,
+    FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
     MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_RETRY_EVIDENCE_PER_JOB,
     ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId, ScopeDrainState,
     ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
@@ -419,6 +419,16 @@ struct AdmitSpliceEffect {
 }
 
 #[derive(Debug)]
+struct UpdatePhaseEffect {
+    job: JobId,
+    next_phase: JobPhase,
+    deadline_epoch_ms: Option<EpochMillis>,
+    producer_descriptor_id: Option<ArtifactDigest>,
+    mark_in_doubt: bool,
+    mark_cancel_acknowledged: bool,
+}
+
+#[derive(Debug)]
 enum TransitionEffect {
     StartSession {
         session: SessionId,
@@ -437,13 +447,7 @@ enum TransitionEffect {
         next_parent_marking: Marking<KernelToken>,
     },
     ExitComposite(ExitCompositeEffect),
-    UpdatePhase {
-        job: JobId,
-        next_phase: JobPhase,
-        deadline_epoch_ms: Option<EpochMillis>,
-        mark_in_doubt: bool,
-        mark_cancel_acknowledged: bool,
-    },
+    UpdatePhase(UpdatePhaseEffect),
     RecordRetryEvidence {
         job: JobId,
         evidence: RetrySafetyEvidence,
@@ -933,8 +937,8 @@ impl ExecutionState {
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
-            Command::SubmitJob { job, deadline_epoch_ms } => {
-                self.validate_submit_job(event_id, job, deadline_epoch_ms)
+            Command::SubmitJob { job, deadline_epoch_ms, producer_descriptor_id } => {
+                self.validate_submit_job(event_id, job, deadline_epoch_ms, producer_descriptor_id)
             }
             Command::MarkRunning { job } => {
                 self.validate_simple_phase(event_id, job, LifecycleAction::MarkRunning)
@@ -1247,6 +1251,7 @@ impl ExecutionState {
         event_id: EventId,
         job: JobId,
         deadline_epoch_ms: Option<EpochMillis>,
+        producer_descriptor_id: Option<ArtifactDigest>,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
@@ -1262,14 +1267,20 @@ impl ExecutionState {
         let causes = vec![job_state.latest_event];
         Ok(WitnessedTransition {
             event_id,
-            fact: Fact::JobSubmitted { job, deadline_epoch_ms, causes },
-            effect: TransitionEffect::UpdatePhase {
+            fact: Fact::JobSubmitted {
+                job,
+                deadline_epoch_ms,
+                producer_descriptor_id: producer_descriptor_id.clone(),
+                causes,
+            },
+            effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
                 next_phase: outcome.next_phase,
                 deadline_epoch_ms,
+                producer_descriptor_id,
                 mark_in_doubt: false,
                 mark_cancel_acknowledged: false,
-            },
+            }),
         })
     }
 
@@ -1298,13 +1309,14 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::UpdatePhase {
+            effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
                 next_phase: outcome.next_phase,
                 deadline_epoch_ms: None,
+                producer_descriptor_id: None,
                 mark_in_doubt: matches!(action, LifecycleAction::MarkInDoubt),
                 mark_cancel_acknowledged: false,
-            },
+            }),
         })
     }
 
@@ -1412,6 +1424,7 @@ impl ExecutionState {
             input_tokens: job_state.record.input_tokens.clone(),
             causal_depth: CausalDepth::ZERO,
             deadline_epoch_ms: None,
+            producer_descriptor_id: None,
         };
         Ok(WitnessedTransition {
             event_id,
@@ -1477,13 +1490,14 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::UpdatePhase {
+            effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
                 next_phase: outcome.next_phase,
                 deadline_epoch_ms: None,
+                producer_descriptor_id: None,
                 mark_in_doubt: false,
                 mark_cancel_acknowledged: true,
-            },
+            }),
         })
     }
 
@@ -1579,13 +1593,14 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::UpdatePhase {
+            effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
                 next_phase: outcome.next_phase,
                 deadline_epoch_ms: None,
+                producer_descriptor_id: None,
                 mark_in_doubt: false,
                 mark_cancel_acknowledged: false,
-            },
+            }),
         })
     }
 
@@ -1875,8 +1890,12 @@ impl ExecutionState {
                     self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
                 Ok(Command::ExitComposite { child_scope: *child_scope, exit_token_index })
             }
-            Fact::JobSubmitted { job, deadline_epoch_ms, .. } => {
-                Ok(Command::SubmitJob { job: *job, deadline_epoch_ms: *deadline_epoch_ms })
+            Fact::JobSubmitted { job, deadline_epoch_ms, producer_descriptor_id, .. } => {
+                Ok(Self::job_submitted_command(
+                    *job,
+                    *deadline_epoch_ms,
+                    producer_descriptor_id.as_ref(),
+                ))
             }
             Fact::JobRunning { job, .. } => self.job_running_command(*job),
             Fact::JobInDoubt { job, .. } => Ok(Command::MarkInDoubt { job: *job }),
@@ -1884,23 +1903,19 @@ impl ExecutionState {
                 Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
             }
             Fact::JobRetried { superseded, replacement, evidence_event, .. } => {
-                Ok(Command::RetryJob {
-                    superseded: *superseded,
-                    replacement: *replacement,
-                    evidence_event: *evidence_event,
-                })
+                Ok(Self::job_retried_command(*superseded, *replacement, *evidence_event))
             }
             Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
             Fact::CancelAcknowledged { job, .. } => {
                 Ok(Command::AcknowledgeCancel { job: *job, cancel_event: None })
             }
             Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
-                Ok(Command::ReportSuccess {
-                    job: *job,
-                    outcome: *outcome,
-                    output_context_id: *output_context_id,
-                    proposed_expansion: proposed_expansion.clone(),
-                })
+                Ok(Self::job_succeeded_command(
+                    *job,
+                    *outcome,
+                    *output_context_id,
+                    proposed_expansion.as_ref(),
+                ))
             }
             Fact::JobFailed { job, reason, .. } => {
                 Ok(Command::ReportFailure { job: *job, reason: *reason })
@@ -1912,17 +1927,55 @@ impl ExecutionState {
                 Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
             }
             Fact::SpliceAdmitted { scope, source_result_event, new_revision, .. } => {
-                Ok(Command::AdmitSplice {
-                    scope: *scope,
-                    source_result_event: *source_result_event,
-                    new_revision: *new_revision,
-                })
+                Ok(Self::splice_admitted_command(*scope, *source_result_event, *new_revision))
             }
             Fact::SpliceRejected { scope, source_result_event, .. } => Ok(Command::RejectSplice {
                 scope: *scope,
                 source_result_event: *source_result_event,
             }),
         }
+    }
+
+    fn job_submitted_command(
+        job: JobId,
+        deadline_epoch_ms: Option<EpochMillis>,
+        producer_descriptor_id: Option<&ArtifactDigest>,
+    ) -> Command {
+        Command::SubmitJob {
+            job,
+            deadline_epoch_ms,
+            producer_descriptor_id: producer_descriptor_id.cloned(),
+        }
+    }
+
+    const fn job_retried_command(
+        superseded: JobId,
+        replacement: JobId,
+        evidence_event: EventId,
+    ) -> Command {
+        Command::RetryJob { superseded, replacement, evidence_event }
+    }
+
+    fn job_succeeded_command(
+        job: JobId,
+        outcome: GuardTag,
+        output_context_id: ContextId,
+        proposed_expansion: Option<&WorkflowNet<CapabilityId, GuardTag>>,
+    ) -> Command {
+        Command::ReportSuccess {
+            job,
+            outcome,
+            output_context_id,
+            proposed_expansion: proposed_expansion.cloned(),
+        }
+    }
+
+    const fn splice_admitted_command(
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+        new_revision: RevisionId,
+    ) -> Command {
+        Command::AdmitSplice { scope, source_result_event, new_revision }
     }
 
     fn find_replay_indices(
@@ -2018,21 +2071,8 @@ impl ExecutionState {
             TransitionEffect::ExitComposite(eff) => {
                 self.apply_exit_composite(event_id, &eff, verified_contributions);
             }
-            TransitionEffect::UpdatePhase {
-                job,
-                next_phase,
-                deadline_epoch_ms,
-                mark_in_doubt,
-                mark_cancel_acknowledged,
-            } => {
-                self.apply_update_phase(
-                    event_id,
-                    job,
-                    next_phase,
-                    deadline_epoch_ms,
-                    mark_in_doubt,
-                    mark_cancel_acknowledged,
-                );
+            TransitionEffect::UpdatePhase(eff) => {
+                self.apply_update_phase(event_id, eff);
             }
             TransitionEffect::RecordRetryEvidence { job, evidence, next_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
@@ -2105,25 +2145,18 @@ impl ExecutionState {
         ));
     }
 
-    fn apply_update_phase(
-        &mut self,
-        event_id: EventId,
-        job: JobId,
-        next_phase: JobPhase,
-        deadline_epoch_ms: Option<EpochMillis>,
-        mark_in_doubt: bool,
-        mark_cancel_acknowledged: bool,
-    ) {
-        let _ = self.jobs.entry(job).and_modify(|job_state| {
-            job_state.record.phase = next_phase;
-            if next_phase == JobPhase::Submitted {
-                job_state.record.deadline_epoch_ms = deadline_epoch_ms;
+    fn apply_update_phase(&mut self, event_id: EventId, eff: UpdatePhaseEffect) {
+        let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
+            job_state.record.phase = eff.next_phase;
+            if eff.next_phase == JobPhase::Submitted {
+                job_state.record.deadline_epoch_ms = eff.deadline_epoch_ms;
+                job_state.record.producer_descriptor_id = eff.producer_descriptor_id;
             }
             job_state.latest_event = event_id;
-            if mark_in_doubt {
+            if eff.mark_in_doubt {
                 job_state.in_doubt_event = Some(event_id);
             }
-            if mark_cancel_acknowledged {
+            if eff.mark_cancel_acknowledged {
                 job_state.cancel_acknowledged_event = Some(event_id);
             }
         });
@@ -2178,6 +2211,7 @@ impl ExecutionState {
                 input_tokens: eff.input_tokens,
                 causal_depth,
                 deadline_epoch_ms: None,
+                producer_descriptor_id: None,
             },
         );
     }
