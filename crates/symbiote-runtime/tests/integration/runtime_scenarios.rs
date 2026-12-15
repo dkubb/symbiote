@@ -6316,3 +6316,221 @@ fn rt_27_completed_session_drains_late_notification_flood_without_idle() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn verify_fresh_runtime_files_write_format_version_v1(base: &std::path::Path) -> Option<()> {
+    use std::fs;
+
+    use symbiote_runtime::{
+        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileContextLog,
+        FileEventLogStore, FormatVersion, PersistedArtifactKind, SessionPersistence,
+        probe_json_format_version,
+    };
+
+    let fresh_dir = base.join("fresh");
+    let persistence = SessionPersistence::open(&fresh_dir).ok()?;
+    let (store, ctx_log, ctx_store) = persistence.open_session_logs::<String>().ok()?;
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let init_ctx = Context::try_new(vec!["golden-goal".to_owned()]).ok()?;
+    let mut coord = Coordinator::with_context_sink(
+        store,
+        InMemoryPatternCatalog::new(),
+        ScriptedWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ctx_store,
+        ctx_log,
+    );
+    coord
+        .start_session(SessionId::const_new::<42>(), wf, init_ctx, GuardTag::const_new::<1>())
+        .ok()?;
+    assert!(matches!(coord.tick().ok()?, TickOutcome::Progressed(_)));
+    persistence.save_contexts(coord.contexts()).ok()?;
+    drop(coord);
+
+    let mut ev_store = FileEventLogStore::open(&fresh_dir).ok()?;
+    ev_store.persist_rejected(EventId::try_new(2, 1).ok()?, "stale").ok()?;
+    ev_store
+        .persist_job_report_cursor(
+            JobId::const_new::<1>(),
+            symbiote_runtime::JobReportSeq::const_new::<2>(),
+        )
+        .ok()?;
+    drop(ev_store);
+    let (mut fresh_ctx_log, _) = FileContextLog::<String>::open(&fresh_dir).ok()?;
+    fresh_ctx_log.persist_watermark(Some(symbiote_context::ContextId::const_new::<2>())).ok()?;
+    drop(fresh_ctx_log);
+
+    let written_ev = fs::read_to_string(fresh_dir.join(EVENT_LOG_FILE_NAME)).ok()?;
+    assert_eq!(written_ev.lines().count(), 4);
+    for line in written_ev.lines() {
+        assert_eq!(
+            probe_json_format_version(line.as_bytes(), PersistedArtifactKind::EventLog),
+            Ok(FormatVersion::CURRENT)
+        );
+    }
+    let written_ctx_log = fs::read_to_string(fresh_dir.join(CONTEXT_LOG_FILE_NAME)).ok()?;
+    assert_eq!(written_ctx_log.lines().count(), 2);
+    for line in written_ctx_log.lines() {
+        assert_eq!(
+            probe_json_format_version(line.as_bytes(), PersistedArtifactKind::ContextLog),
+            Ok(FormatVersion::CURRENT)
+        );
+    }
+    let written_snapshot = fs::read(fresh_dir.join(CONTEXTS_FILE_NAME)).ok()?;
+    assert_eq!(
+        probe_json_format_version(&written_snapshot, PersistedArtifactKind::ContextSnapshot),
+        Ok(FormatVersion::CURRENT)
+    );
+    Some(())
+}
+
+fn verify_runtime_golden_v0_and_v1_parity(base: &std::path::Path) -> Option<()> {
+    use std::fs;
+
+    use symbiote_runtime::{
+        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileContextLog,
+        FormatVersion, PersistedArtifactKind, SessionPersistence, load_context_store,
+        probe_json_format_version,
+    };
+
+    const EVENT_LOG_V0: &str = include_str!("../fixtures/event_log_v0.jsonl");
+    const EVENT_LOG_V1: &str = include_str!("../fixtures/event_log_v1.jsonl");
+    const CONTEXTS_V0: &str = include_str!("../fixtures/contexts_v0.jsonl");
+    const CONTEXTS_V1: &str = include_str!("../fixtures/contexts_v1.jsonl");
+    const SNAPSHOT_V0: &str = include_str!("../fixtures/contexts_snapshot_v0.json");
+    const SNAPSHOT_V1: &str = include_str!("../fixtures/contexts_snapshot_v1.json");
+
+    let v0_dir = base.join("v0");
+    let v1_dir = base.join("v1");
+    fs::create_dir_all(&v0_dir).ok()?;
+    fs::create_dir_all(&v1_dir).ok()?;
+    fs::write(v0_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V0).ok()?;
+    fs::write(v0_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V0).ok()?;
+    fs::write(v0_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V0).ok()?;
+    fs::write(v1_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V1).ok()?;
+    fs::write(v1_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V1).ok()?;
+    fs::write(v1_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V1).ok()?;
+
+    for (raw, artifact, expected) in [
+        (EVENT_LOG_V0, PersistedArtifactKind::EventLog, FormatVersion::LEGACY_V0),
+        (EVENT_LOG_V1, PersistedArtifactKind::EventLog, FormatVersion::CURRENT),
+        (CONTEXTS_V0, PersistedArtifactKind::ContextLog, FormatVersion::LEGACY_V0),
+        (CONTEXTS_V1, PersistedArtifactKind::ContextLog, FormatVersion::CURRENT),
+    ] {
+        for line in raw.lines() {
+            assert_eq!(probe_json_format_version(line.as_bytes(), artifact), Ok(expected));
+        }
+    }
+
+    let snap_v0 =
+        SessionPersistence::open_readonly(&v0_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
+    let snap_v1 =
+        SessionPersistence::open_readonly(&v1_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
+    assert_eq!(snap_v0, snap_v1);
+    assert_eq!(snap_v0.accepted.len(), 2);
+    assert_eq!(snap_v0.rejected.len(), 1);
+
+    let ctx_log_v0 = FileContextLog::<String>::load_readonly(&v0_dir).ok()?;
+    let ctx_log_v1 = FileContextLog::<String>::load_readonly(&v1_dir).ok()?;
+    assert_eq!(ctx_log_v0.entries(), ctx_log_v1.entries());
+    assert_eq!(ctx_log_v0.next_id(), ctx_log_v1.next_id());
+
+    let ctx_snap_v0 = load_context_store::<String>(v0_dir.join(CONTEXTS_FILE_NAME)).ok()?;
+    let ctx_snap_v1 = load_context_store::<String>(v1_dir.join(CONTEXTS_FILE_NAME)).ok()?;
+    assert_eq!(ctx_snap_v0.entries(), ctx_snap_v1.entries());
+    assert_eq!(ctx_snap_v0.entries(), ctx_log_v0.entries());
+
+    let replayed_v0 = ExecutionState::replay_with_contexts(&snap_v0.accepted, &ctx_log_v0).ok()?;
+    let replayed_v1 = ExecutionState::replay_with_contexts(&snap_v1.accepted, &ctx_log_v1).ok()?;
+    assert_eq!(replayed_v0.view().session_id(), Some(SessionId::const_new::<42>()));
+    assert_eq!(replayed_v0.view().session_id(), replayed_v1.view().session_id());
+    Some(())
+}
+
+fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<()> {
+    use std::fs;
+
+    use symbiote_runtime::{
+        CONTEXT_LOG_FILE_NAME, EVENT_LOG_FILE_NAME, FileContextLog, FileEventLogStore,
+        FormatVersion, PersistedArtifactKind, SessionPersistence, StoreError, load_context_store,
+    };
+
+    const EVENT_LOG_V2: &str = include_str!("../fixtures/event_log_v2_unsupported.jsonl");
+    const EVENT_LOG_V99: &str = include_str!("../fixtures/event_log_v99_unsupported.jsonl");
+    const CONTEXTS_V2: &str = include_str!("../fixtures/contexts_v2_unsupported.jsonl");
+    const CONTEXTS_V99: &str = include_str!("../fixtures/contexts_v99_unsupported.jsonl");
+    const SNAPSHOT_V2: &str = include_str!("../fixtures/contexts_snapshot_v2_unsupported.json");
+
+    for (name, ev_body, expected_found) in
+        [("ev-v2", EVENT_LOG_V2, 2u64), ("ev-v99", EVENT_LOG_V99, 99u64)]
+    {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).ok()?;
+        fs::write(dir.join(EVENT_LOG_FILE_NAME), ev_body).ok()?;
+        let ro = SessionPersistence::open_readonly(&dir).ok()?;
+        assert!(matches!(
+            ro.load_readonly_event_log_snapshot(),
+            Err(StoreError::UnsupportedFormatVersion(err))
+                if err.artifact() == PersistedArtifactKind::EventLog
+                    && err.found() == expected_found
+                    && err.max_supported() == FormatVersion::CURRENT
+        ));
+        assert!(matches!(
+            FileEventLogStore::open(&dir),
+            Err(StoreError::UnsupportedFormatVersion(err))
+                if err.artifact() == PersistedArtifactKind::EventLog
+                    && err.found() == expected_found
+        ));
+    }
+
+    for (name, ctx_body, expected_found) in
+        [("ctx-v2", CONTEXTS_V2, 2u64), ("ctx-v99", CONTEXTS_V99, 99u64)]
+    {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).ok()?;
+        fs::write(dir.join(CONTEXT_LOG_FILE_NAME), ctx_body).ok()?;
+        assert!(matches!(
+            FileContextLog::<String>::load_readonly(&dir),
+            Err(StoreError::UnsupportedFormatVersion(err))
+                if err.artifact() == PersistedArtifactKind::ContextLog
+                    && err.found() == expected_found
+                    && err.max_supported() == FormatVersion::CURRENT
+        ));
+        assert!(matches!(
+            FileContextLog::<String>::open(&dir),
+            Err(StoreError::UnsupportedFormatVersion(err))
+                if err.artifact() == PersistedArtifactKind::ContextLog
+                    && err.found() == expected_found
+        ));
+    }
+
+    let bad_snap_path = base.join("snapshot-v2.json");
+    fs::write(&bad_snap_path, SNAPSHOT_V2).ok()?;
+    assert!(matches!(
+        load_context_store::<String>(&bad_snap_path),
+        Err(StoreError::UnsupportedFormatVersion(err))
+            if err.artifact() == PersistedArtifactKind::ContextSnapshot
+                && err.found() == 2
+                && err.max_supported() == FormatVersion::CURRENT
+    ));
+    Some(())
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-28`).
+#[test]
+fn rt_28_durable_runtime_files_write_v1_load_v0_and_v1_fixtures_and_reject_future_versions() {
+    let checked = (|| -> Option<()> {
+        let base = std::env::temp_dir()
+            .join(format!("symbiote-rt28-format-version-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        std::fs::create_dir_all(&base).ok()?;
+
+        verify_fresh_runtime_files_write_format_version_v1(&base)?;
+        verify_runtime_golden_v0_and_v1_parity(&base)?;
+        verify_runtime_unsupported_future_fixtures(&base)?;
+
+        drop(std::fs::remove_dir_all(&base));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

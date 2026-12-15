@@ -17,6 +17,8 @@ mod env;
 mod event_store;
 #[cfg(feature = "serde")]
 mod file_store;
+#[cfg(feature = "serde")]
+mod format_version;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
@@ -52,6 +54,8 @@ pub use crate::file_store::{
     MAX_CONTEXT_LOG_LINES, MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES,
     MAX_JSON_NESTING_DEPTH, SessionPersistence, load_context_store, save_context_store,
 };
+#[cfg(feature = "serde")]
+pub use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 pub use crate::worker::{
     DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
     OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError,

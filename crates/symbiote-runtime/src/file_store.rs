@@ -16,12 +16,15 @@ use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, Eve
 use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
-use crate::domain::{JobReportSeq, LogTailHealth, WorkerReportDigest};
+use crate::domain::{
+    FormatVersion, JobReportSeq, LogTailHealth, PersistedArtifactKind, WorkerReportDigest,
+};
 use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
     ExpansionProposalIdentity, MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES, StoreError,
     advance_cursor, bound_rejected_reason, check_rejected_bounds,
 };
+use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
 pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
@@ -88,10 +91,27 @@ impl From<WorkerReportDigestWire> for WorkerReportDigest {
     }
 }
 
+fn probe_store_format_version(
+    bytes: &[u8],
+    artifact: PersistedArtifactKind,
+    context_label: &str,
+) -> Result<FormatVersion, StoreError> {
+    probe_json_format_version(bytes, artifact).map_err(|err| match err {
+        FormatVersionProbeError::Unsupported(unsupported) => {
+            StoreError::UnsupportedFormatVersion(unsupported)
+        }
+        FormatVersionProbeError::InvalidField(msg)
+        | FormatVersionProbeError::MalformedJson(msg) => {
+            StoreError::Backend(format!("corrupt {context_label}: {msg}"))
+        }
+    })
+}
+
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum EventLogLineRef<'a> {
     Accepted {
+        format_version: FormatVersion,
         event: &'a Accepted<Fact>,
         #[serde(skip_serializing_if = "Option::is_none")]
         report_digest: Option<WorkerReportDigestWire>,
@@ -103,12 +123,14 @@ enum EventLogLineRef<'a> {
         job_report_cursor: Option<(JobId, JobReportSeq)>,
     },
     Rejected {
+        format_version: FormatVersion,
         id: EventId,
         reason: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         job_report_cursor: Option<(JobId, JobReportSeq)>,
     },
     ReportCursor {
+        format_version: FormatVersion,
         job: JobId,
         next_expected: JobReportSeq,
     },
@@ -126,6 +148,8 @@ struct AcceptedFactWire {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum EventLogLine {
     Accepted {
+        #[serde(default = "FormatVersion::legacy_v0")]
+        format_version: FormatVersion,
         event: AcceptedFactWire,
         #[serde(default)]
         report_digest: Option<WorkerReportDigestWire>,
@@ -137,12 +161,16 @@ enum EventLogLine {
         job_report_cursor: Option<(JobId, JobReportSeq)>,
     },
     Rejected {
+        #[serde(default = "FormatVersion::legacy_v0")]
+        format_version: FormatVersion,
         id: EventId,
         reason: String,
         #[serde(default)]
         job_report_cursor: Option<(JobId, JobReportSeq)>,
     },
     ReportCursor {
+        #[serde(default = "FormatVersion::legacy_v0")]
+        format_version: FormatVersion,
         job: JobId,
         next_expected: JobReportSeq,
     },
@@ -439,6 +467,7 @@ impl EventLogStore for FileEventLogStore {
                     }
                     let line = encode_jsonl_line(
                         &EventLogLineRef::Accepted {
+                            format_version: FormatVersion::CURRENT,
                             event,
                             report_digest: metadata.report_digest.map(WorkerReportDigestWire::from),
                             expansion_identity: metadata.expansion_identity.as_ref(),
@@ -527,7 +556,11 @@ impl EventLogStore for FileEventLogStore {
             return Ok(());
         }
         let line = encode_jsonl_line(
-            &EventLogLineRef::ReportCursor { job, next_expected },
+            &EventLogLineRef::ReportCursor {
+                format_version: FormatVersion::CURRENT,
+                job,
+                next_expected,
+            },
             self.max_line_bytes,
         )?;
         self.append_with_op(line.len(), |file| {
@@ -1807,6 +1840,11 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
+        let _format_version = probe_store_format_version(
+            &line,
+            PersistedArtifactKind::EventLog,
+            &format!("event log `{}` line {line_num}", path.display()),
+        )?;
         let parsed: EventLogLine = serde_json::from_slice(&line).map_err(|err| {
             StoreError::Backend(format!(
                 "corrupt event log `{}` line {line_num}: {err}",
@@ -1828,12 +1866,14 @@ fn apply_replayed_event_log_line(
 ) -> Result<(), StoreError> {
     match parsed {
         EventLogLine::Accepted {
+            format_version,
             event,
             report_digest,
             expansion_identity,
             succeeded_outcome,
             job_report_cursor,
         } => {
+            let _ = format_version;
             if replayed.causal_log.contains_accepted(event.id)
                 || replayed.causal_log.contains_rejected(event.id)
             {
@@ -1874,7 +1914,8 @@ fn apply_replayed_event_log_line(
                 advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
             }
         }
-        EventLogLine::Rejected { id, reason, job_report_cursor } => {
+        EventLogLine::Rejected { format_version, id, reason, job_report_cursor } => {
+            let _ = format_version;
             if replayed.causal_log.contains_accepted(id)
                 || replayed.causal_log.contains_rejected(id)
             {
@@ -1896,7 +1937,8 @@ fn apply_replayed_event_log_line(
                 advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
             }
         }
-        EventLogLine::ReportCursor { job, next_expected } => {
+        EventLogLine::ReportCursor { format_version, job, next_expected } => {
+            let _ = format_version;
             advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
         }
     }
@@ -1964,13 +2006,23 @@ fn encode_rejected_line_bounded(
     max_line_bytes: usize,
 ) -> Result<(String, Vec<u8>), StoreError> {
     match encode_jsonl_line(
-        &EventLogLineRef::Rejected { id, reason, job_report_cursor },
+        &EventLogLineRef::Rejected {
+            format_version: FormatVersion::CURRENT,
+            id,
+            reason,
+            job_report_cursor,
+        },
         max_line_bytes,
     ) {
         Ok(line) => Ok((reason.to_owned(), line)),
         Err(StoreError::RecordTooLarge { .. }) if !reason.is_empty() => {
             let empty_line = encode_jsonl_line(
-                &EventLogLineRef::Rejected { id, reason: "", job_report_cursor },
+                &EventLogLineRef::Rejected {
+                    format_version: FormatVersion::CURRENT,
+                    id,
+                    reason: "",
+                    job_report_cursor,
+                },
                 max_line_bytes,
             )?;
             let mut low = 0usize;
@@ -1984,7 +2036,12 @@ fn encode_rejected_line_bounded(
                     break;
                 }
                 match encode_jsonl_line(
-                    &EventLogLineRef::Rejected { id, reason: &reason[..cut], job_report_cursor },
+                    &EventLogLineRef::Rejected {
+                        format_version: FormatVersion::CURRENT,
+                        id,
+                        reason: &reason[..cut],
+                        job_report_cursor,
+                    },
                     max_line_bytes,
                 ) {
                     Ok(line) => {
@@ -2014,6 +2071,8 @@ struct ContextEntryWire<Item> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextStoreSnapshotWire<Item> {
+    #[serde(default = "FormatVersion::legacy_v0")]
+    format_version: FormatVersion,
     next_id: Option<ContextId>,
     entries: Vec<ContextEntryWire<Item>>,
 }
@@ -2044,6 +2103,7 @@ fn save_context_store_with_limit<Item: Clone + Eq + serde::Serialize>(
     let (parent, file_name) = resolve_context_target(path)?;
 
     let snapshot = ContextStoreSnapshotWire {
+        format_version: FormatVersion::CURRENT,
         next_id: store.next_id(),
         entries: store
             .entries()
@@ -2192,10 +2252,16 @@ fn load_context_store_with_limit<
         )));
     }
 
+    let _format_version = probe_store_format_version(
+        &bytes,
+        PersistedArtifactKind::ContextSnapshot,
+        &format!("context store `{}`", path.display()),
+    )?;
     let snapshot: ContextStoreSnapshotWire<Item> =
         serde_json::from_slice(&bytes).map_err(|err| {
             StoreError::Backend(format!("corrupt context store `{}`: {err}", path.display()))
         })?;
+    let _ = snapshot.format_version;
     ContextStore::from_entries_with_next_id(
         snapshot.entries.into_iter().map(|entry| (entry.id, entry.context)),
         snapshot.next_id,
@@ -2208,13 +2274,13 @@ fn load_context_store_with_limit<
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ContextLogLineRef<'a, Item> {
-    Entry { id: ContextId, context: &'a Context<Item> },
-    Watermark { next_id: Option<ContextId> },
+    Entry { format_version: FormatVersion, id: ContextId, context: &'a Context<Item> },
+    Watermark { format_version: FormatVersion, next_id: Option<ContextId> },
 }
 
 enum ContextLogLine<Item> {
-    Entry { id: ContextId, context: Context<Item> },
-    Watermark { next_id: Option<ContextId> },
+    Entry { format_version: FormatVersion, id: ContextId, context: Context<Item> },
+    Watermark { format_version: FormatVersion, next_id: Option<ContextId> },
 }
 
 #[derive(Clone, Copy)]
@@ -2268,6 +2334,7 @@ impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for ContextLogL
             where
                 M: serde::de::MapAccess<'de>,
             {
+                let mut format_version: Option<FormatVersion> = None;
                 let mut kind: Option<ContextLogKind> = None;
                 let mut id: Option<ContextId> = None;
                 let mut context: Option<Context<Item>> = None;
@@ -2275,6 +2342,12 @@ impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for ContextLogL
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
+                        "format_version" => {
+                            if format_version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("format_version"));
+                            }
+                            format_version = Some(map.next_value()?);
+                        }
                         "kind" => {
                             if kind.is_some() {
                                 return Err(serde::de::Error::duplicate_field("kind"));
@@ -2302,41 +2375,42 @@ impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for ContextLogL
                         other => {
                             return Err(serde::de::Error::unknown_field(
                                 other,
-                                &["kind", "id", "context", "next_id"],
+                                &["format_version", "kind", "id", "context", "next_id"],
                             ));
                         }
                     }
                 }
 
+                let format_version = format_version.unwrap_or(FormatVersion::LEGACY_V0);
                 match kind.ok_or_else(|| serde::de::Error::missing_field("kind"))? {
                     ContextLogKind::Entry => {
                         if next_id.is_some() {
                             return Err(serde::de::Error::unknown_field(
                                 "next_id",
-                                &["kind", "id", "context"],
+                                &["format_version", "kind", "id", "context"],
                             ));
                         }
                         let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
                         let context =
                             context.ok_or_else(|| serde::de::Error::missing_field("context"))?;
-                        Ok(ContextLogLine::Entry { id, context })
+                        Ok(ContextLogLine::Entry { format_version, id, context })
                     }
                     ContextLogKind::Watermark => {
                         if id.is_some() {
                             return Err(serde::de::Error::unknown_field(
                                 "id",
-                                &["kind", "next_id"],
+                                &["format_version", "kind", "next_id"],
                             ));
                         }
                         if context.is_some() {
                             return Err(serde::de::Error::unknown_field(
                                 "context",
-                                &["kind", "next_id"],
+                                &["format_version", "kind", "next_id"],
                             ));
                         }
                         let next_id =
                             next_id.ok_or_else(|| serde::de::Error::missing_field("next_id"))?;
-                        Ok(ContextLogLine::Watermark { next_id })
+                        Ok(ContextLogLine::Watermark { format_version, next_id })
                     }
                 }
             }
@@ -2548,7 +2622,7 @@ impl<Item> FileContextLog<Item> {
         self.ensure_not_poisoned()?;
         self.ensure_line_capacity()?;
         let line = encode_jsonl_line(
-            &ContextLogLineRef::<()>::Watermark { next_id },
+            &ContextLogLineRef::<()>::Watermark { format_version: FormatVersion::CURRENT, next_id },
             self.max_line_bytes,
         )?;
         self.append_with_op(line.len(), |file| {
@@ -2652,12 +2726,18 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 self.path.display()
             )));
         }
-        let line =
-            encode_jsonl_line(&ContextLogLineRef::Entry { id, context }, self.max_line_bytes)?;
+        let line = encode_jsonl_line(
+            &ContextLogLineRef::Entry { format_version: FormatVersion::CURRENT, id, context },
+            self.max_line_bytes,
+        )?;
         let raw_body = &line[..line.len().saturating_sub(1)];
         match serde_json::from_slice::<ContextLogLine<Item>>(raw_body) {
-            Ok(ContextLogLine::Entry { id: decoded_id, context: decoded_ctx })
-                if decoded_id == id && decoded_ctx == *context => {}
+            Ok(ContextLogLine::Entry {
+                format_version: decoded_version,
+                id: decoded_id,
+                context: decoded_ctx,
+            }) if (decoded_version, decoded_id, &decoded_ctx)
+                == (FormatVersion::CURRENT, id, context) => {}
             Ok(_) => {
                 return Err(StoreError::InvalidRecord(format!(
                     "context entry {id} failed round-trip decode equality in `{}`",
@@ -2761,6 +2841,11 @@ fn parse_context_log_reader_with_policy<
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         committed_len = committed_len.saturating_add(raw_line_len);
+        let _format_version = probe_store_format_version(
+            &line,
+            PersistedArtifactKind::ContextLog,
+            &format!("context log `{}` line {line_num}", path.display()),
+        )?;
         let parsed: ContextLogLine<Item> = serde_json::from_slice(&line).map_err(|err| {
             StoreError::Backend(format!(
                 "corrupt context log `{}` line {line_num}: {err}",
@@ -2768,7 +2853,8 @@ fn parse_context_log_reader_with_policy<
             ))
         })?;
         match parsed {
-            ContextLogLine::Entry { id, context } => {
+            ContextLogLine::Entry { format_version, id, context } => {
+                let _ = format_version;
                 if entries.len() >= max_entries {
                     return Err(StoreError::Backend(format!(
                         "context log `{}` entry count exceeds maximum {max_entries}",
@@ -2788,7 +2874,8 @@ fn parse_context_log_reader_with_policy<
                 }
                 entries.push((id, context));
             }
-            ContextLogLine::Watermark { next_id } => {
+            ContextLogLine::Watermark { format_version, next_id } => {
+                let _ = format_version;
                 watermark = Some(next_id);
             }
         }

@@ -1022,6 +1022,7 @@ mod file_event_log_store {
             let enc_acc = |event: &Accepted<Fact>| {
                 encode_jsonl_line(
                     &super::super::EventLogLineRef::Accepted {
+                        format_version: crate::FormatVersion::CURRENT,
                         event,
                         report_digest: None,
                         expansion_identity: None,
@@ -1035,6 +1036,7 @@ mod file_event_log_store {
             let enc_rej = |id: EventId, reason: &str| {
                 encode_jsonl_line(
                     &super::super::EventLogLineRef::Rejected {
+                        format_version: crate::FormatVersion::CURRENT,
                         id,
                         reason,
                         job_report_cursor: None,
@@ -1107,6 +1109,7 @@ mod file_event_log_store {
             let r2 = EventId::try_new(2, 2).ok()?;
             let mut two_lines = encode_jsonl_line(
                 &super::super::EventLogLineRef::Rejected {
+                    format_version: crate::FormatVersion::CURRENT,
                     id: r1,
                     reason: "abcd",
                     job_report_cursor: None,
@@ -1117,6 +1120,7 @@ mod file_event_log_store {
             two_lines.extend_from_slice(
                 &encode_jsonl_line(
                     &super::super::EventLogLineRef::Rejected {
+                        format_version: crate::FormatVersion::CURRENT,
                         id: r2,
                         reason: "efgh",
                         job_report_cursor: None,
@@ -4277,5 +4281,85 @@ mod readonly_inspection {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_version_wire_decoding {
+    use super::super::{ContextLogLine, ContextStoreSnapshotWire, EventLogLine};
+    use crate::FormatVersion;
+
+    #[test]
+    fn direct_wire_decoders_enforce_format_version_bounds_and_reject_duplicates() {
+        // ContextLogLine direct deserialization: omitted -> v0, explicit 0 -> v0, explicit 1 -> v1,
+        // duplicate format_version -> err, future 2 -> err, invalid type -> err.
+        let omitted = serde_json::from_str::<ContextLogLine<String>>(
+            r#"{"kind":"entry","id":1,"context":["a"]}"#,
+        );
+        assert!(matches!(
+            omitted,
+            Ok(ContextLogLine::Entry { format_version, .. })
+                if format_version == FormatVersion::LEGACY_V0
+        ));
+        let explicit_v1 = serde_json::from_str::<ContextLogLine<String>>(
+            r#"{"format_version":1,"kind":"watermark","next_id":2}"#,
+        );
+        assert!(matches!(
+            explicit_v1,
+            Ok(ContextLogLine::Watermark { format_version, .. })
+                if format_version == FormatVersion::CURRENT
+        ));
+        assert!(
+            serde_json::from_str::<ContextLogLine<String>>(
+                r#"{"format_version":1,"format_version":1,"kind":"watermark","next_id":2}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ContextLogLine<String>>(
+                r#"{"format_version":2,"kind":"watermark","next_id":2}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ContextLogLine<String>>(
+                r#"{"format_version":null,"kind":"watermark","next_id":2}"#,
+            )
+            .is_err()
+        );
+
+        // EventLogLine and ContextStoreSnapshotWire direct deserialization enforce FormatVersion(0..=1).
+        assert!(matches!(
+            serde_json::from_str::<EventLogLine>(
+                r#"{"kind":"report_cursor","job":1,"next_expected":1}"#,
+            ),
+            Ok(EventLogLine::ReportCursor { format_version, .. })
+                if format_version == FormatVersion::LEGACY_V0
+        ));
+        assert!(matches!(
+            serde_json::from_str::<EventLogLine>(
+                r#"{"format_version":1,"kind":"report_cursor","job":1,"next_expected":1}"#,
+            ),
+            Ok(EventLogLine::ReportCursor { format_version, .. })
+                if format_version == FormatVersion::CURRENT
+        ));
+        assert!(
+            serde_json::from_str::<EventLogLine>(
+                r#"{"format_version":2,"kind":"report_cursor","job":1,"next_expected":1}"#,
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            serde_json::from_str::<ContextStoreSnapshotWire<String>>(
+                r#"{"next_id":1,"entries":[]}"#,
+            ),
+            Ok(ContextStoreSnapshotWire { format_version, .. })
+                if format_version == FormatVersion::LEGACY_V0
+        ));
+        assert!(
+            serde_json::from_str::<ContextStoreSnapshotWire<String>>(
+                r#"{"format_version":2,"next_id":1,"entries":[]}"#,
+            )
+            .is_err()
+        );
     }
 }
