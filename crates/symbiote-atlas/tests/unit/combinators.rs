@@ -48,6 +48,7 @@ mod joiner_mode {
             }
         }
         assert!(serde_json::from_str::<JoinerMode>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<JoinerMode>("123").is_err());
     }
 
     #[cfg(feature = "schemars")]

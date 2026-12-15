@@ -41,6 +41,7 @@ mod pattern_json {
             payload.ok()
         );
         assert!(serde_json::from_str::<PatternJson>("\"x\"").is_err());
+        assert!(serde_json::from_str::<PatternJson>("123").is_err());
     }
 
     #[cfg(feature = "schemars")]
@@ -112,10 +113,13 @@ mod pattern {
         use alloc::vec::Vec;
         use core::error::Error as _;
 
-        struct FailingAction;
-        impl serde::Serialize for FailingAction {
-            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("cannot serialize action"))
+        struct FallibleAction(Option<String>);
+        impl serde::Serialize for FallibleAction {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                match &self.0 {
+                    Some(text) => serializer.serialize_str(text),
+                    None => Err(serde::ser::Error::custom("cannot serialize action")),
+                }
             }
         }
 
@@ -124,20 +128,27 @@ mod pattern {
             let ver = PatternVersion::const_new::<1>();
             let p1 = PlaceId::const_new::<1>();
             let p2 = PlaceId::const_new::<2>();
-            let tr = Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::<GuardTag>::dependency(p1, None)],
-                vec![p2],
-                FailingAction,
-            )
-            .ok()?;
-            let fail_wf = WorkflowNet::try_new(
-                PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
-                p1,
-                p2,
-                Vec::new(),
-            )
-            .ok()?;
+            let make_wf = |action: FallibleAction| -> Option<WorkflowNet<FallibleAction>> {
+                let tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::<GuardTag>::dependency(p1, None)],
+                    vec![p2],
+                    action,
+                )
+                .ok()?;
+                WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()
+            };
+
+            let ok_wf = make_wf(FallibleAction(Some("ok".to_owned())))?;
+            assert!(Pattern::new(id.clone(), ver, ok_wf).to_json().is_ok());
+
+            let fail_wf = make_wf(FallibleAction(None))?;
             let err = Pattern::new(id.clone(), ver, fail_wf).to_json();
             assert!(matches!(err, Err(PatternSerializeError::Serialize(_))));
             if let Err(e) = err {
@@ -145,7 +156,7 @@ mod pattern {
                 assert!(e.source().is_some());
             }
 
-            let oversized_wf = sample_workflow(&"x".repeat(MAX_PATTERN_JSON_BYTES))?;
+            let oversized_wf = make_wf(FallibleAction(Some("x".repeat(MAX_PATTERN_JSON_BYTES))))?;
             let size_err = Pattern::new(id, ver, oversized_wf).to_json();
             assert!(matches!(
                 size_err,
