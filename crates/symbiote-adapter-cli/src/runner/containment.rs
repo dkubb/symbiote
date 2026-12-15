@@ -110,8 +110,8 @@ pub enum TerminationProofBasis {
     /// Background worker thread exited with no retained unconfirmed child handle.
     #[verin(wire = "threaded_worker_exited")]
     ThreadedWorkerExited,
-    /// A [`SpawnedProcess`] handle returned completed [`ProcessOutput`] via
-    /// [`SpawnedProcess::try_wait`].
+    /// A [`super::SpawnedProcess`] handle returned completed [`ProcessOutput`] via
+    /// [`super::SpawnedProcess::try_wait`].
     #[verin(wire = "output_reaped")]
     OutputReaped,
 }
@@ -685,7 +685,7 @@ verin::verus! {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
-    /// Structured process exit outcome (bounded [`ExitCode`] or signal termination).
+    /// Structured process exit outcome (bounded [`super::ExitCode`] or signal termination).
     pub exit: ProcessExit,
     /// Captured standard output decoded lossily to UTF-8.
     pub stdout: String,
@@ -730,7 +730,7 @@ impl ProcessOutput {
     }
 }
 
-/// Typed error returned when [`ProcessRunner::run`] cannot complete an invocation.
+/// Typed error returned when [`super::ProcessRunner::run`] cannot complete an invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessError {
     /// Spawning the executable failed.
@@ -750,7 +750,7 @@ pub enum ProcessError {
     /// Child process termination could not be confirmed after bounded cleanup
     /// retries; callers must retain scheduler capacity until stop is confirmed.
     UnconfirmedTermination(String),
-    /// Scripted [`FakeProcessRunner`] had no queued outcome for the invocation.
+    /// Scripted [`super::FakeProcessRunner`] had no queued outcome for the invocation.
     NoScriptedResponse,
 }
 

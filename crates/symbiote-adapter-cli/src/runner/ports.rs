@@ -56,7 +56,7 @@ pub trait ProcessRunner {
     ///
     /// Defaults to delegating to [`ProcessRunner::run`] for scripted runners.
     /// [`StdProcessRunner`] overrides this to enforce `min(self.timeout(), timeout)`
-    /// via its injected [`ClockPort`].
+    /// via its injected [`symbiote_runtime::ClockPort`].
     ///
     /// # Errors
     ///

@@ -43,7 +43,7 @@ pub enum GroupProbeStatus {
     RestrictedVisibility,
 }
 
-/// Non-destructive leader process poll state reported by [`ManagedChildPort::poll_leader_state`].
+/// Non-destructive leader process poll state reported by [`super::ManagedChildPort::poll_leader_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaderPollStatus {
     /// Direct child leader is still executing.

@@ -138,7 +138,7 @@ impl FileEventLogStore {
     /// acquires an exclusive non-blocking OS file lock, and replays/validates
     /// all existing lines (failing closed on lock contention, malformed JSON,
     /// unknown fields, truncated trailing lines, duplicate [`EventId`]s, broken
-    /// causality, or mismatched [`CausalDepth`]).
+    /// causality, or mismatched [`symbiote_event_log::CausalDepth`]).
     ///
     /// # Errors
     ///
