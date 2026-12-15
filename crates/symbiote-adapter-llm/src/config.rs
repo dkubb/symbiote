@@ -4,8 +4,20 @@ use core::fmt;
 use core::net::Ipv6Addr;
 use core::str::FromStr;
 
-/// Default per-request HTTP timeout in seconds (`60`).
-pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+verin::verus! {
+    /// Default per-request HTTP timeout in seconds (`60`).
+    pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+
+    /// Maximum permitted HTTP request timeout in seconds (`600`).
+    pub(crate) const MAX_TIMEOUT_SECS: u16 = 600;
+
+    /// Formal proof that [`DEFAULT_TIMEOUT_SECS`] lies within the [`TimeoutSecs`] domain (`1..=600`).
+    proof fn lemma_default_timeout_in_bounds()
+        ensures
+            1 <= DEFAULT_TIMEOUT_SECS && DEFAULT_TIMEOUT_SECS <= MAX_TIMEOUT_SECS,
+    {
+    }
+}
 
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
 #[derive(Clone, PartialEq, Eq, Hash)]

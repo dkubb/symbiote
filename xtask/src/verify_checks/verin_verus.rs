@@ -21,10 +21,9 @@ use super::verin_pin::parse_crate_verus_manifest;
 /// that have not yet enabled `[package.metadata.verus] verify = true`.
 ///
 /// `origin_task`: `T-AUDIT-VERIN` (commit `278de4ce`).
-/// `Revisit when:` `apps/symbiote` and `crates/symbiote-adapter-llm` enable
-/// `[package.metadata.verus] verify = true` (this shrinking ratchet fails
-/// automatically once any entry becomes stale).
-const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote", "crates/symbiote-adapter-llm"];
+/// `Revisit when:` `apps/symbiote` enables `[package.metadata.verus] verify = true`
+/// (this shrinking ratchet fails automatically once any entry becomes stale).
+const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote"];
 
 /// Enforce that every workspace crate or app defining `#[verin::domain]`,
 /// `#[verin::model]`, or `#[verin::closed_set]` enables Verus verification

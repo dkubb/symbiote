@@ -398,6 +398,7 @@ dependencies = [
  "symbiote-runtime",
  "symbiote-scheduler",
  "verin",
+ "vstd",
 ]
 
 [[package]]

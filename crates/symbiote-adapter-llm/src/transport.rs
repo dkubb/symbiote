@@ -24,39 +24,65 @@ use symbiote_adapter_cli::{
     ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
 
-use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
+use crate::config::{BearerToken, EndpointUrl, MAX_TIMEOUT_SECS, TimeoutSecs};
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
 
-/// Maximum number of HTTP request headers permitted in [`HttpHeaders`].
-pub const MAX_HTTP_HEADERS: usize = 64;
+verin::verus! {
+    /// Maximum number of HTTP request headers permitted in [`HttpHeaders`].
+    pub const MAX_HTTP_HEADERS: usize = 64;
 
-/// Maximum UTF-8 byte length permitted in [`HttpBody`] (`1 MiB`).
-///
-/// Fits the worst-case JSON-escaped `ResponsesRequestDto` built from maximum
-/// `PromptText` (`131_072 * 6`), `SystemInstructions` (`32_768 * 6`),
-/// `ModelName`, and the structured response JSON Schema.
-const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+    /// Maximum UTF-8 byte length permitted in [`HttpBody`] (`1 MiB`).
+    ///
+    /// Fits the worst-case JSON-escaped `ResponsesRequestDto` built from maximum
+    /// `PromptText` (`131_072 * 6`), `SystemInstructions` (`32_768 * 6`),
+    /// `ModelName`, and the structured response JSON Schema.
+    const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 
-/// Worst-case byte length of a `ResponsesRequestDto` JSON payload built from
-/// maximum `PromptText` (`131_072` bytes, 6x worst-case `\u00XX` JSON escape),
-/// `SystemInstructions` (`32_768` bytes, 6x escape), `ModelName` (`128` bytes),
-/// and schema plus JSON object framing (`16_384` bytes).
-const MAX_RESPONSES_REQUEST_JSON_BYTES: usize = (131_072 * 6) + (32_768 * 6) + 128 + 16_384;
+    /// Worst-case byte length of a `ResponsesRequestDto` JSON payload built from
+    /// maximum `PromptText` (`131_072` bytes, 6x worst-case `\u00XX` JSON escape),
+    /// `SystemInstructions` (`32_768` bytes, 6x escape), `ModelName` (`128` bytes),
+    /// and schema plus JSON object framing (`16_384` bytes).
+    const MAX_RESPONSES_REQUEST_JSON_BYTES: usize = (131_072 * 6) + (32_768 * 6) + 128 + 16_384;
+
+    /// Worst-case byte length of a `curl -K -` stdin config built from any valid [`HttpRequest`]:
+    /// - `url = "<escaped>"\n`: `9 + 2 * 2_048 = 4_105` bytes
+    /// - optional default `Content-Type` header: `44` bytes
+    /// - up to `MAX_HTTP_HEADERS` (64) headers (`header = "<128>: Bearer <2 * 4_096>"\n`): `64 * 8_341` bytes
+    /// - `data-raw = "<2 * MAX_HTTP_BODY_BYTES>"\n`: `14 + 2 * 1_048_576 = 2_097_166` bytes
+    const MAX_CURL_STDIN_CONFIG_BYTES: usize =
+        4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 14 + (2 * MAX_HTTP_BODY_BYTES);
+
+    /// Formal proof that every worst-case JSON-serialized `ResponsesRequestDto`
+    /// fits within [`MAX_HTTP_BODY_BYTES`].
+    proof fn lemma_responses_request_fits_in_http_body()
+        ensures
+            MAX_RESPONSES_REQUEST_JSON_BYTES <= MAX_HTTP_BODY_BYTES,
+    {
+    }
+
+    /// Formal proof that every escaped `curl -K -` stdin config fits within
+    /// [`symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES`].
+    proof fn lemma_curl_stdin_fits_in_command_stdin()
+        ensures
+            MAX_CURL_STDIN_CONFIG_BYTES <= symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES,
+    {
+    }
+
+    /// Formal proof that JSON request header construction (`Content-Type` plus
+    /// optional `Authorization`) fits within [`MAX_HTTP_HEADERS`].
+    proof fn lemma_json_request_headers_fit_in_max()
+        ensures
+            2 <= MAX_HTTP_HEADERS,
+    {
+    }
+}
 
 const _: () = assert!(
     MAX_RESPONSES_REQUEST_JSON_BYTES <= MAX_HTTP_BODY_BYTES,
     "MAX_HTTP_BODY_BYTES must fit every JSON-serialized ResponsesRequestDto"
 );
-
-/// Worst-case byte length of a `curl -K -` stdin config built from any valid [`HttpRequest`]:
-/// - `url = "<escaped>"\n`: `9 + 2 * 2_048 = 4_105` bytes
-/// - optional default `Content-Type` header: `44` bytes
-/// - up to `MAX_HTTP_HEADERS` (64) headers (`header = "<128>: Bearer <2 * 4_096>"\n`): `64 * 8_341` bytes
-/// - `data-raw = "<2 * MAX_HTTP_BODY_BYTES>"\n`: `14 + 2 * 1_048_576 = 2_097_166` bytes
-const MAX_CURL_STDIN_CONFIG_BYTES: usize =
-    4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 14 + (2 * MAX_HTTP_BODY_BYTES);
 
 const _: () = assert!(
     MAX_CURL_STDIN_CONFIG_BYTES <= symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES,
@@ -74,27 +100,42 @@ impl HttpStatusCode {
 
     /// HTTP `408 Request Timeout`.
     pub const REQUEST_TIMEOUT: Self = Self::const_new::<408>();
+}
 
-    /// Return the underlying `u16` status code in `100..=599`.
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        *self.as_inner()
-    }
+verin::verus! {
+    impl HttpStatusCode {
+        /// Return the underlying `u16` status code in `100..=599`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                100 <= out && out <= 599,
+        {
+            *self.as_inner()
+        }
 
-    /// Return `true` if this status code lies in the `2xx` success range (`200..=299`).
-    #[inline]
-    #[must_use]
-    pub const fn is_success(self) -> bool {
-        let code = self.as_u16();
-        code >= 200 && code <= 299
-    }
+        /// Return `true` if this status code lies in the `2xx` success range (`200..=299`).
+        #[inline]
+        #[must_use]
+        pub const fn is_success(self) -> (out: bool)
+            ensures
+                out <==> (200 <= self@ && self@ <= 299),
+        {
+            let code = self.as_u16();
+            code >= 200 && code <= 299
+        }
 
-    /// Return `true` if this status code is `408 Request Timeout`.
-    #[inline]
-    #[must_use]
-    pub const fn is_timeout(self) -> bool {
-        self.as_u16() == 408
+        /// Return `true` if this status code is `408 Request Timeout`.
+        #[inline]
+        #[must_use]
+        pub const fn is_timeout(self) -> (out: bool)
+            ensures
+                out <==> self@ == 408,
+                out ==> !(200 <= self@ && self@ <= 299),
+        {
+            self.as_u16() == 408
+        }
     }
 }
 
@@ -520,29 +561,31 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// Typed error returned when [`HttpTransport::post_json`] fails before producing an HTTP response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TransportError {
-    /// Request exceeded its configured timeout bound.
-    TimedOut(String),
-    /// Underlying transport or subprocess failed.
-    IoFailed(String),
-    /// Underlying execution termination could not be confirmed after cleanup
-    /// retries; callers must retain scheduler capacity until stop is confirmed.
-    UnconfirmedTermination(String),
-    /// Transport returned unreadable response framing or status code.
-    InvalidResponse(String),
-    /// Request attempted to transmit authorization credentials over non-loopback `http://`.
-    InsecureAuthorizationEndpoint,
-    /// Encoded HTTP request payload exceeded the transport stdin byte bound.
-    RequestBodyTooLarge {
-        /// Encoded payload length in bytes.
-        actual: usize,
-        /// Maximum permitted byte length.
-        max: usize,
-    },
-    /// Scripted [`FakeHttpTransport`] had no queued response remaining.
-    NoScriptedResponse,
+verin::verus! {
+    /// Typed error returned when [`HttpTransport::post_json`] fails before producing an HTTP response.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TransportError {
+        /// Request exceeded its configured timeout bound.
+        TimedOut(String),
+        /// Underlying transport or subprocess failed.
+        IoFailed(String),
+        /// Underlying execution termination could not be confirmed after cleanup
+        /// retries; callers must retain scheduler capacity until stop is confirmed.
+        UnconfirmedTermination(String),
+        /// Transport returned unreadable response framing or status code.
+        InvalidResponse(String),
+        /// Request attempted to transmit authorization credentials over non-loopback `http://`.
+        InsecureAuthorizationEndpoint,
+        /// Encoded HTTP request payload exceeded the transport stdin byte bound.
+        RequestBodyTooLarge {
+            /// Encoded payload length in bytes.
+            actual: usize,
+            /// Maximum permitted byte length.
+            max: usize,
+        },
+        /// Scripted [`FakeHttpTransport`] had no queued response remaining.
+        NoScriptedResponse,
+    }
 }
 
 impl fmt::Display for TransportError {
@@ -998,14 +1041,40 @@ fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
     budget_ms.saturating_sub(elapsed_ms)
 }
 
-fn shortest_http_budget_ms(
-    request_timeout: TimeoutSecs,
-    ceiling: Option<TimeoutSecs>,
-    budget_ms: Option<u64>,
-) -> u64 {
-    let effective_timeout = ceiling.map_or(request_timeout, |cap| request_timeout.min(cap));
-    let timeout_ms = u64::from(effective_timeout.into_inner()).saturating_mul(1_000);
-    budget_ms.map_or(timeout_ms, |ms| timeout_ms.min(ms))
+verin::verus! {
+    const fn shortest_http_budget_ms(
+        request_timeout: TimeoutSecs,
+        ceiling: Option<TimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> (out: u64)
+        ensures
+            out <= (request_timeout@ as u64) * 1_000,
+            out <= (MAX_TIMEOUT_SECS as u64) * 1_000,
+            match ceiling {
+                Some(cap) => out <= (cap@ as u64) * 1_000,
+                None => true,
+            },
+            match budget_ms {
+                Some(ms) => out <= ms,
+                None => true,
+            },
+    {
+        let req_secs = *request_timeout.as_inner();
+        let eff_secs = match ceiling {
+            Some(cap) => {
+                let cap_secs = *cap.as_inner();
+                if cap_secs < req_secs { cap_secs } else { req_secs }
+            }
+            None => req_secs,
+        };
+        let timeout_ms = (eff_secs as u64) * 1_000;
+        match budget_ms {
+            Some(ms) => {
+                if ms < timeout_ms { ms } else { timeout_ms }
+            }
+            None => timeout_ms,
+        }
+    }
 }
 
 enum SharedHttpBudgetAnchor {
@@ -1392,9 +1461,24 @@ fn map_process_failure(failure: ProcessFailure) -> TransportFailure {
     }
 }
 
-fn clamp_cli_timeout_to_http(runner_cap: Option<CliTimeoutSecs>) -> Option<TimeoutSecs> {
-    let raw = runner_cap?.as_u16().min(600);
-    TimeoutSecs::try_new(raw).ok()
+verin::verus! {
+    fn clamp_cli_timeout_to_http(runner_cap: Option<CliTimeoutSecs>) -> (out: Option<TimeoutSecs>)
+        ensures
+            match (runner_cap, out) {
+                (None, None) => true,
+                (Some(cap), Some(clamped)) =>
+                    clamped@ <= cap@
+                    && clamped@ <= MAX_TIMEOUT_SECS
+                    && (cap@ <= MAX_TIMEOUT_SECS ==> clamped@ == cap@)
+                    && (cap@ > MAX_TIMEOUT_SECS ==> clamped@ == MAX_TIMEOUT_SECS),
+                _ => false,
+            },
+    {
+        let cap = runner_cap?;
+        let cap_secs = cap.as_u16();
+        let raw = if cap_secs <= MAX_TIMEOUT_SECS { cap_secs } else { MAX_TIMEOUT_SECS };
+        TimeoutSecs::try_new(raw).ok()
+    }
 }
 
 fn curl_request_budget_ms(

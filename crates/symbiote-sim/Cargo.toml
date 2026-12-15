@@ -30,6 +30,7 @@ verus    = [
     "symbiote-scheduler/verus",
     "symbiote-runtime/verus",
     "symbiote-adapter-cli?/verus",
+    "symbiote-adapter-llm?/verus",
     "dep:vstd",
 ]
 

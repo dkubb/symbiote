@@ -11,6 +11,20 @@ publish.workspace      = true
 [package.metadata.symbiote]
 tier = 3
 
+[package.metadata.verus]
+verify = true
+
+[features]
+verus = [
+    "verin/verus",
+    "symbiote-adapter-cli/verus",
+    "symbiote-atlas/verus",
+    "symbiote-kernel/verus",
+    "symbiote-provider-contract/verus",
+    "symbiote-runtime/verus",
+    "dep:vstd",
+]
+
 [dependencies]
 serde                      = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json                 = { version = "1.0", default-features = false, features = ["alloc"] }
@@ -20,6 +34,7 @@ symbiote-kernel            = { path = "../symbiote-kernel", features = ["serde",
 symbiote-provider-contract = { path = "../symbiote-provider-contract" }
 symbiote-runtime           = { path = "../symbiote-runtime", features = ["serde"] }
 verin                      = { workspace = true, features = ["serde", "schemars"] }
+vstd                       = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"] }

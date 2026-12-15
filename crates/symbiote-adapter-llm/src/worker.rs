@@ -72,15 +72,30 @@ fn build_open_responses_producer_provenance(
     ))
 }
 
-const fn map_transport_error(error: &TransportError) -> FailureKind {
-    match error {
-        TransportError::TimedOut(_) => FailureKind::TimedOut,
-        TransportError::InsecureAuthorizationEndpoint
-        | TransportError::RequestBodyTooLarge { .. } => FailureKind::ValidationRejected,
-        TransportError::IoFailed(_)
-        | TransportError::UnconfirmedTermination(_)
-        | TransportError::InvalidResponse(_)
-        | TransportError::NoScriptedResponse => FailureKind::CapabilityError,
+verin::verus! {
+    const fn map_transport_error(error: &TransportError) -> (out: FailureKind)
+        ensures
+            match error {
+                TransportError::TimedOut(_) => out == FailureKind::TimedOut,
+                TransportError::InsecureAuthorizationEndpoint
+                | TransportError::RequestBodyTooLarge { .. } => {
+                    out == FailureKind::ValidationRejected
+                }
+                TransportError::IoFailed(_)
+                | TransportError::UnconfirmedTermination(_)
+                | TransportError::InvalidResponse(_)
+                | TransportError::NoScriptedResponse => out == FailureKind::CapabilityError,
+            },
+    {
+        match error {
+            TransportError::TimedOut(_) => FailureKind::TimedOut,
+            TransportError::InsecureAuthorizationEndpoint
+            | TransportError::RequestBodyTooLarge { .. } => FailureKind::ValidationRejected,
+            TransportError::IoFailed(_)
+            | TransportError::UnconfirmedTermination(_)
+            | TransportError::InvalidResponse(_)
+            | TransportError::NoScriptedResponse => FailureKind::CapabilityError,
+        }
     }
 }
 
@@ -122,25 +137,58 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
     }
 }
 
-fn effective_http_timeout(
-    config_timeout: TimeoutSecs,
-    transport_cap: Option<TimeoutSecs>,
-) -> TimeoutSecs {
-    match transport_cap {
-        Some(cap) if cap < config_timeout => cap,
-        _ => config_timeout,
+verin::verus! {
+    fn effective_http_timeout(
+        config_timeout: TimeoutSecs,
+        transport_cap: Option<TimeoutSecs>,
+    ) -> (out: TimeoutSecs)
+        ensures
+            out@ <= config_timeout@,
+            match transport_cap {
+                Some(cap) => {
+                    out@ <= cap@ && (out@ == cap@ || out@ == config_timeout@)
+                }
+                None => out@ == config_timeout@,
+            },
+    {
+        match transport_cap {
+            Some(cap) if *cap.as_inner() < *config_timeout.as_inner() => cap,
+            _ => config_timeout,
+        }
     }
-}
 
-fn http_timeout_ms(timeout: TimeoutSecs) -> u64 {
-    u64::from(timeout.into_inner()) * 1_000
-}
+    const fn http_timeout_ms(timeout: TimeoutSecs) -> (out: u64)
+        ensures
+            1 <= timeout@ && timeout@ <= 600,
+            out == timeout@ * 1_000,
+            1_000 <= out && out <= 600_000,
+    {
+        (*timeout.as_inner() as u64) * 1_000
+    }
 
-fn http_timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: TimeoutSecs) -> TimeoutSecs {
-    let ceiling_secs = ceiling.into_inner();
-    let ceil_secs_u64 = remaining_ms.saturating_add(999) / 1_000;
-    let clamped = u16::try_from(ceil_secs_u64).unwrap_or(ceiling_secs).clamp(1, ceiling_secs);
-    TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::manual_div_ceil,
+        reason = "Verus proves remaining_ms < ceiling_ms <= 600_000 so (remaining_ms + 999) / 1_000 <= 600 fits losslessly in u16; manual expression is used so Verus can reason over integer division"
+    )]
+    fn http_timeout_secs_for_remaining_ms(
+        remaining_ms: u64,
+        ceiling: TimeoutSecs,
+    ) -> (out: TimeoutSecs)
+        ensures
+            1 <= out@ && out@ <= ceiling@,
+            remaining_ms == 0 ==> out@ == 1,
+            remaining_ms >= ceiling@ * 1_000 ==> out@ == ceiling@,
+            remaining_ms <= ceiling@ * 1_000 ==> out@ * 1_000 >= remaining_ms,
+    {
+        let ceiling_ms = http_timeout_ms(ceiling);
+        if remaining_ms >= ceiling_ms {
+            return ceiling;
+        }
+        let ceil_secs = ((remaining_ms + 999) / 1_000) as u16;
+        let clamped = if ceil_secs < 1 { 1u16 } else { ceil_secs };
+        TimeoutSecs::try_new(clamped).unwrap_or(ceiling)
+    }
 }
 
 struct UnconfirmedHttpSlot(Option<BoxedSpawnedHttpRequest>);
