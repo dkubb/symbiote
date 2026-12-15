@@ -1,0 +1,586 @@
+//! Coordinator execution loop, budget stop handling, and in-memory plan runner.
+
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+
+use symbiote_adapter_cli::{ConcurrentCliWorkerPort, ProcessSpawner};
+use symbiote_context::{Context, ContextStore};
+use symbiote_event_log::{Accepted, EventId};
+use symbiote_kernel::{
+    CapabilityId, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId, SessionId,
+};
+use symbiote_petri::GuardTag;
+use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
+use symbiote_runtime::{
+    ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
+    NoopContextSink, RuntimeError, TickMode, TickOutcome,
+};
+use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+use crate::cli::{CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions};
+use crate::session::{
+    AppError, BudgetStopResumability, HaltKind, ScopeRollupList, build_starter_catalog,
+    checked_context, checked_event_count, derive_final_context, starter_catalog_ids,
+};
+
+use super::ndjson::{
+    format_completed_ndjson, format_fact_progress_ndjson,
+    format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
+    format_in_doubt_halted_ndjson, format_report_refused_ndjson,
+};
+use super::routing::compiled_binding_for_job;
+use super::types::{BlockedPollCount, InDoubtJobList, InDoubtJobSummary, PlanRunSummary};
+
+pub(super) struct PlanLoopParams<'a> {
+    pub(super) options: &'a RunPlanOptions,
+    pub(super) compiled: &'a CompiledPlan,
+    pub(super) max_ticks: MaxTicks,
+    pub(super) poll_ms: PollIntervalMs,
+    pub(super) max_blocked_polls: MaxBlockedPolls,
+}
+
+pub(super) enum TerminalViewOutcome {
+    Completed,
+    Halted(HaltKind),
+}
+
+pub(super) fn classify_terminal_view(
+    view: symbiote_kernel::ExecutionView<'_>,
+) -> Option<TerminalViewOutcome> {
+    let has_active_or_pending = view.admission_count() > 0
+        || !view.created_jobs().is_empty()
+        || !view.ready_atomic_transitions().is_empty()
+        || !view.ready_composite_entries().is_empty()
+        || !view.ready_composite_exits().is_empty()
+        || !view.pending_expansions().is_empty();
+    if has_active_or_pending {
+        return None;
+    }
+    if !view.unmatched_guarded_tokens().is_empty() {
+        Some(TerminalViewOutcome::Halted(HaltKind::Stuck))
+    } else if view.is_root_exited() && view.is_all_scopes_drained() {
+        Some(TerminalViewOutcome::Completed)
+    } else {
+        Some(TerminalViewOutcome::Halted(HaltKind::Idle))
+    }
+}
+
+pub(super) struct AdmittedJobClassification {
+    synthetic_in_doubt: Option<(JobId, Option<EventId>)>,
+    external_in_doubt: Vec<InDoubtJobSummary>,
+    in_flight_jobs: Vec<InDoubtJobSummary>,
+}
+
+pub(super) fn classify_admitted_jobs(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+) -> AdmittedJobClassification {
+    let mut job_ids = BTreeSet::new();
+    let mut evidence_by_job: BTreeMap<JobId, EventId> = BTreeMap::new();
+    for event in view.event_log().accepted() {
+        match event.payload() {
+            Fact::JobCreated { job, .. } => {
+                let _ = job_ids.insert(*job);
+            }
+            Fact::JobRetried { replacement, .. } => {
+                let _ = job_ids.insert(*replacement);
+            }
+            Fact::RetryEvidenceRecorded { job, .. } => {
+                let _ = evidence_by_job.insert(*job, event.id());
+            }
+            _ => {}
+        }
+    }
+
+    let mut synthetic_in_doubt = None;
+    let mut external_in_doubt = Vec::new();
+    let mut in_flight_jobs = Vec::new();
+
+    for job_id in job_ids {
+        let Some(record) = view.job(job_id) else {
+            continue;
+        };
+        if !record.phase.is_admitted() {
+            continue;
+        }
+        let binding = compiled_binding_for_job(
+            compiled,
+            record.scope,
+            record.transition,
+            Some(record.capability),
+        );
+        if record.phase == JobPhase::InDoubt {
+            let is_synthetic = binding.is_some_and(|b| {
+                matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
+            });
+            if is_synthetic && !record.cancel_requested {
+                if synthetic_in_doubt.is_none() {
+                    synthetic_in_doubt = Some((job_id, evidence_by_job.get(&job_id).copied()));
+                }
+            } else {
+                external_in_doubt.push(InDoubtJobSummary {
+                    job_id,
+                    scope_id: record.scope,
+                    transition_id: record.transition,
+                    task_id: binding.and_then(TaskBinding::task_id).cloned(),
+                });
+            }
+        } else {
+            in_flight_jobs.push(InDoubtJobSummary {
+                job_id,
+                scope_id: record.scope,
+                transition_id: record.transition,
+                task_id: binding.and_then(TaskBinding::task_id).cloned(),
+            });
+        }
+    }
+
+    AdmittedJobClassification { synthetic_in_doubt, external_in_doubt, in_flight_jobs }
+}
+
+pub(super) fn bounded_in_doubt_list(
+    jobs: Vec<InDoubtJobSummary>,
+) -> Result<InDoubtJobList, AppError> {
+    InDoubtJobList::try_new(jobs)
+        .map_err(|err| AppError::InvalidConfig { field: "in_doubt_jobs", detail: err.to_string() })
+}
+
+pub(super) fn unrecoverable_in_doubt_at_budget(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    policy: SchedulerPolicy<CausalFifoRanker>,
+) -> Result<Option<InDoubtJobList>, AppError> {
+    if crate::status::classify_capacity_progress(view, policy.capacity())
+        != crate::status::CapacityProgressState::BlockedByAdmitted
+    {
+        return Ok(None);
+    }
+    let admitted = classify_admitted_jobs(view, compiled);
+    if admitted.synthetic_in_doubt.is_some()
+        || !admitted.in_flight_jobs.is_empty()
+        || admitted.external_in_doubt.is_empty()
+    {
+        return Ok(None);
+    }
+    bounded_in_doubt_list(admitted.external_in_doubt).map(Some)
+}
+
+pub(super) fn step_synthetic_in_doubt_recovery<S, C, W>(
+    coord: &mut Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    compiled: &CompiledPlan,
+) -> Result<Option<Accepted<Fact>>, AppError>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    W: symbiote_runtime::WorkerPort<String>,
+{
+    let admitted = classify_admitted_jobs(coord.view(), compiled);
+    let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
+        return Ok(None);
+    };
+    let accepted = if let Some(evidence_event) = existing_evidence {
+        coord.retry_job(job_id, evidence_event)?
+    } else {
+        let witness_id =
+            RetryWitnessId::try_new(job_id.as_u64()).unwrap_or(RetryWitnessId::const_new::<1>());
+        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))?
+    };
+    Ok(Some(accepted))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BudgetTrigger {
+    Tick(MaxTicks),
+    BlockedPoll(MaxBlockedPolls),
+}
+
+impl BudgetTrigger {
+    const fn into_error(self, resumability: BudgetStopResumability) -> AppError {
+        match self {
+            Self::Tick(limit) => AppError::TickBudgetExceeded { limit, resumability },
+            Self::BlockedPoll(limit) => AppError::BlockedPollBudgetExceeded { limit, resumability },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LoopMode {
+    Normal,
+    Draining(BudgetTrigger),
+}
+
+/// Proof-carrying closed disposition at a tick or blocked-poll budget boundary.
+///
+/// [`BudgetStopResumability::Resumable`] is only produced when durable
+/// `--state-dir` persistence is configured, zero `Submitted`, `Running`, or
+/// `CancelObserved` `Job`s remain in flight, and no unrecoverable `InDoubt`
+/// `Job`s block plain `--resume`.
+pub(super) enum BudgetStopDisposition {
+    Completed,
+    Halted(HaltKind),
+    Stranded(InDoubtJobList),
+    Stopped(BudgetStopResumability),
+}
+
+pub(super) fn classify_budget_stop(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    policy: SchedulerPolicy<CausalFifoRanker>,
+    has_state_dir: bool,
+) -> Result<BudgetStopDisposition, AppError> {
+    match classify_terminal_view(view) {
+        Some(TerminalViewOutcome::Completed) => return Ok(BudgetStopDisposition::Completed),
+        Some(TerminalViewOutcome::Halted(kind)) => return Ok(BudgetStopDisposition::Halted(kind)),
+        None => {}
+    }
+    if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy)? {
+        return Ok(BudgetStopDisposition::Stranded(in_doubt));
+    }
+    if !has_state_dir {
+        return Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Transient));
+    }
+    let admitted = classify_admitted_jobs(view, compiled);
+    if !admitted.in_flight_jobs.is_empty() {
+        let mut stranded = admitted.in_flight_jobs;
+        stranded.extend(admitted.external_in_doubt);
+        stranded.sort_by_key(|job| job.job_id);
+        return bounded_in_doubt_list(stranded).map(BudgetStopDisposition::Stranded);
+    }
+    Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable))
+}
+
+pub(super) fn has_drain_work(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+) -> bool {
+    !classify_admitted_jobs(view, compiled).in_flight_jobs.is_empty()
+        || !view.ready_composite_exits().is_empty()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LoopProgress {
+    ticks: usize,
+    blocked_polls: u64,
+}
+
+pub(super) type PlanCoordinator<S, C, SP, Clk> = Coordinator<
+    String,
+    S,
+    symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    ConcurrentCliWorkerPort<SP, Clk>,
+    DeterministicEnv,
+    CausalFifoRanker,
+    C,
+>;
+
+pub(super) fn finish_budget_stop<S, C, SP, Clk, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk>,
+    params: &PlanLoopParams<'_>,
+    trigger: BudgetTrigger,
+    counts: LoopProgress,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    O: FnMut(&str),
+{
+    use symbiote_runtime::WorkerPort as _;
+
+    let view = coord.view();
+    match classify_budget_stop(
+        view,
+        params.compiled,
+        *coord.policy(),
+        params.options.state_dir.is_some(),
+    )? {
+        BudgetStopDisposition::Completed => {
+            let exit_tokens = view.root_exit_tokens();
+            finalize_plan_summary(
+                params,
+                coord,
+                counts.ticks,
+                counts.blocked_polls,
+                &exit_tokens,
+                progress,
+            )
+        }
+        BudgetStopDisposition::Halted(kind) => {
+            progress(&format_halted_ndjson(kind));
+            Err(AppError::SessionHalted(kind))
+        }
+        BudgetStopDisposition::Stranded(stranded) => {
+            for job in stranded.iter() {
+                coord.worker_mut().send_cancel(job.job_id);
+            }
+            progress(&format_in_doubt_halted_ndjson(&stranded));
+            Err(AppError::JobsInDoubt(stranded))
+        }
+        BudgetStopDisposition::Stopped(resumability) => Err(trigger.into_error(resumability)),
+    }
+}
+
+pub(super) fn emit_progressed_fact<SP, Clk, O>(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    worker: &ConcurrentCliWorkerPort<SP, Clk>,
+    progress: &mut O,
+) where
+    SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    O: FnMut(&str),
+{
+    let failure_diagnostic = match accepted.payload() {
+        Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
+        _ => None,
+    };
+    progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
+}
+
+pub(super) fn check_normal_in_doubt_halt<O>(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    progress: &mut O,
+) -> Result<(), AppError>
+where
+    O: FnMut(&str),
+{
+    let admitted = classify_admitted_jobs(view, compiled);
+    if admitted.synthetic_in_doubt.is_none()
+        && admitted.in_flight_jobs.is_empty()
+        && !admitted.external_in_doubt.is_empty()
+    {
+        let in_doubt = bounded_in_doubt_list(admitted.external_in_doubt)?;
+        progress(&format_in_doubt_halted_ndjson(&in_doubt));
+        return Err(AppError::JobsInDoubt(in_doubt));
+    }
+    Ok(())
+}
+
+pub(super) fn drive_plan_coordinator<S, C, SP, Clk, P, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk>,
+    params: &PlanLoopParams<'_>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let tick_limit = params.max_ticks.into_inner();
+    let blocked_limit = params.max_blocked_polls.into_inner();
+    let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
+    let has_state_dir = params.options.state_dir.is_some();
+    let mut mode = LoopMode::Normal;
+    let mut counts = LoopProgress::default();
+    let mut consecutive_blocked: usize = 0;
+
+    loop {
+        match mode {
+            LoopMode::Normal if counts.ticks >= tick_limit => {
+                let trigger = BudgetTrigger::Tick(params.max_ticks);
+                if has_state_dir && has_drain_work(coord.view(), params.compiled) {
+                    mode = LoopMode::Draining(trigger);
+                    consecutive_blocked = 0;
+                    continue;
+                }
+                return finish_budget_stop(coord, params, trigger, counts, progress);
+            }
+            LoopMode::Normal => {
+                if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
+                    counts.ticks += 1;
+                    consecutive_blocked = 0;
+                    progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+                    continue;
+                }
+            }
+            LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
+                return finish_budget_stop(coord, params, trigger, counts, progress);
+            }
+            LoopMode::Draining(_) => {}
+        }
+
+        let tick_mode =
+            if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
+        match coord.tick_with_mode(tick_mode)? {
+            TickOutcome::Progressed(accepted) => {
+                counts.ticks += 1;
+                consecutive_blocked = 0;
+                emit_progressed_fact(&accepted, params.compiled, coord.worker(), progress);
+            }
+            TickOutcome::ReportRefused { id, reason } => {
+                counts.ticks += 1;
+                consecutive_blocked = 0;
+                progress(&format_report_refused_ndjson(id, &reason));
+            }
+            TickOutcome::Blocked(_) => {
+                if matches!(mode, LoopMode::Normal) {
+                    check_normal_in_doubt_halt(coord.view(), params.compiled, progress)?;
+                }
+                consecutive_blocked += 1;
+                counts.blocked_polls = counts.blocked_polls.saturating_add(1);
+                if consecutive_blocked >= blocked_limit {
+                    let trigger = match mode {
+                        LoopMode::Normal => BudgetTrigger::BlockedPoll(params.max_blocked_polls),
+                        LoopMode::Draining(trigger) => trigger,
+                    };
+                    return finish_budget_stop(coord, params, trigger, counts, progress);
+                }
+                sleep(poll_duration);
+            }
+            TickOutcome::Completed(exit_tokens) => {
+                return finalize_plan_summary(
+                    params,
+                    coord,
+                    counts.ticks,
+                    counts.blocked_polls,
+                    &exit_tokens,
+                    progress,
+                );
+            }
+            TickOutcome::Stuck(_) => {
+                progress(&format_halted_ndjson(HaltKind::Stuck));
+                return Err(AppError::SessionHalted(HaltKind::Stuck));
+            }
+            TickOutcome::Idle => {
+                progress(&format_halted_ndjson(HaltKind::Idle));
+                return Err(AppError::SessionHalted(HaltKind::Idle));
+            }
+        }
+    }
+}
+
+pub(super) fn finalize_plan_summary<S, C, W, O>(
+    params: &PlanLoopParams<'_>,
+    coord: &Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    progress_ticks: usize,
+    total_blocked_polls: u64,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    O: FnMut(&str),
+{
+    let view = coord.view();
+    let session_id = view.session_id().unwrap_or(SessionId::const_new::<1>());
+    let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
+    let splices_admitted = snapshot
+        .accepted
+        .iter()
+        .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
+        .count();
+
+    let final_context = derive_final_context(coord.contexts(), exit_tokens)?;
+    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
+        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
+    })?;
+    let ticks = checked_event_count("ticks", progress_ticks)?;
+    let blocked_polls = BlockedPollCount::saturating_new(total_blocked_polls);
+    let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
+    let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
+    let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
+    let task_count = checked_event_count("task_count", params.compiled.task_order().len())?;
+
+    progress(&format_completed_ndjson(
+        session_id,
+        progress_ticks,
+        blocked_polls.into_inner(),
+        snapshot.accepted.len(),
+    ));
+
+    Ok(PlanRunSummary {
+        plan_path: params.options.plan_path.clone(),
+        provider: params.options.provider,
+        worker_mode: params.options.worker_mode,
+        filter: params.options.filter,
+        capacity: params.options.capacity,
+        resume: params.options.resume,
+        state_dir: params.options.state_dir.clone(),
+        session_id,
+        ticks,
+        blocked_polls,
+        accepted_events,
+        rejected_events,
+        splices_admitted,
+        task_count,
+        final_context,
+        scope_rollup,
+    })
+}
+
+pub(super) fn initial_plan_context(options: &RunPlanOptions) -> Result<Context<String>, AppError> {
+    checked_context(vec![format!(
+        "plan:{} filter:{}",
+        options.plan_path.as_str(),
+        options.filter.as_str()
+    )])
+}
+
+pub(super) fn catalog_for_mode(
+    mode: CatalogMode,
+) -> symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag> {
+    match mode {
+        CatalogMode::None => symbiote_atlas::InMemoryPatternCatalog::new(),
+        CatalogMode::Starter => build_starter_catalog(),
+    }
+}
+
+pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::PatternId> {
+    match mode {
+        CatalogMode::None => Vec::new(),
+        CatalogMode::Starter => starter_catalog_ids(),
+    }
+}
+
+pub(super) fn execute_fresh_in_memory<
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+>(
+    params: &PlanLoopParams<'_>,
+    worker: ConcurrentCliWorkerPort<S, Clk>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError> {
+    let initial_context = initial_plan_context(params.options)?;
+    let mut coord = Coordinator::with_context_sink(
+        InMemoryEventLogStore::new(),
+        catalog_for_mode(params.options.catalog),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        ContextStore::new(),
+        NoopContextSink,
+    );
+    let started = coord.start_session(
+        SessionId::const_new::<1>(),
+        params.compiled.workflow().clone(),
+        initial_context,
+        GuardTag::const_new::<1>(),
+    )?;
+    progress(&format_fact_progress_ndjson(&started, params.compiled));
+    drive_plan_coordinator(&mut coord, params, sleep, progress)
+}

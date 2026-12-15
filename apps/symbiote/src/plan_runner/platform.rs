@@ -1,0 +1,358 @@
+//! Platform-specific directory anchors, file identity checks, and temp-file creation shims.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+use crate::session::AppError;
+
+use super::bindings::remove_plan_file_ignoring_not_found_with;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanPathIdentityCheck {
+    Matches,
+    #[cfg(unix)]
+    Missing,
+    #[cfg(unix)]
+    Mismatch,
+}
+
+#[cfg(unix)]
+pub(super) fn plan_path_identity_check(
+    expected: (u64, u64),
+    path_meta: io::Result<fs::Metadata>,
+    path: &Path,
+    operation: &'static str,
+) -> Result<PlanPathIdentityCheck, AppError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match path_meta {
+        Ok(meta) if (meta.dev(), meta.ino()) == expected => Ok(PlanPathIdentityCheck::Matches),
+        Ok(_) => Ok(PlanPathIdentityCheck::Mismatch),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PlanPathIdentityCheck::Missing),
+        Err(err) => Err(AppError::Io { operation, detail: format!("`{}`: {err}", path.display()) }),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(super) struct PlanDirAnchor {
+    handle: File,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl PlanDirAnchor {
+    pub(super) fn open_with<'a, O, M>(
+        dir: &'a Path,
+        open_fn: O,
+        meta_fn: M,
+    ) -> Result<Self, AppError>
+    where
+        O: FnOnce(&'a Path) -> io::Result<File>,
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let handle = open_fn(dir).map_err(|err| AppError::Io {
+            operation: "open plan state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+        let meta = meta_fn(&handle).map_err(|err| AppError::Io {
+            operation: "inspect plan state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
+    }
+
+    pub(super) fn open(dir: &Path) -> Result<Self, AppError> {
+        Self::open_with(dir, File::open, File::metadata)
+    }
+
+    pub(super) fn check_path(&self, dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        plan_path_identity_check(
+            (self.dev, self.ino),
+            fs::symlink_metadata(dir),
+            dir,
+            "verify plan state directory",
+        )
+    }
+
+    pub(super) fn ensure_matches(&self, dir: &Path) -> Result<(), AppError> {
+        ensure_plan_dir_identity_matches(self.check_path(dir), dir)
+    }
+
+    pub(super) fn sync_all_with<F>(&self, dir: &Path, sync_fn: F) -> Result<(), AppError>
+    where
+        F: FnOnce(&File) -> io::Result<()>,
+    {
+        sync_fn(&self.handle).map_err(|err| AppError::Io {
+            operation: "sync plan bindings directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })
+    }
+
+    pub(super) fn sync_all(&self, dir: &Path) -> Result<(), AppError> {
+        self.sync_all_with(dir, File::sync_all)
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub(super) struct PlanDirAnchor;
+
+#[cfg(not(unix))]
+impl PlanDirAnchor {
+    pub(super) const fn open(_dir: &Path) -> Result<Self, AppError> {
+        Ok(Self)
+    }
+
+    pub(super) const fn check_path(&self, _dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        Ok(PlanPathIdentityCheck::Matches)
+    }
+
+    pub(super) const fn ensure_matches(&self, _dir: &Path) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    pub(super) const fn sync_all(&self, _dir: &Path) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlanFileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl PlanFileIdentity {
+    pub(super) fn from_file_with<M>(file: &File, path: &Path, meta_fn: M) -> Result<Self, AppError>
+    where
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = meta_fn(file).map_err(|err| AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!("`{}`: {err}", path.display()),
+        })?;
+        Ok(Self { dev: meta.dev(), ino: meta.ino() })
+    }
+
+    pub(super) fn check_path(self, path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        plan_path_identity_check(
+            (self.dev, self.ino),
+            fs::symlink_metadata(path),
+            path,
+            "verify plan bindings file",
+        )
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlanFileIdentity;
+
+#[cfg(not(unix))]
+impl PlanFileIdentity {
+    pub(super) const fn check_path(self, _path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
+        Ok(PlanPathIdentityCheck::Matches)
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_plan_dir_identity_matches(
+    check: Result<PlanPathIdentityCheck, AppError>,
+    dir: &Path,
+) -> Result<(), AppError> {
+    match check {
+        Ok(PlanPathIdentityCheck::Matches) => Ok(()),
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => Err(AppError::Io {
+            operation: "verify plan state directory",
+            detail: format!("state directory `{}` was removed or replaced", dir.display()),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) enum PlanIdentityOutcome {
+    Matches,
+    #[cfg(unix)]
+    Unowned(AppError),
+    MetadataError(AppError),
+}
+
+#[cfg(unix)]
+pub(super) fn classify_plan_dir_and_file_identity(
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    path: &Path,
+    operation: &'static str,
+) -> PlanIdentityOutcome {
+    match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => {}
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            return PlanIdentityOutcome::Unowned(AppError::Io {
+                operation,
+                detail: format!("state directory for `{}` was removed or replaced", path.display()),
+            });
+        }
+        Err(err) => return PlanIdentityOutcome::MetadataError(err),
+    }
+    match file_check {
+        Ok(PlanPathIdentityCheck::Matches) => PlanIdentityOutcome::Matches,
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            PlanIdentityOutcome::Unowned(AppError::Io {
+                operation,
+                detail: format!("plan bindings file `{}` was unlinked or replaced", path.display()),
+            })
+        }
+        Err(err) => PlanIdentityOutcome::MetadataError(err),
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn classify_plan_dir_and_file_identity(
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    _path: &Path,
+    _operation: &'static str,
+) -> PlanIdentityOutcome {
+    match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => {}
+        Err(err) => return PlanIdentityOutcome::MetadataError(err),
+    }
+    match file_check {
+        Ok(PlanPathIdentityCheck::Matches) => PlanIdentityOutcome::Matches,
+        Err(err) => PlanIdentityOutcome::MetadataError(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn cleanup_uninspected_temp_plan_file_for_meta<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_path: &Path,
+    path_meta: io::Result<fs::Metadata>,
+    primary: AppError,
+    remove_fn: &mut R,
+) -> AppError
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    if let Err(dir_err) = dir_anchor.ensure_matches(state_dir) {
+        return AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; refused to remove temporary file `{}`: {dir_err}",
+                tmp_path.display()
+            ),
+        };
+    }
+    match path_meta {
+        Ok(meta) if meta.file_type().is_symlink() => AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; refused to remove replaced symlink `{}`",
+                tmp_path.display()
+            ),
+        },
+        Ok(_) => match remove_plan_file_ignoring_not_found_with(tmp_path, remove_fn) {
+            Ok(()) => primary,
+            Err(cleanup_err) => AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: format!(
+                    "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
+                    tmp_path.display()
+                ),
+            },
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => primary,
+        Err(meta_err) => AppError::Io {
+            operation: "inspect temporary plan bindings file",
+            detail: format!(
+                "{primary}; failed to inspect temporary file `{}` for cleanup: {meta_err}",
+                tmp_path.display()
+            ),
+        },
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn create_temp_plan_bindings_file_with<'a, O, M, R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_path: &'a Path,
+    open_fn: O,
+    meta_fn: M,
+    remove_fn: &mut R,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    O: FnOnce(&'a Path) -> io::Result<File>,
+    M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    let tmp_file = open_fn(tmp_path).map_err(|err| AppError::Io {
+        operation: "create temporary plan bindings file",
+        detail: format!("`{}`: {err}", tmp_path.display()),
+    })?;
+    match PlanFileIdentity::from_file_with(&tmp_file, tmp_path, meta_fn) {
+        Ok(identity) => Ok((tmp_file, identity)),
+        Err(primary) => {
+            let err = cleanup_uninspected_temp_plan_file_for_meta(
+                dir_anchor,
+                state_dir,
+                tmp_path,
+                fs::symlink_metadata(tmp_path),
+                primary,
+                remove_fn,
+            );
+            drop(tmp_file);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn create_temp_plan_bindings_file<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_path: &Path,
+    remove_fn: &mut R,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    create_temp_plan_bindings_file_with(
+        dir_anchor,
+        state_dir,
+        tmp_path,
+        |p| OpenOptions::new().create_new(true).write(true).open(p),
+        File::metadata,
+        remove_fn,
+    )
+}
+
+#[cfg(not(unix))]
+pub(super) fn create_temp_plan_bindings_file<R>(
+    _dir_anchor: &PlanDirAnchor,
+    _state_dir: &Path,
+    tmp_path: &Path,
+    _remove_fn: &mut R,
+) -> Result<(File, PlanFileIdentity), AppError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    let tmp_file =
+        OpenOptions::new().create_new(true).write(true).open(tmp_path).map_err(|err| {
+            AppError::Io {
+                operation: "create temporary plan bindings file",
+                detail: format!("`{}`: {err}", tmp_path.display()),
+            }
+        })?;
+    Ok((tmp_file, PlanFileIdentity))
+}

@@ -1,0 +1,460 @@
+//! Plan compilation, dry-run/run summary types, and bounded list wrappers.
+
+use core::fmt;
+use core::ops::Deref;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
+
+use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+use symbiote_context::Context;
+use symbiote_event_log::DEFAULT_MAX_EVENTS;
+use symbiote_kernel::{CapabilityId, JobId, ScopeInstanceId, SessionId};
+use symbiote_petri::TransitionId;
+use symbiote_plan::{
+    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, JoinedLeaves, MAX_PLAN_TASKS,
+    MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBranch, TaskId, TaskStatus, TaskTitle,
+    parse_plan_yaml,
+};
+use symbiote_scheduler::Capacity;
+
+#[cfg(doc)]
+use super::execute_plan_with_spawner_and_clock;
+use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
+use crate::session::{AppError, EventCount, ScopeRollupList};
+
+/// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
+/// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
+pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
+
+/// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
+pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
+
+/// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
+/// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
+/// `MaxBlockedPolls` (`172_800`) waits without overflowing [`EventCount`].
+#[verin::domain(0..=10_000_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockedPollCount(u64);
+
+impl BlockedPollCount {
+    /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
+    #[inline]
+    #[must_use]
+    pub const fn saturating_new(raw: u64) -> Self {
+        match Self::try_new(raw) {
+            Ok(val) => val,
+            Err(_) => Self::const_new::<MAX_TOTAL_BLOCKED_POLLS>(),
+        }
+    }
+}
+
+/// Closed presence classification for synthetic `PlanFork` or `PlanJoin` transitions.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SyntheticStepPresence {
+    /// No synthetic transition was inserted during compilation.
+    #[verin(wire = "absent")]
+    Absent,
+    /// One synthetic transition was inserted during compilation.
+    #[verin(wire = "present")]
+    Present,
+}
+
+impl SyntheticStepPresence {
+    /// Convert a boolean presence indicator into [`SyntheticStepPresence`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_present(present: bool) -> Self {
+        if present { Self::Present } else { Self::Absent }
+    }
+
+    /// Return `true` when this synthetic transition is present.
+    #[inline]
+    #[must_use]
+    pub const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+/// Error returned when a bounded plan summary collection exceeds its capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedListError {
+    pub(super) actual: usize,
+    pub(super) max: usize,
+}
+
+impl BoundedListError {
+    /// Construct a bounded list error with observed and maximum item counts.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(actual: usize, max: usize) -> Self {
+        Self { actual, max }
+    }
+
+    /// Return the rejected item count.
+    #[inline]
+    #[must_use]
+    pub const fn actual(&self) -> usize {
+        self.actual
+    }
+
+    /// Return the maximum permitted item count.
+    #[inline]
+    #[must_use]
+    pub const fn max(&self) -> usize {
+        self.max
+    }
+}
+
+impl fmt::Display for BoundedListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "list length {} exceeds maximum {}", self.actual, self.max)
+    }
+}
+
+impl core::error::Error for BoundedListError {}
+
+/// Observable summary of one compiled `Transition` binding inside a `CompiledPlan`.
+///
+/// Role determines field presence by construction: `PlanFork` carries zero
+/// task metadata or prerequisites, `PlanJoin` carries its validated
+/// [`JoinedLeaves`] (`2..=MAX_INPUT_PORTS` distinct leaves), and `Task`
+/// carries a validated [`BoundTask`] (`capability_id` in `1001..=2024`,
+/// unique non-self prerequisites) paired with its resolved [`WorkingDir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledStepSummary {
+    /// Synthetic multi-root `PlanFork` step (`CAP_PLAN_FORK`).
+    PlanFork {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+    },
+    /// Real compiled `PlanTask` step with validated [`BoundTask`] and resolved [`WorkingDir`].
+    Task {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Validated task binding payload (`1001..=2024`, unique non-self prerequisites).
+        task: BoundTask,
+        /// Resolved [`WorkingDir`] for executing this `PlanTask`.
+        working_dir: WorkingDir,
+    },
+    /// Synthetic multi-leaf `PlanJoin` step (`CAP_PLAN_JOIN`).
+    PlanJoin {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Validated `2..=MAX_INPUT_PORTS` distinct joined leaf [`TaskId`]s in canonical port order.
+        leaves: JoinedLeaves,
+    },
+}
+
+impl CompiledStepSummary {
+    /// Return the deterministic [`CapabilityId`] bound to this step.
+    #[inline]
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        match self {
+            Self::PlanFork { .. } => CAP_PLAN_FORK,
+            Self::Task { task, .. } => task.capability_id(),
+            Self::PlanJoin { .. } => CAP_PLAN_JOIN,
+        }
+    }
+
+    /// Return the [`TransitionId`] inside the compiled `WorkflowNet`.
+    #[inline]
+    #[must_use]
+    pub const fn transition_id(&self) -> TransitionId {
+        match self {
+            Self::PlanFork { transition_id }
+            | Self::Task { transition_id, .. }
+            | Self::PlanJoin { transition_id, .. } => *transition_id,
+        }
+    }
+
+    /// Return the closed [`PlanStepKind`] classification of this step.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> PlanStepKind {
+        match self {
+            Self::PlanFork { .. } => PlanStepKind::PlanFork,
+            Self::Task { .. } => PlanStepKind::Task,
+            Self::PlanJoin { .. } => PlanStepKind::PlanJoin,
+        }
+    }
+
+    /// Borrow the validated [`BoundTask`] payload for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn task(&self) -> Option<&BoundTask> {
+        match self {
+            Self::Task { task, .. } => Some(task),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Borrow the validated [`JoinedLeaves`] payload for `PlanJoin`, or `None` for other steps.
+    #[inline]
+    #[must_use]
+    pub const fn joined_leaves(&self) -> Option<&JoinedLeaves> {
+        match self {
+            Self::PlanJoin { leaves, .. } => Some(leaves),
+            Self::PlanFork { .. } | Self::Task { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskId`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn task_id(&self) -> Option<&TaskId> {
+        match self {
+            Self::Task { task, .. } => Some(task.task_id()),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskTitle`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn title(&self) -> Option<&TaskTitle> {
+        match self {
+            Self::Task { task, .. } => Some(task.title()),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskStatus`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn status(&self) -> Option<TaskStatus> {
+        match self {
+            Self::Task { task, .. } => Some(task.status()),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the prerequisite [`TaskId`] slice (`depends_on` for `Task`, joined leaves for `PlanJoin`).
+    #[inline]
+    #[must_use]
+    pub fn depends_on(&self) -> &[TaskId] {
+        match self {
+            Self::PlanFork { .. } => &[],
+            Self::Task { task, .. } => task.depends_on(),
+            Self::PlanJoin { leaves, .. } => leaves.as_slice(),
+        }
+    }
+
+    /// Return the optional Git [`TaskBranch`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn git_branch(&self) -> Option<&TaskBranch> {
+        match self {
+            Self::Task { task, .. } => task.git_branch(),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the resolved [`WorkingDir`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn working_dir(&self) -> Option<&WorkingDir> {
+        match self {
+            Self::Task { working_dir, .. } => Some(working_dir),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+}
+
+/// Bounded collection of [`CompiledStepSummary`] entries (`0..=MAX_COMPILED_STEPS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompiledStepList {
+    items: Vec<CompiledStepSummary>,
+}
+
+impl CompiledStepList {
+    /// Validate and wrap compiled binding summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_COMPILED_STEPS`.
+    pub fn try_new(items: Vec<CompiledStepSummary>) -> Result<Self, BoundedListError> {
+        if items.len() > MAX_COMPILED_STEPS {
+            return Err(BoundedListError { actual: items.len(), max: MAX_COMPILED_STEPS });
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`CompiledStepSummary`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[CompiledStepSummary] {
+        &self.items
+    }
+}
+
+impl Deref for CompiledStepList {
+    type Target = [CompiledStepSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary of an unowned external `InDoubt` `Job` blocking `Session` completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InDoubtJobSummary {
+    /// Admitted `JobId` currently in `JobPhase::InDoubt`.
+    pub job_id: JobId,
+    /// Owning `ScopeInstanceId` for this `Job`.
+    pub scope_id: ScopeInstanceId,
+    /// `TransitionId` bound to this `Job`.
+    pub transition_id: TransitionId,
+    /// Optional `PlanTask` identifier bound to this `Transition`.
+    pub task_id: Option<TaskId>,
+}
+
+/// Bounded ascending collection of [`InDoubtJobSummary`] entries (`0..=DEFAULT_MAX_EVENTS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InDoubtJobList {
+    items: Vec<InDoubtJobSummary>,
+}
+
+impl InDoubtJobList {
+    /// Validate and wrap unowned `InDoubt` job summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > DEFAULT_MAX_EVENTS`.
+    pub fn try_new(items: Vec<InDoubtJobSummary>) -> Result<Self, BoundedListError> {
+        if items.len() > DEFAULT_MAX_EVENTS {
+            return Err(BoundedListError::new(items.len(), DEFAULT_MAX_EVENTS));
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`InDoubtJobSummary`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[InDoubtJobSummary] {
+        &self.items
+    }
+}
+
+impl Deref for InDoubtJobList {
+    type Target = [InDoubtJobSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary emitted by `symbiote run-plan --dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDryRunSummary {
+    /// Validated `plan.yaml` file path.
+    pub plan_path: PlanPath,
+    /// Applied [`PlanFilterMode`].
+    pub filter: PlanFilterMode,
+    /// Selected [`CliProviderChoice`].
+    pub provider: CliProviderChoice,
+    /// Configured local CLI sandbox [`CliExecutionMode`].
+    pub worker_mode: CliExecutionMode,
+    /// Configured scheduler [`Capacity`].
+    pub capacity: Capacity,
+    /// Number of real `PlanTask` transitions compiled.
+    pub task_count: EventCount,
+    /// Total `WorkflowNet` `Transition` count including synthetic transitions.
+    pub transition_count: EventCount,
+    /// Total `WorkflowNet` `Place` count.
+    pub place_count: EventCount,
+    /// Whether a synthetic `PlanFork` transition was inserted.
+    pub has_plan_fork: SyntheticStepPresence,
+    /// Whether a synthetic `PlanJoin` transition was inserted.
+    pub has_plan_join: SyntheticStepPresence,
+    /// Ordered compiled transitions and resolved bindings.
+    pub steps: CompiledStepList,
+}
+
+/// Observable summary emitted when `symbiote run-plan` completes execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRunSummary {
+    /// Validated `plan.yaml` file path.
+    pub plan_path: PlanPath,
+    /// Selected [`CliProviderChoice`].
+    pub provider: CliProviderChoice,
+    /// Configured local CLI sandbox [`CliExecutionMode`].
+    pub worker_mode: CliExecutionMode,
+    /// Applied [`PlanFilterMode`].
+    pub filter: PlanFilterMode,
+    /// Configured scheduler [`Capacity`].
+    pub capacity: Capacity,
+    /// Whether this invocation started fresh or resumed from durable state.
+    pub resume: ResumeMode,
+    /// Optional durable `Session` directory path.
+    pub state_dir: Option<StateDirPath>,
+    /// Active `SessionId` executed to root `exit`.
+    pub session_id: SessionId,
+    /// Number of kernel-transition ticks executed in this invocation.
+    pub ticks: EventCount,
+    /// Total `TickKind::Blocked` wait polls executed in this invocation.
+    pub blocked_polls: BlockedPollCount,
+    /// Total `Accepted` `Fact`s persisted in `EventLogStore`.
+    pub accepted_events: EventCount,
+    /// Total permanently consumed rejected `EventId`s persisted in `EventLogStore`.
+    pub rejected_events: EventCount,
+    /// Total `SpliceAdmitted` `Fact`s recorded in `EventLogStore`.
+    pub splices_admitted: EventCount,
+    /// Number of real `PlanTask` transitions in the compiled plan.
+    pub task_count: EventCount,
+    /// Final accumulated `Context` carried by root `exit` `Token`s.
+    pub final_context: Context<String>,
+    /// Final bounded hierarchical [`ScopeRollupList`] across every `ScopeInstance`.
+    pub scope_rollup: ScopeRollupList,
+}
+
+/// Closed outcome returned by [`execute_plan_with_spawner_and_clock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanExecutionOutput {
+    /// Compilation-only dry-run plan inspection output.
+    DryRun(PlanDryRunSummary),
+    /// Completed `Session` summary after driving the compiled `WorkflowNet` to root `exit`.
+    Executed(PlanRunSummary),
+}
+
+/// Read, bound-check, parse, and compile a `dag-chart` `plan.yaml` file.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the file cannot be read, exceeds
+/// `MAX_PLAN_YAML_BYTES`, fails UTF-8 or YAML validation, or yields a
+/// compilation error under `filter`.
+pub fn load_and_compile_plan(
+    plan_path: &PlanPath,
+    filter: PlanFilterMode,
+) -> Result<CompiledPlan, AppError> {
+    let path = Path::new(plan_path.as_str());
+    let file = File::open(path).map_err(|err| AppError::Io {
+        operation: "open plan file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    let limit = u64::try_from(MAX_PLAN_YAML_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = file.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
+        operation: "read plan file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if bytes.len() > MAX_PLAN_YAML_BYTES {
+        return Err(AppError::InvalidConfig {
+            field: "plan_path",
+            detail: format!("plan file exceeds maximum {MAX_PLAN_YAML_BYTES} bytes"),
+        });
+    }
+    let raw = String::from_utf8(bytes).map_err(|err| AppError::InvalidConfig {
+        field: "plan_path",
+        detail: format!("plan file is not valid UTF-8: {err}"),
+    })?;
+    let yaml = PlanYaml::try_new(raw)
+        .map_err(|err| AppError::InvalidConfig { field: "plan_path", detail: err.to_string() })?;
+    let graph = parse_plan_yaml(&yaml)?;
+    Ok(graph.compile(filter.to_plan_filter())?)
+}
