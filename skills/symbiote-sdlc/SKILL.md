@@ -200,12 +200,16 @@ and apply the triad according to task maturity and boundary criticality:
   to `@TAG`). Never defer `.feature` specs to a trailing wrap-up commit.
   Cross-check and iterate with code until both match at the specificity proper
   to each medium.
-- **Explicit compatibility versioning at persisted and wire boundaries**: give
-  every persisted on-disk format (`event_log.jsonl`, `contexts.jsonl`,
-  `plan_bindings.json`, and future session files) and external wire DTO an
-  explicit `format_version` discriminator plus checked-in golden compatibility
-  fixtures; never infer legacy versions solely from omitted `#[serde(default)]`
-  fields.
+- **Explicit compatibility versioning at persisted and CLI output boundaries**:
+  give every persisted on-disk session file (`event_log.jsonl`,
+  `contexts.jsonl`, `plan_bindings.json`, and future session files) and
+  machine-readable CLI output (`sym status --json`, `run-plan` NDJSON;
+  `planned (T-MODEL-CLI-OUTPUT-FORMAT-VERSIONING)`) an explicit
+  `format_version` discriminator plus checked-in golden compatibility fixtures;
+  never infer legacy versions solely from omitted `#[serde(default)]` fields.
+  Per-request JSON Schema-negotiated provider wire DTOs (such as
+  `ProviderResponseDto`) are explicitly exempt because their schema is
+  negotiated per request.
 - **`verin` + Verus first (+ sparing Lean at edges, honest linkage)**: encode
   domain bounds and core state-machine invariants with `verin` and inline Verus
   proofs, and record each proof's exact executable linkage tier in
@@ -310,8 +314,10 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Gherkin steps describe observable boundary behavior without Rust `Type::path`
   symbols, internal helper names, or test-double names, and every `@TAG` binds
   to an executable test (never a bare comment).
-- Persisted on-disk formats and external wire DTOs carry an explicit
-  `format_version` discriminator plus checked-in golden compatibility fixtures.
+- Persisted on-disk session files and machine-readable CLI outputs carry an
+  explicit `format_version` discriminator plus checked-in golden compatibility
+  fixtures (per-request JSON Schema-negotiated provider wire DTOs such as
+  `ProviderResponseDto` are explicitly exempt).
 - Simulation and conformance oracles verify materialized public views and
   persisted side-channel state independently without calling production
   decision functions, and `docs/verification.md` states each proof's exact

@@ -1,5 +1,11 @@
 # Primitive-Obsession and Surface-Hardening Audit
 
+> **Historical snapshot (2026-12-12):** This document is a dated audit snapshot
+> captured before Waves 4-5 (including `symbiote-provider-contract` extraction
+> and later primitive hardening). File paths, line numbers, and finding counts
+> below reflect that historical baseline. Run `cargo xtask primitive-audit` for
+> live workspace findings.
+
 This report audits all 10 library crates (`crates/*`) and `apps/symbiote` for
 primitive obsession, boolean blindness, argument-swap hazards, unbounded
 collections, credential handling weaknesses, and late runtime tripwires.

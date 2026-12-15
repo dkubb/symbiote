@@ -43,12 +43,16 @@ Rules:
   (`Fake*`, `InMemory*`, `Scripted*`, `Deterministic*`) in `.feature` step
   lines; place Rust code bindings in the executable test doc comment next to
   its `@TAG`.
-- **Version persisted and external wire contracts explicitly:** every persisted
-  on-disk format (`event_log.jsonl`, `contexts.jsonl`, `plan_bindings.json`,
-  and future session files) and external wire DTO must carry an explicit
+- **Version persisted and CLI output contracts explicitly:** every persisted
+  on-disk session file (`event_log.jsonl`, `contexts.jsonl`,
+  `plan_bindings.json`, and future session files) and machine-readable CLI
+  output (`sym status --json`, `run-plan` NDJSON;
+  `planned (T-MODEL-CLI-OUTPUT-FORMAT-VERSIONING)`) must carry an explicit
   `format_version` discriminator plus checked-in golden compatibility fixtures
   under `tests/`. Never infer legacy formats solely from omitted
-  `#[serde(default)]` fields.
+  `#[serde(default)]` fields. Per-request JSON Schema-negotiated provider wire
+  DTOs (such as `ProviderResponseDto`) are explicitly exempt because their
+  schema is negotiated per request.
 - Never mirror every Rust function in Lean. Keep day-to-day invariants in
   `verin` and Verus proofs close to the code, and add sparing Lean only when a
   cross-cutting law genuinely outgrows local Verus proofs.
@@ -56,9 +60,11 @@ Rules:
   CLI parsing, and syscall or FFI arguments and returns). Parse valid inputs
   immediately at the boundary into constrained `verin` or smart-constructor
   domain types and carry those typed witnesses throughout the inner system
-  without unwrapping back to raw primitives until egress. Enforce via
-  `cargo xtask primitive-audit --strict` with allowlists restricted to explicit
-  boundary modules.
+  without unwrapping back to raw primitives until egress. Audit today via
+  `cargo xtask primitive-audit` (report-only by default, with `--strict` as an
+  opt-in burn-down target); blocking `--strict` workspace enforcement with
+  allowlists restricted to explicit boundary modules is
+  `planned (T-MODEL-CLOSED-STORE-AND-TICK-OUTCOMES)`.
 - Enforce **Verus constraint completeness** via `state-space-minimization` and
   `state-space-minimization-formal` (pre-context during authoring and
   post-context during trailing audits):

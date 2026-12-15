@@ -38,8 +38,9 @@ Keep three things independently inspectable and never conflate them:
 
 Rules for provenance and mechanical commit validation:
 
-- **Mechanical `commit-msg` hook (`cargo xtask`)**: wire a Git `commit-msg`
-  hook to `cargo xtask` so every commit message is validated automatically:
+- **Mechanical `commit-msg` hook (`planned` future ratchet, not currently
+  active in `.git/hooks`)**: future `cargo xtask` Git `commit-msg` hook
+  automation will validate commit messages automatically at commit time:
     1. Reject any subject that neither follows `atomic-changes`
        (`<Verb> <summary>`) nor begins with the `[WIP]` prefix during active
        branch work.

@@ -197,11 +197,13 @@ Verus gates over time. Every ratified entry carries structured provenance
     - `Revisit when:` deterministic simulation runs inside a deterministic OS
       hypervisor that removes the need for injectable port traits.
 - **Composition-root isolation for concrete ports:** Maintain a canonical closed
-    manifest of injectable port traits (`RuntimeEnv`, `ClockPort`, `WorkerPort`,
-    `ProcessRunner`, `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
-    `HttpTransportSpawner`, `SpawnedHttpRequest`, `EventLogStore`,
-    `ContextStoreSink`, `ArtifactStore`, `Ranker`, and any future ports) with
-    simulator implementations in `crates/symbiote-sim`. Confine direct
+    manifest of all 16 injectable port traits (`CgroupV2Fs`,
+    `ManagedChildPort`, `ProcessControlPort`, `ProcessRunner`,
+    `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
+    `HttpTransportSpawner`, `SpawnedHttpRequest`, `ArtifactStore`,
+    `ClockPort`, `ContextStoreSink`, `EventLogStore`, `RuntimeEnv`,
+    `WorkerPort`, `Ranker`, and any future ports) with simulator
+    implementations in `crates/symbiote-sim`. Confine direct
     construction of concrete real-world implementations (`SystemClock`, OS
     process runners and spawners, HTTP transports, and file-backed stores) to an
     explicit allowlist of composition roots. Non-root library and application
@@ -241,7 +243,7 @@ Verus gates over time. Every ratified entry carries structured provenance
     - `origin_task`: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`
       (ratified in `20f0b849`).
     - `enforcement_owner`: `prose/rubric` (`active`); workspace `dylint` harness
-      (`planned (T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE)`).
+      (`planned (T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION)`).
     - `Revisit when:` `dylint` is either adopted in CI or formally retired in
       favor of `xtask verify` and built-in Clippy lints.
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
