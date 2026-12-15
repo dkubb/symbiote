@@ -3,7 +3,7 @@
 use symbiote_context::MAX_CONTEXT_ITEMS;
 use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, SpecNeg, View, int};
+use vstd::prelude::{Seq, SpecNeg, int};
 
 use crate::domain::{
     ExpansionState, FailureKind, JobPhase, LateNotificationCount, RetryEvidenceCount, RevisionId,
@@ -15,162 +15,74 @@ const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
 /// Default outcome `GuardTag` (`1`) derived when entering a zero-port composite `Transition`.
 pub const DEFAULT_COMPOSITE_ENTRY_OUTCOME: GuardTag = GuardTag::const_new::<1>();
 
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Closed transition input for a materialized `Job` lifecycle check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LifecycleAction {
-    /// Submit a `Created` `Job`.
-    Submit,
-    /// Mark a `Submitted` `Job` as `Running`.
-    MarkRunning,
-    /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
-    MarkInDoubt,
-    /// Reconcile an `InDoubt` `Job` back to `Running`.
-    ReconcileRunning,
-    /// Acknowledge an active cancellation signal on a `Running` `Job`.
-    AcknowledgeCancel,
-    /// Complete a `Running` `Job` with an output `Token`.
-    Succeed,
-    /// Terminate an open `Job` without emitting data tokens.
-    Fail(FailureKind),
-    /// Supersede an `InDoubt` `Job` after accepted retry safety evidence.
-    Retry,
-}
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Verified output of one `Job` lifecycle transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TransitionOutcome {
-    /// Next [`JobPhase`] after the transition fires.
-    pub next_phase: JobPhase,
-    /// `true` only when the transition authorizes emitting data tokens.
-    pub emits_data_tokens: bool,
-    /// Exact signed change to the active admission count (`-1`, `0`, or `+1`).
-    pub admission_delta: i8,
-}
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Closed structural role of a `ScopeInstance` for scope validation checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScopeRole {
-    /// Root `ScopeInstance` installed by `StartSession`.
-    Root,
-    /// Child `ScopeInstance` opened by `EnterComposite`.
-    Child,
-}
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Closed kernel operation targeting a `ScopeInstance`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScopeAction {
-    /// Materialize an atomic `Transition` into a `Created` `Job`.
-    CreateJob,
-    /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
-    EnterComposite,
-    /// Reject entering a composite `Transition` without opening a child `ScopeInstance`.
-    RejectCompositeEntry,
-    /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
-    AdmitSplice,
-    /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
-    RejectSplice,
-    /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
-    ExitComposite,
-}
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Closed terminal resolution action targeting a pending dynamic `Splice` expansion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ExpansionAction {
-    /// Admit an admissible pending `Splice` under a strictly greater `RevisionId`.
-    Admit,
-    /// Reject an inadmissible pending `Splice` without mutating the `WorkflowNet`.
-    Reject,
-}
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-#[allow(
-    missing_docs,
-    reason = "private Verus mirror module duplicates documented enums under verus_keep_ghost"
-)]
-mod verus_types {
-    use crate::domain::{FailureKind, JobPhase};
-
-    vstd::prelude::verus! {
-        /// Closed structural role of a `ScopeInstance` for scope validation checks.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum ScopeRole {
-            /// Root `ScopeInstance` installed by `StartSession`.
-            Root,
-            /// Child `ScopeInstance` opened by `EnterComposite`.
-            Child,
-        }
-
-        /// Closed kernel operation targeting a `ScopeInstance`.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum ScopeAction {
-            /// Materialize an atomic `Transition` into a `Created` `Job`.
-            CreateJob,
-            /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
-            EnterComposite,
-            /// Reject entering a composite `Transition` without opening a child `ScopeInstance`.
-            RejectCompositeEntry,
-            /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
-            AdmitSplice,
-            /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
-            RejectSplice,
-            /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
-            ExitComposite,
-        }
-
-        /// Closed terminal resolution action targeting a pending dynamic `Splice` expansion.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum ExpansionAction {
-            /// Admit an admissible pending `Splice` under a strictly greater `RevisionId`.
-            Admit,
-            /// Reject an inadmissible pending `Splice` without mutating the `WorkflowNet`.
-            Reject,
-        }
-
-        /// Closed transition input for a materialized `Job` lifecycle check.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum LifecycleAction {
-            /// Submit a `Created` `Job`.
-            Submit,
-            /// Mark a `Submitted` `Job` as `Running`.
-            MarkRunning,
-            /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
-            MarkInDoubt,
-            /// Reconcile an `InDoubt` `Job` back to `Running`.
-            ReconcileRunning,
-            /// Acknowledge an active cancellation signal on a `Running` `Job`.
-            AcknowledgeCancel,
-            /// Complete a `Running` `Job` with an output `Token`.
-            Succeed,
-            /// Terminate an open `Job` without emitting data tokens.
-            Fail(FailureKind),
-            /// Supersede an `InDoubt` `Job` after accepted retry safety evidence.
-            Retry,
-        }
-
-        /// Verified output of one `Job` lifecycle transition.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct TransitionOutcome {
-            /// Next [`JobPhase`] after the transition fires.
-            pub next_phase: JobPhase,
-            /// `true` only when the transition authorizes emitting data tokens.
-            pub emits_data_tokens: bool,
-            /// Exact signed change to the active admission count (`-1`, `0`, or `+1`).
-            pub admission_delta: i8,
-        }
-    }
-}
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-pub use self::verus_types::{
-    ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
-};
-
 verin::verus! {
+
+    /// Closed transition input for a materialized `Job` lifecycle check.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum LifecycleAction {
+        /// Submit a `Created` `Job`.
+        Submit,
+        /// Mark a `Submitted` `Job` as `Running`.
+        MarkRunning,
+        /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
+        MarkInDoubt,
+        /// Reconcile an `InDoubt` `Job` back to `Running`.
+        ReconcileRunning,
+        /// Acknowledge an active cancellation signal on a `Running` `Job`.
+        AcknowledgeCancel,
+        /// Complete a `Running` `Job` with an output `Token`.
+        Succeed,
+        /// Terminate an open `Job` without emitting data tokens.
+        Fail(FailureKind),
+        /// Supersede an `InDoubt` `Job` after accepted retry safety evidence.
+        Retry,
+    }
+
+    /// Verified output of one `Job` lifecycle transition.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct TransitionOutcome {
+        /// Next [`JobPhase`] after the transition fires.
+        pub next_phase: JobPhase,
+        /// `true` only when the transition authorizes emitting data tokens.
+        pub emits_data_tokens: bool,
+        /// Exact signed change to the active admission count (`-1`, `0`, or `+1`).
+        pub admission_delta: i8,
+    }
+
+    /// Closed structural role of a `ScopeInstance` for scope validation checks.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ScopeRole {
+        /// Root `ScopeInstance` installed by `StartSession`.
+        Root,
+        /// Child `ScopeInstance` opened by `EnterComposite`.
+        Child,
+    }
+
+    /// Closed kernel operation targeting a `ScopeInstance`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ScopeAction {
+        /// Materialize an atomic `Transition` into a `Created` `Job`.
+        CreateJob,
+        /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
+        EnterComposite,
+        /// Reject entering a composite `Transition` without opening a child `ScopeInstance`.
+        RejectCompositeEntry,
+        /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
+        AdmitSplice,
+        /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
+        RejectSplice,
+        /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
+        ExitComposite,
+    }
+
+    /// Closed terminal resolution action targeting a pending dynamic `Splice` expansion.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ExpansionAction {
+        /// Admit an admissible pending `Splice` under a strictly greater `RevisionId`.
+        Admit,
+        /// Reject an inadmissible pending `Splice` without mutating the `WorkflowNet`.
+        Reject,
+    }
 
     /// Admission capacity weight (`1` for admitted phases, `0` otherwise).
     pub open spec fn spec_admitted_weight(phase: JobPhase) -> int {
