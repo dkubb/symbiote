@@ -2,8 +2,6 @@
 
 #[cfg(any(test, feature = "proptest"))]
 use proptest::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::View;
 
 use crate::rng::SimRng;
 
