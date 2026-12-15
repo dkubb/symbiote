@@ -50,127 +50,127 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_glossary_forbidden_synonyms",
         origin_task: "T-VERIFY-RATCHET (layer-scoped in T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_glossary_forbidden_synonyms) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_glossary_forbidden_synonyms) (active)",
         revisit_when: "a sentence-level STE and glossary linter replaces token-based synonym matching",
     },
     VerifyCheckDescriptor {
         name: "check_no_personal_paths",
         origin_task: "T-VERIFY-RATCHET",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_no_personal_paths) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_no_personal_paths) (active)",
         revisit_when: "repository artifact generation no longer runs in local developer checkouts",
     },
     VerifyCheckDescriptor {
         name: "check_tests_before_proptests",
         origin_task: "T-VERIFY-RATCHET",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_tests_before_proptests) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_tests_before_proptests) (active)",
         revisit_when: "rti stops depending on module declaration order between tests and proptests",
     },
     VerifyCheckDescriptor {
         name: "check_external_test_layout",
         origin_task: "T-REFACTOR-TEST-LAYOUT-UNIT-INTEGRATION-PROPERTY",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_external_test_layout) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_external_test_layout) (active)",
         revisit_when: "workspace test layout conventions change or cargo-verus-mutants natively isolates inline test modules",
     },
     VerifyCheckDescriptor {
         name: "check_verus_feature_forwarding",
         origin_task: "T-VERIFY-RATCHET (workspace-dep resolution hardened in T-DEPS-VERIN-PORTABLE-PIN)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_verus_feature_forwarding) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_verus_feature_forwarding) (active)",
         revisit_when: "Cargo or Verus automatically propagates the verus feature across workspace dependencies",
     },
     VerifyCheckDescriptor {
         name: "check_verin_crates_enable_verus",
         origin_task: "T-AUDIT-VERIN (commit 278de4ce; migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_verin_crates_enable_verus) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_verin_crates_enable_verus) (active)",
         revisit_when: "verin unconditionally requires Verus verification metadata on every consuming package",
     },
     VerifyCheckDescriptor {
         name: "check_no_load_snapshot_unwrap_or_default",
         origin_task: "T-SDLC-RATCHET-W2",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_no_load_snapshot_unwrap_or_default) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_no_load_snapshot_unwrap_or_default) (active)",
         revisit_when: "a workspace-wide dylint or Clippy lint rejects all fallible Result unwrap_or_default swallowing",
     },
     VerifyCheckDescriptor {
         name: "check_no_oracle_fingerprint_sort",
         origin_task: "T-SDLC-RATCHET-W2",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_no_oracle_fingerprint_sort) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_no_oracle_fingerprint_sort) (active)",
         revisit_when: "ExecutionView outputs are proven canonically ordered in Verus and StateFingerprint takes immutable slices only",
     },
     VerifyCheckDescriptor {
         name: "check_skills_artifacts",
         origin_task: "T-SDLC-RATCHET-W2",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_skills_artifacts) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_skills_artifacts) (active)",
         revisit_when: "an upstream skills validator enforces symbiote-* naming, frontmatter schema, index parity, and relative links in CI",
     },
     VerifyCheckDescriptor {
         name: "check_gherkin_scenario_tag_parity",
         origin_task: "T-BACKFILL-GHERKIN-PARITY (commit 8a453d8f; executable-test binding enforced in T-VERIFY-GATE-AND-DOC-HONESTY)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_gherkin_scenario_tag_parity) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_gherkin_scenario_tag_parity) (active)",
         revisit_when: "behavioral contracts move to a compiler-checked executable specification runner",
     },
     VerifyCheckDescriptor {
         name: "check_gherkin_no_implementation_leakage",
         origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_gherkin_no_implementation_leakage) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_gherkin_no_implementation_leakage) (active)",
         revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols and test-double names",
     },
     VerifyCheckDescriptor {
         name: "check_generic_json_schema_id",
         origin_task: "T-BUG-SCHEMA-IDENTITY-AND-FEATURES (migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_generic_json_schema_id) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_generic_json_schema_id) (active)",
         revisit_when: "schemars natively includes generic type arguments in generated schema_id values without collision",
     },
     VerifyCheckDescriptor {
         name: "check_github_workflows_pinned",
         origin_task: "T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV (YAML parser hardened in T-VERIFY-GATE-HARDENING-CODEX)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_github_workflows_pinned) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_github_workflows_pinned) (active)",
         revisit_when: "GitHub repository rulesets enforce commit-SHA action pinning and explicit runner versions natively",
     },
     VerifyCheckDescriptor {
         name: "check_verin_pin_parity",
         origin_task: "T-DEPS-VERIN-PORTABLE-PIN (hardened in T-VERIFY-VERIN-PIN-CODEX)",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_verin_pin_parity) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_verin_pin_parity) (active)",
         revisit_when: "verin is published as a versioned crate on crates.io and xtask shares the workspace lockfile",
     },
     VerifyCheckDescriptor {
         name: "check_port_parity",
         origin_task: "T-VERIFY-PORT-PARITY",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_port_parity) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_port_parity) (active)",
         revisit_when: "a compiler macro or trait registry guarantees every injectable port trait has a symbiote-sim implementation",
     },
     VerifyCheckDescriptor {
         name: "check_architecture_doc_parity",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_architecture_doc_parity) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_architecture_doc_parity) (active)",
         revisit_when: "docs/architecture.md crate and trait tables are generated mechanically from Cargo.toml and PUBLIC_TRAIT_MANIFEST",
     },
     VerifyCheckDescriptor {
         name: "check_crate_tier_dependencies",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_crate_tier_dependencies) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_crate_tier_dependencies) (active)",
         revisit_when: "Cargo natively supports declarative workspace dependency layer policies",
     },
     VerifyCheckDescriptor {
         name: "check_composition_root_isolation",
         origin_task: "T-VERIFY-PORT-PARITY",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_composition_root_isolation) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_composition_root_isolation) (active)",
         revisit_when: "Rust crate visibility or sealed composition-root capability tokens reject direct concrete port construction at compile time",
     },
     VerifyCheckDescriptor {
         name: "check_xtask_command_doc_parity",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_xtask_command_doc_parity) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_xtask_command_doc_parity) (active)",
         revisit_when: "CLI command documentation is generated directly from TaskCommand metadata",
     },
     VerifyCheckDescriptor {
         name: "check_plan_yaml_provenance",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_plan_yaml_provenance) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_plan_yaml_provenance) (active)",
         revisit_when: "dag-chart validate enforces reachable git_head_revision OIDs and mandatory evidence records natively",
     },
     VerifyCheckDescriptor {
         name: "check_constraint_provenance",
         origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks.rs::check_constraint_provenance) (active)",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/mod.rs::check_constraint_provenance) (active)",
         revisit_when: "all preferences, checks, and allowlists are stored in a single schema-validated constraint manifest",
     },
 ];
@@ -181,49 +181,49 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
 pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescriptor] = &[
     AllowlistProvenanceDescriptor {
         name: "CONTEXT_SENSITIVE_SYNONYMS",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-VERIFY-RATCHET (shrunk from 15 to 9 entries in T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC)",
         enforcement_owner: "xtask verify (check_glossary_forbidden_synonyms) (active)",
         revisit_when: "a sentence-level or POS-aware doc checker replaces token matching or core prose eliminates the remaining polysemous terms",
     },
     AllowlistProvenanceDescriptor {
         name: "UNVERIFIED_VERIN_CRATE_ALLOWLIST",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-AUDIT-VERIN (commit 278de4ce)",
         enforcement_owner: "xtask verify (check_verin_crates_enable_verus) (active)",
         revisit_when: "apps/symbiote and crates/symbiote-adapter-llm enable [package.metadata.verus] verify = true (shrinking ratchet fails automatically once stale)",
     },
     AllowlistProvenanceDescriptor {
         name: "COMPOSITION_ROOT_ALLOWLIST",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-VERIFY-PORT-PARITY (updated in T-SEAM-CLOCK-AND-PROCESS-CONTROL)",
         enforcement_owner: "xtask verify (check_composition_root_isolation) (active)",
         revisit_when: "convenience constructors (StdProcessRunner::new, CliWorkerPort::new, OpenResponsesWorkerPort::new) are removed or sealed behind composition-root capability tokens",
     },
     AllowlistProvenanceDescriptor {
         name: "PLAN_BROKEN_OID_ALLOWLIST",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY (emptied in T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY)",
         enforcement_owner: "xtask verify (check_plan_yaml_provenance) (active)",
         revisit_when: "keep permanently empty; remove only if historical OID waiver test scaffolding is retired",
     },
     AllowlistProvenanceDescriptor {
         name: "PLAN_MISSING_EVIDENCE_ALLOWLIST",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY (emptied in T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY)",
         enforcement_owner: "xtask verify (check_plan_yaml_provenance) (active)",
         revisit_when: "keep permanently empty; remove only if historical evidence waiver test scaffolding is retired",
     },
     AllowlistProvenanceDescriptor {
         name: "ALLOWED_INTRA_TIER_DESIGN_EDGES",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
         revisit_when: "symbiote-scheduler/symbiote-kernel or symbiote-provider-contract/symbiote-runtime move to distinct architectural tiers or merge",
     },
     AllowlistProvenanceDescriptor {
         name: "LATERAL_TIER_DEBT_ALLOWLIST",
-        source_file: "xtask/src/verify_checks.rs",
+        source_file: "xtask/src/verify_checks/mod.rs",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
         revisit_when: "T-EFF-NATIVE-PROVIDERS replaces CurlHttpTransport with native HTTP so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
@@ -11802,7 +11802,13 @@ fn check_constraint_provenance_with(
         .map_err(|err| format!("failed to read `{}`: {err}", preferences_path.display()))?;
     validate_preferences_provenance(&preferences_path, &preferences_md)?;
 
-    let verify_checks_path = repo_root.join("xtask/src/verify_checks.rs");
+    let verify_checks_mod_path = repo_root.join("xtask/src/verify_checks/mod.rs");
+    let verify_checks_file_path = repo_root.join("xtask/src/verify_checks.rs");
+    let (verify_checks_rel, verify_checks_path) = if verify_checks_mod_path.is_file() {
+        ("xtask/src/verify_checks/mod.rs", verify_checks_mod_path)
+    } else {
+        ("xtask/src/verify_checks.rs", verify_checks_file_path)
+    };
     let verify_checks_src = fs::read_to_string(&verify_checks_path)
         .map_err(|err| format!("failed to read `{}`: {err}", verify_checks_path.display()))?;
     let verify_checks_ast = syn::parse_file(&verify_checks_src).map_err(|err| {
@@ -11843,7 +11849,7 @@ fn check_constraint_provenance_with(
         }
         let rel = file.strip_prefix(repo_root).unwrap_or(&file);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str == "xtask/src/main.rs" || rel_str == "xtask/src/verify_checks.rs" {
+        if rel_str == "xtask/src/main.rs" || rel_str == verify_checks_rel {
             continue;
         }
         let src = fs::read_to_string(&file)
@@ -11855,7 +11861,7 @@ fn check_constraint_provenance_with(
     }
 
     let mut all_sources: Vec<(&str, &syn::File)> =
-        vec![("xtask/src/main.rs", &main_ast), ("xtask/src/verify_checks.rs", &verify_checks_ast)];
+        vec![("xtask/src/main.rs", &main_ast), (verify_checks_rel, &verify_checks_ast)];
     for (rel_str, parsed) in &parsed_xtask_sources {
         all_sources.push((rel_str.as_str(), parsed));
     }
@@ -12372,5 +12378,5 @@ fn validate_allowlist_descriptor_fields<'a>(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/verify_checks.rs"]
+#[path = "../../tests/unit/verify_checks.rs"]
 mod tests;
