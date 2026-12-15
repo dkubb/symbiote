@@ -22,28 +22,15 @@ use vstd::prelude::{Seq, View, int, nat};
 )]
 mod verus_proofs;
 
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Maximum item count permitted inside one [`Context`].
-pub const MAX_CONTEXT_ITEMS: usize = 256;
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
-pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
-
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Maximum total raw item payload bytes permitted inside one [`Context`]
-/// (`2 MiB`, bounded so worst-case `6x` JSON escaping stays under `16 MiB`).
-pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-vstd::prelude::verus! {
+verin::verus! {
     /// Maximum item count permitted inside one [`Context`].
     pub const MAX_CONTEXT_ITEMS: usize = 256;
 
     /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
     pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
 
-    /// Maximum total raw item payload bytes permitted inside one [`Context`].
+    /// Maximum total raw item payload bytes permitted inside one [`Context`]
+    /// (`2 MiB`, bounded so worst-case `6x` JSON escaping stays under `16 MiB`).
     pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 }
 
@@ -74,17 +61,7 @@ pub enum ContextError {
 
 impl Error for ContextError {}
 
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-/// Immutable, bounded sequence of context items.
-///
-/// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Context<Item> {
-    items: Vec<Item>,
-}
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-vstd::prelude::verus! {
+verin::verus! {
     /// Immutable, bounded sequence of context items.
     ///
     /// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
@@ -92,17 +69,8 @@ vstd::prelude::verus! {
     pub struct Context<Item> {
         items: Vec<Item>,
     }
-}
 
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-impl<Item: Clone> Clone for Context<Item> {
-    fn clone(&self) -> Self {
-        Self { items: self.items.clone() }
-    }
-}
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-verin::verus! {
+    #[cfg(all(feature = "verus", verus_keep_ghost))]
     impl<Item> View for Context<Item> {
         type V = Seq<Item>;
 
@@ -110,9 +78,7 @@ verin::verus! {
             self.items@
         }
     }
-}
 
-verin::verus! {
     impl<Item> Context<Item> {
         /// Structural invariant enforcing `self.items@.len() <= MAX_CONTEXT_ITEMS`.
         #[verifier::type_invariant]
@@ -189,6 +155,13 @@ verin::verus! {
         {
             self.items.is_empty()
         }
+    }
+}
+
+impl<Item: Clone> Clone for Context<Item> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
     }
 }
 
@@ -569,21 +542,7 @@ impl<Item: Clone + PartialEq + Eq> Context<Item> {
     }
 }
 
-/// Structural value-equality (`Eq + Hash`) `(capability, Context)` input key.
-///
-/// Equality and hashing compare the capability and bounded [`Context`] by
-/// value rather than storing a cryptographic digest, deliberately excluding
-/// runtime attempt identifiers and timing metadata so equal capabilities with
-/// equal [`Context`] values share one key.
-#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EffectiveInput<Cap, Item> {
-    capability: Cap,
-    context: Context<Item>,
-}
-
-#[cfg(all(feature = "verus", verus_keep_ghost))]
-vstd::prelude::verus! {
+verin::verus! {
     /// Structural value-equality (`Eq + Hash`) `(capability, Context)` input key.
     ///
     /// Equality and hashing compare the capability and bounded [`Context`] by
@@ -595,9 +554,7 @@ vstd::prelude::verus! {
         capability: Cap,
         context: Context<Item>,
     }
-}
 
-verin::verus! {
     impl<Cap, Item> EffectiveInput<Cap, Item> {
         /// Specification accessor for the capability field.
         pub closed spec fn spec_capability(self) -> Cap {
