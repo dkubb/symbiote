@@ -266,6 +266,21 @@ mod bounded_types {
     use super::*;
 
     #[test]
+    fn clones_and_defaults_bounded_lists() {
+        assert!(CompiledStepList::default().is_empty());
+        assert_eq!(CompiledStepList::default().clone(), CompiledStepList::default());
+        assert!(InDoubtJobList::default().is_empty());
+        assert_eq!(InDoubtJobList::default().clone(), InDoubtJobList::default());
+        let sample_in_doubt = InDoubtJobSummary {
+            job_id: symbiote_kernel::JobId::const_new::<1>(),
+            scope_id: symbiote_kernel::ROOT_SCOPE_ID,
+            transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+            task_id: None,
+        };
+        assert_eq!(sample_in_doubt.clone(), sample_in_doubt);
+    }
+
+    #[test]
     fn validates_synthetic_presence_and_bounded_list_caps() {
         assert_eq!(
             SyntheticStepPresence::members(),

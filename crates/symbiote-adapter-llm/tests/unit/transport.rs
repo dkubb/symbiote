@@ -90,6 +90,18 @@ mod http_headers {
         assert!(!names.insert(
             HttpHeaderName::from_str("Content-Type").unwrap_or(HttpHeaderName::AUTHORIZATION)
         ));
+        if let Ok(custom_name) = HttpHeaderName::from_str("X-Trace-Id") {
+            let cloned_name = custom_name.clone();
+            assert_eq!(custom_name.partial_cmp(&cloned_name), Some(core::cmp::Ordering::Equal));
+            assert_eq!(
+                HttpHeaderName::AUTHORIZATION.partial_cmp(&HttpHeaderName::CONTENT_TYPE),
+                Some(core::cmp::Ordering::Less)
+            );
+            let mut hashed_names = std::collections::HashSet::new();
+            assert!(hashed_names.insert(HttpHeaderName::CONTENT_TYPE));
+            assert!(hashed_names.insert(cloned_name));
+            assert!(!hashed_names.insert(custom_name));
+        }
 
         for bad_name in ["", "Bad Name", "X-Bad:Colon", "X-Bad\r\nEvil"] {
             let err = HttpHeaderName::try_new(bad_name);
@@ -111,6 +123,12 @@ mod http_headers {
         let mut vals = BTreeSet::new();
         assert!(vals.insert(HttpHeaderPlainValue::APPLICATION_JSON));
         if let Ok(other) = HttpHeaderPlainValue::from_str("text/plain") {
+            let cloned_val = other.clone();
+            assert_eq!(other.partial_cmp(&cloned_val), Some(core::cmp::Ordering::Equal));
+            let mut hashed_vals = std::collections::HashSet::new();
+            assert!(hashed_vals.insert(HttpHeaderPlainValue::APPLICATION_JSON));
+            assert!(hashed_vals.insert(cloned_val));
+            assert!(!hashed_vals.insert(other.clone()));
             assert!(vals.insert(other));
         }
 
@@ -129,6 +147,8 @@ mod http_headers {
             HttpHeaders::try_new(vec![HttpHeader::content_type_json(); MAX_HTTP_HEADERS + 1]);
         assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
         if let Err(err) = too_many {
+            let cloned_err = err.clone();
+            assert_eq!(cloned_err, err);
             let dyn_err: &dyn core::error::Error = &err;
             assert_eq!(dyn_err.to_string(), err.to_string());
         }

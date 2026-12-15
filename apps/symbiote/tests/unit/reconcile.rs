@@ -872,6 +872,8 @@ mod reconcile_session_jobs {
                 assert_eq!(second.reconciled_jobs[0].original_job, j3);
                 assert_eq!(second.remaining_in_doubt.into_inner(), 0);
                 assert_eq!(second.disposition, StatusDisposition::Active);
+                assert!(ReconciledJobList::default().is_empty());
+                assert_eq!(second.reconciled_jobs.clone(), second.reconciled_jobs);
             }
             Some(())
         })();
