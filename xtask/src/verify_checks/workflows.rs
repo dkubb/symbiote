@@ -1,17 +1,26 @@
-//! GitHub Actions workflow pinning and `-latest` runner-tag enforcement.
+//! GitHub Actions workflow lockfile pinning (`.github/workflows/actions.lock`)
+//! and `-latest` runner/image tag enforcement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::collect_files;
 
-/// Enforce that every `.github/workflows/*.yml` and `.yaml` file pins every
-/// external `uses:` action to a 40-character commit SHA with a version comment
-/// and contains zero `-latest` runner tags.
+const LOCKFILE_REL_PATH: &str = ".github/workflows/actions.lock";
+
+/// Floating Git refs forbidden in workflow `uses:` clauses.
+const FLOATING_GIT_REFS: &[&str] =
+    &["canary", "dev", "develop", "edge", "head", "latest", "main", "master", "next", "nightly"];
+
+/// Enforce that `.github/workflows/actions.lock` exists, parses cleanly with
+/// immutable `sha1-<40-char-hex>` commit pins, and matches every `.yml`/`.yaml`
+/// workflow under `.github/workflows/` with zero floating refs, zero orphaned
+/// or stale lockfile entries, and zero `-latest`/`:latest` runner or image tags.
 pub(crate) fn check_github_workflows_pinned(repo_root: &Path) -> Result<(), String> {
     let workflows_dir = repo_root.join(".github/workflows");
     if !workflows_dir.is_dir() {
@@ -21,8 +30,37 @@ pub(crate) fn check_github_workflows_pinned(repo_root: &Path) -> Result<(), Stri
         ));
     }
 
+    let lockfile_path = repo_root.join(LOCKFILE_REL_PATH);
+    if !lockfile_path.is_file() {
+        return Err(format!(
+            "missing GitHub Actions lockfile `{}`; run `gh actions-lock` to generate it",
+            lockfile_path.display()
+        ));
+    }
+    let lockfile_content = fs::read_to_string(&lockfile_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", lockfile_path.display()))?;
+    let lockfile = parse_actions_lockfile(&lockfile_path, &lockfile_content)?;
+
+    let workflow_files = collect_workflow_files(&workflows_dir)?;
+    let mut discovered_workflows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for file in workflow_files {
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let used_pins = inspect_workflow_yaml(&content).map_err(|reason| {
+            format!("workflow pinning violation in `{}`: {reason}", file.display())
+        })?;
+        let rel_path =
+            file.strip_prefix(repo_root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        discovered_workflows.insert(rel_path, used_pins);
+    }
+
+    verify_lockfile_parity(&lockfile_path, &discovered_workflows, &lockfile)
+}
+
+fn collect_workflow_files(workflows_dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let mut files = Vec::new();
-    collect_files(&workflows_dir, &mut files)?;
+    collect_files(workflows_dir, &mut files)?;
     files.sort();
 
     let workflow_files: Vec<_> = files
@@ -41,49 +79,368 @@ pub(crate) fn check_github_workflows_pinned(repo_root: &Path) -> Result<(), Stri
         ));
     }
 
-    for file in workflow_files {
-        let content = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        if let Some(reason) = find_workflow_pinning_violation(&content) {
-            return Err(format!("workflow pinning violation in `{}`: {reason}", file.display()));
+    Ok(workflow_files)
+}
+
+#[derive(Debug)]
+struct LockedDependency {
+    uses: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+struct ActionsLockfile {
+    workflows: BTreeMap<String, BTreeSet<String>>,
+    dependencies: BTreeMap<String, LockedDependency>,
+}
+
+fn parse_actions_lockfile(path: &Path, content: &str) -> Result<ActionsLockfile, String> {
+    let docs = YamlLoader::load_from_str(content)
+        .map_err(|err| format!("invalid actions lockfile YAML in `{}`: {err}", path.display()))?;
+    let [root_doc] = docs.as_slice() else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: expected a single YAML document",
+            path.display()
+        ));
+    };
+    let Yaml::Hash(root) = root_doc else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: top-level value must be a YAML mapping",
+            path.display()
+        ));
+    };
+
+    let version_val = hash_get_str(root, "version").ok_or_else(|| {
+        format!("invalid actions lockfile `{}`: missing required `version` field", path.display())
+    })?;
+    let Some(version_str) = version_val.as_str().map(str::trim) else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `version` must be a non-empty string",
+            path.display()
+        ));
+    };
+    if version_str.is_empty() {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `version` must be a non-empty string",
+            path.display()
+        ));
+    }
+
+    let workflows = parse_lockfile_workflows(path, root)?;
+    let dependencies = parse_lockfile_dependencies(path, root)?;
+
+    Ok(ActionsLockfile { workflows, dependencies })
+}
+
+fn hash_get_str<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
+    map.get(&Yaml::String(key.to_owned()))
+}
+
+fn parse_lockfile_workflows(
+    path: &Path,
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut workflows = BTreeMap::new();
+    let Some(wf_yaml) = hash_get_str(root, "workflows") else {
+        return Ok(workflows);
+    };
+    let Yaml::Hash(wf_map) = wf_yaml else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `workflows` must be a YAML mapping",
+            path.display()
+        ));
+    };
+
+    for (k, v) in wf_map {
+        let Some(wf_path) = k.as_str().map(str::trim) else {
+            return Err(format!(
+                "invalid actions lockfile `{}`: workflow key under `workflows` must be a string",
+                path.display()
+            ));
+        };
+        if wf_path.is_empty() || wf_path.starts_with('/') || wf_path.contains("..") {
+            return Err(format!(
+                "invalid actions lockfile `{}`: invalid workflow path `{wf_path}`",
+                path.display()
+            ));
+        }
+        let Yaml::Array(items) = v else {
+            return Err(format!(
+                "invalid actions lockfile `{}`: `workflows[\"{wf_path}\"]` must be a YAML sequence",
+                path.display()
+            ));
+        };
+        let mut pins = BTreeSet::new();
+        for item in items {
+            let Some(pin) = item.as_str().map(str::trim) else {
+                return Err(format!(
+                    "invalid actions lockfile `{}`: `workflows[\"{wf_path}\"]` contains a non-string entry",
+                    path.display()
+                ));
+            };
+            validate_lockfile_pin_key(path, pin)?;
+            pins.insert(pin.to_owned());
+        }
+        workflows.insert(wf_path.to_owned(), pins);
+    }
+
+    Ok(workflows)
+}
+
+fn parse_lockfile_dependencies(
+    path: &Path,
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<BTreeMap<String, LockedDependency>, String> {
+    let mut dependencies = BTreeMap::new();
+    let Some(deps_yaml) = hash_get_str(root, "dependencies") else {
+        return Ok(dependencies);
+    };
+    let Yaml::Hash(dep_map) = deps_yaml else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies` must be a YAML mapping",
+            path.display()
+        ));
+    };
+
+    for (k, v) in dep_map {
+        let Some(dep_key) = k.as_str().map(str::trim) else {
+            return Err(format!(
+                "invalid actions lockfile `{}`: dependency key under `dependencies` must be a string",
+                path.display()
+            ));
+        };
+        let (_, expected_ref) = validate_lockfile_pin_key(path, dep_key)?;
+        let Yaml::Hash(entry) = v else {
+            return Err(format!(
+                "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"]` must be a YAML mapping",
+                path.display()
+            ));
+        };
+        let dep = parse_single_locked_dependency(path, dep_key, expected_ref, entry)?;
+        dependencies.insert(dep_key.to_owned(), dep);
+    }
+
+    Ok(dependencies)
+}
+
+fn parse_single_locked_dependency(
+    path: &Path,
+    dep_key: &str,
+    expected_ref: &str,
+    entry: &yaml_rust2::yaml::Hash,
+) -> Result<LockedDependency, String> {
+    let ref_str = hash_get_str(entry, "ref")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"]` is missing a non-empty `ref` string",
+                path.display()
+            )
+        })?;
+    if ref_str != expected_ref {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"].ref` (`{ref_str}`) does not match key ref `{expected_ref}`",
+            path.display()
+        ));
+    }
+
+    let commit_str = hash_get_str(entry, "commit")
+        .and_then(Yaml::as_str)
+        .map(str::trim)
+        .ok_or_else(|| {
+            format!(
+                "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"]` is missing a `commit` SHA string",
+                path.display()
+            )
+        })?;
+    if !is_valid_lockfile_commit(commit_str) {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"].commit` (`{commit_str}`) must be `sha1-<40-char-lowercase-hex>`",
+            path.display()
+        ));
+    }
+
+    let owner_id = hash_get_str(entry, "owner_id").and_then(Yaml::as_i64).unwrap_or(0);
+    if owner_id <= 0 {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"]` must declare a positive integer `owner_id`",
+            path.display()
+        ));
+    }
+
+    let repo_id = hash_get_str(entry, "repo_id").and_then(Yaml::as_i64).unwrap_or(0);
+    if repo_id <= 0 {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"]` must declare a positive integer `repo_id`",
+            path.display()
+        ));
+    }
+
+    if let Some(host_yaml) = hash_get_str(entry, "hostname")
+        && host_yaml.as_str().map(str::trim).is_none_or(str::is_empty)
+    {
+        return Err(format!(
+            "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"].hostname` must be a non-empty string",
+            path.display()
+        ));
+    }
+
+    let mut uses = BTreeSet::new();
+    if let Some(uses_yaml) = hash_get_str(entry, "uses") {
+        let Yaml::Array(items) = uses_yaml else {
+            return Err(format!(
+                "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"].uses` must be a YAML sequence",
+                path.display()
+            ));
+        };
+        for item in items {
+            let Some(child) = item.as_str().map(str::trim) else {
+                return Err(format!(
+                    "invalid actions lockfile `{}`: `dependencies[\"{dep_key}\"].uses` contains a non-string entry",
+                    path.display()
+                ));
+            };
+            validate_lockfile_pin_key(path, child)?;
+            uses.insert(child.to_owned());
+        }
+    }
+
+    Ok(LockedDependency { uses })
+}
+
+fn validate_lockfile_pin_key<'a>(path: &Path, key: &'a str) -> Result<(&'a str, &'a str), String> {
+    let Some((nwo, git_ref)) = key.rsplit_once('@') else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: pin key `{key}` is missing `@<ref>`",
+            path.display()
+        ));
+    };
+    let mut parts = nwo.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: pin key `{key}` must have `owner/repo@ref` format",
+            path.display()
+        ));
+    };
+    if owner.is_empty()
+        || repo.is_empty()
+        || git_ref.is_empty()
+        || owner.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_uppercase())
+        || repo.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_uppercase())
+        || git_ref.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "invalid actions lockfile `{}`: pin key `{key}` must use lowercase `owner/repo@ref` without whitespace",
+            path.display()
+        ));
+    }
+    Ok((nwo, git_ref))
+}
+
+fn is_valid_lockfile_commit(commit: &str) -> bool {
+    let Some(hex) = commit.strip_prefix("sha1-") else {
+        return false;
+    };
+    hex.len() == 40 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn verify_lockfile_parity(
+    lockfile_path: &Path,
+    discovered_workflows: &BTreeMap<String, BTreeSet<String>>,
+    lockfile: &ActionsLockfile,
+) -> Result<(), String> {
+    for (wf_path, used_pins) in discovered_workflows {
+        let locked_pins = lockfile.workflows.get(wf_path);
+        if !used_pins.is_empty() && locked_pins.is_none() {
+            return Err(format!(
+                "workflow `{wf_path}` is missing from `{}`; run `gh actions-lock`",
+                lockfile_path.display()
+            ));
+        }
+
+        for pin in used_pins {
+            if !locked_pins.is_some_and(|set| set.contains(pin)) {
+                return Err(format!(
+                    "workflow `{wf_path}` uses unlocked action `{pin}` missing from `workflows[\"{wf_path}\"]` in `{}`; run `gh actions-lock`",
+                    lockfile_path.display()
+                ));
+            }
+            if !lockfile.dependencies.contains_key(pin) {
+                return Err(format!(
+                    "workflow `{wf_path}` uses action `{pin}` missing from `dependencies` in `{}`; run `gh actions-lock`",
+                    lockfile_path.display()
+                ));
+            }
+        }
+
+        if let Some(locked_set) = locked_pins {
+            for locked_pin in locked_set {
+                if !used_pins.contains(locked_pin) {
+                    return Err(format!(
+                        "stale action entry `{locked_pin}` for workflow `{wf_path}` in `{}`; run `gh actions-lock`",
+                        lockfile_path.display()
+                    ));
+                }
+                if !lockfile.dependencies.contains_key(locked_pin) {
+                    return Err(format!(
+                        "workflow `{wf_path}` lockfile entry `{locked_pin}` is missing from `dependencies` in `{}`",
+                        lockfile_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    for wf_path in lockfile.workflows.keys() {
+        if !discovered_workflows.contains_key(wf_path) {
+            return Err(format!(
+                "stale workflow `{wf_path}` in `{}` does not exist on disk; run `gh actions-lock`",
+                lockfile_path.display()
+            ));
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for pins in lockfile.workflows.values() {
+        for pin in pins {
+            if reachable.insert(pin.clone()) {
+                queue.push_back(pin.clone());
+            }
+        }
+    }
+
+    while let Some(dep_key) = queue.pop_front() {
+        let Some(dep) = lockfile.dependencies.get(&dep_key) else {
+            return Err(format!(
+                "missing `dependencies` entry for `{dep_key}` in `{}`",
+                lockfile_path.display()
+            ));
+        };
+        for child in &dep.uses {
+            if !lockfile.dependencies.contains_key(child) {
+                return Err(format!(
+                    "transitive dependency `{child}` referenced by `{dep_key}` is missing from `dependencies` in `{}`",
+                    lockfile_path.display()
+                ));
+            }
+            if reachable.insert(child.clone()) {
+                queue.push_back(child.clone());
+            }
+        }
+    }
+
+    for dep_key in lockfile.dependencies.keys() {
+        if !reachable.contains(dep_key) {
+            return Err(format!(
+                "orphaned dependency `{dep_key}` in `{}` is not referenced by any workflow; run `gh actions-lock`",
+                lockfile_path.display()
+            ));
         }
     }
 
     Ok(())
-}
-
-fn split_yaml_comment(line: &str) -> (&str, Option<&str>) {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
-                return (&line[..idx], Some(&line[idx + 1..]));
-            }
-            _ => {}
-        }
-    }
-    (line, None)
 }
 
 fn is_valid_semver_numeric_id(seg: &str) -> bool {
@@ -105,17 +462,12 @@ fn is_valid_semver_dotted_ids(part: &str, reject_numeric_leading_zeros: bool) ->
         })
 }
 
-/// Validates a trailing `# v<version>` comment on a pinned GitHub Action `uses:`.
+/// Validates a `v<version>` tag (`vX`, `vX.Y`, or `vX.Y.Z[-pre][+build]`).
 ///
-/// Accepts strict `vX.Y.Z` `SemVer` (with optional prerelease and build metadata) as well
-/// as major-only `vX` and major.minor `vX.Y` tags used by upstream actions that do not
-/// publish patch tags (such as `dtolnay/rust-toolchain` `# v1`). Rejects leading zeros
-/// in core and numeric prerelease identifiers per `SemVer` 2.0.0.
-fn is_version_comment(comment: &str) -> bool {
-    let Some(first) = comment.split_whitespace().next() else {
-        return false;
-    };
-    let Some(after_v) = first.strip_prefix('v') else {
+/// Rejects leading zeros in core and numeric prerelease identifiers per
+/// `SemVer` 2.0.0.
+fn is_semver_v_tag(tag: &str) -> bool {
+    let Some(after_v) = tag.strip_prefix('v') else {
         return false;
     };
     let (without_build, build) = match after_v.split_once('+') {
@@ -137,23 +489,95 @@ fn is_version_comment(comment: &str) -> bool {
     core_valid && prerelease_valid && build_valid
 }
 
-fn validate_uses_pin(line_no: usize, value: &str, comment_part: Option<&str>) -> Option<String> {
-    let value = value.trim();
-    if value.starts_with("./") {
-        return None;
-    }
-    let Some((action, git_ref)) = value.rsplit_once('@') else {
-        return Some(format!("line {line_no}: `uses: {value}` is missing `@<40-char-sha>` pin"));
+fn is_40_char_hex_sha(git_ref: &str) -> bool {
+    git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_explicit_version_tag(git_ref: &str) -> bool {
+    let mut segments = git_ref.rsplit('/');
+    let Some(last_segment) = segments.next() else {
+        return false;
     };
-    if action.is_empty() || git_ref.len() != 40 || !git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(format!("line {line_no}: `uses: {value}` must pin a 40-character commit SHA"));
+    if !is_semver_v_tag(last_segment) {
+        return false;
     }
-    if !comment_part.is_some_and(is_version_comment) {
-        return Some(format!(
-            "line {line_no}: `uses: {value}` must include a trailing `# v<version>` comment"
+    segments.all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+fn is_floating_git_ref(git_ref: &str) -> bool {
+    let lower = git_ref.to_ascii_lowercase();
+    FLOATING_GIT_REFS.binary_search(&lower.as_str()).is_ok()
+        || lower.ends_with("/latest")
+        || lower.ends_with("-latest")
+}
+
+/// Validates a workflow `uses:` value and returns its canonical `owner/repo@ref`
+/// lockfile key for external GitHub Actions, or `Ok(None)` for local/docker refs.
+fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<String>, String> {
+    let value = raw_value.trim();
+    if value.is_empty() {
+        return Err(format!("line {line_no}: empty `uses:` value"));
+    }
+    if value.starts_with("./") || value.starts_with("$/") || value.starts_with("docker://") {
+        return Ok(None);
+    }
+    if value.contains("${{") {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` uses a dynamic expression that cannot be locked in `{LOCKFILE_REL_PATH}`"
         ));
     }
-    None
+    let Some((action_path, git_ref)) = value.rsplit_once('@') else {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` is missing `@<version-or-sha>` ref backed by `{LOCKFILE_REL_PATH}`"
+        ));
+    };
+    if git_ref.is_empty() || git_ref.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` has an empty or whitespace-containing ref"
+        ));
+    }
+
+    let path_segments: Vec<&str> = action_path.split('/').collect();
+    if path_segments.len() < 2
+        || path_segments.iter().any(|seg| {
+            seg.is_empty()
+                || *seg == "."
+                || *seg == ".."
+                || seg.bytes().any(|b| b.is_ascii_whitespace())
+        })
+    {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` must specify a valid `owner/repo[/path]@<ref>`"
+        ));
+    }
+
+    if is_floating_git_ref(git_ref) {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` uses forbidden floating ref `@{git_ref}`; pin an explicit version tag or 40-character commit SHA backed by `{LOCKFILE_REL_PATH}`"
+        ));
+    }
+
+    let canonical_ref = if is_40_char_hex_sha(git_ref) {
+        git_ref.to_ascii_lowercase()
+    } else if is_explicit_version_tag(git_ref) {
+        git_ref.to_owned()
+    } else {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` must pin an explicit version tag (such as `v1.2.3`) or 40-character commit SHA backed by `{LOCKFILE_REL_PATH}`"
+        ));
+    };
+
+    let nwo = format!(
+        "{}/{}",
+        path_segments[0].to_ascii_lowercase(),
+        path_segments[1].to_ascii_lowercase()
+    );
+    Ok(Some(format!("{nwo}@{canonical_ref}")))
 }
 
 fn find_latest_tag_violation(line_no: usize, text: &str) -> Option<String> {
@@ -216,34 +640,28 @@ fn is_exempt_display_or_run_path(frames: &[YamlFrame]) -> bool {
     }
 }
 
-struct WorkflowPinningVisitor<'a> {
-    lines: Vec<&'a str>,
+struct WorkflowPinningVisitor {
     frames: Vec<YamlFrame>,
     scalar_anchors: BTreeMap<usize, String>,
+    used_pins: BTreeSet<String>,
     violation: Option<String>,
 }
 
-impl<'a> WorkflowPinningVisitor<'a> {
-    fn new(workflow_yaml: &'a str) -> Self {
+impl WorkflowPinningVisitor {
+    fn new() -> Self {
         Self {
-            lines: workflow_yaml.lines().collect(),
             frames: Vec::new(),
             scalar_anchors: BTreeMap::new(),
+            used_pins: BTreeSet::new(),
             violation: None,
         }
     }
 
-    fn comment_on_line(&self, line_no: usize) -> Option<&'a str> {
-        let line = self.lines.get(line_no.checked_sub(1)?)?;
-        split_yaml_comment(line).1
-    }
-
-    fn current_mapping_key(&self) -> Option<(&str, usize)> {
+    fn current_mapping_key(&self) -> Option<&str> {
         match self.frames.last() {
-            Some(YamlFrame::Mapping {
-                expecting_key: false,
-                current_key: Some((key, key_line)),
-            }) => Some((key.as_str(), *key_line)),
+            Some(YamlFrame::Mapping { expecting_key: false, current_key: Some((key, _)) }) => {
+                Some(key.as_str())
+            }
             _ => None,
         }
     }
@@ -256,13 +674,16 @@ impl<'a> WorkflowPinningVisitor<'a> {
     }
 
     fn inspect_scalar_value(&mut self, value: &str, line_no: usize) {
-        if let Some((key, key_line)) = self.current_mapping_key()
-            && key == "uses"
-        {
-            let comment = self.comment_on_line(line_no).or_else(|| self.comment_on_line(key_line));
-            if let Some(err) = validate_uses_pin(line_no, value, comment) {
-                self.violation = Some(err);
-                return;
+        if self.current_mapping_key() == Some("uses") {
+            match parse_external_uses_pin(line_no, value) {
+                Ok(Some(pin)) => {
+                    self.used_pins.insert(pin);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.violation = Some(err);
+                    return;
+                }
             }
         }
         if !is_exempt_display_or_run_path(&self.frames)
@@ -290,7 +711,7 @@ impl<'a> WorkflowPinningVisitor<'a> {
     }
 }
 
-impl MarkedEventReceiver for WorkflowPinningVisitor<'_> {
+impl MarkedEventReceiver for WorkflowPinningVisitor {
     fn on_event(&mut self, ev: Event, mark: Marker) {
         if self.violation.is_some() {
             return;
@@ -326,15 +747,23 @@ impl MarkedEventReceiver for WorkflowPinningVisitor<'_> {
     }
 }
 
-pub(super) fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
-    let mut visitor = WorkflowPinningVisitor::new(workflow_yaml);
+fn inspect_workflow_yaml(workflow_yaml: &str) -> Result<BTreeSet<String>, String> {
+    let mut visitor = WorkflowPinningVisitor::new();
     let mut parser = Parser::new_from_str(workflow_yaml);
     if let Err(err) = parser.load(&mut visitor, true) {
         if let Some(violation) = visitor.violation {
-            return Some(violation);
+            return Err(violation);
         }
         let line_no = err.marker().line().max(1);
-        return Some(format!("line {line_no}: invalid workflow YAML: {}", err.info()));
+        return Err(format!("line {line_no}: invalid workflow YAML: {}", err.info()));
     }
-    visitor.violation
+    if let Some(violation) = visitor.violation {
+        return Err(violation);
+    }
+    Ok(visitor.used_pins)
+}
+
+#[cfg(test)]
+pub(super) fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
+    inspect_workflow_yaml(workflow_yaml).err()
 }

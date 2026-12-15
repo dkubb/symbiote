@@ -29,21 +29,23 @@ jobs:
       NEXTEST_PROFILE: ci
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
+      - name: Verify GitHub Actions lockfile
+        uses: github/gh-actions-lock@verify/v0.5.1
       - name: Install Rust 1.100.1 (rustfmt, clippy)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Cache Cargo registry and targets
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: |
             . -> target
             xtask -> target
           env-vars: VERUS_Z3_PATH
       - name: Cache mado 0.4.0
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cargo/bin/mado
           key: mado-0.4.0-${{ runner.os }}-${{ runner.arch }}
@@ -60,7 +62,7 @@ jobs:
           fi
           mado --version
       - name: Cache Verus 0.2026.12.06.d8ac11a
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6.1.0
         with:
           path: .tools/verus-x86-linux
           key: verus-0.2026.12.06.d8ac11a-${{ runner.os }}-${{ runner.arch }}
@@ -77,7 +79,7 @@ jobs:
           fi
           printf '%s\n' "${PWD}/.tools/verus-x86-linux" >> "${GITHUB_PATH:?}"
       - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-nextest@0.9.152
       - name: Run cargo xtask ci
@@ -88,17 +90,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
       - name: Install Rust 1.100.1
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.100.1
       - name: Cache Cargo registry and xtask target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: xtask -> target
       - name: Install cargo-deny 0.22.3
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-deny@0.22.3
       - name: Run cargo xtask deny (workspace and xtask)
@@ -111,28 +113,28 @@ jobs:
       NEXTEST_PROFILE: ci
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
       - name: Install nightly-2026-12-09 (llvm-tools-preview)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: nightly-2026-12-09
           components: llvm-tools-preview
       - name: Install Rust 1.100.1
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.100.1
       - name: Cache Cargo registry and targets
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: |
             . -> target
             xtask -> target
       - name: Install cargo-llvm-cov 0.8.7
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-llvm-cov@0.8.7
       - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@v2.90.19
         with:
           tool: cargo-nextest@0.9.152
       # Reports 4-axis (regions, functions, lines, branches) coverage on CI;

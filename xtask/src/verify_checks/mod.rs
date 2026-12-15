@@ -196,9 +196,9 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     },
     VerifyCheckDescriptor {
         name: "check_github_workflows_pinned",
-        origin_task: "T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV (YAML parser hardened in T-VERIFY-GATE-HARDENING-CODEX)",
+        origin_task: "T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV (YAML parser hardened in T-VERIFY-GATE-HARDENING-CODEX; migrated to actions.lock in T-CHANGE-GH-ACTIONS-LOCKFILE)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/workflows.rs::check_github_workflows_pinned) (active)",
-        revisit_when: "GitHub repository rulesets enforce commit-SHA action pinning and explicit runner versions natively",
+        revisit_when: "GitHub repository rulesets enforce .github/workflows/actions.lock verification and explicit runner versions natively",
     },
     VerifyCheckDescriptor {
         name: "check_verin_pin_parity",
