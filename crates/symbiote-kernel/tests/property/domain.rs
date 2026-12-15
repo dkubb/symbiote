@@ -356,3 +356,87 @@ mod splice_rejection_reason {
         }
     }
 }
+
+mod fnv1a_128 {
+    use proptest::prelude::*;
+
+    use super::super::{fnv1a_128, fnv1a_128_hex};
+
+    proptest! {
+        #[test]
+        fn formats_as_exact_32_byte_big_endian_hex(
+            bytes in prop::collection::vec(any::<u8>(), 0..=256)
+        ) {
+            let raw = fnv1a_128(&bytes);
+            prop_assert_eq!(format!("{raw:032x}"), fnv1a_128_hex(&bytes));
+        }
+    }
+}
+
+mod fnv1a_128_hex {
+    use proptest::prelude::*;
+
+    use super::super::fnv1a_128_hex;
+
+    proptest! {
+        #[test]
+        fn always_produces_32_lowercase_hex_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..=256)
+        ) {
+            let hex = fnv1a_128_hex(&bytes);
+            prop_assert_eq!(hex.len(), 32);
+            prop_assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            prop_assert_eq!(hex, fnv1a_128_hex(&bytes));
+        }
+    }
+}
+
+mod artifact_digest {
+    use proptest::prelude::*;
+
+    use super::super::{ArtifactDigest, fnv1a_128_hex};
+
+    proptest! {
+        #[test]
+        fn try_new_matches_exact_length_and_lowercase_hex(raw in "[0-9a-fA-Fg]{0,40}") {
+            let expected_ok = raw.len() == 32
+                && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let parsed = ArtifactDigest::try_new(raw.clone());
+            prop_assert_eq!(parsed.is_ok(), expected_ok);
+            if let Ok(digest) = parsed {
+                prop_assert_eq!(digest.as_str(), raw.as_str());
+            }
+        }
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn succeeds_for_any_byte_slice_and_matches_fnv1a_128_hex(
+                bytes in prop::collection::vec(any::<u8>(), 0..=256)
+            ) {
+                let digest = ArtifactDigest::from_bytes(&bytes);
+                prop_assert!(digest.is_ok());
+                if let Ok(d) = digest {
+                    let expected = fnv1a_128_hex(&bytes);
+                    prop_assert_eq!(d.as_str(), expected.as_str());
+                }
+            }
+        }
+    }
+
+    mod first_hex_byte {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn equals_leading_byte_of_digest_str(raw in "[0-9a-f]{32}") {
+                let expected = raw.as_bytes()[0];
+                let digest = ArtifactDigest::try_new(raw);
+                prop_assert_eq!(digest.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected));
+            }
+        }
+    }
+}

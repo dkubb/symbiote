@@ -668,3 +668,96 @@ mod splice_rejection_reason {
         }
     }
 }
+
+mod fnv1a_128 {
+    use super::super::fnv1a_128;
+
+    #[test]
+    fn matches_known_fnv1a_128_vectors() {
+        assert_eq!(fnv1a_128(b""), 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d);
+        assert_eq!(fnv1a_128(b"foobar"), 0x343e_1662_793c_64bf_6f0d_3597_ba44_6f18);
+    }
+}
+
+mod fnv1a_128_hex {
+    use super::super::fnv1a_128_hex;
+
+    #[test]
+    fn matches_known_fnv1a_128_hex_vectors() {
+        assert_eq!(fnv1a_128_hex(b""), "6c62272e07bb014262b821756295c58d");
+        assert_eq!(fnv1a_128_hex(b"foobar"), "343e1662793c64bf6f0d3597ba446f18");
+    }
+}
+
+mod artifact_digest {
+    use core::str::FromStr;
+
+    use verin::DomainType;
+
+    use super::super::ArtifactDigest;
+
+    #[test]
+    fn accepts_valid_hex_and_rejects_invalid_length_or_chars() {
+        let valid = "0123456789abcdef0123456789abcdef";
+        let parsed = ArtifactDigest::try_new(valid.to_owned());
+        assert_eq!(parsed.as_ref().map(ArtifactDigest::as_str), Ok(valid));
+        assert_eq!(parsed.as_ref().map(|d| d.as_inner().as_str()), Ok(valid));
+        assert_eq!(parsed.as_ref().map(ToString::to_string).as_deref(), Ok(valid));
+        assert_eq!(ArtifactDigest::from_str(valid).ok(), parsed.clone().ok());
+        assert_eq!(ArtifactDigest::try_from(valid).ok(), parsed.clone().ok());
+        assert_eq!(parsed.map(ArtifactDigest::into_inner), Ok(valid.to_owned()));
+        let _schema = ArtifactDigest::schema();
+
+        assert!(ArtifactDigest::try_new("0".repeat(31)).is_err());
+        assert!(ArtifactDigest::try_new("0".repeat(33)).is_err());
+        assert!(ArtifactDigest::try_new("A".repeat(32)).is_err());
+        assert!(ArtifactDigest::try_new("g".repeat(32)).is_err());
+        assert!(ArtifactDigest::from_str("bad").is_err());
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        #[test]
+        fn hashes_payload_deterministically_into_valid_digest() {
+            let empty = ArtifactDigest::from_bytes(b"");
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::as_str),
+                Ok("6c62272e07bb014262b821756295c58d")
+            );
+            let first = ArtifactDigest::from_bytes(b"symbiote");
+            let second = ArtifactDigest::from_bytes(b"symbiote");
+            let other = ArtifactDigest::from_bytes(b"symbiote!");
+            assert_eq!(first, second);
+            assert_ne!(first, other);
+        }
+    }
+
+    mod first_hex_byte {
+        use super::*;
+
+        #[test]
+        fn returns_leading_ascii_hex_byte() {
+            let d0 = ArtifactDigest::try_new("0".repeat(32));
+            assert_eq!(d0.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'0'));
+            let df = ArtifactDigest::try_new("f".repeat(32));
+            assert_eq!(df.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'f'));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        let digest = ArtifactDigest::from_bytes(b"payload");
+        assert!(digest.is_ok());
+        if let Ok(d) = digest {
+            let encoded = serde_json::to_string(&d);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<ArtifactDigest>(&json).ok(), Some(d));
+            }
+        }
+        assert!(serde_json::from_str::<ArtifactDigest>("\"short\"").is_err());
+        assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
+    }
+}

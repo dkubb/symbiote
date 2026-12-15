@@ -3,16 +3,12 @@
 use core::fmt;
 
 use symbiote_kernel::SessionId;
-pub use symbiote_kernel::{SessionRunSalt, SessionRunSaltError};
+pub use symbiote_kernel::{
+    ArtifactDigest, ArtifactDigestError, SessionRunSalt, SessionRunSaltError, fnv1a_128,
+    fnv1a_128_hex,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
-
-/// Content-addressed 128-bit lowercase hexadecimal digest for an artifact payload.
-///
-/// Valid values contain exactly 32 lowercase ASCII hexadecimal bytes (`0-9`, `a-f`).
-#[verin::domain(bytes(32), each_char(ascii_hexdigit_lower))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtifactDigest(String);
 
 /// Closed five-state availability taxonomy for an artifact lookup.
 #[verin::closed_set]
@@ -148,47 +144,6 @@ pub enum PersistedArtifactKind {
     /// Atomic JSON compiled plan bindings metadata (`plan_bindings.json`).
     #[verin(wire = "plan_bindings.json")]
     PlanBindings,
-}
-
-/// Compute the 128-bit FNV-1a hash value for `bytes`.
-#[inline]
-#[must_use]
-pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
-    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-
-    let mut hash = OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u128::from(byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
-}
-
-/// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
-#[must_use]
-pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
-    const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
-
-    let hash = fnv1a_128(bytes);
-    let mut hex = String::with_capacity(32);
-    for byte in hash.to_be_bytes() {
-        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    hex
-}
-
-impl ArtifactDigest {
-    /// Compute the deterministic 128-bit content-addressed [`ArtifactDigest`] of `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArtifactDigestError`] if the computed hexadecimal string
-    /// violates digest domain invariants.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactDigestError> {
-        Self::try_new(fnv1a_128_hex(bytes))
-    }
 }
 
 /// Bounded positive per-job worker report sequence number in `1..=9223372036854775807`.
@@ -809,28 +764,6 @@ verin::verus! {
                     }
                 }
             }
-        }
-    }
-
-    impl ArtifactDigest {
-        /// Return the leading ASCII hexadecimal byte of this validated [`ArtifactDigest`].
-        ///
-        /// Verus proves panic-free indexing and lowercase hexadecimal membership
-        /// with zero preconditions.
-        #[inline]
-        #[must_use]
-        pub fn first_hex_byte(&self) -> (out: u8)
-            ensures
-                out == self@[0],
-                self@.len() == 32,
-                self@ == vstd::utf8::encode_utf8(self.spec_chars()),
-                forall|i: vstd::prelude::int| 0 <= i < self@.len() ==> (
-                    (b'0' <= #[trigger] self@[i] && self@[i] <= b'9')
-                        || (b'a' <= self@[i] && self@[i] <= b'f')
-                ),
-                (b'0' <= out && out <= b'9') || (b'a' <= out && out <= b'f'),
-        {
-            self.as_str().as_bytes()[0]
         }
     }
 
