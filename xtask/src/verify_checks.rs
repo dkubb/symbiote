@@ -217,16 +217,16 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
     AllowlistProvenanceDescriptor {
         name: "ALLOWED_INTRA_TIER_DESIGN_EDGES",
         source_file: "xtask/src/verify_checks.rs",
-        origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
+        origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
-        revisit_when: "symbiote-scheduler and symbiote-kernel move to distinct architectural tiers or merge",
+        revisit_when: "symbiote-scheduler/symbiote-kernel or symbiote-provider-contract/symbiote-runtime move to distinct architectural tiers or merge",
     },
     AllowlistProvenanceDescriptor {
         name: "LATERAL_TIER_DEBT_ALLOWLIST",
         source_file: "xtask/src/verify_checks.rs",
-        origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
+        origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
-        revisit_when: "T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE extracts shared provider envelope primitives out of symbiote-adapter-cli so symbiote-adapter-llm drops its lateral dependency",
+        revisit_when: "T-EFF-NATIVE-PROVIDERS replaces CurlHttpTransport with native HTTP so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
     },
 ];
 
