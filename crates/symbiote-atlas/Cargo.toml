@@ -36,3 +36,15 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "atlas_scenarios"
+path = "tests/integration/atlas_scenarios.rs"
+
+[[test]]
+name = "compact_serde_tests"
+path = "tests/integration/compact_serde_tests.rs"
+
+[[test]]
+name = "schema_tests"
+path = "tests/integration/schema_tests.rs"

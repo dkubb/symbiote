@@ -1,0 +1,65 @@
+use alloc::borrow::ToOwned;
+
+use proptest::prelude::*;
+
+use super::{PatternId, PatternVersion};
+
+mod pattern_id {
+    use super::*;
+
+    fn is_allowed_byte(byte: u8) -> bool {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'/')
+    }
+
+    proptest! {
+        #[test]
+        fn try_new_matches_trimmed_alphabet_and_length(raw in "[a-zA-Z0-9_./ \\t-]{0,72}") {
+            let trimmed = raw.trim_ascii().to_owned();
+            let expected_ok = !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed.bytes().all(is_allowed_byte);
+            let result = PatternId::try_new(raw);
+            prop_assert_eq!(result.is_ok(), expected_ok);
+            if let Ok(id) = result {
+                prop_assert_eq!(id.as_str(), trimmed.as_str());
+            }
+        }
+    }
+
+    mod first_byte {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_first_byte_of_as_str(raw in "[a-z0-9_/-]{1,64}") {
+                let expected = raw.as_bytes()[0];
+                let id = PatternId::try_new(raw);
+                prop_assert_eq!(id.as_ref().map(PatternId::first_byte), Ok(expected));
+            }
+        }
+    }
+}
+
+mod pattern_version {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn try_new_matches_positive_u16_range(raw in any::<u16>()) {
+            prop_assert_eq!(PatternVersion::try_new(raw).is_ok(), raw >= 1);
+        }
+    }
+
+    mod next_version {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_checked_increment_without_overflow(raw in 1u16..=u16::MAX) {
+                let version = PatternVersion::try_new(raw);
+                let expected = raw.checked_add(1).and_then(|n| PatternVersion::try_new(n).ok());
+                prop_assert_eq!(version.ok().map(PatternVersion::next_version), Some(expected));
+            }
+        }
+    }
+}
