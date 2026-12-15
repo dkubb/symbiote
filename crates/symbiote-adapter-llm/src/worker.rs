@@ -8,9 +8,9 @@ use symbiote_provider_contract::{
     PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
 };
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
-    SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot,
+    ArtifactDigest, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant,
+    ProducerDescriptor, ProviderName, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
+    WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::config::{OpenResponsesConfig, TimeoutSecs};
@@ -44,6 +44,18 @@ fn build_open_responses_http_request(
     };
     let headers = HttpHeaders::for_json_request(config.bearer_token().cloned());
     Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
+}
+
+fn build_open_responses_producer_descriptor(
+    config: &OpenResponsesConfig,
+    catalog_ids: &[PatternId],
+    job: &DispatchedJob<String>,
+) -> Option<ProducerDescriptor> {
+    let prompt =
+        render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::OpenAiStrict);
+    let provider = ProviderName::try_new("openresponses".to_owned()).ok()?;
+    let instruction_digest = ArtifactDigest::from_bytes(prompt.as_bytes()).ok()?;
+    Some(ProducerDescriptor::new(provider, Some(config.model.clone()), instruction_digest))
 }
 
 const fn map_transport_error(error: &TransportError) -> FailureKind {
@@ -448,6 +460,10 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         let effective =
             effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
         Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
+        build_open_responses_producer_descriptor(&self.config, &self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -1047,6 +1063,10 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         let effective =
             effective_http_timeout(self.config.timeout_secs, self.spawner.max_timeout_secs());
         Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
+        build_open_responses_producer_descriptor(&self.config, &self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

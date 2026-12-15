@@ -10,9 +10,9 @@ use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
-    SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot,
+    ArtifactDigest, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant,
+    ProducerDescriptor, ProviderName, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
+    WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::provider::{
@@ -907,6 +907,29 @@ fn prepare_cli_job(
     prepare_cli_job_with_route(config, catalog_ids, &route, job)
 }
 
+fn build_cli_producer_descriptor(
+    config: &CliProviderConfig,
+    catalog_ids: &[PatternId],
+    task_router: &CapabilityTaskRouter,
+    job: &DispatchedJob<String>,
+) -> Option<ProducerDescriptor> {
+    let route = resolve_cli_route(task_router, job);
+    let instructions = match &route {
+        ResolvedCliRoute::Synthetic(_) | ResolvedCliRoute::UnroutedFailClosed => return None,
+        ResolvedCliRoute::Cli(Some(cli_route)) => cli_route.instructions(),
+        ResolvedCliRoute::Cli(None) => None,
+    };
+    let prompt = render_routed_job_prompt_for_profile(
+        job,
+        catalog_ids,
+        instructions,
+        config.provider.schema_profile(),
+    );
+    let provider = ProviderName::try_new(config.provider.as_str().to_owned()).ok()?;
+    let instruction_digest = ArtifactDigest::from_bytes(prompt.as_bytes()).ok()?;
+    Some(ProducerDescriptor::new(provider, config.model.clone(), instruction_digest))
+}
+
 fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
     WorkerReport::Succeeded {
         job: job_id,
@@ -1415,6 +1438,10 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
         }
         let effective = effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
         Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
+        build_cli_producer_descriptor(&self.config, &self.catalog_ids, &self.task_router, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -2117,6 +2144,10 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         }
         let effective = effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
         Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
+        build_cli_producer_descriptor(&self.config, &self.catalog_ids, &self.task_router, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

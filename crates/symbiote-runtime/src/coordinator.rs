@@ -18,6 +18,7 @@ use symbiote_scheduler::{
     SessionDisposition, plan_submissions,
 };
 
+use crate::artifact_store::{ArtifactStore, ArtifactStoreError, InMemoryArtifactStore};
 use crate::domain::{
     JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
     WorkerReportDigest, WorkerSessionError,
@@ -286,6 +287,8 @@ pub const MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK: usize = 1024;
 pub enum RuntimeError {
     /// Persistence error from [`EventLogStore`].
     Store(StoreError),
+    /// Content-addressed artifact persistence error from [`ArtifactStore`].
+    Artifact(ArtifactStoreError),
     /// Dispatch rejection from [`WorkerPort`].
     Worker(WorkerError),
     /// Bounded identifier exhaustion from [`RuntimeEnv`].
@@ -333,6 +336,7 @@ impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(err) => write!(f, "event log store error: {err}"),
+            Self::Artifact(err) => write!(f, "artifact store error: {err}"),
             Self::Worker(err) => write!(f, "worker port error: {err}"),
             Self::Env(err) => write!(f, "runtime environment error: {err}"),
             Self::Kernel(err) => write!(f, "kernel error: {err}"),
@@ -448,12 +452,22 @@ impl<Item> PendingWorkerReport<Item> {
     }
 }
 
-/// Thin steppable `Runtime` `Coordinator` connecting `ExecutionState`, `Scheduler`, and five ports.
+/// Thin steppable `Runtime` `Coordinator` connecting `ExecutionState`, `Scheduler`, and effect ports.
 ///
 /// Contains zero Tokio, network, or filesystem I/O; every effect flows through
-/// `EventLogStore`, `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`.
+/// `EventLogStore`, `ContextStoreSink`, `ArtifactStore`, `PatternCatalog`,
+/// `WorkerPort`, and `RuntimeEnv`.
 #[derive(Debug)]
-pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSink> {
+pub struct Coordinator<
+    Item,
+    S,
+    P,
+    W,
+    E,
+    R = CausalFifoRanker,
+    C = NoopContextSink,
+    A = InMemoryArtifactStore,
+> {
     persisted: PersistedState<S>,
     catalog: P,
     worker: W,
@@ -461,6 +475,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     policy: SchedulerPolicy<R>,
     contexts: ContextStore<Item>,
     context_sink: C,
+    artifacts: A,
     pending_report: Option<PendingWorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
@@ -578,7 +593,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>>
     }
 }
 
-impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
+impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C, InMemoryArtifactStore> {
     /// Construct a fresh [`Coordinator`] wired with an explicit [`ContextStoreSink`]
     /// so every newly interned [`Context`] persists before its referencing [`Fact`].
     #[inline]
@@ -592,6 +607,38 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
         contexts: ContextStore<Item>,
         context_sink: C,
     ) -> Self {
+        Self::with_context_sink_and_artifact_store(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            context_sink,
+            InMemoryArtifactStore::new(),
+        )
+    }
+}
+
+impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
+    /// Construct a fresh [`Coordinator`] wired with both an explicit [`ContextStoreSink`]
+    /// and an explicit [`ArtifactStore`].
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "composition-root constructor accepts all injectable runtime effect ports explicitly"
+    )]
+    pub const fn with_context_sink_and_artifact_store(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        contexts: ContextStore<Item>,
+        context_sink: C,
+        artifacts: A,
+    ) -> Self {
         Self {
             persisted: PersistedState::new(store),
             catalog,
@@ -600,6 +647,7 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             policy,
             contexts,
             context_sink,
+            artifacts,
             pending_report: None,
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
@@ -608,6 +656,38 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             needs_cancel_redelivery: false,
             persisted_report_metadata: BTreeMap::new(),
         }
+    }
+
+    /// Replace this [`Coordinator`]'s [`ArtifactStore`] with an explicit implementation
+    /// (such as [`crate::FileArtifactStore`] for durable runs or a fault-injecting
+    /// [`ArtifactStore`] for DST).
+    #[inline]
+    #[must_use]
+    pub fn with_artifact_store<A2>(self, artifacts: A2) -> Coordinator<Item, S, P, W, E, R, C, A2> {
+        Coordinator {
+            persisted: self.persisted,
+            catalog: self.catalog,
+            worker: self.worker,
+            env: self.env,
+            policy: self.policy,
+            contexts: self.contexts,
+            context_sink: self.context_sink,
+            artifacts,
+            pending_report: self.pending_report,
+            pending_dispatch_failure: self.pending_dispatch_failure,
+            recovered_jobs: self.recovered_jobs,
+            session_binding: self.session_binding,
+            run_salt: self.run_salt,
+            needs_cancel_redelivery: self.needs_cancel_redelivery,
+            persisted_report_metadata: self.persisted_report_metadata,
+        }
+    }
+
+    /// Borrow the injected [`ArtifactStore`].
+    #[inline]
+    #[must_use]
+    pub const fn artifacts(&self) -> &A {
+        &self.artifacts
     }
 
     /// Configure an explicit [`SessionRunSalt`] persisted in
@@ -801,7 +881,7 @@ where
     }
 }
 
-impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
+impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C, InMemoryArtifactStore>
 where
     Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
@@ -906,6 +986,7 @@ where
             policy,
             contexts,
             context_sink,
+            artifacts: InMemoryArtifactStore::new(),
             pending_report,
             pending_dispatch_failure: None,
             recovered_jobs,
@@ -954,7 +1035,14 @@ where
         )
         .map_err(|(_worker, err)| err)
     }
+}
 
+impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes,
+    S: EventLogStore,
+    E: RuntimeEnv,
+{
     fn intern_and_persist_context(
         &mut self,
         context: Context<Item>,
@@ -1229,7 +1317,7 @@ where
     }
 }
 
-impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
+impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A>
 where
     Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
@@ -1238,6 +1326,7 @@ where
     E: RuntimeEnv,
     R: Ranker,
     C: ContextStoreSink<Item>,
+    A: ArtifactStore,
 {
     /// Execute one deterministic coordination tick.
     ///
@@ -1738,18 +1827,19 @@ where
             transition,
             capability: *input.capability(),
         });
+        let dispatched = DispatchedJob { job_id, scope, transition, input, deadline_epoch_ms };
+        let producer_descriptor_id = match self.worker.producer_descriptor(&dispatched) {
+            Some(descriptor) => {
+                Some(descriptor.store_in(&mut self.artifacts).map_err(RuntimeError::Artifact)?)
+            }
+            None => None,
+        };
         let accepted = self.apply_coordinator_command(Command::SubmitJob {
             job: job_id,
             deadline_epoch_ms,
-            producer_descriptor_id: None,
+            producer_descriptor_id,
         })?;
-        match self.worker.dispatch(DispatchedJob {
-            job_id,
-            scope,
-            transition,
-            input,
-            deadline_epoch_ms,
-        }) {
+        match self.worker.dispatch(dispatched) {
             Ok(()) => Ok(TickOutcome::Progressed(accepted)),
             Err(worker_err) => {
                 self.pending_dispatch_failure = Some(job_id);

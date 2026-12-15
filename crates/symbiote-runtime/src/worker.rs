@@ -15,6 +15,7 @@ use crate::domain::{
     JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot, check_report_seq,
 };
+use crate::producer::ProducerDescriptor;
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +279,14 @@ pub trait WorkerPort<Item> {
     /// in-process routing step).
     #[must_use]
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        None
+    }
+
+    /// Return the typed [`ProducerDescriptor`] describing the provider, optional
+    /// model, instruction digest, and optional versioned `Pattern` provenance for
+    /// `job`, or `None` when this worker supplies no producer provenance metadata.
+    #[must_use]
+    fn producer_descriptor(&self, _job: &DispatchedJob<Item>) -> Option<ProducerDescriptor> {
         None
     }
 
@@ -810,6 +819,10 @@ where
 
     fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
         self.inner.next_job_deadline(target)
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<Item>) -> Option<ProducerDescriptor> {
+        self.inner.producer_descriptor(job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
