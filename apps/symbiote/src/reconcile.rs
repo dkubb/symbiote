@@ -425,6 +425,7 @@ fn validate_reconcile_readonly(
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
+    let _ = crate::plan_runner::load_persisted_plan_capacity(dir)?;
     Ok(())
 }
 
@@ -491,6 +492,8 @@ fn validate_reconcile_snapshot(
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
+    let _ =
+        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
     Ok(())
 }
 
@@ -509,7 +512,7 @@ fn reconcile_session_jobs_with_max_events(
         })
         .map_err(|err| err.0)?;
     let capacity =
-        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()));
+        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),

@@ -454,6 +454,11 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
             ContextStore::new(),
             ContextLogTailHealth::Missing,
         )?,
+        LoadedContextLog::Unreadable(
+            err @ symbiote_runtime::StoreError::UnsupportedFormatVersion(_),
+        ) => {
+            return Err(AppError::Runtime(RuntimeError::Store(err)));
+        }
         LoadedContextLog::Unreadable(store_err) => {
             let state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
             ReplayedStatusContexts {
@@ -475,7 +480,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let view = state.view();
     let jobs = collect_job_summaries(&snapshot.accepted, view)?;
     let capacity =
-        crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()));
+        crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()))?;
     let disposition =
         classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity, context_status);
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {

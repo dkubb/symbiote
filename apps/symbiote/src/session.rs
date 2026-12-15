@@ -17,7 +17,7 @@ use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_plan::{CompileError, PlanParseError};
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, InMemoryEventLogStore,
-    RuntimeError, StoreError, TickOutcome, WorkerPort,
+    RuntimeError, StoreError, TickOutcome, UnsupportedFormatVersion, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
@@ -233,6 +233,8 @@ pub enum AppError {
     PlanParse(PlanParseError),
     /// Compiling a filtered `TaskGraph` into a `WorkflowNet` failed.
     PlanCompile(CompileError),
+    /// Persisted durable artifact declared an unsupported future [`symbiote_runtime::FormatVersion`].
+    UnsupportedFormatVersion(UnsupportedFormatVersion),
     /// Filesystem I/O failed while reading a plan file or inspecting state.
     Io {
         /// Human-readable operation description.
@@ -291,6 +293,7 @@ impl AppError {
             | Self::SessionHalted(_)
             | Self::PlanParse(_)
             | Self::PlanCompile(_)
+            | Self::UnsupportedFormatVersion(_)
             | Self::Io { .. } => EXIT_CODE_FAILURE,
         }
     }
@@ -355,6 +358,7 @@ impl fmt::Display for AppError {
             }
             Self::PlanParse(err) => write!(f, "plan parse error: {err}"),
             Self::PlanCompile(err) => write!(f, "plan compile error: {err}"),
+            Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
             Self::Io { operation, detail } => write!(f, "failed to {operation}: {detail}"),
         }
     }

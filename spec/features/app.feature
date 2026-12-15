@@ -208,3 +208,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       When a hanging Job advances virtual time past its per-job timeout ceiling
       Then concurrent CLI workers enforce the timeout deterministically without real wall-clock waiting
       And when a durable Session halts mid-flight with a persisted Job-submitted "deadline_epoch_ms" and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable "deadline_epoch_ms"
+
+  Rule: Durable plan_bindings.json carries an explicit FormatVersion discriminator across run-plan, status, and reconcile
+
+    @APP-23
+    Scenario: Durable plan_bindings.json writes FormatVersion 1, loads legacy version 0 golden fixtures, and fails closed on unsupported future versions
+      Given checked-in golden fixtures for legacy version 0, current version 1, and unsupported future versions of plan_bindings.json alongside a durable Session directory
+      When run-plan persists plan_bindings.json and run-plan --resume, sym status, and sym reconcile inspect each fixture
+      Then newly persisted plan_bindings.json always writes FormatVersion 1
+      And legacy version 0 and current version 1 golden fixtures resume, inspect, and reconcile cleanly
+      And unsupported future versions and malformed FormatVersion values fail closed across run-plan --resume, sym status, and sym reconcile without silently downgrading

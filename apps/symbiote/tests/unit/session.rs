@@ -1033,5 +1033,15 @@ mod execute_session_with_worker {
             checked_event_count("rejected_events", 1_000_001),
             Err(AppError::InvalidConfig { field: "rejected_events", .. })
         ));
+
+        if let Err(ver_err) = symbiote_runtime::FormatVersion::decode_optional(
+            symbiote_runtime::PersistedArtifactKind::PlanBindings,
+            Some(2),
+        ) {
+            let app_err = AppError::UnsupportedFormatVersion(ver_err);
+            assert_eq!(app_err.exit_code(), EXIT_CODE_FAILURE);
+            assert!(app_err.to_string().contains("unsupported format_version 2"));
+            assert!(app_err.to_string().contains("plan_bindings.json"));
+        }
     }
 }

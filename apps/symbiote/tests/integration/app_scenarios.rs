@@ -3069,3 +3069,235 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn verify_plan_bindings_rejects_future_and_invalid_versions(
+    resume_opts: &RunPlanOptions,
+    state_dir: &StateDirPath,
+    reconcile_opts: &symbiote::ReconcileOptions,
+    clock: &Arc<ManualClock>,
+) -> Option<()> {
+    let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+    for (raw, expected) in [
+        (include_bytes!("../fixtures/plan_bindings_v2_unsupported.json").as_slice(), 2u64),
+        (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
+    ] {
+        fs::write(&bindings_path, raw).ok()?;
+        assert!(matches!(
+            execute_plan_with_spawner_and_clock(
+                resume_opts,
+                ThreadedProcessSpawner::new(StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(clock),
+                    SimProcessControlPort::new(),
+                    CliTimeoutSecs::const_new::<30>(),
+                )),
+                Arc::clone(clock),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::UnsupportedFormatVersion(err))
+                if err.artifact() == symbiote_runtime::PersistedArtifactKind::PlanBindings
+                    && err.found() == expected
+        ));
+        assert!(matches!(
+            inspect_session_status(state_dir),
+            Err(AppError::UnsupportedFormatVersion(err))
+                if err.artifact() == symbiote_runtime::PersistedArtifactKind::PlanBindings
+                    && err.found() == expected
+        ));
+        assert!(matches!(
+            symbiote::reconcile_session_jobs(reconcile_opts),
+            Err(AppError::UnsupportedFormatVersion(err))
+                if err.artifact() == symbiote_runtime::PersistedArtifactKind::PlanBindings
+                    && err.found() == expected
+        ));
+    }
+
+    for malformed in [
+        br#"{"format_version":-1,"filter":"runnable","bindings":[]}"#.as_slice(),
+        br#"{"format_version":"2","filter":"runnable","bindings":[]}"#.as_slice(),
+        br#"{"format_version":null,"filter":"runnable","bindings":[]}"#.as_slice(),
+    ] {
+        fs::write(&bindings_path, malformed).ok()?;
+        assert!(matches!(
+            execute_plan_with_spawner_and_clock(
+                resume_opts,
+                ThreadedProcessSpawner::new(StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(clock),
+                    SimProcessControlPort::new(),
+                    CliTimeoutSecs::const_new::<30>(),
+                )),
+                Arc::clone(clock),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field: "format_version", .. })
+        ));
+        assert!(matches!(
+            inspect_session_status(state_dir),
+            Err(AppError::InvalidConfig { field: "format_version", .. })
+        ));
+        assert!(matches!(
+            symbiote::reconcile_session_jobs(reconcile_opts),
+            Err(AppError::InvalidConfig { field: "format_version", .. })
+        ));
+    }
+
+    // Also verify sym status fails closed on unsupported future contexts.jsonl version.
+    let state_path = PathBuf::from(state_dir.as_str());
+    let ctx_log_path = state_path.join("contexts.jsonl");
+    let saved_ctx_log = fs::read(&ctx_log_path).ok()?;
+    fs::write(
+        &ctx_log_path,
+        b"{\"kind\":\"entry\",\"format_version\":2,\"id\":1,\"context\":[\"future\"]}\n",
+    )
+    .ok()?;
+    assert!(matches!(
+        inspect_session_status(state_dir),
+        Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+            symbiote_runtime::StoreError::UnsupportedFormatVersion(err)
+        ))) if err.artifact() == symbiote_runtime::PersistedArtifactKind::ContextLog
+            && err.found() == 2
+    ));
+    fs::write(&ctx_log_path, &saved_ctx_log).ok()?;
+    Some(())
+}
+
+fn verify_v0_and_v1_plan_bindings_resume_and_status(
+    resume_opts: &RunPlanOptions,
+    state_dir: &StateDirPath,
+    reconcile_opts: &symbiote::ReconcileOptions,
+    task_dir_str: &str,
+    clock: Arc<ManualClock>,
+) -> Option<()> {
+    let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+    let mut legacy_v0: Value =
+        serde_json::from_slice(include_bytes!("../fixtures/plan_bindings_v0.json")).ok()?;
+    legacy_v0["bindings"][0]["working_dir"] = json!(task_dir_str);
+    fs::write(&bindings_path, serde_json::to_vec(&legacy_v0).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::InDoubt);
+    let rec = symbiote::reconcile_session_jobs(reconcile_opts).ok()?;
+    assert_eq!(rec.reconciled_jobs.len(), 1);
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Active);
+
+    let agy_ok = json!({
+        "status": "SUCCESS",
+        "structured_output": { "outcome": 1, "context_delta": ["app23-done"] }
+    })
+    .to_string()
+    .into_bytes();
+    let mut ok_ctrl = SimProcessControlPort::new();
+    ok_ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, agy_ok, Vec::new()));
+    let resumed = execute_plan_with_spawner_and_clock(
+        resume_opts,
+        ThreadedProcessSpawner::new(StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            ok_ctrl,
+            CliTimeoutSecs::const_new::<30>(),
+        )),
+        clock,
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))));
+
+    let mut v1_fixture: Value =
+        serde_json::from_slice(include_bytes!("../fixtures/plan_bindings_v1.json")).ok()?;
+    v1_fixture["base_dir"] = json!(task_dir_str);
+    v1_fixture["bindings"][0]["working_dir"] = json!(task_dir_str);
+    fs::write(&bindings_path, serde_json::to_vec(&v1_fixture).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Completed);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-23`).
+#[test]
+fn app_23_plan_bindings_writes_v1_loads_v0_and_v1_fixtures_and_fails_closed_on_future_versions() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app23-format-version").ok()?;
+        let plan_file = dir.0.join("plan.yaml");
+        let task_dir = dir.0.join("task-work");
+        fs::create_dir_all(&task_dir).ok()?;
+        let task_dir_canonical = fs::canonicalize(&task_dir).ok()?;
+        let task_dir_str = task_dir_canonical.to_str()?;
+        fs::write(
+            &plan_file,
+            format!(
+                "tasks:\n  - id: T-1\n    title: Golden task\n    status: pending\n    git_worktree_path: {task_dir_str}\n"
+            ),
+        )
+        .ok()?;
+
+        let state_path = dir.0.join("state");
+        let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+        let plan_path = PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?;
+
+        let fresh_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<2>(),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<2>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+            format: OutputFormat::Json,
+        };
+        let clock = Arc::new(ManualClock::new());
+        let first_run = execute_plan_with_spawner_and_clock(
+            &fresh_opts,
+            CountingKillSpawner { kills: Arc::new(std::sync::atomic::AtomicUsize::new(0)) },
+            Arc::clone(&clock),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(first_run, Err(AppError::JobsInDoubt(_))));
+
+        let bindings_path = state_path.join("plan_bindings.json");
+        let persisted_v1 = fs::read(&bindings_path).ok()?;
+        assert_eq!(
+            symbiote_runtime::probe_json_format_version(
+                &persisted_v1,
+                symbiote_runtime::PersistedArtifactKind::PlanBindings,
+            ),
+            Ok(symbiote_runtime::FormatVersion::CURRENT)
+        );
+        let parsed_v1: Value = serde_json::from_slice(&persisted_v1).ok()?;
+        assert_eq!(parsed_v1["format_version"], 1);
+
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<32>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+            ..fresh_opts
+        };
+        let reconcile_opts = symbiote::ReconcileOptions {
+            state_dir: state_dir.clone(),
+            target: symbiote::ReconcileTarget::All,
+            evidence: symbiote::ReconcileEvidence::try_new("verified offline".to_owned()).ok()?,
+            format: OutputFormat::Json,
+        };
+
+        verify_plan_bindings_rejects_future_and_invalid_versions(
+            &resume_opts,
+            &state_dir,
+            &reconcile_opts,
+            &clock,
+        )?;
+        fs::write(&bindings_path, &persisted_v1).ok()?;
+
+        verify_v0_and_v1_plan_bindings_resume_and_status(
+            &resume_opts,
+            &state_dir,
+            &reconcile_opts,
+            task_dir_str,
+            clock,
+        )?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

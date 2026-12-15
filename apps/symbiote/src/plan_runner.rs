@@ -31,8 +31,9 @@ use symbiote_plan::{
 };
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
-    FileEventLogStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence,
-    TickMode, TickOutcome,
+    FileEventLogStore, FormatVersion, FormatVersionProbeError, InMemoryEventLogStore,
+    NoopContextSink, PersistedArtifactKind, RuntimeError, SessionPersistence, TickMode,
+    TickOutcome, probe_json_format_version,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -77,6 +78,8 @@ const fn default_legacy_plan_capacity() -> Capacity {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedPlanBindings {
+    #[serde(default = "FormatVersion::legacy_v0")]
+    format_version: FormatVersion,
     filter: String,
     #[serde(default)]
     worker_mode: CliExecutionMode,
@@ -1683,6 +1686,7 @@ fn build_persisted_plan_bindings(
         })
         .collect();
     PersistedPlanBindings {
+        format_version: FormatVersion::CURRENT,
         filter: options.filter.as_str().to_owned(),
         worker_mode: options.worker_mode,
         catalog: options.catalog,
@@ -2580,6 +2584,39 @@ fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Res
     save_plan_bindings_with_dir_sync(state_dir, bindings, PlanDirAnchor::sync_all)
 }
 
+fn decode_plan_bindings_bytes(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<PersistedPlanBindings, AppError> {
+    let _format_version = probe_json_format_version(bytes, PersistedArtifactKind::PlanBindings)
+        .map_err(|err| match err {
+            FormatVersionProbeError::Unsupported(unsupported) => {
+                AppError::UnsupportedFormatVersion(unsupported)
+            }
+            FormatVersionProbeError::InvalidField(msg) => AppError::InvalidConfig {
+                field: "format_version",
+                detail: format!(
+                    "corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {msg}",
+                    path.display()
+                ),
+            },
+            FormatVersionProbeError::MalformedJson(msg) => AppError::InvalidConfig {
+                field: "state_dir",
+                detail: format!(
+                    "corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {msg}",
+                    path.display()
+                ),
+            },
+        })?;
+    let bindings: PersistedPlanBindings =
+        serde_json::from_slice(bytes).map_err(|err| AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!("corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}", path.display()),
+        })?;
+    let _ = bindings.format_version;
+    Ok(bindings)
+}
+
 fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let file = File::open(&path).map_err(|err| AppError::InvalidConfig {
@@ -2603,15 +2640,18 @@ fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppErro
             ),
         });
     }
-    serde_json::from_slice(&bytes).map_err(|err| AppError::InvalidConfig {
-        field: "state_dir",
-        detail: format!("corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}", path.display()),
-    })
+    decode_plan_bindings_bytes(&bytes, &path)
 }
 
-pub(crate) fn load_persisted_plan_capacity(state_dir: &Path) -> Capacity {
-    load_plan_bindings(state_dir)
-        .map_or_else(|_| default_legacy_plan_capacity(), |bindings| bindings.capacity)
+pub(crate) fn load_persisted_plan_capacity(state_dir: &Path) -> Result<Capacity, AppError> {
+    match load_plan_bindings(state_dir) {
+        Ok(bindings) => Ok(bindings.capacity),
+        Err(
+            err @ (AppError::UnsupportedFormatVersion(_)
+            | AppError::InvalidConfig { field: "format_version", .. }),
+        ) => Err(err),
+        Err(_) => Ok(default_legacy_plan_capacity()),
+    }
 }
 
 fn verify_resumed_plan(

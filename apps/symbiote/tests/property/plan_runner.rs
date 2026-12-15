@@ -880,3 +880,49 @@ mod execute_plan_with_spawner_and_clock {
         }
     }
 }
+
+mod decode_plan_bindings_bytes {
+    use std::path::Path;
+
+    use proptest::prelude::*;
+    use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
+
+    use super::super::decode_plan_bindings_bytes;
+    use crate::session::AppError;
+
+    proptest! {
+        #[test]
+        fn decodes_v0_v1_and_fails_closed_for_every_future_version(
+            raw in prop::option::of(any::<u64>()),
+        ) {
+            let p = Path::new("plan_bindings.json");
+            let json = match raw {
+                None => r#"{"filter":"runnable","bindings":[]}"#.to_owned(),
+                Some(v) if v <= 1 => format!(r#"{{"format_version":{v},"filter":"runnable","bindings":[]}}"#),
+                Some(future) => format!(r#"{{"format_version":{future},"future_only":true,"filter":"runnable","bindings":[]}}"#),
+            };
+            let res = decode_plan_bindings_bytes(json.as_bytes(), p);
+            match raw {
+                None | Some(0) => {
+                    prop_assert!(res.is_ok());
+                    if let Ok(b) = res {
+                        prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
+                    }
+                }
+                Some(1) => {
+                    prop_assert!(res.is_ok());
+                    if let Ok(b) = res {
+                        prop_assert_eq!(b.format_version, FormatVersion::CURRENT);
+                    }
+                }
+                Some(future) => prop_assert!(matches!(
+                    res,
+                    Err(AppError::UnsupportedFormatVersion(err))
+                        if err.artifact() == PersistedArtifactKind::PlanBindings
+                            && err.found() == future
+                            && err.max_supported() == FormatVersion::CURRENT
+                )),
+            }
+        }
+    }
+}
