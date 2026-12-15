@@ -64,6 +64,40 @@ pub struct AuditSummary {
     by_crate: BTreeMap<String, usize>,
 }
 
+/// Structured constraint provenance for the boundary and structural exemptions
+/// encoded in `rules/ast-grep/primitive-obsession.yml`.
+pub(crate) const PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS:
+    &[crate::verify_checks::AllowlistProvenanceDescriptor] = &[
+    crate::verify_checks::AllowlistProvenanceDescriptor {
+        name: "gateway-envelope-dto-exemption",
+        source_file: "rules/ast-grep/primitive-obsession.yml",
+        origin_task: "T-SDLC-RATCHET-W2",
+        enforcement_owner: "cargo xtask primitive-audit (active)",
+        revisit_when: "wire DTO serialization moves to generated schema types or boundary modules are isolated in a dedicated wire crate",
+    },
+    crate::verify_checks::AllowlistProvenanceDescriptor {
+        name: "error-struct-enum-exemption",
+        source_file: "rules/ast-grep/primitive-obsession.yml",
+        origin_task: "T-SDLC-RATCHET-W2",
+        enforcement_owner: "cargo xtask primitive-audit (active)",
+        revisit_when: "all diagnostic error payloads wrap counters and offsets in bounded verin types under T-REFACTOR-THISERROR",
+    },
+    crate::verify_checks::AllowlistProvenanceDescriptor {
+        name: "standard-trait-impl-exemption",
+        source_file: "rules/ast-grep/primitive-obsession.yml",
+        origin_task: "T-AUDIT-VERIN",
+        enforcement_owner: "cargo xtask primitive-audit (active)",
+        revisit_when: "standard Rust and serde trait signatures no longer require raw &str or String parameters",
+    },
+    crate::verify_checks::AllowlistProvenanceDescriptor {
+        name: "test-and-verin-macro-exemption",
+        source_file: "rules/ast-grep/primitive-obsession.yml",
+        origin_task: "T-AUDIT-VERIN",
+        enforcement_owner: "cargo xtask primitive-audit (active)",
+        revisit_when: "verin macro inner representations or test fixtures no longer declare raw primitive fields",
+    },
+];
+
 /// Run `cargo xtask primitive-audit` against `crates/` and `apps/`.
 ///
 /// # Errors

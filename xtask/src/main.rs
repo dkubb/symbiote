@@ -936,6 +936,35 @@ where
     Ok(())
 }
 
+/// Structured constraint provenance for top-level mechanical checks invoked by
+/// [`run_verify`].
+pub(crate) const TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS: &[verify_checks::VerifyCheckDescriptor] = &[
+    verify_checks::VerifyCheckDescriptor {
+        name: "check_no_python",
+        origin_task: "T-PETRI (bootstrap commit f132ec9d; hardened in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV, T-VERIFY-GATE-HARDENING-R3, T-VERIFY-GATE-HARDENING-CODEX)",
+        enforcement_owner: "xtask verify (xtask/src/main.rs::check_no_python) (active)",
+        revisit_when: "an indispensable verification tool exists only in Python with no viable Rust or POSIX/bash equivalent",
+    },
+    verify_checks::VerifyCheckDescriptor {
+        name: "check_tcb_manifest",
+        origin_task: "T-PETRI (bootstrap commit f132ec9d; content and linkage audit added in T-VERIFY-GATE-AND-DOC-HONESTY)",
+        enforcement_owner: "xtask verify (xtask/src/main.rs::check_tcb_manifest) (active)",
+        revisit_when: "docs/verification.md is generated mechanically from Cargo manifests and Verus verification output",
+    },
+    verify_checks::VerifyCheckDescriptor {
+        name: "check_rust_hygiene",
+        origin_task: "T-PETRI (bootstrap commit f132ec9d; migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
+        enforcement_owner: "xtask verify (xtask/src/main.rs::check_rust_hygiene) (active)",
+        revisit_when: "rustc and Verus natively forbid proof-escape macros, #[coverage(off)], and missing #![forbid(unsafe_code)] workspace-wide",
+    },
+    verify_checks::VerifyCheckDescriptor {
+        name: "check_tier0_isolation",
+        origin_task: "T-PETRI (bootstrap commit f132ec9d; hardened in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV, T-VERIFY-GATE-HARDENING-R3)",
+        enforcement_owner: "xtask verify (xtask/src/main.rs::check_tier0_isolation) (active)",
+        revisit_when: "Tier 0 crates merge or architectural layer boundaries are formally revised in docs/architecture.md",
+    },
+];
+
 fn run_verify(repo_root: &Path) -> Result<(), String> {
     check_no_python(repo_root)?;
     check_tcb_manifest(repo_root)?;
