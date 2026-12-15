@@ -1916,14 +1916,28 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
-    fn snapshot_dir_contents(dir: &Path) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
-        let mut map = std::collections::BTreeMap::new();
+    fn collect_dir_contents(
+        base: &Path,
+        dir: &Path,
+        map: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Option<()> {
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let bytes = fs::read(entry.path()).ok()?;
-            map.insert(name, bytes);
+            let path = entry.path();
+            if path.is_dir() {
+                collect_dir_contents(base, &path, map)?;
+            } else {
+                let rel = path.strip_prefix(base).ok()?.to_string_lossy().replace('\\', "/");
+                let bytes = fs::read(&path).ok()?;
+                map.insert(rel, bytes);
+            }
         }
+        Some(())
+    }
+
+    fn snapshot_dir_contents(dir: &Path) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+        let mut map = std::collections::BTreeMap::new();
+        collect_dir_contents(dir, dir, &mut map)?;
         Some(map)
     }
 

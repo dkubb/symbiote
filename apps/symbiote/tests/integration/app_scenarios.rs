@@ -3301,3 +3301,232 @@ fn app_23_plan_bindings_writes_v1_loads_v0_and_v1_fixtures_and_fails_closed_on_f
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-24`).
+#[test]
+fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app24-producer-provenance").ok()?;
+        let task_dir = dir.0.join("wt-a");
+        fs::create_dir_all(&task_dir).ok()?;
+        let task_dir_canonical = fs::canonicalize(&task_dir).ok()?;
+        let task_dir_str = task_dir_canonical.to_str()?;
+        let plan_path = dir.0.join("plan.yaml");
+        fs::write(
+            &plan_path,
+            format!(
+                "tasks:\n  - id: T-PROV-A\n    title: Provenance task\n    status: pending\n    git_worktree_path: {task_dir_str}\n"
+            ),
+        )
+        .ok()?;
+        let state_path = dir.0.join("state");
+        let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+        let model = symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?;
+
+        let options = RunPlanOptions {
+            plan_path: PlanPath::try_new(plan_path.to_str()?.to_owned()).ok()?,
+            provider: CliProviderChoice::Codex,
+            model: Some(model.clone()),
+            worker_mode: CliExecutionMode::ReadOnly,
+            catalog: CatalogMode::None,
+            filter: PlanFilterMode::All,
+            capacity: Capacity::const_new::<2>(),
+            max_ticks: MaxTicks::const_new::<32>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+            execution_mode: ExecutionMode::Execute,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            format: OutputFormat::Json,
+        };
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({ "outcome": 1, "context_delta": ["prov-done"] }).to_string()
+                }
+            })
+            .to_string(),
+        );
+        let mut ndjson_events = Vec::new();
+        let out = execute_plan_with_spawner_and_clock(
+            &options,
+            ThreadedProcessSpawner::new(runner),
+            Arc::new(ManualClock::new()),
+            std::thread::sleep,
+            |line| ndjson_events.push(line.to_owned()),
+        )
+        .ok()?;
+        assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+
+        // NDJSON job_submitted carries a non-null 32-hex producer_descriptor_id.
+        let submitted_ndjson: Value = ndjson_events
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| v["event"] == "job_submitted")?;
+        let ndjson_digest = submitted_ndjson["producer_descriptor_id"].as_str()?;
+        assert_eq!(ndjson_digest.len(), 32);
+
+        // Durable SessionPersistence artifacts directory holds the content-addressed blob.
+        let artifacts_dir = state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME);
+        assert!(artifacts_dir.join(ndjson_digest).is_file());
+
+        // sym status resolves ProducerDescriptor read-only in both text and JSON output.
+        let status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(status.disposition, StatusDisposition::Completed);
+        assert_eq!(status.jobs.len(), 1);
+        let symbiote::JobProducerProvenance::Resolved { descriptor_id, descriptor } =
+            &status.jobs[0].producer
+        else {
+            return None;
+        };
+        assert_eq!(descriptor_id.as_str(), ndjson_digest);
+        assert_eq!(descriptor.provider().as_str(), "codex");
+        assert_eq!(descriptor.model(), Some(&model));
+        assert_eq!(descriptor.instruction_digest().as_str().len(), 32);
+        assert_eq!(descriptor.pattern(), None);
+
+        let json_out = symbiote::format_session_status(&status, OutputFormat::Json);
+        let parsed: Value = serde_json::from_str(&json_out).ok()?;
+        assert_eq!(parsed["jobs"][0]["producer_descriptor_id"], ndjson_digest);
+        assert_eq!(parsed["jobs"][0]["producer"]["status"], "available");
+        assert_eq!(parsed["jobs"][0]["producer"]["provider"], "codex");
+        assert_eq!(parsed["jobs"][0]["producer"]["model"], "gpt-5");
+
+        let text_out = symbiote::format_session_status(&status, OutputFormat::Text);
+        assert!(text_out.contains("producer=codex/gpt-5"));
+        assert!(text_out.contains(&format!("producer_digest={ndjson_digest}")));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn setup_app_25_durable_run() -> Option<(ScenarioTempDir, std::path::PathBuf, StateDirPath)> {
+    let dir = ScenarioTempDir::new("app25-producer-integrity").ok()?;
+    let task_dir = dir.0.join("wt-a");
+    fs::create_dir_all(&task_dir).ok()?;
+    let task_dir_canonical = fs::canonicalize(&task_dir).ok()?;
+    let task_dir_str = task_dir_canonical.to_str()?;
+    let plan_path = dir.0.join("plan.yaml");
+    fs::write(
+        &plan_path,
+        format!(
+            "tasks:\n  - id: T-PROV-INT\n    title: Integrity task\n    status: pending\n    git_worktree_path: {task_dir_str}\n"
+        ),
+    )
+    .ok()?;
+    let state_path = dir.0.join("state");
+    let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+    let options = RunPlanOptions {
+        plan_path: PlanPath::try_new(plan_path.to_str()?.to_owned()).ok()?,
+        provider: CliProviderChoice::Agy,
+        model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
+        worker_mode: CliExecutionMode::ReadOnly,
+        catalog: CatalogMode::None,
+        filter: PlanFilterMode::All,
+        capacity: Capacity::const_new::<2>(),
+        max_ticks: MaxTicks::const_new::<32>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+        execution_mode: ExecutionMode::Execute,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        format: OutputFormat::Json,
+    };
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(
+        json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["ok"] }
+        })
+        .to_string(),
+    );
+    drop(
+        execute_plan_with_spawner_and_clock(
+            &options,
+            ThreadedProcessSpawner::new(runner),
+            Arc::new(ManualClock::new()),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?,
+    );
+    Some((dir, state_path, state_dir))
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-25`).
+#[test]
+fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_future_version() {
+    let checked = (|| -> Option<()> {
+        let (_dir, state_path, state_dir) = setup_app_25_durable_run()?;
+
+        let baseline = inspect_session_status(&state_dir).ok()?;
+        let symbiote::JobProducerProvenance::Resolved { descriptor_id: digest, .. } =
+            &baseline.jobs[0].producer
+        else {
+            return None;
+        };
+        let digest = digest.clone();
+        let artifact_file =
+            state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(digest.as_str());
+
+        // 1. Deleted artifact reports DurablyMissing cleanly in both struct and JSON/text output.
+        fs::remove_file(&artifact_file).ok()?;
+        let missing = inspect_session_status(&state_dir).ok()?;
+        assert!(matches!(
+            &missing.jobs[0].producer,
+            symbiote::JobProducerProvenance::Unavailable {
+                descriptor_id,
+                status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                ..
+            } if descriptor_id == &digest
+        ));
+        let missing_json: Value =
+            serde_json::from_str(&symbiote::format_session_status(&missing, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(missing_json["jobs"][0]["producer"]["status"], "durably_missing");
+        assert_eq!(missing_json["jobs"][0]["producer_descriptor_id"], digest.as_str());
+        assert!(
+            symbiote::format_session_status(&missing, OutputFormat::Text)
+                .contains("producer_status=durably_missing")
+        );
+
+        // 2. Tampered artifact bytes fail content-address integrity check with Invalid.
+        fs::write(&artifact_file, b"tampered-descriptor-payload").ok()?;
+        let tampered = inspect_session_status(&state_dir).ok()?;
+        assert!(matches!(
+            &tampered.jobs[0].producer,
+            symbiote::JobProducerProvenance::Unavailable {
+                descriptor_id,
+                status: symbiote_runtime::ArtifactStatus::Invalid,
+                ..
+            } if descriptor_id == &digest
+        ));
+
+        // 3. Unsupported future FormatVersion artifact referenced by event_log fails closed.
+        let future_bytes = br#"{"format_version":2,"provider":"agy","instruction_digest":"343e1662793c64bf6f0d3597ba446f18"}"#;
+        let future_digest = symbiote_kernel::ArtifactDigest::from_bytes(future_bytes).ok()?;
+        fs::write(
+            state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(future_digest.as_str()),
+            future_bytes,
+        )
+        .ok()?;
+        let ev_log_path = state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        let original_log = fs::read_to_string(&ev_log_path).ok()?;
+        let rewritten_log = original_log.replace(digest.as_str(), future_digest.as_str());
+        fs::write(&ev_log_path, rewritten_log).ok()?;
+        let future_err = inspect_session_status(&state_dir);
+        assert!(matches!(
+            future_err,
+            Err(AppError::UnsupportedFormatVersion(err))
+                if err.artifact() == symbiote_runtime::PersistedArtifactKind::ProducerDescriptor
+                    && err.found() == 2
+                    && err.max_supported() == symbiote_runtime::FormatVersion::CURRENT
+        ));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

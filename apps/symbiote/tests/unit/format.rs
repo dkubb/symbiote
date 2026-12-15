@@ -341,8 +341,8 @@ mod format_session_status {
     use super::*;
     use crate::cli::StateDirPath;
     use crate::status::{
-        CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary,
-        SessionStatusSummary, StatusDiagnostic, StatusDisposition,
+        CancelRequestState, ContextRecoveryStatus, JobProducerProvenance, JobStatusList,
+        JobStatusSummary, SessionStatusSummary, StatusDiagnostic, StatusDisposition,
     };
 
     #[test]
@@ -356,6 +356,7 @@ mod format_session_status {
                 capability: CapabilityId::const_new::<1001>(),
                 phase: JobPhase::Succeeded,
                 cancel_state: CancelRequestState::None,
+                producer: JobProducerProvenance::Unrecorded,
             }])
             .ok()?;
             let rollup = ScopeRollupList::try_new(vec![ScopeRollup {
@@ -420,6 +421,84 @@ mod format_session_status {
             assert!(deg_text.contains("context_log_tail_health: missing"));
             assert!(deg_text.contains("context_warning: missing context 1"));
             assert!(deg_text.contains("final_context: <unavailable>"));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn formats_resolved_and_unavailable_job_producer_provenance_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let state_dir = StateDirPath::from_str(".symbiote/prov").ok()?;
+            let desc = symbiote_runtime::ProducerDescriptor::new(
+                symbiote_runtime::ProviderName::try_new("codex".to_owned()).ok()?,
+                Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?),
+                symbiote_kernel::ArtifactDigest::from_bytes(b"prompt").ok()?,
+            )
+            .with_pattern(symbiote_runtime::ProducerPatternRef::new(
+                symbiote_atlas::PatternId::try_new("remediation".to_owned()).ok()?,
+                symbiote_atlas::PatternVersion::const_new::<2>(),
+            ));
+            let digest = desc.content_digest().ok()?;
+            let missing_digest = symbiote_kernel::ArtifactDigest::from_bytes(b"missing").ok()?;
+            let jobs = JobStatusList::try_new(vec![
+                JobStatusSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1001>(),
+                    phase: JobPhase::Succeeded,
+                    cancel_state: CancelRequestState::None,
+                    producer: JobProducerProvenance::Resolved {
+                        descriptor_id: digest.clone(),
+                        descriptor: desc,
+                    },
+                },
+                JobStatusSummary {
+                    job_id: JobId::const_new::<2>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<2>(),
+                    capability: CapabilityId::const_new::<1002>(),
+                    phase: JobPhase::Failed,
+                    cancel_state: CancelRequestState::None,
+                    producer: JobProducerProvenance::Unavailable {
+                        descriptor_id: missing_digest.clone(),
+                        status: symbiote_runtime::ArtifactStatus::Invalid,
+                        diagnostic: StatusDiagnostic::from_str("tampered blob").ok(),
+                    },
+                },
+            ])
+            .ok()?;
+            let summary = SessionStatusSummary {
+                state_dir,
+                session_id: Some(SessionId::const_new::<1>()),
+                disposition: StatusDisposition::Completed,
+                context_status: ContextRecoveryStatus::Verified,
+                context_warning: None,
+                event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                accepted_events: EventCount::const_new::<4>(),
+                rejected_events: EventCount::const_new::<0>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: ScopeRollupList::empty(),
+                jobs,
+                final_context: None,
+            };
+            let text = super::super::format_session_status(&summary, OutputFormat::Text);
+            assert!(text.contains("producer=codex/gpt-5 pattern=remediation@2"));
+            assert!(text.contains(&format!("producer_digest={}", digest.as_str())));
+            assert!(text.contains("producer_status=invalid"));
+            assert!(text.contains(&format!("producer_digest={}", missing_digest.as_str())));
+
+            let json_str = super::super::format_session_status(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["jobs"][0]["producer_descriptor_id"], digest.as_str());
+            assert_eq!(val["jobs"][0]["producer"]["status"], "available");
+            assert_eq!(val["jobs"][0]["producer"]["pattern"]["id"], "remediation");
+            assert_eq!(val["jobs"][0]["producer"]["pattern"]["version"], 2);
+            assert_eq!(val["jobs"][1]["producer_descriptor_id"], missing_digest.as_str());
+            assert_eq!(val["jobs"][1]["producer"]["status"], "invalid");
+            assert_eq!(val["jobs"][1]["producer"]["diagnostic"], "tampered blob");
             Some(())
         })();
         assert_eq!(checked, Some(()));

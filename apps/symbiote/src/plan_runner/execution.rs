@@ -12,8 +12,9 @@ use symbiote_kernel::{
 use symbiote_petri::GuardTag;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
-    ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
-    NoopContextSink, RuntimeError, TickMode, TickOutcome,
+    ArtifactStore, ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore,
+    InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TickMode,
+    TickOutcome,
 };
 use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
@@ -165,7 +166,7 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
     bounded_in_doubt_list(admitted.external_in_doubt).map(Some)
 }
 
-pub(super) fn step_synthetic_in_doubt_recovery<S, C, W>(
+pub(super) fn step_synthetic_in_doubt_recovery<S, C, W, A>(
     coord: &mut Coordinator<
         String,
         S,
@@ -174,6 +175,7 @@ pub(super) fn step_synthetic_in_doubt_recovery<S, C, W>(
         DeterministicEnv,
         CausalFifoRanker,
         C,
+        A,
     >,
     compiled: &CompiledPlan,
 ) -> Result<Option<Accepted<Fact>>, AppError>
@@ -271,7 +273,7 @@ pub(super) struct LoopProgress {
     blocked_polls: u64,
 }
 
-pub(super) type PlanCoordinator<S, C, SP, Clk> = Coordinator<
+pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coordinator<
     String,
     S,
     symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
@@ -279,10 +281,11 @@ pub(super) type PlanCoordinator<S, C, SP, Clk> = Coordinator<
     DeterministicEnv,
     CausalFifoRanker,
     C,
+    A,
 >;
 
-pub(super) fn finish_budget_stop<S, C, SP, Clk, O>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk>,
+pub(super) fn finish_budget_stop<S, C, SP, Clk, A, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
@@ -366,8 +369,8 @@ where
     Ok(())
 }
 
-pub(super) fn drive_plan_coordinator<S, C, SP, Clk, P, O>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk>,
+pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A, P, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
     params: &PlanLoopParams<'_>,
     sleep: &mut P,
     progress: &mut O,
@@ -377,6 +380,7 @@ where
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
+    A: ArtifactStore,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
@@ -463,7 +467,7 @@ where
     }
 }
 
-pub(super) fn finalize_plan_summary<S, C, W, O>(
+pub(super) fn finalize_plan_summary<S, C, W, A, O>(
     params: &PlanLoopParams<'_>,
     coord: &Coordinator<
         String,
@@ -473,6 +477,7 @@ pub(super) fn finalize_plan_summary<S, C, W, O>(
         DeterministicEnv,
         CausalFifoRanker,
         C,
+        A,
     >,
     progress_ticks: usize,
     total_blocked_polls: u64,

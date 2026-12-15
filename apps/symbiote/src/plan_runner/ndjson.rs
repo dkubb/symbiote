@@ -38,8 +38,11 @@ pub(super) fn job_fact_progress_json(
                 "task_id": binding.and_then(TaskBinding::task_id).map(TaskId::as_str),
             })
         }
-        Fact::JobSubmitted { job, .. } => json!({
+        Fact::JobSubmitted { job, producer_descriptor_id, .. } => json!({
             "event": "job_submitted", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+            "producer_descriptor_id": producer_descriptor_id
+                .as_ref()
+                .map(symbiote_kernel::ArtifactDigest::as_str),
         }),
         Fact::JobRunning { job, .. } => json!({
             "event": "job_running", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),

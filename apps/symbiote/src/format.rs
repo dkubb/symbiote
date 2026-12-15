@@ -13,7 +13,7 @@ use crate::plan_runner::{
 };
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
 use crate::session::SessionSummary;
-use crate::status::{JobStatusSummary, SessionStatusSummary};
+use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
 
 fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
     rollup
@@ -332,9 +332,41 @@ pub fn format_plan_execution_output(output: &PlanExecutionOutput, format: Output
     }
 }
 
+fn job_producer_json(producer: &JobProducerProvenance) -> (Option<&str>, Value) {
+    match producer {
+        JobProducerProvenance::Unrecorded => (None, Value::Null),
+        JobProducerProvenance::Resolved { descriptor_id, descriptor } => {
+            let pattern = descriptor.pattern().map(|pat| {
+                json!({
+                    "id": pat.id().as_str(),
+                    "version": *pat.version().as_inner(),
+                })
+            });
+            (
+                Some(descriptor_id.as_str()),
+                json!({
+                    "status": "available",
+                    "provider": descriptor.provider().as_str(),
+                    "model": descriptor.model().map(symbiote_atlas::ModelName::as_str),
+                    "instruction_digest": descriptor.instruction_digest().as_str(),
+                    "pattern": pattern,
+                }),
+            )
+        }
+        JobProducerProvenance::Unavailable { descriptor_id, status, diagnostic } => (
+            Some(descriptor_id.as_str()),
+            json!({
+                "status": status.as_str(),
+                "diagnostic": diagnostic.as_ref().map(crate::status::StatusDiagnostic::as_str),
+            }),
+        ),
+    }
+}
+
 fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
     jobs.iter()
         .map(|job| {
+            let (producer_descriptor_id, producer) = job_producer_json(&job.producer);
             json!({
                 "job_id": job.job_id.as_u64(),
                 "scope": job.scope.as_u64(),
@@ -342,6 +374,8 @@ fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
                 "capability": *job.capability.as_inner(),
                 "phase": job.phase.as_str(),
                 "cancel_requested": job.cancel_state.is_requested(),
+                "producer_descriptor_id": producer_descriptor_id,
+                "producer": producer,
             })
         })
         .collect()
@@ -388,7 +422,7 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     append_scope_rollup_lines(&mut out, status.scope_rollup.as_slice());
     let _ = writeln!(out, "jobs:");
     for job in status.jobs.as_slice() {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "  - job={} scope={} transition={} capability={} phase={} cancel_requested={}",
             job.job_id.as_u64(),
@@ -398,6 +432,33 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
             job.phase.as_str(),
             job.cancel_state.is_requested(),
         );
+        match &job.producer {
+            JobProducerProvenance::Unrecorded => {}
+            JobProducerProvenance::Resolved { descriptor_id, descriptor } => {
+                let _ = write!(out, " producer={}", descriptor.provider().as_str());
+                if let Some(model) = descriptor.model() {
+                    let _ = write!(out, "/{}", model.as_str());
+                }
+                if let Some(pattern) = descriptor.pattern() {
+                    let _ = write!(
+                        out,
+                        " pattern={}@{}",
+                        pattern.id().as_str(),
+                        pattern.version().as_inner()
+                    );
+                }
+                let _ = write!(out, " producer_digest={}", descriptor_id.as_str());
+            }
+            JobProducerProvenance::Unavailable { descriptor_id, status, .. } => {
+                let _ = write!(
+                    out,
+                    " producer_status={} producer_digest={}",
+                    status.as_str(),
+                    descriptor_id.as_str()
+                );
+            }
+        }
+        let _ = writeln!(out);
     }
     if let Some(final_context) = &status.final_context {
         let _ = write!(out, "final_context: [{}]", final_context.items().join(", "));

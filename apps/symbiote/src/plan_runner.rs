@@ -336,6 +336,9 @@ fn execute_fresh_persistent<
         |_| Ok(()),
         |_| Ok(()),
     )?;
+    let artifact_store = SessionPersistence::open(store.dir())
+        .and_then(|persistence| persistence.open_artifact_store())
+        .map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::with_context_sink(
         store,
         catalog_for_mode(params.options.catalog),
@@ -344,7 +347,8 @@ fn execute_fresh_persistent<
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
         contexts,
         context_log,
-    );
+    )
+    .with_artifact_store(artifact_store);
     let started = coord.start_session(
         SessionId::const_new::<1>(),
         params.compiled.workflow().clone(),
@@ -388,6 +392,7 @@ fn execute_resumed_persistent<
         )
         .map_err(|err| err.0)?;
     let canonical_dir = store.dir().to_path_buf();
+    let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         catalog_for_mode(params.options.catalog),
@@ -396,7 +401,8 @@ fn execute_resumed_persistent<
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
         contexts,
         context_log,
-    )?;
+    )?
+    .with_artifact_store(artifact_store);
     verify_resumed_plan(&canonical_dir, coord.view(), params.compiled, expected_bindings)?;
     let recovered_session = coord.view().session_id().unwrap_or(SessionId::const_new::<1>());
     let recovered_count = coord.view().event_log().accepted().len();

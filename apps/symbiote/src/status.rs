@@ -6,10 +6,14 @@ use std::collections::BTreeSet;
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::DEFAULT_MAX_EVENTS;
 use symbiote_kernel::{
-    CapabilityId, ExecutionState, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
+    ArtifactDigest, CapabilityId, ExecutionState, ExecutionView, Fact, JobId, JobPhase,
+    ScopeInstanceId, SessionId,
 };
 use symbiote_petri::TransitionId;
-use symbiote_runtime::{LogTailHealth, RuntimeError, SessionPersistence};
+use symbiote_runtime::{
+    ArtifactStatus, ArtifactStore, LogTailHealth, ProducerDescriptor, ProducerDescriptorLookup,
+    RuntimeError, SessionPersistence,
+};
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
@@ -123,8 +127,31 @@ impl From<LogTailHealth> for ContextLogTailHealth {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StatusDiagnostic(String);
 
+/// Read-only resolution state of a `Job`'s content-addressed [`ProducerDescriptor`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum JobProducerProvenance {
+    /// `Fact::JobSubmitted` recorded no `producer_descriptor_id` (legacy or synthetic `Job`).
+    Unrecorded,
+    /// `producer_descriptor_id` resolved and integrity-verified through `ArtifactStore`.
+    Resolved {
+        /// Content-addressed [`ArtifactDigest`] persisted on `Fact::JobSubmitted`.
+        descriptor_id: ArtifactDigest,
+        /// Decoded and integrity-verified [`ProducerDescriptor`].
+        descriptor: ProducerDescriptor,
+    },
+    /// `producer_descriptor_id` could not be resolved cleanly through `ArtifactStore`.
+    Unavailable {
+        /// Content-addressed [`ArtifactDigest`] persisted on `Fact::JobSubmitted`.
+        descriptor_id: ArtifactDigest,
+        /// Closed [`ArtifactStatus`] classifying why resolution failed.
+        status: ArtifactStatus,
+        /// Optional bounded diagnostic detail.
+        diagnostic: Option<StatusDiagnostic>,
+    },
+}
+
 /// Per-`Job` observable status summary projected from `ExecutionView`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JobStatusSummary {
     /// Materialized `JobId`.
     pub job_id: JobId,
@@ -138,6 +165,8 @@ pub struct JobStatusSummary {
     pub phase: JobPhase,
     /// Cooperative cancellation state (`None` or `Requested`).
     pub cancel_state: CancelRequestState,
+    /// Read-only resolution state of this `Job`'s [`ProducerDescriptor`].
+    pub producer: JobProducerProvenance,
 }
 
 /// Bounded canonical ascending collection of [`JobStatusSummary`] entries (`0..=MAX_STATUS_JOBS`).
@@ -316,7 +345,11 @@ pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
-    let jobs = collect_job_summaries(view.event_log().accepted(), view)?;
+    let jobs = collect_job_summaries::<symbiote_runtime::InMemoryArtifactStore>(
+        view.event_log().accepted(),
+        view,
+        None,
+    )?;
     let disposition = classify_status_disposition(
         view,
         jobs.as_slice(),
@@ -327,9 +360,44 @@ pub(crate) fn classify_offline_status_disposition(
     Ok((jobs, disposition))
 }
 
-fn collect_job_summaries(
+fn resolve_job_producer<A: ArtifactStore>(
+    artifacts: Option<&A>,
+    descriptor_id: Option<&ArtifactDigest>,
+) -> Result<JobProducerProvenance, AppError> {
+    let Some(digest) = descriptor_id else {
+        return Ok(JobProducerProvenance::Unrecorded);
+    };
+    let Some(store) = artifacts else {
+        return Ok(JobProducerProvenance::Unrecorded);
+    };
+    match ProducerDescriptor::load_from(store, digest) {
+        ProducerDescriptorLookup::Available(descriptor) => {
+            Ok(JobProducerProvenance::Resolved { descriptor_id: digest.clone(), descriptor })
+        }
+        ProducerDescriptorLookup::Unavailable(status) => Ok(JobProducerProvenance::Unavailable {
+            descriptor_id: digest.clone(),
+            status,
+            diagnostic: bound_diagnostic(&format!("producer descriptor {digest} is {status}")),
+        }),
+        ProducerDescriptorLookup::InvalidPayload(detail) => {
+            Ok(JobProducerProvenance::Unavailable {
+                descriptor_id: digest.clone(),
+                status: ArtifactStatus::Invalid,
+                diagnostic: bound_diagnostic(&format!(
+                    "producer descriptor {digest} is invalid: {detail}"
+                )),
+            })
+        }
+        ProducerDescriptorLookup::UnsupportedFormatVersion(err) => {
+            Err(AppError::UnsupportedFormatVersion(err))
+        }
+    }
+}
+
+fn collect_job_summaries<A: ArtifactStore>(
     accepted: &[symbiote_event_log::Accepted<Fact>],
     view: ExecutionView<'_>,
+    artifacts: Option<&A>,
 ) -> Result<JobStatusList, AppError> {
     let mut job_ids = BTreeSet::new();
     for event in accepted {
@@ -346,6 +414,7 @@ fn collect_job_summaries(
     let mut jobs = Vec::with_capacity(job_ids.len());
     for job_id in job_ids {
         if let Some(record) = view.job(job_id) {
+            let producer = resolve_job_producer(artifacts, record.producer_descriptor_id.as_ref())?;
             jobs.push(JobStatusSummary {
                 job_id: record.job_id,
                 scope: record.scope,
@@ -353,6 +422,7 @@ fn collect_job_summaries(
                 capability: record.capability,
                 phase: record.phase,
                 cancel_state: CancelRequestState::from_requested(record.cancel_requested),
+                producer,
             });
         }
     }
@@ -478,7 +548,8 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     }
 
     let view = state.view();
-    let jobs = collect_job_summaries(&snapshot.accepted, view)?;
+    let artifact_store = persistence.open_readonly_artifact_store();
+    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&artifact_store))?;
     let capacity =
         crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()))?;
     let disposition =
