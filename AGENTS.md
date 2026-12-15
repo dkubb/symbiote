@@ -54,5 +54,7 @@ locally; CI runs `cargo xtask` directly without `just`):
     harness vocabulary, audited mechanically by `cargo xtask verify`.
 - **Coverage:** Target 100.00% 4-axis coverage (0 missed regions, functions,
     lines, and branches) with zero `#[coverage(off)]` annotations anywhere.
-- **CI pinning:** Pin GitHub Actions by full commit SHA with version comments,
-    and never use `latest` runner or tool tags.
+- **CI pinning:** Reference external GitHub Actions by explicit version tags
+    backed by `.github/workflows/actions.lock` (maintained via `gh actions-lock`
+    and verified by `gh actions-lock --verify` and `cargo xtask verify`), and
+    never use `-latest`/`:latest` runner or tool tags or floating branch refs.

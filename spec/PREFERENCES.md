@@ -292,6 +292,20 @@ Verus gates over time. Every ratified entry carries structured provenance
       CLI tests) (`active`).
     - `Revisit when:` the `symbiote` alias is retired after deprecation or
       package distribution renames the primary executable.
+- **GitHub Actions lockfile pinning (`actions.lock`) and zero `latest` tags:**
+    Reference external GitHub Actions in `.github/workflows/*.yml` and `.yaml`
+    by explicit version tags (never floating branches or tags such as `@main`,
+    `@master`, or `@latest`) backed by `.github/workflows/actions.lock`
+    (generated with `gh actions-lock` so direct and transitive actions, owner
+    IDs, and repo IDs resolve to immutable `sha1-<40-char-hex>` commit SHAs),
+    and forbid `-latest`/`:latest` runner or container image tags.
+    - `origin_task`: `T-CHANGE-GH-ACTIONS-LOCKFILE` (superseded inline SHA +
+      comment pinning from `T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV`).
+    - `enforcement_owner`: `xtask verify` (`check_github_workflows_pinned`) and
+      CI `github/gh-actions-lock@verify/v0.5.1` (`gh actions-lock --verify`)
+      (`active`).
+    - `Revisit when:` GitHub repository rulesets enforce `actions.lock`
+      verification and explicit runner versions natively without `xtask`.
 
 ## 4. Planning and Task Prioritization
 

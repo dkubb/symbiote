@@ -51,6 +51,9 @@ sweeps into `cargo xtask ci`.
   Computing Base (TCB) bridges or formal escapes, audited mechanically by
   `cargo xtask verify`. Forbid unrecorded soundness escapes (`admit`, `assume`,
   `sorry`, `axiom`, `unsafe`, `partial`, `native_decide`).
-- Pin every GitHub Action by full commit SHA with a version comment, verify
+- Reference external GitHub Actions by explicit version tags backed by
+  `.github/workflows/actions.lock` (maintained via `gh actions-lock` and
+  verified by `gh actions-lock --verify` and `cargo xtask verify`), forbid
+  `-latest`/`:latest` runner or image tags and floating branch refs, verify
   downloaded binaries by SHA-256, and audit CI logs after workflow edits to
   confirm caches hit without unexpected downloads or rebuilds.

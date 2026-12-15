@@ -21,6 +21,12 @@ Rules:
   to `0.9.152` in CI and configured by `.config/nextest.toml` with
   `retries = 0`). Doctests continue running via `cargo test --workspace --doc`
   because `cargo-nextest` does not execute doctests.
+- **GitHub Actions lockfile verification**: whenever `.github/workflows/*.yml`
+  or `.yaml` changes, regenerate `.github/workflows/actions.lock` via
+  `gh actions-lock` and verify both `gh actions-lock --verify` and
+  `cargo xtask verify` pass (explicit version tags backed by `actions.lock`,
+  zero floating `@main`/`@master`/`@latest` refs, and zero `-latest`/`:latest`
+  runner or image tags).
 
 - **Gate honesty (active vs. planned)**: a command is only a gate when it exits
   non-zero on threshold violation by default (for example, `cargo xtask coverage`
