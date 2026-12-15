@@ -4,26 +4,177 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
+use yaml_rust2::YamlLoader;
 
 use crate::runner::{
     parse_manifest_table, table_has_feature, table_has_verus_verify, table_package_name,
 };
 
-fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
-    if let Ok(custom) = env::var("VERUS_BIN_DIR") {
-        let dir = PathBuf::from(custom);
-        if dir.join("cargo-verus").is_file() {
-            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+// Intentionally unanchored extractor for the pinned Verus release download URL
+// in `.github/workflows/ci.yml`.
+static CI_VERUS_PIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(
+        r"verus-lang/verus/releases/download/release/([0-9A-Za-z._]{1,64})/verus-([0-9A-Za-z._]{1,64})-",
+    )
+    .expect("CI_VERUS_PIN_RE must compile")
+});
+
+// Anchored line matcher for `verus --version` output (`  Version: <ver>`).
+static VERUS_CLI_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?m)^[ \t]*Version:[ \t]*([0-9A-Za-z._-]{1,64})[ \t]*$")
+        .expect("VERUS_CLI_VERSION_RE must compile")
+});
+
+fn extract_ci_verus_pin(ci_yml: &str) -> Result<String, String> {
+    let mut pinned: Option<String> = None;
+    for caps in CI_VERUS_PIN_RE.captures_iter(ci_yml) {
+        let Some(tag_match) = caps.get(1) else {
+            continue;
+        };
+        let Some(archive_match) = caps.get(2) else {
+            continue;
+        };
+        let tag = tag_match.as_str();
+        let archive = archive_match.as_str();
+        if tag != archive {
+            return Err(format!(
+                "inconsistent Verus pin in `.github/workflows/ci.yml`: release tag `{tag}` does not match archive version `{archive}`"
+            ));
+        }
+        if let Some(prev) = &pinned {
+            if prev != tag {
+                return Err(format!(
+                    "conflicting Verus pins in `.github/workflows/ci.yml`: `{prev}` vs `{tag}`"
+                ));
+            }
+        } else {
+            pinned = Some(tag.to_owned());
         }
     }
+    pinned.ok_or_else(|| {
+        "missing pinned Verus release download URL (`verus-lang/verus/releases/download/release/<ver>/verus-<ver>-`) in `.github/workflows/ci.yml`"
+            .to_owned()
+    })
+}
+
+fn load_ci_verus_pin(repo_root: &Path) -> Result<String, String> {
+    let ci_path = repo_root.join(".github/workflows/ci.yml");
+    let content = fs::read_to_string(&ci_path).map_err(|err| {
+        format!("failed to read CI Verus pin manifest `{}`: {err}", ci_path.display())
+    })?;
+    extract_ci_verus_pin(&content)
+}
+
+fn parse_verus_cli_version(stdout: &str) -> Option<String> {
+    VERUS_CLI_VERSION_RE
+        .captures(stdout)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_owned())
+}
+
+fn read_local_verus_version(dir: &Path) -> Result<String, String> {
+    let version_json = dir.join("version.json");
+    if version_json.is_file() {
+        let raw = fs::read_to_string(&version_json)
+            .map_err(|err| format!("failed to read `{}`: {err}", version_json.display()))?;
+        let docs = YamlLoader::load_from_str(&raw)
+            .map_err(|err| format!("failed to parse `{}`: {err}", version_json.display()))?;
+        let version = docs
+            .first()
+            .and_then(|doc| doc["verus"]["version"].as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!("missing non-empty `verus.version` field in `{}`", version_json.display())
+            })?;
+        return Ok(version.to_owned());
+    }
+
+    let verus_bin = dir.join("verus");
+    if verus_bin.is_file() {
+        let output = Command::new(&verus_bin)
+            .arg("--version")
+            .output()
+            .map_err(|err| format!("failed to run `{} --version`: {err}", verus_bin.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`{} --version` exited with {}",
+                verus_bin.display(),
+                output.status
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return parse_verus_cli_version(&stdout).ok_or_else(|| {
+            format!(
+                "could not parse `Version:` line from `{} --version` output",
+                verus_bin.display()
+            )
+        });
+    }
+
+    Err(format!(
+        "cannot verify Verus version in `{}`: neither `version.json` nor `verus` binary found",
+        dir.display()
+    ))
+}
+
+fn validate_verus_dir_version(dir: &Path, pinned_version: &str) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let local_version = read_local_verus_version(&canonical)?;
+    if local_version != pinned_version {
+        return Err(format!(
+            "local Verus version mismatch in `{}`: found `{local_version}`, but `.github/workflows/ci.yml` pins `{pinned_version}` (install Verus `{pinned_version}` under `.tools/` or point `VERUS_BIN_DIR` to a matching binary)",
+            canonical.display(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn find_verus_dir_with(
+    repo_root: &Path,
+    verus_bin_dir_override: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let pinned_version = load_ci_verus_pin(repo_root)?;
+
+    if let Some(custom_dir) = verus_bin_dir_override {
+        if !custom_dir.join("cargo-verus").is_file() {
+            return Err(format!(
+                "`VERUS_BIN_DIR` (`{}`) does not contain `cargo-verus`",
+                custom_dir.display()
+            ));
+        }
+        return validate_verus_dir_version(custom_dir, &pinned_version).map(Some);
+    }
+
     let candidates = [
         repo_root.join(".tools/verus-arm64-macos"),
+        repo_root.join(".tools/verus-x86-linux"),
         repo_root.join("../vs-next/.tools/verus-arm64-macos"),
+        repo_root.join("../vs-next/.tools/verus-x86-linux"),
     ];
-    candidates
-        .into_iter()
-        .find(|p| p.join("cargo-verus").is_file())
-        .map(|dir| fs::canonicalize(&dir).unwrap_or(dir))
+    for candidate in candidates {
+        if candidate.join("cargo-verus").is_file() {
+            return validate_verus_dir_version(&candidate, &pinned_version).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn find_verus_dir(repo_root: &Path) -> Result<Option<PathBuf>, String> {
+    let override_dir =
+        env::var("VERUS_BIN_DIR").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+    find_verus_dir_with(repo_root, override_dir.as_deref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,7 +238,7 @@ pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
     }
 
     let mut envs = Vec::new();
-    let program = if let Some(dir) = find_verus_dir(repo_root) {
+    let program = if let Some(dir) = find_verus_dir(repo_root)? {
         let existing_path = env::var("PATH").unwrap_or_default();
         envs.push(("PATH", format!("{}:{existing_path}", dir.display())));
         envs.push(("VERUS_Z3_PATH", dir.join("z3").display().to_string()));
@@ -182,3 +333,7 @@ fn run_verus_command(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/verus_runner.rs"]
+mod tests;
