@@ -1,0 +1,1164 @@
+use symbiote_atlas::{
+    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
+};
+use symbiote_context::{Context, EffectiveInput};
+use symbiote_kernel::{
+    CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
+};
+use symbiote_petri::{GuardTag, TransitionId};
+
+use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState};
+
+mod expansion_proposal {
+    use super::*;
+
+    mod resolve {
+        use super::*;
+
+        #[test]
+        fn resolves_inline_exact_version_and_latest_from_catalog() {
+            let mut catalog = InMemoryPatternCatalog::new();
+            let wf_v1 = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let wf_v2 =
+                sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]).ok();
+            let id = PatternId::try_new("core/expand".to_owned()).ok();
+            let missing_id = PatternId::try_new("core/missing".to_owned()).ok();
+
+            let checked =
+                wf_v1.zip(wf_v2).zip(id.zip(missing_id)).map(|((w1, w2), (pid, missing))| {
+                    let p1 =
+                        Pattern::new(pid.clone(), PatternVersion::const_new::<1>(), w1.clone());
+                    let p2 =
+                        Pattern::new(pid.clone(), PatternVersion::const_new::<2>(), w2.clone());
+                    assert_eq!(catalog.register(p1), Ok(()));
+                    assert_eq!(catalog.register(p2), Ok(()));
+
+                    let inline = ExpansionProposal::Inline(w1.clone());
+                    assert_eq!(inline.resolve(&catalog), Some(w1.clone()));
+
+                    let exact = ExpansionProposal::PatternRef {
+                        id: pid.clone(),
+                        version: Some(PatternVersion::const_new::<1>()),
+                    };
+                    assert_eq!(exact.resolve(&catalog), Some(w1));
+
+                    let latest = ExpansionProposal::PatternRef { id: pid.clone(), version: None };
+                    assert_eq!(latest.resolve(&catalog), Some(w2));
+
+                    let absent_ver = ExpansionProposal::PatternRef {
+                        id: pid,
+                        version: Some(PatternVersion::const_new::<9>()),
+                    };
+                    assert_eq!(absent_ver.resolve(&catalog), None);
+
+                    let absent_id = ExpansionProposal::PatternRef { id: missing, version: None };
+                    assert_eq!(absent_id.resolve(&catalog), None);
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod worker_error {
+    use super::*;
+
+    #[test]
+    fn displays_dispatch_rejection_reason() {
+        let err = WorkerError::DispatchRejected("queue full".to_owned());
+        assert!(err.to_string().contains("queue full"));
+    }
+}
+
+mod worker_report {
+    use super::*;
+
+    mod job_id {
+        use symbiote_event_log::EventId;
+
+        use super::*;
+
+        #[test]
+        fn returns_target_job_id_for_every_variant() {
+            let checked = EventId::try_new(1, 9).ok().map(|cancel_event| {
+                let job = JobId::const_new::<42>();
+                let reports = [
+                    WorkerReport::<u8>::Started { job },
+                    WorkerReport::InDoubt { job },
+                    WorkerReport::Reconciled { job },
+                    WorkerReport::RetryEvidence {
+                        job,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<7>(),
+                        ),
+                    },
+                    WorkerReport::CancelAcknowledged { job },
+                    WorkerReport::CancelAcknowledgedWithToken { job, cancel_event },
+                    WorkerReport::Succeeded {
+                        job,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![1],
+                        expansion: None,
+                    },
+                    WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                    WorkerReport::LateNotification { job, detail: "late".to_owned() },
+                ];
+                for report in &reports {
+                    assert_eq!(report.job_id(), job);
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod worker_messages {
+    use symbiote_kernel::EpochMillis;
+
+    use super::*;
+
+    #[test]
+    fn constructs_dispatched_job_and_all_report_variants() {
+        let job = JobId::const_new::<1>();
+        let dispatched = DispatchedJob {
+            job_id: job,
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::<u8>::empty()),
+            deadline_epoch_ms: Some(EpochMillis::from_millis(5_000)),
+        };
+        assert_eq!(dispatched.job_id, job);
+        assert_eq!(dispatched.deadline_epoch_ms, Some(EpochMillis::from_millis(5_000)));
+
+        let reports = [
+            WorkerReport::<u8>::Started { job },
+            WorkerReport::InDoubt { job },
+            WorkerReport::Reconciled { job },
+            WorkerReport::RetryEvidence {
+                job,
+                evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
+            },
+            WorkerReport::CancelAcknowledged { job },
+            WorkerReport::Succeeded {
+                job,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![42],
+                expansion: None,
+            },
+            WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+            WorkerReport::LateNotification { job, detail: "late".to_owned() },
+        ];
+        assert_eq!(reports.len(), 8);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn wire_messages_deny_unknown_fields() {
+        assert!(
+            serde_json::from_str::<ExpansionProposal>(
+                r#"{"PatternRef":{"id":"core/expand","versoin":1}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<DispatchedJob<u8>>(
+                r#"{"job_id":1,"scope":1,"transition":1,"input":{"capability":1,"context":[]},"extra":true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<WorkerReport<u8>>(
+                r#"{"Succeeded":{"job":1,"outcome":1,"context_delta":[],"expansoin":null}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn dispatched_job_defaults_missing_deadline_epoch_ms_to_none() {
+        let decoded: Result<DispatchedJob<u8>, _> = serde_json::from_str(
+            r#"{"job_id":1,"scope":1,"transition":1,"input":{"capability":1,"context":[]}}"#,
+        );
+        assert!(matches!(decoded, Ok(job) if job.deadline_epoch_ms.is_none()));
+    }
+}
+
+mod worker_port {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MinimalWorker {
+        reports: VecDeque<WorkerReport<u8>>,
+    }
+
+    impl WorkerPort<u8> for MinimalWorker {
+        fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+            self.reports.pop_front()
+        }
+    }
+
+    #[test]
+    fn default_methods_delegate_poll_report_and_report_unknown_ownership() {
+        let job = JobId::const_new::<5>();
+        let mut worker = MinimalWorker::default();
+        worker.reports.push_back(WorkerReport::Started { job });
+
+        assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+        assert_eq!(worker.unacknowledged_report(), None);
+        assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+        assert_eq!(worker.session_binding(), None);
+        let binding = SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            crate::domain::SessionOriginDigest::from_bytes(b"default-worker"),
+        );
+        assert_eq!(worker.bind_session(binding), Ok(()));
+        assert_eq!(worker.session_binding(), None);
+        assert_eq!(worker.poll_durable_report(), Some(WorkerReport::Started { job }));
+        worker.acknowledge_report(job);
+        assert_eq!(worker.poll_durable_report(), None);
+        assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+    }
+}
+
+mod per_job_report_orderer {
+    use super::super::{
+        MAX_OUT_OF_ORDER_REPORTS_PER_JOB, PerJobReportOrderer, ReportOrderError,
+        SequencedWorkerReport,
+    };
+    use super::*;
+    use crate::domain::JobReportSeq;
+
+    mod enqueue {
+        use super::*;
+
+        #[test]
+        fn holds_out_of_order_succeeded_until_started_arrives_and_enforces_bounds() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.next_expected_seq(job), None);
+            assert!(!orderer.is_job_tracked(job));
+            assert!(!orderer.has_tracked_jobs());
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Err(ReportOrderError::UndispatchedJob { job })
+            );
+            orderer.register_job(job);
+            assert!(orderer.is_job_tracked(job));
+            assert!(orderer.has_tracked_jobs());
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+            assert!(!orderer.has_pending_for_job(job));
+            assert!(!orderer.has_any_pending());
+
+            let succeeded = WorkerReport::Succeeded {
+                job,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![7],
+                expansion: None,
+            };
+            // Succeeded(seq=2) arrives before Started(seq=1): held durably, not released yet.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.buffered_out_of_order_len(job), 1);
+            assert!(orderer.has_pending_for_job(job));
+            assert!(orderer.has_any_pending());
+            assert_eq!(orderer.poll_durable(), None);
+
+            // Duplicate future seq=2 is rejected cleanly.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Err(ReportOrderError::DuplicateBufferedSeq {
+                    job,
+                    seq: JobReportSeq::const_new::<2>(),
+                })
+            );
+
+            // Started(seq=1) arrives: releases Started then Succeeded in strict order!
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.buffered_out_of_order_len(job), 0);
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<3>()));
+
+            // Stale seq=1 or seq=2 is rejected.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Err(ReportOrderError::StaleReportSeq {
+                    job,
+                    expected: JobReportSeq::const_new::<3>(),
+                    received: JobReportSeq::const_new::<1>(),
+                })
+            );
+
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            // Re-polling before acknowledge returns the same unacknowledged report.
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.poll_durable(), Some(succeeded));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.poll_durable(), None);
+            assert!(!orderer.has_pending_for_job(job));
+        }
+
+        #[test]
+        fn enforces_per_job_buffer_cap_and_displays_all_errors() {
+            let checked = (|| -> Option<()> {
+                let job = JobId::const_new::<1>();
+                let job2 = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job2);
+                for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
+                    let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
+                    assert_eq!(
+                        orderer.enqueue(SequencedWorkerReport {
+                            seq,
+                            report: WorkerReport::Started { job: job2 },
+                        }),
+                        Ok(())
+                    );
+                }
+                let overflow_seq = JobReportSeq::try_new(
+                    u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB + 2).ok()?,
+                )
+                .ok()?;
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: overflow_seq,
+                        report: WorkerReport::Started { job: job2 },
+                    }),
+                    Err(ReportOrderError::BufferLimitExceeded {
+                        job: job2,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    })
+                );
+                for err in [
+                    ReportOrderError::UndispatchedJob { job },
+                    ReportOrderError::StaleReportSeq {
+                        job,
+                        expected: JobReportSeq::const_new::<2>(),
+                        received: JobReportSeq::const_new::<1>(),
+                    },
+                    ReportOrderError::DuplicateBufferedSeq {
+                        job,
+                        seq: JobReportSeq::const_new::<2>(),
+                    },
+                    ReportOrderError::BufferLimitExceeded {
+                        job,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    },
+                    ReportOrderError::SequenceExhausted { job },
+                ] {
+                    assert_ne!(err.to_string(), "");
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod register_job {
+        use super::*;
+
+        #[test]
+        fn registers_new_job_at_initial_and_is_idempotent_without_rewinding() {
+            let job = JobId::const_new::<10>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert!(!orderer.is_job_tracked(job));
+            orderer.register_job(job);
+            assert!(orderer.is_job_tracked(job));
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            orderer.register_job(job);
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<2>()));
+        }
+    }
+
+    mod restore_job {
+        use super::*;
+
+        #[test]
+        fn retires_consumed_ready_and_unacknowledged_reports_without_affecting_other_jobs() {
+            let job_a = JobId::const_new::<1>();
+            let job_b = JobId::const_new::<2>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(job_a);
+            orderer.register_job(job_b);
+
+            // Queue job_a seq 1 (unacked), seq 2 (ready), seq 3 (ready), plus job_b seq 1.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::InDoubt { job: job_a },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::Reconciled { job: job_a },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job: job_b },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<3>(),
+                    report: WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut },
+                }),
+                Ok(())
+            );
+
+            // Poll seq 1 of job_a into unacknowledged slot.
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: job_a }));
+            assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::InDoubt { job: job_a }));
+
+            // Restore job_a to seq 3 (already <= current 4): MUST still retire seq 1 (unacked)
+            // and seq 2 (ready), keeping job_b seq 1 and job_a seq 3 intact!
+            orderer.restore_job(job_a, JobReportSeq::const_new::<3>());
+            assert_eq!(orderer.unacknowledged_report(), None);
+            assert_eq!(orderer.next_expected_seq(job_a), Some(JobReportSeq::const_new::<4>()));
+            assert_eq!(orderer.last_acknowledged_seq(job_a), Some(JobReportSeq::const_new::<2>()));
+            // job_b seq 1 is untouched and delivers next.
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_b }));
+            // Restoring job_a to 1 does not clear job_b's unacknowledged report or rewind cursor.
+            orderer.restore_job(job_a, JobReportSeq::INITIAL);
+            assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::Started { job: job_b }));
+            orderer.acknowledge(job_b);
+            // job_a seq 3 delivers next; restoring job_a to 3 keeps seq 3 unacknowledged.
+            assert_eq!(
+                orderer.poll_durable(),
+                Some(WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut })
+            );
+            orderer.restore_job(job_a, JobReportSeq::const_new::<3>());
+            assert_eq!(
+                orderer.unacknowledged_report(),
+                Some(WorkerReport::Failed { job: job_a, reason: FailureKind::TimedOut })
+            );
+            orderer.acknowledge(job_a);
+            assert_eq!(orderer.poll_durable(), None);
+        }
+
+        #[test]
+        fn advances_past_gap_releases_contiguous_buffered_and_handles_exhausted_cursor() {
+            let job = JobId::const_new::<7>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(job);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::InDoubt { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<4>(),
+                    report: WorkerReport::Reconciled { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<5>(),
+                    report: WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<7>(),
+                    report: WorkerReport::LateNotification { job, detail: "tail".to_owned() },
+                }),
+                Ok(())
+            );
+
+            // Restoring to 4 drops buffered seq 2, releases contiguous 4 and 5, keeps 7 buffered.
+            orderer.restore_job(job, JobReportSeq::const_new::<4>());
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<6>()));
+            assert_eq!(orderer.buffered_out_of_order_len(job), 1);
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Reconciled { job }));
+            orderer.acknowledge(job);
+            assert_eq!(
+                orderer.poll_durable(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            orderer.acknowledge(job);
+
+            // Exhaust at JobReportSeq::MAX and verify restore_job handles None cursor cleanly.
+            let job_max = JobId::const_new::<8>();
+            orderer.restore_job(job_max, JobReportSeq::MAX);
+            assert_eq!(orderer.next_expected_seq(job_max), Some(JobReportSeq::MAX));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job: job_max },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.next_expected_seq(job_max), None);
+            orderer.restore_job(job_max, JobReportSeq::MAX);
+            assert_eq!(orderer.next_expected_seq(job_max), None);
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_max }));
+            orderer.acknowledge(job_max);
+
+            // Releasing a buffered JobReportSeq::MAX via restore_job exhausts the loop cursor.
+            let job_max_buf = JobId::const_new::<9>();
+            orderer.register_job(job_max_buf);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job: job_max_buf },
+                }),
+                Ok(())
+            );
+            orderer.restore_job(job_max_buf, JobReportSeq::MAX);
+            assert_eq!(orderer.next_expected_seq(job_max_buf), None);
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_max_buf }));
+            orderer.acknowledge(job_max_buf);
+        }
+    }
+
+    mod is_job_tracked {
+        use super::*;
+
+        #[test]
+        fn reflects_registration_and_restoration_per_job() {
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert!(!orderer.is_job_tracked(j1));
+            assert!(!orderer.is_job_tracked(j2));
+            orderer.register_job(j1);
+            assert!(orderer.is_job_tracked(j1));
+            assert!(!orderer.is_job_tracked(j2));
+            orderer.restore_job(j2, JobReportSeq::const_new::<2>());
+            assert!(orderer.is_job_tracked(j2));
+        }
+    }
+
+    mod has_tracked_jobs {
+        use super::*;
+
+        #[test]
+        fn transitions_from_false_to_true_on_first_tracked_job() {
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert!(!orderer.has_tracked_jobs());
+            orderer.register_job(JobId::const_new::<1>());
+            assert!(orderer.has_tracked_jobs());
+        }
+    }
+
+    mod last_acknowledged_seq {
+        use super::*;
+
+        #[test]
+        fn tracks_highest_acknowledged_or_restored_sequence() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.last_acknowledged_seq(job), None);
+            orderer.register_job(job);
+            assert_eq!(orderer.last_acknowledged_seq(job), None);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            assert_eq!(orderer.last_acknowledged_seq(job), None);
+            orderer.acknowledge(job);
+            assert_eq!(orderer.last_acknowledged_seq(job), Some(JobReportSeq::INITIAL));
+        }
+    }
+
+    mod next_expected_seq {
+        use super::*;
+
+        #[test]
+        fn reports_none_untracked_then_advances_with_enqueue_and_restore() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.next_expected_seq(job), None);
+            orderer.register_job(job);
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+            orderer.restore_job(job, JobReportSeq::const_new::<4>());
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<4>()));
+        }
+    }
+
+    mod buffered_out_of_order_len {
+        use super::*;
+
+        #[test]
+        fn counts_only_future_buffered_reports_for_target_job() {
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.buffered_out_of_order_len(j1), 0);
+            orderer.register_job(j1);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<3>(),
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.buffered_out_of_order_len(j1), 1);
+            assert_eq!(orderer.buffered_out_of_order_len(j2), 0);
+        }
+    }
+
+    mod unacknowledged_report {
+        use super::*;
+
+        #[test]
+        fn exposes_current_polled_report_until_acknowledged() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(job);
+            assert_eq!(orderer.unacknowledged_report(), None);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.unacknowledged_report(), None);
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::Started { job }));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.unacknowledged_report(), None);
+        }
+    }
+
+    mod unacknowledged_seq {
+        use super::*;
+
+        #[test]
+        fn exposes_polled_report_sequence_until_acknowledged() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(job);
+            assert_eq!(orderer.unacknowledged_seq(), None);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.unacknowledged_seq(), None);
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            assert_eq!(orderer.unacknowledged_seq(), Some(JobReportSeq::INITIAL));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.unacknowledged_seq(), None);
+        }
+    }
+
+    mod has_pending_for_job {
+        use super::*;
+
+        #[test]
+        fn detects_buffered_ready_and_unacknowledged_reports_for_job() {
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(j1);
+            assert!(!orderer.has_pending_for_job(j1));
+            assert!(!orderer.has_pending_for_job(j2));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::InDoubt { job: j1 },
+                }),
+                Ok(())
+            );
+            assert!(orderer.has_pending_for_job(j1));
+            assert!(!orderer.has_pending_for_job(j2));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
+            assert!(orderer.has_pending_for_job(j1));
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j1 }));
+            assert!(orderer.has_pending_for_job(j1));
+            orderer.acknowledge(j1);
+            assert!(orderer.has_pending_for_job(j1));
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: j1 }));
+            orderer.acknowledge(j1);
+            assert!(!orderer.has_pending_for_job(j1));
+        }
+    }
+
+    mod has_any_pending {
+        use super::*;
+
+        #[test]
+        fn reflects_any_buffered_ready_or_unacknowledged_entry() {
+            let j1 = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert!(!orderer.has_any_pending());
+            orderer.register_job(j1);
+            assert!(!orderer.has_any_pending());
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::InDoubt { job: j1 },
+                }),
+                Ok(())
+            );
+            assert!(orderer.has_any_pending());
+            orderer.restore_job(j1, JobReportSeq::const_new::<3>());
+            assert!(!orderer.has_any_pending());
+        }
+    }
+}
+
+mod ordered_worker_port {
+    use std::collections::VecDeque;
+
+    use super::super::{OrderedWorkerPort, SequencedWorkerReport};
+    use super::*;
+    use crate::domain::JobReportSeq;
+
+    #[derive(Default, Clone)]
+    struct StubWorker {
+        reports: VecDeque<WorkerReport<u8>>,
+        cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
+        deadline: Option<symbiote_kernel::EpochMillis>,
+        now_epoch: Option<symbiote_kernel::EpochMillis>,
+    }
+
+    impl WorkerPort<u8> for StubWorker {
+        fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, job: JobId) {
+            self.cancels.push((job, None));
+        }
+
+        fn send_cancel_with_token(
+            &mut self,
+            job: JobId,
+            cancel_event: symbiote_event_log::EventId,
+        ) {
+            self.cancels.push((job, Some(cancel_event)));
+        }
+
+        fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+            self.reports.pop_front()
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: super::super::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            self.deadline
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            self.now_epoch
+        }
+    }
+
+    mod worker_port {
+        use symbiote_kernel::SessionId;
+
+        use super::*;
+        use crate::domain::{SessionOriginDigest, WorkerSessionError, WorkerSessionSlot};
+
+        #[derive(Default, Clone)]
+        struct BindableWorker {
+            session: WorkerSessionSlot,
+            retaining: bool,
+        }
+
+        impl WorkerPort<u8> for BindableWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.session.binding()
+            }
+
+            fn retention_state(&self) -> WorkerRetentionState {
+                if self.retaining {
+                    WorkerRetentionState::RetainingWork
+                } else {
+                    WorkerRetentionState::Clean
+                }
+            }
+
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                let retention = self.retention_state();
+                self.session.bind_or_verify_with_state(binding, retention)
+            }
+        }
+
+        mod session_binding {
+            use super::*;
+
+            #[test]
+            fn returns_own_binding_hides_inner_when_dirty_and_delegates_when_clean() {
+                let b_a = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"a"),
+                );
+                let mut inner = BindableWorker::default();
+                assert_eq!(inner.bind_session(b_a), Ok(()));
+                let mut port = OrderedWorkerPort::new(inner);
+                assert_eq!(port.session_binding(), Some(b_a));
+
+                // Tracked job on unbound wrapper reports None so preflight treats it as dirty unbound.
+                port.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(port.session_binding(), None);
+
+                // Clean bound wrapper returns its own binding directly.
+                let mut clean = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(clean.session_binding(), None);
+                assert_eq!(clean.bind_session(b_a), Ok(()));
+                assert_eq!(clean.session_binding(), Some(b_a));
+            }
+        }
+
+        mod retention_state {
+            use super::*;
+
+            #[test]
+            fn aligns_with_bind_session_on_tracked_jobs_and_delegates_when_clean() {
+                let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+                port.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+
+                let dirty_inner = OrderedWorkerPort::new(BindableWorker {
+                    retaining: true,
+                    ..Default::default()
+                });
+                assert_eq!(dirty_inner.retention_state(), WorkerRetentionState::RetainingWork);
+            }
+        }
+
+        mod verify_session_binding {
+            use super::*;
+
+            #[test]
+            fn rejects_dirty_unbound_foreign_own_binding_and_foreign_inner_swap() {
+                let b_a = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"a"),
+                );
+                let b_b = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"b"),
+                );
+
+                let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(
+                    dirty.verify_session_binding(b_a),
+                    Err(WorkerSessionError::DirtyUnbound)
+                );
+
+                let mut bound = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(bound.bind_session(b_a), Ok(()));
+                assert_eq!(bound.verify_session_binding(b_a), Ok(()));
+                assert_eq!(
+                    bound.verify_session_binding(b_b),
+                    Err(WorkerSessionError::AlreadyBound(b_a))
+                );
+
+                let mut foreign_inner = BindableWorker::default();
+                assert_eq!(foreign_inner.bind_session(b_b), Ok(()));
+                *bound.inner_mut() = foreign_inner;
+                assert_eq!(
+                    bound.verify_session_binding(b_a),
+                    Err(WorkerSessionError::AlreadyBound(b_b))
+                );
+            }
+        }
+
+        mod bind_session {
+            use super::*;
+
+            #[test]
+            fn binds_clean_wrapper_idempotently_and_rejects_dirty_or_foreign() {
+                let b_a = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"a"),
+                );
+                let b_b = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"b"),
+                );
+
+                let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(dirty.bind_session(b_a), Err(WorkerSessionError::DirtyUnbound));
+
+                let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(port.bind_session(b_a), Ok(()));
+                assert_eq!(port.bind_session(b_a), Ok(()));
+                assert_eq!(port.bind_session(b_b), Err(WorkerSessionError::AlreadyBound(b_a)));
+
+                let mut foreign_inner = BindableWorker::default();
+                assert_eq!(foreign_inner.bind_session(b_b), Ok(()));
+                *port.inner_mut() = foreign_inner;
+                assert_eq!(port.bind_session(b_a), Err(WorkerSessionError::AlreadyBound(b_b)));
+            }
+        }
+
+        mod restore_job_report_cursor {
+            use super::*;
+
+            #[test]
+            fn delegates_to_orderer_restore_job() {
+                let job = JobId::const_new::<5>();
+                let mut port = OrderedWorkerPort::new(StubWorker::default());
+                port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                assert_eq!(
+                    port.orderer().next_expected_seq(job),
+                    Some(JobReportSeq::const_new::<3>())
+                );
+            }
+        }
+
+        mod unacknowledged_report_seq {
+            use super::*;
+
+            #[test]
+            fn returns_none_for_unsequenced_and_exact_seq_for_ordered_port() {
+                let stub = StubWorker::default();
+                assert_eq!(stub.unacknowledged_report_seq(), None);
+
+                let job = JobId::const_new::<5>();
+                let mut port = OrderedWorkerPort::new(stub);
+                port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                assert_eq!(port.unacknowledged_report_seq(), None);
+                assert_eq!(
+                    port.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: JobReportSeq::const_new::<3>(),
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+                assert_eq!(port.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<3>()));
+                port.acknowledge_report(job);
+                assert_eq!(port.unacknowledged_report_seq(), None);
+            }
+        }
+
+        mod next_job_deadline {
+            use super::*;
+
+            mod item {
+                use super::*;
+
+                #[test]
+                fn delegates_to_inner_worker() {
+                    let target = crate::JobDeadlineTarget {
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        capability: CapabilityId::const_new::<1>(),
+                    };
+                    let deadline = symbiote_kernel::EpochMillis::from_millis(1_700_000_005_000);
+                    let port = OrderedWorkerPort::new(StubWorker {
+                        deadline: Some(deadline),
+                        ..StubWorker::default()
+                    });
+                    assert_eq!(port.next_job_deadline(target), Some(deadline));
+
+                    let none_port = OrderedWorkerPort::new(StubWorker::default());
+                    assert_eq!(none_port.next_job_deadline(target), None);
+                }
+            }
+        }
+
+        mod current_epoch_millis {
+            use super::*;
+
+            mod item {
+                use super::*;
+
+                #[test]
+                fn delegates_to_inner_worker() {
+                    let now = symbiote_kernel::EpochMillis::from_millis(1_700_000_000_000);
+                    let port = OrderedWorkerPort::new(StubWorker {
+                        now_epoch: Some(now),
+                        ..StubWorker::default()
+                    });
+                    assert_eq!(port.current_epoch_millis(), Some(now));
+
+                    let none_port = OrderedWorkerPort::new(StubWorker::default());
+                    assert_eq!(none_port.current_epoch_millis(), None);
+                }
+            }
+        }
+    }
+
+    mod enqueue_sequenced_report {
+        use super::*;
+
+        #[test]
+        fn preserves_ownership_and_retention_while_future_reports_wait() {
+            let job = JobId::const_new::<3>();
+            let mut port = OrderedWorkerPort::new(StubWorker::default());
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+            let dispatched = DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            assert_eq!(port.dispatch(dispatched), Ok(()));
+
+            let succeeded = WorkerReport::Succeeded {
+                job,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![9],
+                expansion: None,
+            };
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Ok(())
+            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.poll_durable_report(), None);
+
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.unacknowledged_report(), Some(WorkerReport::Started { job }));
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), Some(succeeded));
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            // Unbound orderer still retains tracked job cursors and refuses fresh binding.
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            let fresh_binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                crate::domain::SessionOriginDigest::from_bytes(b"fresh-after-unbound-dispatch"),
+            );
+            assert_eq!(
+                port.bind_session(fresh_binding),
+                Err(crate::domain::WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(port.inner().cancels.len(), 0);
+            assert_eq!(port.into_inner().reports.len(), 0);
+        }
+    }
+
+    mod restore_job_seq {
+        use super::*;
+
+        #[test]
+        fn retires_stale_ready_and_unacknowledged_reports_on_wrapper_restore() {
+            let job = JobId::const_new::<1>();
+            let mut port = OrderedWorkerPort::new(StubWorker::default());
+            let dispatched = DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            assert_eq!(port.dispatch(dispatched), Ok(()));
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::InDoubt { job },
+                }),
+                Ok(())
+            );
+            let mut saved_ready = port.clone();
+            assert_eq!(port.poll_durable_report(), Some(WorkerReport::InDoubt { job }));
+            let mut saved_unacked = port.clone();
+
+            // Restoring saved wrapper with stale ready InDoubt(1) to cursor 3 retires it.
+            saved_ready.restore_job_seq(job, JobReportSeq::const_new::<3>());
+            assert_eq!(saved_ready.poll_durable_report(), None);
+            assert_eq!(
+                saved_ready.orderer().next_expected_seq(job),
+                Some(JobReportSeq::const_new::<3>())
+            );
+
+            // Restoring saved wrapper with stale unacked InDoubt(1) to cursor 3 retires it.
+            saved_unacked.restore_job_seq(job, JobReportSeq::const_new::<3>());
+            assert_eq!(saved_unacked.unacknowledged_report(), None);
+            assert_eq!(saved_unacked.poll_durable_report(), None);
+            assert_eq!(
+                saved_unacked.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<3>(),
+                    report: WorkerReport::Reconciled { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(saved_unacked.poll_durable_report(), Some(WorkerReport::Reconciled { job }));
+        }
+    }
+}

@@ -1,0 +1,813 @@
+use core::str::FromStr;
+
+use symbiote_kernel::SessionId;
+use verin::{ClosedSet, DomainType};
+
+use super::{
+    ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
+    SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+};
+
+mod fnv1a_128_hex {
+    use super::*;
+
+    #[test]
+    fn matches_known_fnv1a_128_test_vectors() {
+        assert_eq!(fnv1a_128_hex(b""), "6c62272e07bb014262b821756295c58d");
+        assert_eq!(fnv1a_128_hex(b"foobar"), "343e1662793c64bf6f0d3597ba446f18");
+    }
+}
+
+mod artifact_digest {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_hex_and_rejects_invalid_length_or_chars() {
+        let valid = "0123456789abcdef0123456789abcdef";
+        let parsed = ArtifactDigest::try_new(valid.to_owned());
+        assert_eq!(parsed.as_ref().map(ArtifactDigest::as_str), Ok(valid));
+        assert_eq!(parsed.as_ref().map(|d| d.as_inner().as_str()), Ok(valid));
+        assert_eq!(parsed.as_ref().map(ToString::to_string).as_deref(), Ok(valid));
+        assert_eq!(ArtifactDigest::from_str(valid).ok(), parsed.clone().ok());
+        assert_eq!(ArtifactDigest::try_from(valid).ok(), parsed.clone().ok());
+        assert_eq!(parsed.map(ArtifactDigest::into_inner), Ok(valid.to_owned()));
+        let _schema = ArtifactDigest::schema();
+
+        assert!(ArtifactDigest::try_new("0".repeat(31)).is_err());
+        assert!(ArtifactDigest::try_new("0".repeat(33)).is_err());
+        assert!(ArtifactDigest::try_new("A".repeat(32)).is_err());
+        assert!(ArtifactDigest::try_new("g".repeat(32)).is_err());
+        assert!(ArtifactDigest::from_str("bad").is_err());
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        #[test]
+        fn hashes_payload_deterministically_into_valid_digest() {
+            let empty = ArtifactDigest::from_bytes(b"");
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::as_str),
+                Ok("6c62272e07bb014262b821756295c58d")
+            );
+            let first = ArtifactDigest::from_bytes(b"symbiote");
+            let second = ArtifactDigest::from_bytes(b"symbiote");
+            let other = ArtifactDigest::from_bytes(b"symbiote!");
+            assert_eq!(first, second);
+            assert_ne!(first, other);
+        }
+    }
+
+    mod first_hex_byte {
+        use super::*;
+
+        #[test]
+        fn returns_leading_ascii_hex_byte() {
+            let d0 = ArtifactDigest::try_new("0".repeat(32));
+            assert_eq!(d0.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'0'));
+            let df = ArtifactDigest::try_new("f".repeat(32));
+            assert_eq!(df.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'f'));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        let digest = ArtifactDigest::from_bytes(b"payload");
+        assert!(digest.is_ok());
+        if let Ok(d) = digest {
+            let encoded = serde_json::to_string(&d);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<ArtifactDigest>(&json).ok(), Some(d));
+            }
+        }
+        assert!(serde_json::from_str::<ArtifactDigest>("\"short\"").is_err());
+        assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
+    }
+}
+
+mod artifact_status {
+    use super::*;
+
+    #[test]
+    fn enforces_five_state_closed_set_wire_round_trip() {
+        assert_eq!(
+            ArtifactStatus::members(),
+            &[
+                ArtifactStatus::Available,
+                ArtifactStatus::TransientlyUnavailable,
+                ArtifactStatus::DurablyMissing,
+                ArtifactStatus::Invalid,
+                ArtifactStatus::Redacted,
+            ]
+        );
+        for (idx, &status) in ArtifactStatus::members().iter().enumerate() {
+            assert_eq!(status.index(), idx);
+            assert_eq!(*status.refined_index().as_inner(), idx);
+            assert_eq!(ArtifactStatus::verus_from_index(idx), Some(status));
+            assert_eq!(ArtifactStatus::parse(status.as_str()), Ok(status));
+            assert_eq!(ArtifactStatus::from_str(status.as_str()), Ok(status));
+            assert_eq!(ArtifactStatus::verus_parse_bytes(status.as_str().as_bytes()), Some(status));
+            assert_eq!(status.to_string(), status.as_str());
+        }
+        assert_eq!(ArtifactStatus::verus_from_index(5), None);
+        assert_eq!(ArtifactStatus::verus_parse_bytes(b"unknown"), None);
+        assert!(ArtifactStatus::parse("unknown").is_err());
+        assert!(ArtifactStatus::from_str("unknown").is_err());
+    }
+
+    mod is_available {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_available() {
+            assert!(ArtifactStatus::Available.is_available());
+            assert!(!ArtifactStatus::TransientlyUnavailable.is_available());
+            assert!(!ArtifactStatus::DurablyMissing.is_available());
+            assert!(!ArtifactStatus::Invalid.is_available());
+            assert!(!ArtifactStatus::Redacted.is_available());
+        }
+    }
+
+    mod is_retryable {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_transiently_unavailable() {
+            assert!(!ArtifactStatus::Available.is_retryable());
+            assert!(ArtifactStatus::TransientlyUnavailable.is_retryable());
+            assert!(!ArtifactStatus::DurablyMissing.is_retryable());
+            assert!(!ArtifactStatus::Invalid.is_retryable());
+            assert!(!ArtifactStatus::Redacted.is_retryable());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &status in ArtifactStatus::members() {
+            let encoded = serde_json::to_string(&status);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<ArtifactStatus>(&json).ok(), Some(status));
+            }
+        }
+        assert!(serde_json::from_str::<ArtifactStatus>("\"unknown\"").is_err());
+    }
+}
+
+mod tick_kind {
+    use super::*;
+
+    #[test]
+    fn enforces_six_state_closed_set_wire_round_trip() {
+        assert_eq!(
+            TickKind::members(),
+            &[
+                TickKind::Progressed,
+                TickKind::ReportRefused,
+                TickKind::Completed,
+                TickKind::Blocked,
+                TickKind::Stuck,
+                TickKind::Idle,
+            ]
+        );
+        for (idx, &kind) in TickKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(TickKind::verus_from_index(idx), Some(kind));
+            assert_eq!(TickKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(TickKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(TickKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(TickKind::verus_from_index(6), None);
+        assert_eq!(TickKind::verus_parse_bytes(b"unknown"), None);
+        assert!(TickKind::parse("unknown").is_err());
+        assert!(TickKind::from_str("unknown").is_err());
+    }
+
+    mod made_progress {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_progressed_and_report_refused() {
+            assert!(TickKind::Progressed.made_progress());
+            assert!(TickKind::ReportRefused.made_progress());
+            assert!(!TickKind::Completed.made_progress());
+            assert!(!TickKind::Blocked.made_progress());
+            assert!(!TickKind::Stuck.made_progress());
+            assert!(!TickKind::Idle.made_progress());
+        }
+    }
+
+    mod is_terminal {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_completed_and_stuck() {
+            assert!(!TickKind::Progressed.is_terminal());
+            assert!(!TickKind::ReportRefused.is_terminal());
+            assert!(TickKind::Completed.is_terminal());
+            assert!(!TickKind::Blocked.is_terminal());
+            assert!(TickKind::Stuck.is_terminal());
+            assert!(!TickKind::Idle.is_terminal());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &kind in TickKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<TickKind>(&json).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<TickKind>("\"unknown\"").is_err());
+    }
+}
+
+mod tick_mode {
+    use super::*;
+
+    #[test]
+    fn enforces_two_state_closed_set_wire_round_trip() {
+        assert_eq!(TickMode::members(), &[TickMode::Normal, TickMode::DrainOnly]);
+        for (idx, &mode) in TickMode::members().iter().enumerate() {
+            assert_eq!(mode.index(), idx);
+            assert_eq!(*mode.refined_index().as_inner(), idx);
+            assert_eq!(TickMode::verus_from_index(idx), Some(mode));
+            assert_eq!(TickMode::parse(mode.as_str()), Ok(mode));
+            assert_eq!(TickMode::from_str(mode.as_str()), Ok(mode));
+            assert_eq!(TickMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+            assert_eq!(mode.to_string(), mode.as_str());
+        }
+        assert_eq!(TickMode::verus_from_index(2), None);
+        assert_eq!(TickMode::verus_parse_bytes(b"unknown"), None);
+        assert!(TickMode::parse("unknown").is_err());
+        assert!(TickMode::from_str("unknown").is_err());
+    }
+
+    mod allows_job_submission {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_normal_mode() {
+            assert!(TickMode::Normal.allows_job_submission());
+            assert!(!TickMode::DrainOnly.allows_job_submission());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &mode in TickMode::members() {
+            let encoded = serde_json::to_string(&mode);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<TickMode>(&json).ok(), Some(mode));
+            }
+        }
+        assert!(serde_json::from_str::<TickMode>("\"unknown\"").is_err());
+    }
+}
+
+mod worker_job_ownership {
+    use super::*;
+
+    #[test]
+    fn enforces_two_state_closed_set_wire_round_trip() {
+        assert_eq!(
+            WorkerJobOwnership::members(),
+            &[WorkerJobOwnership::Unknown, WorkerJobOwnership::Owned]
+        );
+        for (idx, &ownership) in WorkerJobOwnership::members().iter().enumerate() {
+            assert_eq!(ownership.index(), idx);
+            assert_eq!(*ownership.refined_index().as_inner(), idx);
+            assert_eq!(WorkerJobOwnership::verus_from_index(idx), Some(ownership));
+            assert_eq!(WorkerJobOwnership::parse(ownership.as_str()), Ok(ownership));
+            assert_eq!(WorkerJobOwnership::from_str(ownership.as_str()), Ok(ownership));
+            assert_eq!(
+                WorkerJobOwnership::verus_parse_bytes(ownership.as_str().as_bytes()),
+                Some(ownership)
+            );
+            assert_eq!(ownership.to_string(), ownership.as_str());
+        }
+        assert_eq!(WorkerJobOwnership::verus_from_index(2), None);
+        assert_eq!(WorkerJobOwnership::verus_parse_bytes(b"other"), None);
+        assert!(WorkerJobOwnership::parse("other").is_err());
+        assert!(WorkerJobOwnership::from_str("other").is_err());
+    }
+
+    mod is_owned {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_owned() {
+            assert!(!WorkerJobOwnership::Unknown.is_owned());
+            assert!(WorkerJobOwnership::Owned.is_owned());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &ownership in WorkerJobOwnership::members() {
+            let encoded = serde_json::to_string(&ownership);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<WorkerJobOwnership>(&json).ok(), Some(ownership));
+            }
+        }
+        assert!(serde_json::from_str::<WorkerJobOwnership>("\"other\"").is_err());
+    }
+}
+
+mod worker_report_digest {
+    use super::super::WorkerReportDigest;
+
+    mod from_parts {
+        use super::*;
+
+        #[test]
+        fn constructs_digest_from_high_and_low_halves() {
+            let d = WorkerReportDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+            assert_eq!(d.high(), 0x1111_2222_3333_4444);
+            assert_eq!(d.low(), 0x5555_6666_7777_8888);
+            assert_eq!(
+                d.as_u128(),
+                (u128::from(0x1111_2222_3333_4444_u64) << 64)
+                    | u128::from(0x5555_6666_7777_8888_u64)
+            );
+        }
+    }
+
+    mod high {
+        use super::*;
+
+        #[test]
+        fn returns_upper_64_bits() {
+            assert_eq!(WorkerReportDigest::from_parts(42, 99).high(), 42);
+        }
+    }
+
+    mod low {
+        use super::*;
+
+        #[test]
+        fn returns_lower_64_bits() {
+            assert_eq!(WorkerReportDigest::from_parts(42, 99).low(), 99);
+        }
+    }
+
+    mod from_u128 {
+        use super::*;
+
+        #[test]
+        fn round_trips_128_bit_value() {
+            let raw = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
+            let digest = WorkerReportDigest::from_u128(raw);
+            assert_eq!(digest.as_u128(), raw);
+            assert_ne!(digest, WorkerReportDigest::from_u128(raw ^ 1));
+        }
+    }
+
+    mod as_u128 {
+        use super::*;
+
+        #[test]
+        fn reconstructs_high_and_low_bits_losslessly() {
+            assert_eq!(WorkerReportDigest::from_u128(0).as_u128(), 0);
+            assert_eq!(WorkerReportDigest::from_u128(u128::MAX).as_u128(), u128::MAX);
+            assert_eq!(WorkerReportDigest::from_u128(1u128 << 64).as_u128(), 1u128 << 64);
+        }
+    }
+}
+
+mod session_origin_digest {
+    use super::*;
+
+    mod from_parts {
+        use super::*;
+
+        #[test]
+        fn constructs_digest_from_high_and_low_halves() {
+            let d = SessionOriginDigest::from_parts(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+            assert_eq!(d.high(), 0x0123_4567_89ab_cdef);
+            assert_eq!(d.low(), 0xfedc_ba98_7654_3210);
+            assert_eq!(d.to_string(), "0123456789abcdeffedcba9876543210");
+        }
+    }
+
+    mod from_u128 {
+        use super::*;
+
+        #[test]
+        fn splits_128_bit_value_into_big_endian_halves() {
+            let d = SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+            assert_eq!(
+                d,
+                SessionOriginDigest::from_parts(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)
+            );
+        }
+    }
+
+    mod high {
+        use super::*;
+
+        #[test]
+        fn returns_upper_64_bits() {
+            let d = SessionOriginDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+            assert_eq!(d.high(), 0x1111_2222_3333_4444);
+        }
+    }
+
+    mod low {
+        use super::*;
+
+        #[test]
+        fn returns_lower_64_bits() {
+            let d = SessionOriginDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+            assert_eq!(d.low(), 0x5555_6666_7777_8888);
+        }
+    }
+
+    mod as_u128 {
+        use super::*;
+
+        #[test]
+        fn reconstructs_big_endian_128_bit_value() {
+            let raw = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+            assert_eq!(SessionOriginDigest::from_u128(raw).as_u128(), raw);
+        }
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        #[test]
+        fn hashes_bytes_deterministically_with_fnv1a_128() {
+            let empty = SessionOriginDigest::from_bytes(b"");
+            assert_eq!(empty.to_string(), "6c62272e07bb014262b821756295c58d");
+            let foobar = SessionOriginDigest::from_bytes(b"foobar");
+            assert_eq!(foobar.to_string(), "343e1662793c64bf6f0d3597ba446f18");
+            assert_ne!(empty, foobar);
+        }
+    }
+
+    mod with_run_salt {
+        use super::*;
+
+        #[test]
+        fn disambiguates_distinct_run_salts_deterministically() {
+            let base = SessionOriginDigest::from_bytes(b"same-plan");
+            let s1 = SessionRunSalt::const_new::<1>();
+            let s2 = SessionRunSalt::const_new::<2>();
+            let d1 = base.with_run_salt(s1);
+            let d1_again = base.with_run_salt(s1);
+            let d2 = base.with_run_salt(s2);
+            assert_eq!(d1, d1_again);
+            assert_ne!(d1, base);
+            assert_ne!(d1, d2);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_denies_unknown_fields() {
+        let d = SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        let encoded = serde_json::to_string(&d);
+        assert!(encoded.is_ok());
+        if let Ok(json) = encoded {
+            assert_eq!(serde_json::from_str::<SessionOriginDigest>(&json).ok(), Some(d));
+        }
+        assert!(
+            serde_json::from_str::<SessionOriginDigest>(r#"{"high":1,"low":2,"extra":true}"#)
+                .is_err()
+        );
+    }
+}
+
+mod session_binding {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn pairs_session_id_and_origin_digest() {
+            let sid = SessionId::const_new::<42>();
+            let digest = SessionOriginDigest::from_bytes(b"origin-a");
+            let binding = SessionBinding::new(sid, digest);
+            assert_eq!(binding.session_id(), sid);
+            assert_eq!(binding.origin_digest(), digest);
+            assert_eq!(binding.to_string(), format!("session {sid} ({digest})"));
+        }
+    }
+
+    mod session_id {
+        use super::*;
+
+        #[test]
+        fn returns_bound_session_id() {
+            let sid = SessionId::const_new::<7>();
+            let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(1, 2));
+            assert_eq!(binding.session_id(), sid);
+        }
+    }
+
+    mod origin_digest {
+        use super::*;
+
+        #[test]
+        fn returns_bound_origin_digest() {
+            let digest = SessionOriginDigest::from_parts(9, 10);
+            let binding = SessionBinding::new(SessionId::const_new::<7>(), digest);
+            assert_eq!(binding.origin_digest(), digest);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_denies_unknown_fields() {
+        let binding = SessionBinding::new(
+            SessionId::const_new::<42>(),
+            SessionOriginDigest::from_bytes(b"origin-a"),
+        );
+        let encoded = serde_json::to_string(&binding);
+        assert!(encoded.is_ok());
+        if let Ok(json) = encoded {
+            assert_eq!(serde_json::from_str::<SessionBinding>(&json).ok(), Some(binding));
+        }
+        assert!(
+            serde_json::from_str::<SessionBinding>(
+                r#"{"session_id":42,"origin_digest":{"high":1,"low":2},"extra":1}"#
+            )
+            .is_err()
+        );
+    }
+}
+
+mod worker_session_slot {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn constructs_unbound_slot_matching_default() {
+            let slot = WorkerSessionSlot::new();
+            assert_eq!(slot, WorkerSessionSlot::default());
+            assert_eq!(slot.binding(), None);
+        }
+    }
+
+    mod binding {
+        use super::*;
+
+        #[test]
+        fn returns_none_until_bound_then_returns_bound_session() {
+            let mut slot = WorkerSessionSlot::new();
+            assert_eq!(slot.binding(), None);
+            let b = SessionBinding::new(
+                SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"slot"),
+            );
+            assert_eq!(slot.bind_or_verify(b), Ok(()));
+            assert_eq!(slot.binding(), Some(b));
+        }
+    }
+
+    mod bind_or_verify {
+        use super::*;
+
+        #[test]
+        fn binds_once_succeeds_idempotently_and_rejects_mismatches_without_overwrite() {
+            let b_a = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"goal-A"),
+            );
+            let b_b_same_id = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"goal-B"),
+            );
+            let b_c_diff_id = SessionBinding::new(
+                SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"goal-A"),
+            );
+
+            let mut slot = WorkerSessionSlot::new();
+            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+            assert_eq!(slot.binding(), Some(b_a));
+
+            assert_eq!(slot.bind_or_verify(b_b_same_id), Err(b_a));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
+            assert_eq!(slot.binding(), Some(b_a));
+        }
+    }
+
+    mod bind_or_verify_with_state {
+        use super::*;
+
+        #[test]
+        fn rejects_dirty_unbound_binds_clean_and_allows_idempotent_bound_reattach() {
+            let b_a = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"goal-A"),
+            );
+            let b_b = SessionBinding::new(
+                SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"goal-B"),
+            );
+
+            let mut slot = WorkerSessionSlot::new();
+            assert_eq!(
+                slot.bind_or_verify_with_state(b_a, WorkerRetentionState::RetainingWork),
+                Err(WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(slot.binding(), None);
+
+            assert_eq!(slot.bind_or_verify_with_state(b_a, WorkerRetentionState::Clean), Ok(()));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(
+                slot.bind_or_verify_with_state(b_a, WorkerRetentionState::RetainingWork),
+                Ok(())
+            );
+            assert_eq!(
+                slot.bind_or_verify_with_state(b_b, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b_a))
+            );
+            assert_eq!(slot.binding(), Some(b_a));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_for_unbound_and_bound_slots_and_denies_unknown_fields() {
+        let empty = WorkerSessionSlot::new();
+        let empty_json = serde_json::to_string(&empty);
+        assert!(empty_json.is_ok());
+        if let Ok(json) = empty_json {
+            assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&json).ok(), Some(empty));
+        }
+
+        let mut bound = WorkerSessionSlot::new();
+        let binding = SessionBinding::new(
+            SessionId::const_new::<42>(),
+            SessionOriginDigest::from_bytes(b"slot-serde"),
+        );
+        assert_eq!(bound.bind_or_verify(binding), Ok(()));
+        let bound_json = serde_json::to_string(&bound);
+        assert!(bound_json.is_ok());
+        if let Ok(json) = bound_json {
+            assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&json).ok(), Some(bound));
+        }
+
+        assert!(
+            serde_json::from_str::<WorkerSessionSlot>(r#"{"bound":null,"extra":true}"#).is_err()
+        );
+    }
+}
+
+mod worker_retention_state {
+    use super::*;
+
+    #[test]
+    fn enforces_two_state_closed_set_wire_round_trip() {
+        assert_eq!(
+            WorkerRetentionState::members(),
+            &[WorkerRetentionState::Clean, WorkerRetentionState::RetainingWork]
+        );
+        for (idx, &state) in WorkerRetentionState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(*state.refined_index().as_inner(), idx);
+            assert_eq!(WorkerRetentionState::verus_from_index(idx), Some(state));
+            assert_eq!(WorkerRetentionState::parse(state.as_str()), Ok(state));
+            assert_eq!(WorkerRetentionState::from_str(state.as_str()), Ok(state));
+            assert_eq!(
+                WorkerRetentionState::verus_parse_bytes(state.as_str().as_bytes()),
+                Some(state)
+            );
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert_eq!(WorkerRetentionState::verus_from_index(2), None);
+        assert_eq!(WorkerRetentionState::verus_parse_bytes(b"other"), None);
+        assert!(WorkerRetentionState::parse("other").is_err());
+    }
+
+    mod is_clean {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_clean() {
+            assert!(WorkerRetentionState::Clean.is_clean());
+            assert!(!WorkerRetentionState::RetainingWork.is_clean());
+        }
+    }
+
+    mod has_retained_work {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_retaining_work() {
+            assert!(!WorkerRetentionState::Clean.has_retained_work());
+            assert!(WorkerRetentionState::RetainingWork.has_retained_work());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &state in WorkerRetentionState::members() {
+            let encoded = serde_json::to_string(&state);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<WorkerRetentionState>(&json).ok(), Some(state));
+            }
+        }
+        assert!(serde_json::from_str::<WorkerRetentionState>("\"other\"").is_err());
+    }
+}
+
+mod worker_session_error {
+    use super::*;
+
+    #[test]
+    fn displays_both_variants() {
+        let b = SessionBinding::new(
+            SessionId::const_new::<7>(),
+            SessionOriginDigest::from_bytes(b"err"),
+        );
+        assert!(WorkerSessionError::AlreadyBound(b).to_string().contains("already bound"));
+        assert!(WorkerSessionError::DirtyUnbound.to_string().contains("retained work"));
+    }
+}
+
+mod log_tail_health {
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_and_reports_torn_state() {
+        assert_eq!(
+            LogTailHealth::members(),
+            &[LogTailHealth::Clean, LogTailHealth::TornTrailingLine]
+        );
+        assert!(!LogTailHealth::Clean.is_torn());
+        assert!(LogTailHealth::TornTrailingLine.is_torn());
+        for (idx, &health) in LogTailHealth::members().iter().enumerate() {
+            assert_eq!(LogTailHealth::verus_from_index(idx), Some(health));
+            assert_eq!(LogTailHealth::parse(health.as_str()), Ok(health));
+            assert_eq!(LogTailHealth::from_str(health.as_str()), Ok(health));
+            assert_eq!(LogTailHealth::verus_parse_bytes(health.as_str().as_bytes()), Some(health));
+        }
+        assert_eq!(LogTailHealth::verus_from_index(2), None);
+        assert!(LogTailHealth::parse("unknown").is_err());
+    }
+}
+
+mod job_report_seq {
+    use super::super::JobReportSeq;
+
+    #[test]
+    fn enforces_positive_i64_max_bounds_and_next_progression() {
+        assert_eq!(JobReportSeq::INITIAL.as_u64(), 1);
+        assert_eq!(JobReportSeq::INITIAL.next().map(JobReportSeq::as_u64), Some(2));
+        assert_eq!(JobReportSeq::MAX.as_u64(), 9_223_372_036_854_775_807);
+        assert_eq!(JobReportSeq::MAX.next(), None);
+        assert!(JobReportSeq::try_new(0).is_err());
+        assert!(JobReportSeq::try_new(9_223_372_036_854_775_808).is_err());
+    }
+}
+
+mod check_report_seq {
+    use super::super::{JobReportSeq, ReportSeqDisposition, check_report_seq};
+
+    #[test]
+    fn classifies_in_order_future_and_stale_sequences() {
+        let s1 = JobReportSeq::const_new::<1>();
+        let s2 = JobReportSeq::const_new::<2>();
+        let s3 = JobReportSeq::const_new::<3>();
+        assert_eq!(check_report_seq(s2, s2), ReportSeqDisposition::InOrder);
+        assert_eq!(check_report_seq(s2, s3), ReportSeqDisposition::OutOfOrderFuture);
+        assert_eq!(check_report_seq(s2, s1), ReportSeqDisposition::StaleOrDuplicate);
+        assert_eq!(
+            ReportSeqDisposition::members(),
+            &[
+                ReportSeqDisposition::InOrder,
+                ReportSeqDisposition::OutOfOrderFuture,
+                ReportSeqDisposition::StaleOrDuplicate,
+            ]
+        );
+        for (idx, &disp) in ReportSeqDisposition::members().iter().enumerate() {
+            assert_eq!(ReportSeqDisposition::verus_from_index(idx), Some(disp));
+            assert_eq!(ReportSeqDisposition::parse(disp.as_str()), Ok(disp));
+        }
+    }
+}

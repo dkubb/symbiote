@@ -1,0 +1,748 @@
+use proptest::prelude::*;
+use symbiote_kernel::SessionId;
+use verin::ClosedSet;
+
+use super::{
+    ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
+    SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+};
+
+mod fnv1a_128_hex {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn always_produces_32_lowercase_hex_bytes(bytes in prop::collection::vec(any::<u8>(), 0..=256)) {
+            let hex = fnv1a_128_hex(&bytes);
+            prop_assert_eq!(hex.len(), 32);
+            prop_assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            prop_assert_eq!(hex, fnv1a_128_hex(&bytes));
+        }
+    }
+}
+
+mod artifact_digest {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn try_new_matches_exact_length_and_lowercase_hex(raw in "[0-9a-fA-Fg]{0,40}") {
+            let expected_ok = raw.len() == 32
+                && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let parsed = ArtifactDigest::try_new(raw.clone());
+            prop_assert_eq!(parsed.is_ok(), expected_ok);
+            if let Ok(digest) = parsed {
+                prop_assert_eq!(digest.as_str(), raw.as_str());
+            }
+        }
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn succeeds_for_any_byte_slice_and_matches_fnv1a_128_hex(
+                bytes in prop::collection::vec(any::<u8>(), 0..=256)
+            ) {
+                let digest = ArtifactDigest::from_bytes(&bytes);
+                prop_assert!(digest.is_ok());
+                if let Ok(d) = digest {
+                    let expected = fnv1a_128_hex(&bytes);
+                    prop_assert_eq!(d.as_str(), expected.as_str());
+                }
+            }
+        }
+    }
+
+    mod first_hex_byte {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn equals_leading_byte_of_digest_str(raw in "[0-9a-f]{32}") {
+                let expected = raw.as_bytes()[0];
+                let digest = ArtifactDigest::try_new(raw);
+                prop_assert_eq!(digest.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected));
+            }
+        }
+    }
+}
+
+mod artifact_status {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_representation_round_trip(idx in 0usize..5) {
+            let status = ArtifactStatus::members()[idx];
+            prop_assert_eq!(status.index(), idx);
+            prop_assert_eq!(ArtifactStatus::verus_from_index(idx), Some(status));
+            prop_assert_eq!(ArtifactStatus::parse(status.as_str()), Ok(status));
+            prop_assert_eq!(
+                ArtifactStatus::verus_parse_bytes(status.as_str().as_bytes()),
+                Some(status)
+            );
+        }
+    }
+
+    mod is_available {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_available_variant(idx in 0usize..5) {
+                let status = ArtifactStatus::members()[idx];
+                prop_assert_eq!(status.is_available(), status == ArtifactStatus::Available);
+            }
+        }
+    }
+
+    mod is_retryable {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_transiently_unavailable_variant(idx in 0usize..5) {
+                let status = ArtifactStatus::members()[idx];
+                prop_assert_eq!(
+                    status.is_retryable(),
+                    status == ArtifactStatus::TransientlyUnavailable
+                );
+            }
+        }
+    }
+}
+
+mod tick_kind {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_representation_round_trip(idx in 0usize..6) {
+            let kind = TickKind::members()[idx];
+            prop_assert_eq!(kind.index(), idx);
+            prop_assert_eq!(TickKind::verus_from_index(idx), Some(kind));
+            prop_assert_eq!(TickKind::parse(kind.as_str()), Ok(kind));
+            prop_assert_eq!(TickKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+        }
+    }
+
+    mod made_progress {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_progressed_or_report_refused(idx in 0usize..6) {
+                let kind = TickKind::members()[idx];
+                prop_assert_eq!(
+                    kind.made_progress(),
+                    matches!(kind, TickKind::Progressed | TickKind::ReportRefused)
+                );
+            }
+        }
+    }
+
+    mod is_terminal {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_completed_or_stuck(idx in 0usize..6) {
+                let kind = TickKind::members()[idx];
+                prop_assert_eq!(
+                    kind.is_terminal(),
+                    matches!(kind, TickKind::Completed | TickKind::Stuck)
+                );
+            }
+        }
+    }
+}
+
+mod tick_mode {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+            let mode = TickMode::members()[idx];
+            prop_assert_eq!(mode.index(), idx);
+            prop_assert_eq!(TickMode::verus_from_index(idx), Some(mode));
+            prop_assert_eq!(TickMode::parse(mode.as_str()), Ok(mode));
+            prop_assert_eq!(TickMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+        }
+    }
+
+    mod allows_job_submission {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_normal_variant(idx in 0usize..2) {
+                let mode = TickMode::members()[idx];
+                prop_assert_eq!(mode.allows_job_submission(), matches!(mode, TickMode::Normal));
+            }
+        }
+    }
+}
+
+mod worker_job_ownership {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+            let ownership = WorkerJobOwnership::members()[idx];
+            prop_assert_eq!(ownership.index(), idx);
+            prop_assert_eq!(WorkerJobOwnership::verus_from_index(idx), Some(ownership));
+            prop_assert_eq!(WorkerJobOwnership::parse(ownership.as_str()), Ok(ownership));
+            prop_assert_eq!(
+                WorkerJobOwnership::verus_parse_bytes(ownership.as_str().as_bytes()),
+                Some(ownership)
+            );
+        }
+    }
+
+    mod is_owned {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_owned_variant(idx in 0usize..2) {
+                let ownership = WorkerJobOwnership::members()[idx];
+                prop_assert_eq!(ownership.is_owned(), ownership == WorkerJobOwnership::Owned);
+            }
+        }
+    }
+}
+
+mod worker_report_digest {
+    use proptest::prelude::*;
+
+    use super::super::WorkerReportDigest;
+
+    mod from_parts {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_any_high_and_low_halves(high in any::<u64>(), low in any::<u64>()) {
+                let digest = WorkerReportDigest::from_parts(high, low);
+                prop_assert_eq!(digest.high(), high);
+                prop_assert_eq!(digest.low(), low);
+                prop_assert_eq!(
+                    digest.as_u128(),
+                    (u128::from(high) << 64) | u128::from(low)
+                );
+            }
+        }
+    }
+
+    mod high {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn equals_upper_64_bits_for_any_u128(value in any::<u128>()) {
+                let digest = WorkerReportDigest::from_u128(value);
+                prop_assert_eq!(u128::from(digest.high()), value >> 64);
+            }
+        }
+    }
+
+    mod low {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn equals_lower_64_bits_for_any_u128(value in any::<u128>()) {
+                let digest = WorkerReportDigest::from_u128(value);
+                prop_assert_eq!(u128::from(digest.low()), value & u128::from(u64::MAX));
+            }
+        }
+    }
+
+    mod from_u128 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_any_u128_value(value in any::<u128>()) {
+                let digest = WorkerReportDigest::from_u128(value);
+                prop_assert_eq!(digest.as_u128(), value);
+                prop_assert_ne!(digest, WorkerReportDigest::from_u128(value ^ 1));
+            }
+        }
+    }
+
+    mod as_u128 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_all_128_bits(a in any::<u128>(), b in any::<u128>()) {
+                let da = WorkerReportDigest::from_u128(a);
+                let db = WorkerReportDigest::from_u128(b);
+                prop_assert_eq!(da.as_u128(), a);
+                prop_assert_eq!(da == db, a == b);
+            }
+        }
+    }
+}
+
+mod session_origin_digest {
+    use super::*;
+
+    mod from_parts {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_high_and_low_halves(high in any::<u64>(), low in any::<u64>()) {
+                let d = SessionOriginDigest::from_parts(high, low);
+                prop_assert_eq!(d.high(), high);
+                prop_assert_eq!(d.low(), low);
+                prop_assert_eq!(d.to_string().len(), 32);
+            }
+        }
+    }
+
+    mod from_u128 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn splits_and_round_trips_any_u128(value in any::<u128>()) {
+                let d = SessionOriginDigest::from_u128(value);
+                prop_assert_eq!(d.as_u128(), value);
+                prop_assert_eq!(SessionOriginDigest::from_parts(d.high(), d.low()), d);
+            }
+        }
+    }
+
+    mod high {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn extracts_upper_64_bits(high in any::<u64>(), low in any::<u64>()) {
+                prop_assert_eq!(SessionOriginDigest::from_parts(high, low).high(), high);
+            }
+        }
+    }
+
+    mod low {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn extracts_lower_64_bits(high in any::<u64>(), low in any::<u64>()) {
+                prop_assert_eq!(SessionOriginDigest::from_parts(high, low).low(), low);
+            }
+        }
+    }
+
+    mod as_u128 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn reconstructs_value_from_parts(high in any::<u64>(), low in any::<u64>()) {
+                let expected = (u128::from(high) << 64) | u128::from(low);
+                prop_assert_eq!(SessionOriginDigest::from_parts(high, low).as_u128(), expected);
+            }
+        }
+    }
+
+    mod from_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_fnv1a_128_hex_for_any_slice(
+                bytes in prop::collection::vec(any::<u8>(), 0..=128)
+            ) {
+                let from_bytes = SessionOriginDigest::from_bytes(&bytes);
+                prop_assert_eq!(from_bytes.to_string(), fnv1a_128_hex(&bytes));
+            }
+        }
+    }
+
+    mod with_run_salt {
+        use core::num::NonZeroU64;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn is_deterministic_and_separates_distinct_salts(
+                high in any::<u64>(),
+                low in any::<u64>(),
+                salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                salt_b_raw in 1u64..=9_223_372_036_854_775_807,
+            ) {
+                if let (Some(nz_a), Some(nz_b)) =
+                    (NonZeroU64::new(salt_a_raw), NonZeroU64::new(salt_b_raw))
+                    && let (Ok(salt_a), Ok(salt_b)) = (
+                        SessionRunSalt::try_new(nz_a),
+                        SessionRunSalt::try_new(nz_b),
+                    )
+                {
+                    let base = SessionOriginDigest::from_parts(high, low);
+                    let da = base.with_run_salt(salt_a);
+                    let db = base.with_run_salt(salt_b);
+                    prop_assert_eq!(da, base.with_run_salt(salt_a));
+                    prop_assert_ne!(da, base);
+                    prop_assert_ne!(db, base);
+                    if salt_a == salt_b {
+                        prop_assert_eq!(da, db);
+                    } else {
+                        prop_assert_ne!(da, db);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    proptest! {
+        #[test]
+        fn round_trips_json_for_any_digest(high in any::<u64>(), low in any::<u64>()) {
+            let d = SessionOriginDigest::from_parts(high, low);
+            let json = serde_json::to_string(&d);
+            prop_assert!(json.is_ok());
+            if let Ok(encoded) = json {
+                prop_assert_eq!(serde_json::from_str::<SessionOriginDigest>(&encoded).ok(), Some(d));
+            }
+        }
+    }
+}
+
+mod session_binding {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn pairs_any_session_id_and_digest(
+                raw_sid in 1u64..=10_000,
+                high in any::<u64>(),
+                low in any::<u64>(),
+            ) {
+                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                    let digest = SessionOriginDigest::from_parts(high, low);
+                    let binding = SessionBinding::new(sid, digest);
+                    prop_assert_eq!(binding.session_id(), sid);
+                    prop_assert_eq!(binding.origin_digest(), digest);
+                }
+            }
+        }
+    }
+
+    mod session_id {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_bound_session_id(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
+                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                    let binding = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
+                    prop_assert_eq!(binding.session_id(), sid);
+                }
+            }
+        }
+    }
+
+    mod origin_digest {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_bound_origin_digest(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
+                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                    let expected = SessionOriginDigest::from_u128(digest);
+                    let binding = SessionBinding::new(sid, expected);
+                    prop_assert_eq!(binding.origin_digest(), expected);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    proptest! {
+        #[test]
+        fn round_trips_json_for_any_binding(
+            raw_sid in 1u64..=10_000,
+            high in any::<u64>(),
+            low in any::<u64>(),
+        ) {
+            if let Ok(sid) = SessionId::try_new(raw_sid) {
+                let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
+                let json = serde_json::to_string(&binding);
+                prop_assert!(json.is_ok());
+                if let Ok(encoded) = json {
+                    prop_assert_eq!(serde_json::from_str::<SessionBinding>(&encoded).ok(), Some(binding));
+                }
+            }
+        }
+    }
+}
+
+mod worker_session_slot {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_starts_unbound(_unit in any::<u8>()) {
+                prop_assert_eq!(WorkerSessionSlot::new().binding(), None);
+            }
+        }
+    }
+
+    mod binding {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn reflects_none_before_bind_and_some_after(
+                raw_sid in 1u64..=10_000,
+                digest in any::<u128>(),
+            ) {
+                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                    let b = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
+                    let mut slot = WorkerSessionSlot::new();
+                    prop_assert_eq!(slot.binding(), None);
+                    prop_assert_eq!(slot.bind_or_verify(b), Ok(()));
+                    prop_assert_eq!(slot.binding(), Some(b));
+                }
+            }
+        }
+    }
+
+    mod bind_or_verify {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_write_once_idempotence_and_mismatch_immutability(
+                raw_sid_a in 1u64..=10_000,
+                raw_sid_b in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+            ) {
+                if let (Ok(sid_a), Ok(sid_b)) =
+                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                {
+                    let b_a =
+                        SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
+                    let b_b =
+                        SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
+                    let mut slot = WorkerSessionSlot::new();
+                    prop_assert_eq!(slot.binding(), None);
+                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                    prop_assert_eq!(slot.binding(), Some(b_a));
+                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                    if b_a == b_b {
+                        prop_assert_eq!(slot.bind_or_verify(b_b), Ok(()));
+                    } else {
+                        prop_assert_eq!(slot.bind_or_verify(b_b), Err(b_a));
+                    }
+                    prop_assert_eq!(slot.binding(), Some(b_a));
+                }
+            }
+        }
+    }
+
+    mod bind_or_verify_with_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_clean_bind_and_dirty_unbound_rejection(
+                raw_sid_a in 1u64..=10_000,
+                raw_sid_b in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+                clean_idx in 0usize..2,
+            ) {
+                if let (Ok(sid_a), Ok(sid_b)) =
+                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                {
+                    let b_a = SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
+                    let b_b = SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
+                    let retention = WorkerRetentionState::members()[clean_idx];
+                    let mut slot = WorkerSessionSlot::new();
+                    if retention.is_clean() {
+                        prop_assert_eq!(slot.bind_or_verify_with_state(b_a, retention), Ok(()));
+                        prop_assert_eq!(slot.binding(), Some(b_a));
+                        prop_assert_eq!(
+                            slot.bind_or_verify_with_state(
+                                b_a,
+                                WorkerRetentionState::RetainingWork,
+                            ),
+                            Ok(())
+                        );
+                        prop_assert_eq!(
+                            slot.bind_or_verify_with_state(b_b, WorkerRetentionState::Clean),
+                            if b_a == b_b {
+                                Ok(())
+                            } else {
+                                Err(WorkerSessionError::AlreadyBound(b_a))
+                            }
+                        );
+                        prop_assert_eq!(slot.binding(), Some(b_a));
+                    } else {
+                        prop_assert_eq!(
+                            slot.bind_or_verify_with_state(b_a, retention),
+                            Err(WorkerSessionError::DirtyUnbound)
+                        );
+                        prop_assert_eq!(slot.binding(), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    proptest! {
+        #[test]
+        fn round_trips_json_for_unbound_or_bound_slot(
+            maybe_bound in proptest::option::of((1u64..=10_000, any::<u64>(), any::<u64>()))
+        ) {
+            let mut slot = WorkerSessionSlot::new();
+            if let Some((raw_sid, high, low)) = maybe_bound
+                && let Ok(sid) = SessionId::try_new(raw_sid)
+            {
+                let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
+                prop_assert_eq!(slot.bind_or_verify(binding), Ok(()));
+            }
+            let json = serde_json::to_string(&slot);
+            prop_assert!(json.is_ok());
+            if let Ok(encoded) = json {
+                prop_assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&encoded).ok(), Some(slot));
+            }
+        }
+    }
+}
+
+mod worker_retention_state {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+            let state = WorkerRetentionState::members()[idx];
+            prop_assert_eq!(state.index(), idx);
+            prop_assert_eq!(WorkerRetentionState::verus_from_index(idx), Some(state));
+            prop_assert_eq!(WorkerRetentionState::parse(state.as_str()), Ok(state));
+            prop_assert_eq!(
+                WorkerRetentionState::verus_parse_bytes(state.as_str().as_bytes()),
+                Some(state)
+            );
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&state);
+                prop_assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    prop_assert_eq!(
+                        serde_json::from_str::<WorkerRetentionState>(&json).ok(),
+                        Some(state)
+                    );
+                }
+            }
+        }
+    }
+
+    mod is_clean {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_clean_variant(idx in 0usize..2) {
+                let state = WorkerRetentionState::members()[idx];
+                prop_assert_eq!(state.is_clean(), state == WorkerRetentionState::Clean);
+            }
+        }
+    }
+
+    mod has_retained_work {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_retaining_work_variant(idx in 0usize..2) {
+                let state = WorkerRetentionState::members()[idx];
+                prop_assert_eq!(
+                    state.has_retained_work(),
+                    state == WorkerRetentionState::RetainingWork
+                );
+            }
+        }
+    }
+}
+
+mod log_tail_health {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn round_trips_closed_set_and_is_torn_predicate(idx in 0usize..2) {
+            let health = LogTailHealth::members()[idx];
+            prop_assert_eq!(LogTailHealth::verus_from_index(idx), Some(health));
+            prop_assert_eq!(LogTailHealth::parse(health.as_str()), Ok(health));
+            prop_assert_eq!(health.is_torn(), health == LogTailHealth::TornTrailingLine);
+        }
+    }
+}
+
+mod job_report_seq {
+    use proptest::prelude::*;
+
+    use super::super::JobReportSeq;
+
+    proptest! {
+        #[test]
+        fn try_new_and_next_match_positive_i64_range(raw in any::<u64>()) {
+            let in_range = (1..=9_223_372_036_854_775_807).contains(&raw);
+            let parsed = JobReportSeq::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), in_range);
+            if let Ok(seq) = parsed {
+                prop_assert_eq!(seq.as_u64(), raw);
+                let expected_next =
+                    (raw < 9_223_372_036_854_775_807).then_some(raw.saturating_add(1));
+                prop_assert_eq!(seq.next().map(JobReportSeq::as_u64), expected_next);
+            }
+        }
+    }
+}
+
+mod check_report_seq {
+    use proptest::prelude::*;
+
+    use super::super::{JobReportSeq, ReportSeqDisposition, check_report_seq};
+
+    proptest! {
+        #[test]
+        fn matches_total_ordering_over_full_domain(
+            expected_raw in 1u64..=9_223_372_036_854_775_807,
+            received_raw in 1u64..=9_223_372_036_854_775_807,
+        ) {
+            if let (Ok(expected), Ok(received)) =
+                (JobReportSeq::try_new(expected_raw), JobReportSeq::try_new(received_raw))
+            {
+                let expected_disp = match received_raw.cmp(&expected_raw) {
+                    core::cmp::Ordering::Equal => ReportSeqDisposition::InOrder,
+                    core::cmp::Ordering::Greater => ReportSeqDisposition::OutOfOrderFuture,
+                    core::cmp::Ordering::Less => ReportSeqDisposition::StaleOrDuplicate,
+                };
+                prop_assert_eq!(check_report_seq(expected, received), expected_disp);
+            }
+        }
+    }
+}

@@ -53,5 +53,9 @@ vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = fa
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
+[[test]]
+name = "runtime_scenarios"
+path = "tests/integration/runtime_scenarios.rs"
+
 [lints]
 workspace = true
