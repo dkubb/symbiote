@@ -34,3 +34,7 @@ serde_json = "1.0"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "plan_scenarios"
+path = "tests/integration/plan_scenarios.rs"

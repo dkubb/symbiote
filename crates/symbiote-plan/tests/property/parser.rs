@@ -1,0 +1,334 @@
+use alloc::format;
+use alloc::string::String;
+
+use proptest::prelude::*;
+
+use crate::domain::TaskStatus;
+use crate::graph::TaskGraph;
+
+proptest! {
+    #[test]
+    fn single_quoted_titles_round_trip_through_parser(
+        raw_title in "[a-zA-Z0-9 '_-]{1,40}"
+    ) {
+        let trimmed = raw_title.trim_ascii();
+        if !trimmed.is_empty() {
+            let escaped = trimmed.replace('\'', "''");
+            let yaml = format!(
+                "tasks:\n- id: T-1\n  title: '{escaped}'\n  status: pending\n"
+            );
+            let parsed = yaml.parse::<TaskGraph>();
+            prop_assert!(parsed.is_ok());
+            if let Ok(graph) = parsed {
+                prop_assert_eq!(graph.len(), 1);
+                prop_assert_eq!(graph.tasks()[0].title().as_str(), trimmed);
+                prop_assert_eq!(graph.tasks()[0].status(), TaskStatus::Pending);
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_garbage_never_panics_parser(raw in any::<String>()) {
+        drop(raw.parse::<TaskGraph>());
+    }
+
+    #[test]
+    fn raw_unicode_line_separators_after_comment_always_fail_closed(
+        sep_idx in 0usize..3,
+        comment in "[a-z0-9 _-]{0,20}",
+    ) {
+        const SEPS: [char; 3] = ['\u{0085}', '\u{2028}', '\u{2029}'];
+        let sep = SEPS[sep_idx];
+        let yaml = format!(
+            "tasks:\n- id: A\n  title: Build\n  status: error\n- id: B\n  title: Publish\n  status: pending # {comment}{sep}  depends_on: [A]\n"
+        );
+        let is_syntax_err = matches!(
+            yaml.parse::<TaskGraph>(),
+            Err(super::PlanParseError::YamlSyntax { line: 7, .. })
+        );
+        prop_assert!(is_syntax_err);
+    }
+
+    #[test]
+    fn quoted_65th_depends_on_element_reports_cap_before_trailing_nested_syntax(
+        quote_idx in 0usize..3,
+        next_line_opener in any::<bool>(),
+    ) {
+        use core::fmt::Write as _;
+
+        const QUOTES: [&str; 3] = ["", "'", "\""];
+        let q = QUOTES[quote_idx];
+        let mut yaml = String::from(
+            "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on:",
+        );
+        if next_line_opener {
+            yaml.push_str("\n    [\n");
+        } else {
+            yaml.push_str(" [\n");
+        }
+        for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+            let _ = writeln!(yaml, "    D-{idx},");
+        }
+        let _ = writeln!(yaml, "    {q}D-64{q},");
+        yaml.push_str("    [nested]\n  ]\n");
+        let is_cap_err = matches!(
+            yaml.parse::<TaskGraph>(),
+            Err(super::PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+        );
+        prop_assert!(is_cap_err);
+    }
+
+    #[test]
+    fn raw_control_characters_fail_closed_with_exact_physical_line(
+        ctrl_code in prop_oneof![
+            0x00u32..=0x08,
+            Just(0x0Bu32),
+            Just(0x0Cu32),
+            0x0Eu32..=0x1F,
+            Just(0x7Fu32),
+            0x80u32..=0x84,
+            0x86u32..=0x9F,
+        ],
+        extra_blank_lines in 0usize..=4,
+    ) {
+        if let Some(ch) = char::from_u32(ctrl_code) {
+            let blanks = "\n".repeat(extra_blank_lines);
+            let expected_line = 9 + extra_blank_lines;
+            let yaml = format!(
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n{blanks}    [T-A{ch}]\n"
+            );
+            let is_expected = matches!(
+                yaml.parse::<TaskGraph>(),
+                Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+            );
+            prop_assert!(is_expected);
+        }
+    }
+
+    #[test]
+    fn yaml_null_tokens_match_omission_while_quoted_tokens_preserve_text(
+        token_idx in 0usize..4,
+        quoted in any::<bool>(),
+    ) {
+        const NULL_TOKENS: [&str; 4] = ["~", "null", "Null", "NULL"];
+        let token = NULL_TOKENS[token_idx];
+        let rendered = if quoted {
+            format!("\"{token}\"")
+        } else {
+            String::from(token)
+        };
+        let yaml = format!(
+            "tasks:\n- id: A\n  title: Build\n  status: pending\n  git_branch: {rendered}\n  git_worktree_path: {rendered}\n  assignee: {rendered}\n"
+        );
+        let parsed = yaml.parse::<TaskGraph>();
+        prop_assert!(parsed.is_ok());
+        if let Ok(graph) = parsed {
+            let task = &graph.tasks()[0];
+            if quoted {
+                prop_assert_eq!(
+                    task.git_branch().map(crate::domain::TaskBranch::as_str),
+                    Some(token)
+                );
+                prop_assert_eq!(
+                    task.git_worktree_path().map(crate::domain::TaskWorktreePath::as_str),
+                    Some(token)
+                );
+                prop_assert_eq!(
+                    task.assignee().map(crate::domain::TaskAssignee::as_str),
+                    Some(token)
+                );
+            } else {
+                prop_assert_eq!(task.git_branch(), None);
+                prop_assert_eq!(task.git_worktree_path(), None);
+                prop_assert_eq!(task.assignee(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn leading_bom_round_trips_while_double_bom_fails_closed(
+        id_num in 1u16..500,
+    ) {
+        let body = format!("tasks:\n- id: T-{id_num}\n  title: Task {id_num}\n  status: pending\n");
+        let single_bom = format!("\u{FEFF}{body}");
+        let double_bom = format!("\u{FEFF}\u{FEFF}{body}");
+        let plain = body.parse::<TaskGraph>();
+        let with_bom = single_bom.parse::<TaskGraph>();
+        prop_assert!(plain.is_ok());
+        prop_assert_eq!(with_bom, plain);
+        prop_assert!(double_bom.parse::<TaskGraph>().is_err());
+    }
+
+    #[test]
+    fn multiline_flow_depends_on_matches_block_sequence(
+        dep_count in 1usize..=6,
+        next_line_opener in any::<bool>(),
+        trailing_comma in any::<bool>(),
+        use_escaped_quote in any::<bool>(),
+    ) {
+        use core::fmt::Write as _;
+
+        let mut prefix = String::from("tasks:\n");
+        let mut ids = alloc::vec::Vec::new();
+        for i in 0..dep_count {
+            let id = format!("T-{i}");
+            let _ = writeln!(prefix, "- id: {id}\n  title: Dep {i}\n  status: pending");
+            ids.push(id);
+        }
+
+        let mut block_yaml = prefix.clone();
+        block_yaml.push_str("- id: T-JOIN\n  title: Join\n  status: pending\n  depends_on:\n");
+        for id in &ids {
+            let _ = writeln!(block_yaml, "    - {id}");
+        }
+
+        let mut flow_yaml = prefix;
+        flow_yaml.push_str("- id: T-JOIN\n  title: Join\n  status: pending\n  depends_on:");
+        if next_line_opener {
+            flow_yaml.push_str("\n    [\n");
+        } else {
+            flow_yaml.push_str(" [\n");
+        }
+        for (idx, id) in ids.iter().enumerate() {
+            let is_last = idx + 1 == ids.len();
+            let comma = if !is_last || trailing_comma { "," } else { "" };
+            if use_escaped_quote && idx == 0 {
+                let _ = writeln!(flow_yaml, "      \"T-\\\n        {idx}\"{comma}");
+            } else {
+                let _ = writeln!(flow_yaml, "      {id}{comma}");
+            }
+        }
+        flow_yaml.push_str("    ]\n");
+
+        let block_graph = block_yaml.parse::<TaskGraph>();
+        let flow_graph = flow_yaml.parse::<TaskGraph>();
+        prop_assert!(block_graph.is_ok());
+        prop_assert_eq!(flow_graph, block_graph);
+    }
+
+    #[test]
+    fn multiline_empty_element_reports_exact_physical_line(
+        extra_blank_lines in 0usize..5,
+    ) {
+        let mut yaml = String::from(
+            "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on: [\n    T-A,\n"
+        );
+        for _ in 0..extra_blank_lines {
+            yaml.push('\n');
+        }
+        let expected_line = 10 + extra_blank_lines;
+        yaml.push_str("    ,\n    T-A]\n");
+        let err = yaml.parse::<TaskGraph>();
+        let matches_line = matches!(
+            err,
+            Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+        );
+        prop_assert!(matches_line);
+    }
+}
+
+mod parse_plan_yaml {
+    use alloc::borrow::ToOwned;
+    use alloc::string::{String, ToString};
+    use core::fmt::Write as _;
+
+    use proptest::prelude::*;
+
+    use crate::domain::{PlanYaml, TaskStatus};
+    use crate::parser::{PlanParseError, parse_plan_yaml};
+
+    fn parse_str(raw: &str) -> Result<crate::graph::TaskGraph, PlanParseError> {
+        let yaml = PlanYaml::try_new(raw.to_owned())
+            .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
+        parse_plan_yaml(&yaml)
+    }
+
+    proptest! {
+        #[test]
+        fn decision_block_accepts_complete_triples_and_rejects_missing_fields(
+            answer in "[A-Za-z0-9 _.-]{1,32}",
+            maker in "[A-Za-z0-9 _.-]{1,24}",
+            evidence in "[A-Za-z0-9 _.-]{1,32}",
+            omit_idx in 0usize..4,
+            trailing_mode in 0usize..3,
+        ) {
+            let answer_t = answer.trim_ascii();
+            let maker_t = maker.trim_ascii();
+            let evidence_t = evidence.trim_ascii();
+            if !answer_t.is_empty() && !maker_t.is_empty() && !evidence_t.is_empty() {
+                let mut yaml = String::from("tasks:\n- id: T-Q\n  title: Decision\n");
+                if trailing_mode != 0 {
+                    yaml.push_str("  status: completed\n");
+                }
+                yaml.push_str("  decision:\n");
+                if omit_idx != 0 {
+                    let _ = writeln!(yaml, "    answer: '{answer_t}'");
+                }
+                if omit_idx != 1 {
+                    let _ = writeln!(yaml, "    decision_maker: '{maker_t}'");
+                }
+                if omit_idx != 2 {
+                    let _ = writeln!(yaml, "    evidence: '{evidence_t}'");
+                }
+                match trailing_mode {
+                    0 => yaml.push_str("  status: completed\n"),
+                    1 => yaml.push_str("...\n"),
+                    _ => {}
+                }
+                let parsed = parse_str(&yaml);
+                if omit_idx == 3 {
+                    prop_assert!(parsed.is_ok());
+                    if let Ok(graph) = parsed {
+                        prop_assert_eq!(graph.len(), 1);
+                        prop_assert_eq!(graph.tasks()[0].status(), TaskStatus::Completed);
+                    }
+                } else {
+                    let is_missing = matches!(
+                        parsed,
+                        Err(PlanParseError::InvalidFieldValue { field: "decision", .. })
+                    );
+                    prop_assert!(is_missing);
+                }
+            }
+        }
+
+        #[test]
+        fn decision_inline_null_empty_and_malformed_variants_behave_fail_closed(
+            mode in 0usize..12,
+            extra_indent in 1usize..=4,
+        ) {
+            let res = match mode {
+                0 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: {}\n"),
+                1 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: null\n"),
+                2 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: ~\n"),
+                3 => parse_str("tasks:\n- id: T-1\n  title: T\n  decision:\n  status: completed\n"),
+                4 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: scalar\n"),
+                5 => {
+                    let pad = " ".repeat(4 + extra_indent);
+                    let raw = alloc::format!(
+                        "tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: ok\n{pad}decision_maker: Dan\n    evidence: note\n"
+                    );
+                    parse_str(&raw)
+                }
+                6 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n\tanswer: ok\n"),
+                7 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    not-a-mapping\n"),
+                8 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: ok\n    decision_maker: Dan\n    evidence: note\n    unknown: x\n"),
+                9 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: a\n    answer: b\n    decision_maker: Dan\n    evidence: note\n"),
+                10 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: null\n    decision_maker: Dan\n    evidence: note\n"),
+                _ => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: '   '\n    decision_maker: Dan\n    evidence: note\n"),
+            };
+            if mode <= 3 {
+                prop_assert!(res.is_ok());
+            } else if mode <= 7 {
+                let is_syntax = matches!(res, Err(PlanParseError::YamlSyntax { .. }));
+                prop_assert!(is_syntax);
+            } else {
+                let is_invalid = matches!(
+                    res,
+                    Err(PlanParseError::InvalidFieldValue { field: "decision", .. })
+                );
+                prop_assert!(is_invalid);
+            }
+        }
+    }
+}
