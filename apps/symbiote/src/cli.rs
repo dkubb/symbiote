@@ -17,36 +17,53 @@ use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
 use symbiote_sim::SimSeed;
 
-/// Default initial seed for the `demo` and `dst` subcommands (`1`).
-pub const DEFAULT_SEED: u64 = 1;
+verin::verus! {
+    /// Default initial seed for the `demo` and `dst` subcommands (`1`).
+    pub const DEFAULT_SEED: u64 = 1;
 
-/// Default seed count for the `dst` chaos sweep (`25`).
-pub const DEFAULT_DST_SEEDS: u64 = 25;
+    /// Default seed count for the `dst` chaos sweep (`25`).
+    pub const DEFAULT_DST_SEEDS: u64 = 25;
 
-/// Default maximum `Coordinator::tick` budget for `run` (`128`).
-pub const DEFAULT_MAX_TICKS: usize = 128;
+    /// Default maximum `Coordinator::tick` budget for `run` (`128`).
+    pub const DEFAULT_MAX_TICKS: usize = 128;
 
-/// Maximum permitted `Coordinator::tick` budget for a live `Session` (`10_000`).
-pub const MAX_SESSION_TICKS: usize = 10_000;
+    /// Maximum permitted `Coordinator::tick` budget for a live `Session` (`10_000`).
+    pub const MAX_SESSION_TICKS: usize = 10_000;
 
-/// Default concurrent `Job` admission capacity for `run-plan` (`2`).
-pub const DEFAULT_PLAN_CAPACITY: usize = 2;
+    /// Default concurrent `Job` admission capacity for `run-plan` (`2`).
+    pub const DEFAULT_PLAN_CAPACITY: usize = 2;
 
-/// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
-pub const MAX_PLAN_CAPACITY: usize = 64;
+    /// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
+    pub const MAX_PLAN_CAPACITY: usize = 64;
 
-/// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
-pub const DEFAULT_PLAN_MAX_TICKS: usize = 4_096;
+    /// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
+    pub const DEFAULT_PLAN_MAX_TICKS: usize = 4_096;
 
-/// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
-pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
+    /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
+    pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
 
-/// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
-/// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
-pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 72_000;
+    /// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
+    /// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
+    pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 72_000;
 
-/// Maximum permitted consecutive `TickKind::Blocked` poll budget (`172_800`).
-pub const MAX_BLOCKED_POLLS: usize = 172_800;
+    /// Maximum permitted consecutive `TickKind::Blocked` poll budget (`172_800`).
+    pub const MAX_BLOCKED_POLLS: usize = 172_800;
+
+    /// Formal proof that every CLI default constant lies strictly within its
+    /// corresponding `verin` domain bound and that worst-case total blocked
+    /// polls across `MAX_SESSION_TICKS` fit within `BlockedPollCount` (`10_000_000_000`).
+    pub(crate) proof fn lemma_cli_defaults_in_bounds()
+        ensures
+            1 <= DEFAULT_DST_SEEDS && DEFAULT_DST_SEEDS <= 100_000,
+            1 <= DEFAULT_MAX_TICKS && DEFAULT_MAX_TICKS <= MAX_SESSION_TICKS,
+            1 <= DEFAULT_PLAN_MAX_TICKS && DEFAULT_PLAN_MAX_TICKS <= MAX_SESSION_TICKS,
+            1 <= DEFAULT_PLAN_CAPACITY && DEFAULT_PLAN_CAPACITY <= MAX_PLAN_CAPACITY,
+            1 <= DEFAULT_POLL_INTERVAL_MS && DEFAULT_POLL_INTERVAL_MS <= 60_000,
+            1 <= DEFAULT_MAX_BLOCKED_POLLS && DEFAULT_MAX_BLOCKED_POLLS <= MAX_BLOCKED_POLLS,
+            (MAX_SESSION_TICKS as u64) * (MAX_BLOCKED_POLLS as u64) <= 10_000_000_000,
+    {
+    }
+}
 
 /// Closed set of supported `symbiote` CLI subcommands.
 #[verin::closed_set]
@@ -102,24 +119,35 @@ pub enum CliProviderChoice {
     Codex,
 }
 
-impl CliProviderChoice {
-    /// Map this CLI provider selection into [`CliProviderKind`].
-    #[inline]
-    #[must_use]
-    pub const fn to_cli_provider_kind(self) -> CliProviderKind {
-        match self {
-            Self::Agy => CliProviderKind::Agy,
-            Self::Codex => CliProviderKind::Codex,
+verin::verus! {
+    impl CliProviderChoice {
+        /// Map this CLI provider selection into [`CliProviderKind`].
+        #[inline]
+        #[must_use]
+        pub const fn to_cli_provider_kind(self) -> (out: CliProviderKind)
+            ensures
+                self == Self::Agy <==> out == CliProviderKind::Agy,
+                self == Self::Codex <==> out == CliProviderKind::Codex,
+        {
+            match self {
+                Self::Agy => CliProviderKind::Agy,
+                Self::Codex => CliProviderKind::Codex,
+            }
         }
-    }
 
-    /// Map this CLI provider selection into [`ProviderChoice`].
-    #[inline]
-    #[must_use]
-    pub const fn to_provider_choice(self) -> ProviderChoice {
-        match self {
-            Self::Agy => ProviderChoice::Agy,
-            Self::Codex => ProviderChoice::Codex,
+        /// Map this CLI provider selection into [`ProviderChoice`].
+        #[inline]
+        #[must_use]
+        pub const fn to_provider_choice(self) -> (out: ProviderChoice)
+            ensures
+                self == Self::Agy <==> out == ProviderChoice::Agy,
+                self == Self::Codex <==> out == ProviderChoice::Codex,
+                out != ProviderChoice::OpenResponses,
+        {
+            match self {
+                Self::Agy => ProviderChoice::Agy,
+                Self::Codex => ProviderChoice::Codex,
+            }
         }
     }
 }
@@ -149,15 +177,22 @@ pub enum PlanFilterMode {
     Pending,
 }
 
-impl PlanFilterMode {
-    /// Convert this CLI filter mode 1:1 into [`PlanFilter`].
-    #[inline]
-    #[must_use]
-    pub const fn to_plan_filter(self) -> PlanFilter {
-        match self {
-            Self::Runnable => PlanFilter::Runnable,
-            Self::All => PlanFilter::All,
-            Self::Pending => PlanFilter::PendingOnly,
+verin::verus! {
+    impl PlanFilterMode {
+        /// Convert this CLI filter mode 1:1 into [`PlanFilter`].
+        #[inline]
+        #[must_use]
+        pub const fn to_plan_filter(self) -> (out: PlanFilter)
+            ensures
+                self == Self::Runnable <==> out == PlanFilter::Runnable,
+                self == Self::All <==> out == PlanFilter::All,
+                self == Self::Pending <==> out == PlanFilter::PendingOnly,
+        {
+            match self {
+                Self::Runnable => PlanFilter::Runnable,
+                Self::All => PlanFilter::All,
+                Self::Pending => PlanFilter::PendingOnly,
+            }
         }
     }
 }

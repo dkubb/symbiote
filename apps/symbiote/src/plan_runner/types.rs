@@ -27,8 +27,20 @@ use crate::session::{AppError, EventCount, ScopeRollupList};
 /// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
 pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
 
-/// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
-pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
+verin::verus! {
+    /// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
+    pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
+
+    /// Formal proof that the worst-case product of `MAX_SESSION_TICKS` and
+    /// `MAX_BLOCKED_POLLS` fits inside [`MAX_TOTAL_BLOCKED_POLLS`].
+    proof fn lemma_max_blocked_polls_product_fits()
+        ensures
+            (crate::cli::MAX_SESSION_TICKS as u64) * (crate::cli::MAX_BLOCKED_POLLS as u64)
+                <= MAX_TOTAL_BLOCKED_POLLS,
+    {
+        crate::cli::lemma_cli_defaults_in_bounds();
+    }
+}
 
 /// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
 /// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
@@ -37,14 +49,21 @@ pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockedPollCount(u64);
 
-impl BlockedPollCount {
-    /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
-    #[inline]
-    #[must_use]
-    pub const fn saturating_new(raw: u64) -> Self {
-        match Self::try_new(raw) {
-            Ok(val) => val,
-            Err(_) => Self::const_new::<MAX_TOTAL_BLOCKED_POLLS>(),
+verin::verus! {
+    impl BlockedPollCount {
+        /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
+        #[inline]
+        #[must_use]
+        pub const fn saturating_new(raw: u64) -> (out: Self)
+            ensures
+                out@ <= MAX_TOTAL_BLOCKED_POLLS,
+                raw <= MAX_TOTAL_BLOCKED_POLLS ==> out@ == raw,
+                raw > MAX_TOTAL_BLOCKED_POLLS ==> out@ == MAX_TOTAL_BLOCKED_POLLS,
+        {
+            match Self::try_new(raw) {
+                Ok(val) => val,
+                Err(_) => Self::const_new::<MAX_TOTAL_BLOCKED_POLLS>(),
+            }
         }
     }
 }
@@ -61,49 +80,78 @@ pub enum SyntheticStepPresence {
     Present,
 }
 
-impl SyntheticStepPresence {
-    /// Convert a boolean presence indicator into [`SyntheticStepPresence`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_present(present: bool) -> Self {
-        if present { Self::Present } else { Self::Absent }
+verin::verus! {
+    impl SyntheticStepPresence {
+        /// Convert a boolean presence indicator into [`SyntheticStepPresence`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_present(present: bool) -> (out: Self)
+            ensures
+                out == Self::Present <==> present,
+                out == Self::Absent <==> !present,
+        {
+            if present { Self::Present } else { Self::Absent }
+        }
+
+        /// Return `true` when this synthetic transition is present.
+        #[inline]
+        #[must_use]
+        pub const fn is_present(self) -> (out: bool)
+            ensures
+                out <==> self == Self::Present,
+        {
+            matches!(self, Self::Present)
+        }
     }
 
-    /// Return `true` when this synthetic transition is present.
-    #[inline]
-    #[must_use]
-    pub const fn is_present(self) -> bool {
-        matches!(self, Self::Present)
-    }
-}
-
-/// Error returned when a bounded plan summary collection exceeds its capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundedListError {
-    pub(super) actual: usize,
-    pub(super) max: usize,
-}
-
-impl BoundedListError {
-    /// Construct a bounded list error with observed and maximum item counts.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn new(actual: usize, max: usize) -> Self {
-        Self { actual, max }
+    /// Error returned when a bounded plan summary collection exceeds its capacity.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct BoundedListError {
+        pub(super) actual: usize,
+        pub(super) max: usize,
     }
 
-    /// Return the rejected item count.
-    #[inline]
-    #[must_use]
-    pub const fn actual(&self) -> usize {
-        self.actual
-    }
+    impl BoundedListError {
+        /// Ghost view of the rejected item count.
+        pub closed spec fn spec_actual(&self) -> usize {
+            self.actual
+        }
 
-    /// Return the maximum permitted item count.
-    #[inline]
-    #[must_use]
-    pub const fn max(&self) -> usize {
-        self.max
+        /// Ghost view of the maximum permitted item count.
+        pub closed spec fn spec_max(&self) -> usize {
+            self.max
+        }
+
+        /// Construct a bounded list error with observed and maximum item counts.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn new(actual: usize, max: usize) -> (out: Self)
+            ensures
+                out.spec_actual() == actual,
+                out.spec_max() == max,
+        {
+            Self { actual, max }
+        }
+
+        /// Return the rejected item count.
+        #[inline]
+        #[must_use]
+        pub const fn actual(&self) -> (out: usize)
+            ensures
+                out == self.spec_actual(),
+        {
+            self.actual
+        }
+
+        /// Return the maximum permitted item count.
+        #[inline]
+        #[must_use]
+        pub const fn max(&self) -> (out: usize)
+            ensures
+                out == self.spec_max(),
+        {
+            self.max
+        }
     }
 }
 

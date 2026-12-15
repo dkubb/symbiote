@@ -275,9 +275,9 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
     AllowlistProvenanceDescriptor {
         name: "UNVERIFIED_VERIN_CRATE_ALLOWLIST",
         source_file: "xtask/src/verify_checks/verin_verus.rs",
-        origin_task: "T-AUDIT-VERIN (commit 278de4ce)",
+        origin_task: "T-AUDIT-VERIN (commit 278de4ce, emptied in T-VERUS-REMAINING-CRATES-BURNDOWN)",
         enforcement_owner: "xtask verify (check_verin_crates_enable_verus) (active)",
-        revisit_when: "apps/symbiote and crates/symbiote-adapter-llm enable [package.metadata.verus] verify = true (shrinking ratchet fails automatically once stale)",
+        revisit_when: "keep permanently empty; remove only if historical allow-list ratchet test scaffolding is retired",
     },
     AllowlistProvenanceDescriptor {
         name: "COMPOSITION_ROOT_ALLOWLIST",

@@ -34,12 +34,20 @@ const _: () =
 impl CliOutputFormatVersion {
     /// Current machine-readable CLI output format version (`1`).
     pub const CURRENT: Self = Self::const_new::<1>();
+}
 
-    /// Return the underlying positive format version number (`1`).
-    #[inline]
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.as_inner().get()
+verin::verus! {
+    impl CliOutputFormatVersion {
+        /// Return the underlying positive format version number (`1`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                out == 1,
+        {
+            self.as_inner().get()
+        }
     }
 }
 

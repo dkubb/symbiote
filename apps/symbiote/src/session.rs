@@ -63,36 +63,49 @@ pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventCount(usize);
 
-/// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
-/// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
-pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS + 1;
+verin::verus! {
+    /// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
+    /// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
+    pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS + 1;
+
+    /// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ScopeRollupListError {
+        len: usize,
+    }
+
+    impl ScopeRollupListError {
+        /// Ghost view of the rejected [`ScopeRollup`] entry count.
+        pub closed spec fn spec_len(&self) -> usize {
+            self.len
+        }
+
+        /// Number of [`ScopeRollup`] entries supplied to [`ScopeRollupList::try_new`].
+        #[must_use]
+        #[inline]
+        pub const fn len(&self) -> (out: usize)
+            ensures
+                out == self.spec_len(),
+        {
+            self.len
+        }
+
+        /// Returns `true` when zero entries were supplied.
+        #[must_use]
+        #[inline]
+        pub const fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> self.spec_len() == 0,
+        {
+            self.len == 0
+        }
+    }
+}
 
 const _: () = assert!(
     *MaxTicks::const_new::<MAX_SESSION_TICKS>().as_inner() + 1 == MAX_SCOPE_ROLLUPS,
     "MAX_SCOPE_ROLLUPS must fit root scope plus one child scope per tick up to MaxTicks"
 );
-
-/// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScopeRollupListError {
-    len: usize,
-}
-
-impl ScopeRollupListError {
-    /// Number of [`ScopeRollup`] entries supplied to [`ScopeRollupList::try_new`].
-    #[must_use]
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` when zero entries were supplied.
-    #[must_use]
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
 
 impl fmt::Display for ScopeRollupListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,20 +257,52 @@ pub enum AppError {
     },
 }
 
-/// Process exit code returned on clean execution (`0`).
-pub const EXIT_CODE_SUCCESS: u8 = 0;
+verin::verus! {
+    /// Process exit code returned on clean execution (`0`).
+    pub const EXIT_CODE_SUCCESS: u8 = 0;
 
-/// Process exit code returned on permanent failure (`1`).
-pub const EXIT_CODE_FAILURE: u8 = 1;
+    /// Process exit code returned on permanent failure (`1`).
+    pub const EXIT_CODE_FAILURE: u8 = 1;
 
-/// Process exit code returned on CLI usage or parse errors (`2`).
-pub const EXIT_CODE_USAGE: u8 = 2;
+    /// Process exit code returned on CLI usage or parse errors (`2`).
+    pub const EXIT_CODE_USAGE: u8 = 2;
 
-/// Process exit code returned on resumable budget exhaustion (`3`).
-pub const EXIT_CODE_RESUMABLE_STOP: u8 = 3;
+    /// Process exit code returned on resumable budget exhaustion (`3`).
+    pub const EXIT_CODE_RESUMABLE_STOP: u8 = 3;
 
-/// Process exit code returned when stranded `InDoubt` jobs require `sym reconcile` (`4`).
-pub const EXIT_CODE_IN_DOUBT: u8 = 4;
+    /// Process exit code returned when stranded `InDoubt` jobs require `sym reconcile` (`4`).
+    pub const EXIT_CODE_IN_DOUBT: u8 = 4;
+
+    /// Formal proof that every CLI process exit code is pairwise distinct and
+    /// every error exit code is non-zero (`1..=4`).
+    proof fn lemma_exit_codes_distinct()
+        ensures
+            EXIT_CODE_SUCCESS == 0,
+            EXIT_CODE_FAILURE != EXIT_CODE_SUCCESS,
+            EXIT_CODE_USAGE != EXIT_CODE_SUCCESS,
+            EXIT_CODE_RESUMABLE_STOP != EXIT_CODE_SUCCESS,
+            EXIT_CODE_IN_DOUBT != EXIT_CODE_SUCCESS,
+            EXIT_CODE_FAILURE != EXIT_CODE_USAGE,
+            EXIT_CODE_FAILURE != EXIT_CODE_RESUMABLE_STOP,
+            EXIT_CODE_FAILURE != EXIT_CODE_IN_DOUBT,
+            EXIT_CODE_USAGE != EXIT_CODE_RESUMABLE_STOP,
+            EXIT_CODE_USAGE != EXIT_CODE_IN_DOUBT,
+            EXIT_CODE_RESUMABLE_STOP != EXIT_CODE_IN_DOUBT,
+    {
+    }
+
+    const fn budget_stop_exit_code(resumability: BudgetStopResumability) -> (out: u8)
+        ensures
+            resumability == BudgetStopResumability::Resumable <==> out == EXIT_CODE_RESUMABLE_STOP,
+            resumability == BudgetStopResumability::Transient <==> out == EXIT_CODE_FAILURE,
+            out != EXIT_CODE_SUCCESS,
+    {
+        match resumability {
+            BudgetStopResumability::Resumable => EXIT_CODE_RESUMABLE_STOP,
+            BudgetStopResumability::Transient => EXIT_CODE_FAILURE,
+        }
+    }
+}
 
 impl AppError {
     /// Return the stable POSIX process exit code for this [`AppError`].
@@ -271,22 +316,12 @@ impl AppError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Parse(_) => EXIT_CODE_USAGE,
-            Self::TickBudgetExceeded {
-                resumability: BudgetStopResumability::Resumable, ..
+            Self::TickBudgetExceeded { resumability, .. }
+            | Self::BlockedPollBudgetExceeded { resumability, .. } => {
+                budget_stop_exit_code(*resumability)
             }
-            | Self::BlockedPollBudgetExceeded {
-                resumability: BudgetStopResumability::Resumable,
-                ..
-            } => EXIT_CODE_RESUMABLE_STOP,
             Self::JobsInDoubt(_) => EXIT_CODE_IN_DOUBT,
-            Self::TickBudgetExceeded {
-                resumability: BudgetStopResumability::Transient, ..
-            }
-            | Self::BlockedPollBudgetExceeded {
-                resumability: BudgetStopResumability::Transient,
-                ..
-            }
-            | Self::Sim(_)
+            Self::Sim(_)
             | Self::Runtime(_)
             | Self::MissingConfig(_)
             | Self::InvalidConfig { .. }

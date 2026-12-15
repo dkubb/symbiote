@@ -12,6 +12,26 @@ default-run            = "sym"
 [package.metadata.symbiote]
 tier = 5
 
+[package.metadata.verus]
+verify = true
+
+[features]
+verus = [
+    "verin/verus",
+    "symbiote-adapter-cli/verus",
+    "symbiote-adapter-llm/verus",
+    "symbiote-atlas/verus",
+    "symbiote-context/verus",
+    "symbiote-event-log/verus",
+    "symbiote-kernel/verus",
+    "symbiote-petri/verus",
+    "symbiote-plan/verus",
+    "symbiote-runtime/verus",
+    "symbiote-scheduler/verus",
+    "symbiote-sim/verus",
+    "dep:vstd",
+]
+
 [[bin]]
 name = "sym"
 path = "src/main.rs"
@@ -48,6 +68,7 @@ symbiote-runtime     = { path = "../../crates/symbiote-runtime" }
 symbiote-scheduler   = { path = "../../crates/symbiote-scheduler" }
 symbiote-sim         = { path = "../../crates/symbiote-sim" }
 verin                = { workspace = true }
+vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }

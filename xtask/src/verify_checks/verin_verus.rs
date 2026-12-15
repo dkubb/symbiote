@@ -20,10 +20,11 @@ use super::verin_pin::parse_crate_verus_manifest;
 /// Inherited-debt allow-list of workspace packages using `#[verin::...]` macros
 /// that have not yet enabled `[package.metadata.verus] verify = true`.
 ///
-/// `origin_task`: `T-AUDIT-VERIN` (commit `278de4ce`).
-/// `Revisit when:` `apps/symbiote` enables `[package.metadata.verus] verify = true`
-/// (this shrinking ratchet fails automatically once any entry becomes stale).
-const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote"];
+/// `origin_task`: `T-AUDIT-VERIN` (commit `278de4ce`, emptied in
+/// `T-VERUS-REMAINING-CRATES-BURNDOWN`).
+/// `Revisit when:` keep permanently empty; remove only if historical allow-list
+/// ratchet test scaffolding is retired.
+const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &[];
 
 /// Enforce that every workspace crate or app defining `#[verin::domain]`,
 /// `#[verin::model]`, or `#[verin::closed_set]` enables Verus verification

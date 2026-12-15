@@ -66,19 +66,28 @@ pub enum CancelRequestState {
     Requested,
 }
 
-impl CancelRequestState {
-    /// Convert a boolean cancel flag into [`CancelRequestState`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_requested(requested: bool) -> Self {
-        if requested { Self::Requested } else { Self::None }
-    }
+verin::verus! {
+    impl CancelRequestState {
+        /// Convert a boolean cancel flag into [`CancelRequestState`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_requested(requested: bool) -> (out: Self)
+            ensures
+                out == Self::Requested <==> requested,
+                out == Self::None <==> !requested,
+        {
+            if requested { Self::Requested } else { Self::None }
+        }
 
-    /// Return `true` when cancellation was requested.
-    #[inline]
-    #[must_use]
-    pub const fn is_requested(self) -> bool {
-        matches!(self, Self::Requested)
+        /// Return `true` when cancellation was requested.
+        #[inline]
+        #[must_use]
+        pub const fn is_requested(self) -> (out: bool)
+            ensures
+                out <==> self == Self::Requested,
+        {
+            matches!(self, Self::Requested)
+        }
     }
 }
 
@@ -112,13 +121,28 @@ pub enum ContextLogTailHealth {
     Unknown,
 }
 
+verin::verus! {
+    impl ContextLogTailHealth {
+        #[inline]
+        #[must_use]
+        const fn from_log_tail_health(health: LogTailHealth) -> (out: Self)
+            ensures
+                health == LogTailHealth::Clean <==> out == Self::Clean,
+                health == LogTailHealth::TornTrailingLine <==> out == Self::TornTrailingLine,
+                out != Self::Missing && out != Self::Unknown,
+        {
+            match health {
+                LogTailHealth::Clean => Self::Clean,
+                LogTailHealth::TornTrailingLine => Self::TornTrailingLine,
+            }
+        }
+    }
+}
+
 impl From<LogTailHealth> for ContextLogTailHealth {
     #[inline]
     fn from(health: LogTailHealth) -> Self {
-        match health {
-            LogTailHealth::Clean => Self::Clean,
-            LogTailHealth::TornTrailingLine => Self::TornTrailingLine,
-        }
+        Self::from_log_tail_health(health)
     }
 }
 
