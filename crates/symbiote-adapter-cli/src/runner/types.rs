@@ -1,0 +1,822 @@
+//! Bounded command, exit, and timeout domain types for local CLI execution.
+
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::num::NonZeroU16;
+use core::ops::Deref;
+use core::str::FromStr;
+use core::time::Duration;
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View};
+
+/// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
+pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
+
+/// Maximum permitted per-job wall-clock timeout in seconds for local CLI processes (`3_600`).
+pub const MAX_CLI_TIMEOUT_SECS: u16 = 3_600;
+
+/// Bounded per-job wall-clock timeout in seconds for local CLI processes (`1..=3_600`).
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<CliTimeoutSecs>` carries zero size overhead.
+#[verin::domain(1..=3_600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliTimeoutSecs(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<CliTimeoutSecs>>() == core::mem::size_of::<u16>());
+
+impl CliTimeoutSecs {
+    /// Default bounded wall-clock timeout (`300s`).
+    pub const DEFAULT: Self = Self::const_new::<DEFAULT_CLI_TIMEOUT_SECS>();
+
+    /// Maximum bounded wall-clock timeout (`3_600s`).
+    pub const MAX: Self = Self::const_new::<MAX_CLI_TIMEOUT_SECS>();
+
+    /// Return the timeout as a [`Duration`].
+    #[inline]
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        Duration::from_secs(self.as_u16() as u64)
+    }
+}
+
+verin::verus! {
+    impl CliTimeoutSecs {
+        /// Return the underlying timeout duration in seconds (`1..=3_600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 3_600,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the timeout duration in milliseconds (`1_000..=3_600_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_millis(self) -> (out: u64)
+            ensures
+                out == (self@ as u64) * 1_000,
+                1_000 <= out && out <= 3_600_000,
+        {
+            (self.as_u16() as u64) * 1_000
+        }
+    }
+}
+
+impl Default for CliTimeoutSecs {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Maximum number of command-line arguments permitted in [`CommandArgs`].
+pub const MAX_COMMAND_ARGS: usize = 128;
+
+verin::verus! {
+    /// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`4 MiB`).
+    ///
+    /// Sized strictly above the worst-case escaped `curl -K -` stdin config
+    /// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
+    pub const MAX_COMMAND_STDIN_BYTES: usize = 4_194_304;
+
+    /// Formal proof that every valid [`symbiote_provider_contract::PromptText`] byte bound
+    /// fits within [`MAX_COMMAND_STDIN_BYTES`] so prompt-to-stdin conversion is
+    /// total and infallible.
+    pub proof fn lemma_prompt_bytes_fit_in_command_stdin()
+        ensures
+            symbiote_provider_contract::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+    {
+    }
+}
+
+const _: () = assert!(
+    symbiote_provider_contract::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+    "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
+);
+
+/// Maximum captured byte length permitted per child output stream (`4 MiB`).
+///
+/// Prevents an unbounded child writing infinite `stdout` or `stderr` from
+/// causing unbounded buffer allocation while draining background pipes.
+pub const MAX_PROCESS_OUTPUT_BYTES: usize = 4_194_304;
+
+#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CustomProgramName(String);
+
+#[derive(Debug, Clone)]
+enum ProgramNameRepr {
+    Builtin(&'static str),
+    Custom(CustomProgramName),
+}
+
+/// Typed error returned when constructing a [`ProgramName`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramNameError(String);
+
+impl fmt::Display for ProgramNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for ProgramNameError {}
+
+/// Validated non-empty single-line executable name or path (`1..=256` printable bytes).
+///
+/// Rejects empty, whitespace-only, oversized, and multi-line or control-character
+/// strings at construction time.
+#[derive(Clone)]
+pub struct ProgramName(ProgramNameRepr);
+
+impl ProgramName {
+    /// Built-in `PATH`-resolved Antigravity CLI executable (`"agy"`).
+    pub const AGY: Self = Self(ProgramNameRepr::Builtin("agy"));
+
+    /// Built-in `PATH`-resolved Codex CLI executable (`"codex"`).
+    pub const CODEX: Self = Self(ProgramNameRepr::Builtin("codex"));
+
+    /// Built-in `PATH`-resolved `curl` executable (`"curl"`).
+    pub const CURL: Self = Self(ProgramNameRepr::Builtin("curl"));
+
+    /// Validate `raw` and construct a [`ProgramName`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramNameError`] if `raw` is empty after ASCII trimming,
+    /// exceeds `256` bytes, or contains control characters or newlines.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ProgramNameError> {
+        CustomProgramName::try_new(raw.into())
+            .map(|validated| Self(ProgramNameRepr::Custom(validated)))
+            .map_err(|err| ProgramNameError(err.to_string()))
+    }
+
+    /// Borrow the validated executable name as `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            ProgramNameRepr::Builtin(name) => name,
+            ProgramNameRepr::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Debug for ProgramName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ProgramName").field(&self.as_str()).finish()
+    }
+}
+
+impl fmt::Display for ProgramName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for ProgramName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for ProgramName {}
+
+impl PartialOrd for ProgramName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProgramName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for ProgramName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl FromStr for ProgramName {
+    type Err = ProgramNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+impl TryFrom<&str> for ProgramName {
+    type Error = ProgramNameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::from_str(value)
+    }
+}
+
+impl serde::Serialize for ProgramName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProgramName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        CustomProgramName::deserialize(deserializer)
+            .map(|validated| Self(ProgramNameRepr::Custom(validated)))
+    }
+}
+
+impl schemars::JsonSchema for ProgramName {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ProgramName")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        CustomProgramName::json_schema(generator)
+    }
+}
+
+/// Validated non-empty single-line working directory path (`1..=4096` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkingDir(String);
+
+#[verin::domain(len(0..=128))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ValidCommandArgs(Vec<String>);
+
+/// Typed error returned when constructing [`CommandArgs`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandArgsError(String);
+
+impl fmt::Display for CommandArgsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for CommandArgsError {}
+
+/// Bounded sequence of command-line arguments (`0..=128` entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CommandArgs {
+    items: Vec<String>,
+}
+
+impl CommandArgs {
+    /// Construct an empty [`CommandArgs`] list.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Validate `args` against [`MAX_COMMAND_ARGS`] and construct [`CommandArgs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandArgsError`] if `args.len() > MAX_COMMAND_ARGS`.
+    pub fn try_new(args: Vec<String>) -> Result<Self, CommandArgsError> {
+        ValidCommandArgs::try_new(args)
+            .map(|validated| Self { items: validated.into_inner() })
+            .map_err(|err| CommandArgsError(err.to_string()))
+    }
+
+    /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
+    /// schema flag pair, an optional validated model, bounded
+    /// [`crate::provider::ExtraCliArgs`], and one tail argument.
+    ///
+    /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
+    #[must_use]
+    pub(crate) fn from_provider_parts<const PREFIX: usize>(
+        prefix: [&'static str; PREFIX],
+        schema_flag: Option<(&'static str, String)>,
+        model: Option<&symbiote_provider_contract::ModelName>,
+        extra: &crate::provider::ExtraCliArgs,
+        tail: String,
+    ) -> Self {
+        const {
+            assert!(
+                PREFIX + 4 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
+                "provider command arguments must fit within MAX_COMMAND_ARGS"
+            );
+        }
+        let mut items = Vec::with_capacity(PREFIX + 4 + extra.len() + 1);
+        items.extend(prefix.into_iter().map(str::to_owned));
+        if let Some((flag, schema)) = schema_flag {
+            items.push(flag.to_owned());
+            items.push(schema);
+        }
+        if let Some(model_name) = model {
+            items.push("--model".to_owned());
+            items.push(model_name.as_str().to_owned());
+        }
+        items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
+        items.push(tail);
+        Self { items }
+    }
+
+    /// Borrow the underlying argument slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.items
+    }
+}
+
+impl Deref for CommandArgs {
+    type Target = [String];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl serde::Serialize for CommandArgs {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.items.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CommandArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ValidCommandArgs::deserialize(deserializer)
+            .map(|validated| Self { items: validated.into_inner() })
+    }
+}
+
+impl schemars::JsonSchema for CommandArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommandArgs")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ValidCommandArgs::json_schema(generator)
+    }
+}
+
+#[verin::domain(bytes(0..=4_194_304))]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct ValidCommandStdin(String);
+
+impl fmt::Debug for ValidCommandStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ValidCommandStdin(<redacted {} bytes>)", self.as_str().len())
+    }
+}
+
+/// Typed error returned when constructing [`CommandStdin`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandStdinError(String);
+
+impl fmt::Display for CommandStdinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for CommandStdinError {}
+
+verin::verus! {
+    /// Bounded UTF-8 payload written to child process standard input (`0..=4_194_304` bytes).
+    ///
+    /// Redacts raw payload bytes in [`fmt::Debug`] and [`fmt::Display`] so stdin
+    /// secrets (such as `curl -K -` `Authorization` headers or prompt contents)
+    /// never leak into diagnostic formatting.
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CommandStdin {
+        inner: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CommandStdin {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.inner@)
+        }
+    }
+
+    impl CommandStdin {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            vstd::utf8::encode_utf8(self.inner@).len() <= MAX_COMMAND_STDIN_BYTES
+        }
+
+        /// Construct a [`CommandStdin`] from a validated [`ValidCommandStdin`].
+        fn from_valid(valid: ValidCommandStdin) -> (out: Self)
+            ensures
+                out@ == valid@,
+                out@.len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            let inner = valid.into_inner();
+            Self { inner }
+        }
+
+        /// Construct a [`CommandStdin`] infallibly from an owned validated
+        /// [`symbiote_provider_contract::PromptText`].
+        #[inline]
+        #[must_use]
+        pub fn from_owned_prompt(prompt: symbiote_provider_contract::PromptText) -> (out: Self)
+            ensures
+                out@ == prompt@,
+                1 <= out@.len() && out@.len() <= symbiote_provider_contract::MAX_PROMPT_BYTES,
+                out@.len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            proof {
+                lemma_prompt_bytes_fit_in_command_stdin();
+            }
+            let inner = prompt.into_inner();
+            Self { inner }
+        }
+
+        /// Borrow the underlying UTF-8 payload as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                vstd::utf8::encode_utf8(out@).len() <= MAX_COMMAND_STDIN_BYTES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+    }
+}
+
+impl Clone for CommandStdin {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl Default for CommandStdin {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl CommandStdin {
+    /// Construct an empty [`CommandStdin`] payload.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { inner: String::new() }
+    }
+
+    /// Validate `raw` against [`MAX_COMMAND_STDIN_BYTES`] and construct [`CommandStdin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandStdinError`] if `raw.len() > MAX_COMMAND_STDIN_BYTES`.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, CommandStdinError> {
+        ValidCommandStdin::try_new(raw.into())
+            .map(Self::from_valid)
+            .map_err(|err| CommandStdinError(err.to_string()))
+    }
+
+    /// Construct a [`CommandStdin`] infallibly by borrowing a validated
+    /// [`symbiote_provider_contract::PromptText`].
+    #[inline]
+    #[must_use]
+    pub fn from_prompt(prompt: &symbiote_provider_contract::PromptText) -> Self {
+        Self::from_owned_prompt(prompt.clone())
+    }
+}
+
+impl Deref for CommandStdin {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for CommandStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CommandStdin(<redacted {} bytes>)", self.inner.len())
+    }
+}
+
+impl fmt::Display for CommandStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted {} bytes>", self.inner.len())
+    }
+}
+
+impl FromStr for CommandStdin {
+    type Err = CommandStdinError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+impl From<symbiote_provider_contract::PromptText> for CommandStdin {
+    #[inline]
+    fn from(prompt: symbiote_provider_contract::PromptText) -> Self {
+        Self::from_owned_prompt(prompt)
+    }
+}
+
+impl From<&symbiote_provider_contract::PromptText> for CommandStdin {
+    #[inline]
+    fn from(prompt: &symbiote_provider_contract::PromptText) -> Self {
+        Self::from_prompt(prompt)
+    }
+}
+
+/// Child-process exit status code (`0..=255`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct ExitCode(u8);
+
+impl ExitCode {
+    /// Normal zero exit code (`0`).
+    pub const SUCCESS: Self = Self(0);
+
+    /// Construct an [`ExitCode`] from any `u8` (`0..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Construct an [`ExitCode`] at compile time (`0..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const N: u8>() -> Self {
+        Self(N)
+    }
+
+    /// Return the underlying `u8` exit code value.
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<u8> for ExitCode {
+    #[inline]
+    fn from(raw: u8) -> Self {
+        Self(raw)
+    }
+}
+
+impl fmt::Display for ExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Typed error returned when constructing a [`NonZeroExitCode`] from `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ZeroExitCodeError;
+
+impl fmt::Display for ZeroExitCodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("non-zero exit code must be in 1..=255")
+    }
+}
+
+impl core::error::Error for ZeroExitCodeError {}
+
+/// Non-zero child-process exit status code (`1..=255`).
+///
+/// Backed by [`core::num::NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<NonZeroExitCode>` has niche-optimized 1-byte size.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct NonZeroExitCode(core::num::NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<NonZeroExitCode>>() == core::mem::size_of::<u8>());
+
+impl NonZeroExitCode {
+    /// Construct a [`NonZeroExitCode`] infallibly from a [`core::num::NonZeroU8`].
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: core::num::NonZeroU8) -> Self {
+        Self(raw)
+    }
+
+    /// Construct a [`NonZeroExitCode`] at compile time (`1..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const N: u8>() -> Self {
+        const {
+            #[allow(
+                clippy::panic,
+                reason = "const-evaluated compile-time guard enforcing NonZeroExitCode in 1..=255"
+            )]
+            match core::num::NonZeroU8::new(N) {
+                Some(nz) => Self(nz),
+                None => core::panic!("NonZeroExitCode constant must be in 1..=255"),
+            }
+        }
+    }
+
+    /// Validate `raw` (`1..=255`) and construct a [`NonZeroExitCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ZeroExitCodeError`] when `raw == 0`.
+    #[inline]
+    pub const fn try_new(raw: u8) -> Result<Self, ZeroExitCodeError> {
+        match core::num::NonZeroU8::new(raw) {
+            Some(nz) => Ok(Self(nz)),
+            None => Err(ZeroExitCodeError),
+        }
+    }
+
+    /// Return the underlying non-zero `u8` exit code value (`1..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0.get()
+    }
+
+    /// Return the underlying [`core::num::NonZeroU8`] value.
+    #[inline]
+    #[must_use]
+    pub const fn as_non_zero(self) -> core::num::NonZeroU8 {
+        self.0
+    }
+}
+
+impl From<core::num::NonZeroU8> for NonZeroExitCode {
+    #[inline]
+    fn from(raw: core::num::NonZeroU8) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<NonZeroExitCode> for ExitCode {
+    #[inline]
+    fn from(code: NonZeroExitCode) -> Self {
+        Self(code.as_u8())
+    }
+}
+
+impl fmt::Display for NonZeroExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Unsuccessful child-process termination outcome separating non-zero exit codes from signal termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailedProcessExit {
+    /// Process exited normally with a non-zero [`NonZeroExitCode`] (`1..=255`).
+    Exited(NonZeroExitCode),
+    /// Process was terminated by an OS signal and produced no exit code.
+    Signaled,
+}
+
+impl FailedProcessExit {
+    /// Widen this failed termination outcome into a [`ProcessExit`].
+    #[inline]
+    #[must_use]
+    pub fn into_process_exit(self) -> ProcessExit {
+        match self {
+            Self::Exited(code) => ProcessExit::Exited(code.into()),
+            Self::Signaled => ProcessExit::Signaled,
+        }
+    }
+
+    /// Return the bounded [`NonZeroExitCode`] when exited normally, or `None` if signaled.
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(self) -> Option<NonZeroExitCode> {
+        match self {
+            Self::Exited(code) => Some(code),
+            Self::Signaled => None,
+        }
+    }
+}
+
+impl fmt::Display for FailedProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.into_process_exit().fmt(f)
+    }
+}
+
+/// Explicit child-process termination outcome separating normal exit codes from signal termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessExit {
+    /// Process exited normally with a bounded [`ExitCode`] (`0..=255`).
+    Exited(ExitCode),
+    /// Process was terminated by an OS signal and produced no exit code.
+    Signaled,
+}
+
+impl ProcessExit {
+    /// Normal zero-status completion (`ProcessExit::Exited(ExitCode::SUCCESS)`).
+    pub const SUCCESS: Self = Self::Exited(ExitCode::SUCCESS);
+
+    /// Return `true` if and only if the process exited cleanly with status `0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Exited(code) if code.as_u8() == 0)
+    }
+
+    /// Return the bounded [`ExitCode`] when the process exited normally, or `None` if signaled.
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(self) -> Option<ExitCode> {
+        match self {
+            Self::Exited(code) => Some(code),
+            Self::Signaled => None,
+        }
+    }
+
+    /// Narrow an unsuccessful [`ProcessExit`] into a [`FailedProcessExit`],
+    /// returning `None` for [`ProcessExit::SUCCESS`].
+    #[inline]
+    #[must_use]
+    pub fn into_failed(self) -> Option<FailedProcessExit> {
+        match self {
+            Self::Exited(code) => core::num::NonZeroU8::new(code.as_u8())
+                .map(|nz| FailedProcessExit::Exited(NonZeroExitCode::new(nz))),
+            Self::Signaled => Some(FailedProcessExit::Signaled),
+        }
+    }
+}
+
+impl fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited(code) => write!(f, "exit code {}", code.as_u8()),
+            Self::Signaled => f.write_str("terminated by signal"),
+        }
+    }
+}
+
+/// Specification for one local CLI process invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Validated executable name resolved via `PATH` or configured binary path.
+    pub program: ProgramName,
+    /// Bounded command-line arguments passed verbatim to the executable.
+    pub args: CommandArgs,
+    /// Bounded UTF-8 data written to child standard input before closing the pipe.
+    pub stdin: CommandStdin,
+    /// Optional validated working directory applied before spawning the child process.
+    pub working_dir: Option<WorkingDir>,
+}

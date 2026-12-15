@@ -1,0 +1,763 @@
+//! Injectable process runner, spawner, and process-control port traits.
+
+use core::fmt;
+use core::num::NonZeroU16;
+use std::io;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use crate::env_policy::ChildEnvPolicy;
+
+use super::containment::{
+    ConfirmedTermination, ContainmentTier, ProcessError, ProcessFailure, ProcessOutput,
+    SessionEscapeStatus,
+};
+use super::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
+use super::streams::{ChildOutputStream, ChildStdinStream};
+use super::types::{CliTimeoutSecs, CommandSpec, CommandStdin, MAX_CLI_TIMEOUT_SECS, ProcessExit};
+#[cfg(doc)]
+use super::{
+    FakeProcessRunner, OsManagedChild, OsProcessControl, SharedProcessRunner, StdProcessRunner,
+    ThreadedProcessHandle, ThreadedProcessSpawner,
+};
+
+pub(super) fn timeout_secs_for_budget_ms(
+    budget_ms: u64,
+    ceiling: Option<CliTimeoutSecs>,
+) -> CliTimeoutSecs {
+    let secs = u16::try_from(budget_ms.div_ceil(1_000).clamp(1, u64::from(MAX_CLI_TIMEOUT_SECS)))
+        .unwrap_or(MAX_CLI_TIMEOUT_SECS);
+    let derived = NonZeroU16::new(secs)
+        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
+        .unwrap_or(CliTimeoutSecs::MAX);
+    ceiling.map_or(derived, |cap| derived.min(cap))
+}
+
+/// Injectable seam for executing local CLI commands synchronously.
+pub trait ProcessRunner {
+    /// Execute `spec` synchronously and return its captured [`ProcessOutput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError>;
+
+    /// Return the runner's upper timeout ceiling, if it clamps per-invocation
+    /// timeouts.
+    ///
+    /// [`StdProcessRunner`] returns `Some(self.timeout())` so callers computing
+    /// durable submission deadlines match the runner's actual upper bound.
+    #[must_use]
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        None
+    }
+
+    /// Execute `spec` synchronously enforcing a per-invocation wall-clock `timeout`.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run`] for scripted runners.
+    /// [`StdProcessRunner`] overrides this to enforce `min(self.timeout(), timeout)`
+    /// via its injected [`ClockPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let _ = timeout;
+        self.run(spec)
+    }
+
+    /// Execute `spec` synchronously enforcing `timeout` tightened to `budget_ms`
+    /// milliseconds when `budget_ms` is shorter than `timeout.as_millis()`.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run_with_timeout`].
+    /// [`StdProcessRunner`] overrides this to enforce exact sub-second
+    /// remaining budgets propagated from durable submission deadlines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let _ = budget_ms;
+        self.run_with_timeout(spec, timeout)
+    }
+
+    /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
+    /// dispatch of `spec`.
+    ///
+    /// Defaults to cloning `self` and delegating to
+    /// [`ProcessRunner::prepare_threaded_with`] so stateless or
+    /// interior-synchronized runners (such as barrier-coordinated parallel
+    /// runners) execute concurrently without holding a shared lock across
+    /// blocking I/O. Value-stateful scripted runners such as
+    /// [`FakeProcessRunner`] override both methods to record `spec` and dequeue
+    /// the next scripted outcome on `self` before returning a single-use worker
+    /// runner.
+    #[must_use]
+    fn prepare_threaded(&mut self, spec: &CommandSpec) -> Self
+    where
+        Self: Clone,
+    {
+        let fallback = self.clone();
+        self.prepare_threaded_with(spec, fallback)
+    }
+
+    /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
+    /// dispatch of `spec`, given a pre-cloned `fallback` runner.
+    ///
+    /// Wrappers whose `Self: Clone` bound does not directly expose `R: Clone`
+    /// (such as `CurlHttpTransport<R>`) delegate here after cloning themselves
+    /// so stateful runners still advance their scripted queue while non-`Clone`
+    /// synchronous runners remain supported.
+    #[must_use]
+    fn prepare_threaded_with(&mut self, spec: &CommandSpec, fallback: Self) -> Self
+    where
+        Self: Sized,
+    {
+        let _ = spec;
+        fallback
+    }
+
+    /// Execute `spec` synchronously unless `cancelled` is already set.
+    ///
+    /// Defaults to checking `cancelled` before delegating to
+    /// [`ProcessRunner::run`]. Lock-serialized wrappers such as
+    /// [`SharedProcessRunner`] override this method to re-check `cancelled` after
+    /// acquiring the lock so cancelled work queued behind a busy runner never
+    /// starts once the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning or stream I/O fails.
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        self.run(spec).map(Some)
+    }
+
+    /// Execute `spec` synchronously with a per-invocation wall-clock `timeout`
+    /// unless `cancelled` is already set.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run_cancellable`] so custom
+    /// runners that override `run_cancellable` preserve their cancellation
+    /// checks across timed dispatches. Runners enforcing per-call timeouts
+    /// (such as [`StdProcessRunner`]) override both `run_with_timeout` and
+    /// `run_cancellable_with_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        let _ = timeout;
+        self.run_cancellable(spec, cancelled)
+    }
+
+    /// Execute `spec` synchronously with `timeout` tightened to `budget_ms`
+    /// milliseconds unless `cancelled` is already set.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run_cancellable_with_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        let _ = budget_ms;
+        self.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
+
+    /// Execute `spec` synchronously with optional `timeout`, exact millisecond
+    /// `budget_ms`, and cooperative `cancelled` flag, returning any still-live
+    /// child handle atomically alongside [`ProcessError`] across any lock boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when termination could not be
+    /// confirmed synchronously.
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        if budget_ms == Some(0) {
+            let limit = timeout.or_else(|| self.max_timeout()).unwrap_or(CliTimeoutSecs::DEFAULT);
+            return Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }));
+        }
+        let result = match (cancelled, timeout, budget_ms) {
+            (Some(flag), Some(limit), Some(ms)) => {
+                self.run_cancellable_with_budget(spec, limit, ms, flag)
+            }
+            (Some(flag), None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.run_cancellable_with_budget(spec, limit, ms, flag)
+            }
+            (Some(flag), Some(limit), None) => self.run_cancellable_with_timeout(spec, limit, flag),
+            (Some(flag), None, None) => self.run_cancellable(spec, flag),
+            (None, Some(limit), Some(ms)) => self.run_with_budget(spec, limit, ms).map(Some),
+            (None, None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.run_with_budget(spec, limit, ms).map(Some)
+            }
+            (None, Some(limit), None) => self.run_with_timeout(spec, limit).map(Some),
+            (None, None, None) => self.run(spec).map(Some),
+        };
+        result.map_err(ProcessFailure::from_error)
+    }
+
+    /// Execute `spec` synchronously under an explicit scoped [`ChildEnvPolicy`],
+    /// optional `timeout`, exact millisecond `budget_ms`, and cooperative
+    /// `cancelled` flag.
+    ///
+    /// Defaults to ignoring `env_policy` and delegating to
+    /// [`ProcessRunner::run_with_stop_handle`] for custom scripted runners.
+    /// [`StdProcessRunner`], [`SharedProcessRunner`], and [`FakeProcessRunner`]
+    /// override this to enforce or record the scoped `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when termination could not be
+    /// confirmed synchronously.
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let _ = env_policy;
+        self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+    }
+}
+
+/// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessStopStatus {
+    /// Execution is confirmed terminated and reaped with captured output and
+    /// its sealed [`ConfirmedTermination`] witness.
+    ConfirmedWithOutput {
+        /// Captured child process output.
+        output: ProcessOutput,
+        /// Sealed proof witness confirming termination completed.
+        termination: ConfirmedTermination,
+    },
+    /// Execution is confirmed terminated and reaped without usable output
+    /// (for example, already terminated by timeout or cancellation), carrying
+    /// its sealed [`ConfirmedTermination`] witness.
+    ConfirmedStopped(ConfirmedTermination),
+    /// Execution is still running.
+    StillRunning,
+    /// Termination state could not be confirmed; callers must retain capacity conservatively.
+    Inconclusive,
+}
+
+impl ProcessStopStatus {
+    /// Construct [`Self::ConfirmedWithOutput`] carrying a witness minted from a
+    /// completed [`ProcessOutput`] and its [`ContainmentTier`].
+    #[inline]
+    #[must_use]
+    pub const fn confirmed_with_output(output: ProcessOutput) -> Self {
+        let tier = output.containment_tier;
+        Self::ConfirmedWithOutput {
+            output,
+            termination: ConfirmedTermination::from_output_reaped(tier),
+        }
+    }
+
+    /// Return `true` when termination has been confirmed with a sealed
+    /// [`ConfirmedTermination`] witness.
+    #[inline]
+    #[must_use]
+    pub const fn is_confirmed(&self) -> bool {
+        matches!(self, Self::ConfirmedWithOutput { .. } | Self::ConfirmedStopped(_))
+    }
+
+    /// Return the sealed [`ConfirmedTermination`] witness when termination is
+    /// confirmed, or `None` while still running or inconclusive.
+    #[inline]
+    #[must_use]
+    pub const fn termination(&self) -> Option<ConfirmedTermination> {
+        match self {
+            Self::ConfirmedWithOutput { termination, .. } | Self::ConfirmedStopped(termination) => {
+                Some(*termination)
+            }
+            Self::StillRunning | Self::Inconclusive => None,
+        }
+    }
+
+    /// Consume this status and return its captured [`ProcessOutput`], if any.
+    #[inline]
+    #[must_use]
+    pub fn into_output(self) -> Option<ProcessOutput> {
+        match self {
+            Self::ConfirmedWithOutput { output, .. } => Some(output),
+            Self::ConfirmedStopped(_) | Self::StillRunning | Self::Inconclusive => None,
+        }
+    }
+}
+
+/// Injectable handle to a running child process supporting non-blocking
+/// completion polling and real termination on cooperative cancellation.
+pub trait SpawnedProcess: Send {
+    /// Poll whether the child process has terminated without blocking.
+    ///
+    /// Returns `Ok(None)` while the process is still executing, or
+    /// `Ok(Some(output))` once it has exited and its captured streams are ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if polling the exit status or draining streams fails.
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError>;
+
+    /// Terminate the executing child process (idempotent once terminated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if terminating the child fails unexpectedly.
+    fn kill(&mut self) -> Result<(), ProcessError>;
+
+    /// Non-destructively probe whether this handle's underlying execution has
+    /// confirmed termination, without issuing additional kill signals.
+    ///
+    /// Defaults to delegating to [`Self::try_wait`], mapping `Ok(Some(output))`
+    /// to [`ProcessStopStatus::ConfirmedWithOutput`], `Ok(None)` to
+    /// [`ProcessStopStatus::StillRunning`], and `Err(_)` to
+    /// [`ProcessStopStatus::Inconclusive`]. Handles whose [`Self::try_wait`]
+    /// enforces deadlines via kill signals or reports errors after confirmed
+    /// reaping override this method so parked polling never issues extra kills
+    /// and recognizes already-reaped termination cleanly.
+    #[must_use]
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        match self.try_wait() {
+            Ok(Some(output)) => ProcessStopStatus::confirmed_with_output(output),
+            Ok(None) => ProcessStopStatus::StillRunning,
+            Err(_) => ProcessStopStatus::Inconclusive,
+        }
+    }
+
+    /// Transfer ownership of an auxiliary execution resource (such as a
+    /// temporary schema file guard) to the background execution lifetime when
+    /// cancellation does not wait synchronously for execution to stop.
+    ///
+    /// Handles that terminate execution synchronously on [`SpawnedProcess::kill`]
+    /// return `Some(resource)` so the caller retains it until exit or reap.
+    /// Background-thread handles such as [`ThreadedProcessHandle`] move
+    /// `resource` into the worker thread and return `None` so it stays alive
+    /// until the worker thread finishes.
+    fn retain_resource(
+        &mut self,
+        resource: Box<dyn core::any::Any + Send>,
+    ) -> Option<Box<dyn core::any::Any + Send>> {
+        Some(resource)
+    }
+}
+
+/// Owned dynamic [`SpawnedProcess`] wrapper with a concrete nominal type for
+/// RTI source indexing and heterogeneous unconfirmed-stop retention.
+pub struct BoxedSpawnedProcess(Box<dyn SpawnedProcess>);
+
+impl BoxedSpawnedProcess {
+    /// Wrap a boxed [`SpawnedProcess`] trait object in a concrete handle type.
+    #[inline]
+    #[must_use]
+    pub fn new(inner: Box<dyn SpawnedProcess>) -> Self {
+        Self(inner)
+    }
+}
+
+impl fmt::Debug for BoxedSpawnedProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoxedSpawnedProcess").finish_non_exhaustive()
+    }
+}
+
+impl SpawnedProcess for BoxedSpawnedProcess {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.0.try_wait()
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.0.kill()
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        self.0.poll_stop_status()
+    }
+
+    fn retain_resource(
+        &mut self,
+        resource: Box<dyn core::any::Any + Send>,
+    ) -> Option<Box<dyn core::any::Any + Send>> {
+        self.0.retain_resource(resource)
+    }
+}
+
+/// Injectable non-blocking seam for spawning concurrent local CLI processes.
+pub trait ProcessSpawner {
+    /// Concrete [`SpawnedProcess`] handle returned for each spawned command.
+    type Handle: SpawnedProcess;
+
+    /// Return the spawner's upper timeout ceiling, if it clamps per-invocation
+    /// timeouts.
+    ///
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so
+    /// callers computing durable deadlines match the spawner's actual ceiling.
+    #[must_use]
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        None
+    }
+
+    /// Spawn `spec` without blocking on process completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable or setting up pipes fails.
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError>;
+
+    /// Spawn `spec` without blocking while enforcing a per-invocation wall-clock `timeout`.
+    ///
+    /// Defaults to delegating to [`ProcessSpawner::spawn`] for scripted spawners.
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so the
+    /// spawned handle enforces `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable or setting up pipes fails.
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        let _ = timeout;
+        self.spawn(spec)
+    }
+
+    /// Spawn `spec` without blocking while enforcing `timeout` tightened to
+    /// `budget_ms` milliseconds when `budget_ms` is shorter than
+    /// `timeout.as_millis()`.
+    ///
+    /// Defaults to delegating to [`ProcessSpawner::spawn_with_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable, setting up pipes,
+    /// or budget validation fails.
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        let _ = budget_ms;
+        self.spawn_with_timeout(spec, timeout)
+    }
+
+    /// Spawn `spec` without blocking using optional `timeout` and exact
+    /// millisecond `budget_ms`, returning any still-live child handle
+    /// atomically alongside [`ProcessError`] if initialization cleanup fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when initialization cleanup
+    /// leaves an unconfirmed child running.
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        if budget_ms == Some(0) {
+            let limit = timeout.or_else(|| self.max_timeout()).unwrap_or(CliTimeoutSecs::DEFAULT);
+            return Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }));
+        }
+        let result = match (timeout, budget_ms) {
+            (Some(limit), Some(ms)) => self.spawn_with_budget(spec, limit, ms),
+            (None, Some(ms)) => {
+                let limit = timeout_secs_for_budget_ms(ms, self.max_timeout());
+                self.spawn_with_budget(spec, limit, ms)
+            }
+            (Some(limit), None) => self.spawn_with_timeout(spec, limit),
+            (None, None) => self.spawn(spec),
+        };
+        result.map_err(ProcessFailure::from_error)
+    }
+
+    /// Spawn `spec` without blocking under an explicit scoped [`ChildEnvPolicy`],
+    /// optional `timeout`, and exact millisecond `budget_ms`.
+    ///
+    /// Defaults to ignoring `env_policy` and delegating to
+    /// [`ProcessSpawner::spawn_with_stop_handle`] for custom scripted spawners.
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so the
+    /// spawned child inherits only variables permitted by `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessFailure`] carrying the [`ProcessError`] and any
+    /// retained [`BoxedSpawnedProcess`] handle when initialization cleanup
+    /// leaves an unconfirmed child running.
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        let _ = env_policy;
+        self.spawn_with_stop_handle(spec, timeout, budget_ms)
+    }
+}
+
+pub(super) fn is_allowed_child_env_key(key: &std::ffi::OsStr, policy: &ChildEnvPolicy) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    policy.allows_raw_name(name)
+}
+
+pub(super) fn build_std_command(spec: &CommandSpec, policy: &ChildEnvPolicy) -> Command {
+    build_std_command_with_env(spec, policy, std::env::vars_os())
+}
+
+pub(super) fn build_std_command_with_env<I>(
+    spec: &CommandSpec,
+    policy: &ChildEnvPolicy,
+    parent_env: I,
+) -> Command
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut command = Command::new(spec.program.as_str());
+    let _ = command
+        .env_clear()
+        .args(spec.args.as_slice())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in parent_env {
+        if is_allowed_child_env_key(&key, policy) {
+            let _ = command.env(key, value);
+        }
+    }
+    if let Some(dir) = &spec.working_dir {
+        let _ = command.current_dir(dir.as_str());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let _ = command.process_group(0);
+    }
+    command
+}
+
+/// Injectable handle to one spawned child process under [`StdProcessRunner`].
+///
+/// Abstracts leader polling, reaping, process-group signaling, and group
+/// membership probes so deterministic simulators can inject exact OS
+/// process-control faults across clock and scheduler interleavings.
+pub trait ManagedChildPort: Send {
+    /// Non-destructively poll whether the direct child leader is still running,
+    /// has exited as an unreaped zombie, or was already reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if inspecting the leader process state fails.
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus>;
+
+    /// Attempt a non-blocking reap of the direct child leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if reaping the child process fails.
+    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
+
+    /// Send a termination signal to the child's managed process group.
+    ///
+    /// Returning [`GroupKillOutcome::PermissionDenied`] triggers a
+    /// [`Self::probe_group_has_only_zombies`] inspection so macOS/XNU
+    /// zombie-only `EPERM` responses can be distinguished from living
+    /// unkillable members.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if issuing the process-group kill fails.
+    fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome>;
+
+    /// Send a direct termination signal to the child leader itself.
+    ///
+    /// Invoked after [`GroupKillOutcome::Signaled`] and
+    /// [`GroupKillOutcome::NoSuchProcessGroup`] so a child that left its
+    /// original process group is still terminated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if signaling the direct child fails.
+    fn kill_direct_child(&mut self) -> io::Result<()>;
+
+    /// Probe whether every remaining member of the child's process group is a
+    /// zombie (including the unreaped leader) after
+    /// [`GroupKillOutcome::PermissionDenied`].
+    ///
+    /// Defaults to `Ok(false)` (fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if inspecting the process group fails.
+    fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Probe whether live members remain in the child's managed process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if probing the process group fails or is
+    /// inconclusive.
+    fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+        Ok(GroupProbeStatus::NoLiveMembers)
+    }
+
+    /// Probe whether the process group is completely absent after reaping the
+    /// direct child leader under [`GroupProbeStatus::RestrictedVisibility`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the absence probe fails or is inconclusive.
+    fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    /// Return `true` if dropping an active handle whose synchronous kill fails
+    /// should hand the child to a background orphan-reaper thread.
+    ///
+    /// Real OS child handles return `true`; deterministic in-memory simulator
+    /// handles override this to `false` so dropping unreapable simulated
+    /// handles never spawns real-clock background threads.
+    #[must_use]
+    fn adopt_orphan_on_drop(&self) -> bool {
+        true
+    }
+
+    /// Return the [`ContainmentTier`] enforced for this spawned child process.
+    ///
+    /// Defaults fail-closed to [`ContainmentTier::ProcessGroupOnly`].
+    #[must_use]
+    fn containment_tier(&self) -> ContainmentTier {
+        ContainmentTier::ProcessGroupOnly
+    }
+
+    /// Return the observed [`SessionEscapeStatus`] for this child process.
+    ///
+    /// Defaults fail-closed to [`SessionEscapeStatus::Contained`] when
+    /// [`Self::containment_tier`] is [`ContainmentTier::FullContainment`], and
+    /// [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] otherwise.
+    #[must_use]
+    fn session_escape_status(&self) -> SessionEscapeStatus {
+        match self.containment_tier() {
+            ContainmentTier::FullContainment => SessionEscapeStatus::Contained,
+            ContainmentTier::ProcessGroupOnly => SessionEscapeStatus::UnverifiedProcessGroupOnly,
+        }
+    }
+
+    /// Finalize containment teardown (such as removing an empty Linux delegated
+    /// cgroup v2 leaf directory) after termination and leader reaping complete.
+    ///
+    /// Defaults to `Ok(())` for process-group-only child handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if containment teardown fails.
+    fn finalize_containment(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Injectable process-control seam under [`StdProcessRunner`].
+///
+/// Abstracts child spawning and stream pump initialization while reusing
+/// [`StdProcessRunner`]'s exact deadline, drain, group-kill, reap, and
+/// init-cleanup state machines.
+pub trait ProcessControlPort {
+    /// Concrete [`ManagedChildPort`] handle returned by [`Self::spawn_child`].
+    type Child: ManagedChildPort + Send + 'static;
+
+    /// Return the [`ContainmentTier`] enforced for children spawned by this port.
+    ///
+    /// Defaults fail-closed to [`ContainmentTier::ProcessGroupOnly`].
+    #[must_use]
+    fn containment_tier(&self) -> ContainmentTier {
+        ContainmentTier::ProcessGroupOnly
+    }
+
+    /// Spawn a child process for `spec` under scoped `env_policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if spawning the executable fails.
+    fn spawn_child(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+    ) -> io::Result<Self::Child>;
+
+    /// Initialize standard-input delivery for `child` using `stdin`.
+    ///
+    /// When `stdin` is empty, implementations should close the child's standard
+    /// input pipe immediately and return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-input delivery fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stdin(
+        &mut self,
+        child: &mut Self::Child,
+        stdin: &CommandStdin,
+    ) -> io::Result<Option<ChildStdinStream>>;
+
+    /// Initialize standard-output capture for `child`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-output capture fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
+
+    /// Initialize standard-error capture for `child`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if initializing standard-error capture fails;
+    /// callers clean up `child` via the bounded init-abort path.
+    fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
+}
