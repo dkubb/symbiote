@@ -21,7 +21,7 @@ mod routing;
 mod sdlc;
 
 pub use crate::action::{
-    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
+    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
 pub use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
@@ -30,7 +30,7 @@ pub use crate::combinators::{
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
     sequence_place_count, with_terminal_branch,
 };
-pub use crate::id::{PatternId, PatternVersion};
+pub use crate::id::{ModelName, PatternId, PatternVersion};
 #[cfg(feature = "serde")]
 pub use crate::pattern::PatternSerializeError;
 #[cfg(feature = "schemars")]

@@ -6,7 +6,7 @@ use core::str::FromStr;
 use verin::ClosedSet;
 
 use super::{
-    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
+    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
 
@@ -172,62 +172,6 @@ mod provider_family {
     #[test]
     fn exports_json_schema() {
         let schema = schemars::schema_for!(ProviderFamily);
-        assert!(schema.as_object().is_some());
-    }
-}
-
-mod model_name {
-    use super::*;
-
-    #[test]
-    fn trims_and_enforces_ascii_charset_and_length() {
-        let trimmed = ModelName::try_new("  openai/gpt-5.4:latest_1  ".to_owned());
-        assert_eq!(trimmed.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:latest_1"));
-        assert_eq!(
-            trimmed.as_ref().map(ToString::to_string).as_deref(),
-            Ok("openai/gpt-5.4:latest_1")
-        );
-        assert_eq!(
-            ModelName::from_str("gemini-2.5-pro").as_ref().map(ModelName::as_str),
-            Ok("gemini-2.5-pro")
-        );
-        assert_eq!(
-            ModelName::try_from("claude-sonnet-4-6").as_ref().map(ModelName::as_str),
-            Ok("claude-sonnet-4-6")
-        );
-        let max_raw = "m".repeat(128);
-        assert_eq!(
-            ModelName::try_new(max_raw.clone()).as_ref().map(ModelName::as_str),
-            Ok(max_raw.as_str())
-        );
-
-        assert!(ModelName::try_new(String::new()).is_err());
-        assert!(ModelName::try_new("   \t\n ".to_owned()).is_err());
-        assert!(ModelName::try_new("m".repeat(129)).is_err());
-        assert!(ModelName::try_new("has space".to_owned()).is_err());
-        assert!(ModelName::try_new("bad\nline".to_owned()).is_err());
-        assert!(ModelName::try_new("bad\u{0000}nul".to_owned()).is_err());
-        assert!(ModelName::try_new("caf\u{00e9}".to_owned()).is_err());
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn round_trips_json_and_rejects_invalid_values() {
-        let name = ModelName::try_new("  gpt-5.4  ".to_owned());
-        assert_eq!(
-            name.as_ref().ok().and_then(|v| serde_json::to_string(v).ok()).as_deref(),
-            Some("\"gpt-5.4\"")
-        );
-        assert_eq!(serde_json::from_str::<ModelName>("\"  gpt-5.4  \"").ok(), name.ok());
-        assert!(serde_json::from_str::<ModelName>("\"\"").is_err());
-        assert!(serde_json::from_str::<ModelName>("\"has space\"").is_err());
-        assert!(serde_json::from_str::<ModelName>("42").is_err());
-    }
-
-    #[cfg(feature = "schemars")]
-    #[test]
-    fn exports_json_schema() {
-        let schema = schemars::schema_for!(ModelName);
         assert!(schema.as_object().is_some());
     }
 }

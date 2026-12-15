@@ -83,17 +83,8 @@ pub enum ProviderFamily {
     AntigravityCli,
 }
 
-/// Validated model identifier paired with a [`ProviderFamily`] on a `ModelRoute`.
-///
-/// Trims leading and trailing ASCII whitespace on construction and permits `1`
-/// to `128` ASCII bytes from `[A-Za-z0-9._:/-]`.
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=128),
-    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModelName(String);
+/// Canonical validated model identifier paired with a [`ProviderFamily`] on a `ModelRoute`.
+pub use crate::id::ModelName;
 
 /// Bounded positive LLM token budget in `1..=2_000_000` backed by [`NonZeroU32`].
 ///

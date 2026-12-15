@@ -22,6 +22,18 @@ pub struct PatternId(String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PatternVersion(u16);
 
+/// Validated model identifier submitted to local CLI, `OpenResponses`, or routed providers.
+///
+/// Trims leading and trailing ASCII whitespace on construction and permits `1`
+/// to `128` ASCII bytes from `[A-Za-z0-9._:/-]`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelName(String);
+
 verin::verus! {
     impl PatternId {
         /// Return the first ASCII byte of this validated [`PatternId`].

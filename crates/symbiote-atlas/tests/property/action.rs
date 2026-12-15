@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use verin::ClosedSet;
 
 use super::{
-    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
+    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
 
@@ -81,34 +81,6 @@ mod provider_family {
         #[test]
         fn arbitrary_values_are_valid_closed_set_members(family in any::<ProviderFamily>()) {
             prop_assert_eq!(ProviderFamily::parse(family.as_str()), Ok(family));
-        }
-    }
-}
-
-mod model_name {
-    use super::*;
-
-    proptest! {
-        #[test]
-        fn try_new_matches_trimmed_charset_and_length(raw in "[a-zA-Z0-9._:/ \\t-]{0,140}") {
-            let trimmed = raw.trim_ascii().to_owned();
-            let expected_ok = !trimmed.is_empty()
-                && trimmed.len() <= 128
-                && trimmed.bytes().all(is_identifier_byte);
-            let result = ModelName::try_new(raw);
-            prop_assert_eq!(result.is_ok(), expected_ok);
-            if let Ok(name) = result {
-                prop_assert_eq!(name.as_str(), trimmed.as_str());
-            }
-        }
-    }
-
-    #[cfg(feature = "proptest")]
-    proptest! {
-        #[test]
-        fn arbitrary_values_satisfy_model_name_bounds(name in any::<ModelName>()) {
-            prop_assert!(!name.as_str().is_empty());
-            prop_assert!(name.as_str().len() <= 128);
         }
     }
 }

@@ -2,7 +2,7 @@ use alloc::borrow::ToOwned;
 
 use proptest::prelude::*;
 
-use super::{PatternId, PatternVersion};
+use super::{ModelName, PatternId, PatternVersion};
 
 mod pattern_id {
     use super::*;
@@ -60,6 +60,38 @@ mod pattern_version {
                 let expected = raw.checked_add(1).and_then(|n| PatternVersion::try_new(n).ok());
                 prop_assert_eq!(version.ok().map(PatternVersion::next_version), Some(expected));
             }
+        }
+    }
+}
+
+mod model_name {
+    use super::*;
+
+    fn is_identifier_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+    }
+
+    proptest! {
+        #[test]
+        fn try_new_matches_trimmed_charset_and_length(raw in "[a-zA-Z0-9._:/ \\t-]{0,140}") {
+            let trimmed = raw.trim_ascii().to_owned();
+            let expected_ok = !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed.bytes().all(is_identifier_byte);
+            let result = ModelName::try_new(raw);
+            prop_assert_eq!(result.is_ok(), expected_ok);
+            if let Ok(name) = result {
+                prop_assert_eq!(name.as_str(), trimmed.as_str());
+            }
+        }
+    }
+
+    #[cfg(feature = "proptest")]
+    proptest! {
+        #[test]
+        fn arbitrary_values_satisfy_model_name_bounds(name in any::<ModelName>()) {
+            prop_assert!(!name.as_str().is_empty());
+            prop_assert!(name.as_str().len() <= 128);
         }
     }
 }
