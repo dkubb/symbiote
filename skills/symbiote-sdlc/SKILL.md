@@ -241,6 +241,13 @@ and apply the triad according to task maturity and boundary criticality:
   readers, or callers share the same invariant?"* Prefer fixing the
   representation (landing the tighter type and fix atomically) over layering a
   point runtime check onto a loose type, and update every twin together.
+- **Convention-preserving refactor gate**: whenever a refactoring establishes a
+  reusable tooling, library, or structural distinction (such as `regex-lite`
+  over hand-rolled scanners, structured parsers over text matching, or
+  workspace test layout), capture that rule in `spec/PREFERENCES.md` (with
+  `origin_task`, `enforcement_owner`, and `Revisit when:` provenance) or a
+  mechanical gate before closing the task so fresh subagents inherit it in
+  pre-context and do not regress to the replaced pattern.
 - **Verify every artifact class (active-vs-planned honesty)**: whenever adding
   or modifying any artifact (code, spec, glossary, skill, doc, or config), ask
   *"How do we verify this deterministically?"* Encode mechanical invariants
@@ -347,5 +354,8 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Every bug fix answered the representation-and-twins gate (preferring a
   tighter type, closed set, typestate, or Verus invariant over a point runtime
   check and auditing twin stores, readers, and callers).
+- Every refactoring that introduced a reusable tooling, library, or structural
+  distinction captured it in `spec/PREFERENCES.md` (with provenance) or a
+  mechanical gate so fresh subagents do not regress to the replaced pattern.
 - Product changes and SDLC/SOP changes stayed separate. No worker self-approved
   a policy or gate relaxation.

@@ -131,7 +131,10 @@ background (`daas`: seek perspectives that challenge shared assumptions):
   audit the parsing hierarchy in `spec/PREFERENCES.md` (structured parser over
   regex, `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops
   once `T-REFACTOR-XTASK-REGEX-LITE` lands, and `regex-review` rules for
-  explicit ASCII classes, anchoring, and bounds).
+  explicit ASCII classes, anchoring, and bounds). For any refactoring that
+  establishes a reusable convention, check that the distinction is captured in
+  `spec/PREFERENCES.md` (with provenance) or a mechanical gate so subsequent
+  commits do not regress.
 - **Advisory output, immediate plan capture, and pre-publication barrier**:
   reviewers return prioritized, evidence-backed findings, counterexamples, and
   questions rather than silently changing code or taking control of `plan.yaml`.
