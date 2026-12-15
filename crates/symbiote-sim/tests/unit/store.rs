@@ -287,6 +287,13 @@ mod faulty_event_log_store {
             self.inner.send_cancel(job);
         }
 
+        fn producer_provenance(
+            &self,
+            job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            self.inner.producer_provenance(job)
+        }
+
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             self.injected.pop_front().or_else(|| self.inner.poll_report())
         }

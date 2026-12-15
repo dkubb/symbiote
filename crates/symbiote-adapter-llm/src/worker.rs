@@ -8,12 +8,12 @@ use symbiote_provider_contract::{
     PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
 };
 use symbiote_runtime::{
-    ArtifactDigest, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant,
-    ProducerDescriptor, ProviderName, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
+    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, ProducerProvenance,
+    ProviderName, RecordedProducer, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
     WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
-use crate::config::{OpenResponsesConfig, TimeoutSecs};
+use crate::config::{OpenResponsesConfig, SystemInstructions, TimeoutSecs};
 use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
@@ -46,16 +46,30 @@ fn build_open_responses_http_request(
     Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
 }
 
-fn build_open_responses_producer_descriptor(
+fn build_open_responses_producer_provenance(
     config: &OpenResponsesConfig,
     catalog_ids: &[PatternId],
     job: &DispatchedJob<String>,
-) -> Option<ProducerDescriptor> {
-    let prompt =
+) -> ProducerProvenance {
+    let Ok(provider) = ProviderName::try_new("openresponses".to_owned()) else {
+        return ProducerProvenance::Synthetic;
+    };
+    let user_prompt =
         render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::OpenAiStrict);
-    let provider = ProviderName::try_new("openresponses".to_owned()).ok()?;
-    let instruction_digest = ArtifactDigest::from_bytes(prompt.as_bytes()).ok()?;
-    Some(ProducerDescriptor::new(provider, Some(config.model.clone()), instruction_digest))
+    let standing_instructions =
+        config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
+    let outbound_prompt = serde_json::json!({
+        "instructions": config.instructions.as_ref().map(SystemInstructions::as_str),
+        "input": user_prompt,
+    })
+    .to_string()
+    .into_bytes();
+    ProducerProvenance::Recorded(RecordedProducer::new(
+        provider,
+        Some(config.model.clone()),
+        standing_instructions,
+        Some(outbound_prompt),
+    ))
 }
 
 const fn map_transport_error(error: &TransportError) -> FailureKind {
@@ -462,8 +476,8 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
-        build_open_responses_producer_descriptor(&self.config, &self.catalog_ids, job)
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        build_open_responses_producer_provenance(&self.config, &self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -1065,8 +1079,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
-        build_open_responses_producer_descriptor(&self.config, &self.catalog_ids, job)
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        build_open_responses_producer_provenance(&self.config, &self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

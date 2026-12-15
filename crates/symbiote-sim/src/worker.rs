@@ -5,13 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use symbiote_atlas::{ModelName, PatternId, sequence};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    ArtifactDigest, CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId,
-    ScopeInstanceId,
+    CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
 };
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, ProducerDescriptor, ProducerPatternRef, ProviderName,
-    SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    DispatchedJob, ExpansionProposal, ProducerPatternRef, ProducerProvenance, ProviderName,
+    RecordedProducer, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
     WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
@@ -794,28 +793,38 @@ impl WorkerPort<String> for SimWorker {
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
-        let provider = ProviderName::try_new("sim".to_owned()).ok()?;
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        let Ok(provider) = ProviderName::try_new("sim".to_owned()) else {
+            return ProducerProvenance::Synthetic;
+        };
         let model = ModelName::try_new("sim-model-v1".to_owned()).ok();
         let cap = *job.input.capability();
-        let mut payload = format!(
-            "scope={}|transition={}|capability={}",
-            job.scope.into_inner(),
-            job.transition.into_inner(),
-            cap.into_inner()
-        );
-        for item in job.input.context().items() {
-            payload.push('|');
-            payload.push_str(item);
+        let instruction_bytes =
+            format!("sim-policy-v1:capability={}", cap.into_inner()).into_bytes();
+
+        let items = job.input.context().items();
+        let mut prompt_bytes = Vec::with_capacity(64 + items.len() * 16);
+        prompt_bytes.extend_from_slice(b"sim-prompt-v1\0");
+        prompt_bytes.extend_from_slice(&job.scope.into_inner().to_be_bytes());
+        prompt_bytes.extend_from_slice(&job.transition.into_inner().to_be_bytes());
+        prompt_bytes.extend_from_slice(&cap.into_inner().to_be_bytes());
+        let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        prompt_bytes.extend_from_slice(&item_count.to_be_bytes());
+        for item in items {
+            let bytes = item.as_bytes();
+            let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            prompt_bytes.extend_from_slice(&byte_len.to_be_bytes());
+            prompt_bytes.extend_from_slice(bytes);
         }
-        let instruction_digest = ArtifactDigest::from_bytes(payload.as_bytes()).ok()?;
-        let mut descriptor = ProducerDescriptor::new(provider, model, instruction_digest);
+
+        let mut recorded =
+            RecordedProducer::new(provider, model, Some(instruction_bytes), Some(prompt_bytes));
         if let Some(ExpansionProposal::PatternRef { id, version: Some(version) }) =
             self.behaviors.get(&cap).and_then(|behavior| behavior.expansion.as_ref())
         {
-            descriptor = descriptor.with_pattern(ProducerPatternRef::new(id.clone(), *version));
+            recorded = recorded.with_pattern(ProducerPatternRef::new(id.clone(), *version));
         }
-        Some(descriptor)
+        ProducerProvenance::Recorded(recorded)
     }
 }
 

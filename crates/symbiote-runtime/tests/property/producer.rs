@@ -4,9 +4,8 @@ use symbiote_kernel::ArtifactDigest;
 
 #[cfg(feature = "serde")]
 use super::ProducerDescriptorLookup;
-use super::{ProducerDescriptor, ProducerPatternRef, ProviderName};
-#[cfg(feature = "serde")]
-use crate::artifact_store::InMemoryArtifactStore;
+use super::{ProducerDescriptor, ProducerPatternRef, ProviderName, RecordedProducer};
+use crate::artifact_store::{ArtifactLookup, ArtifactStore, InMemoryArtifactStore};
 
 mod provider_name {
     use super::*;
@@ -41,15 +40,18 @@ mod producer_descriptor {
             fn encodes_any_valid_descriptor_canonically_and_matches_serde(
                 provider_raw in "[a-z0-9_-]{1,32}",
                 model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,48}"),
-                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=128),
+                instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=128)),
+                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=128)),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,32}", 1u16..=65535u16)),
             ) {
-                if let (Ok(provider), Ok(instr_digest)) = (
-                    ProviderName::try_new(provider_raw),
-                    ArtifactDigest::from_bytes(&prompt_bytes),
-                ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
-                    let mut desc = ProducerDescriptor::new(provider, model, instr_digest);
+                    let instr_digest =
+                        instr_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
+                    let prompt_digest =
+                        prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
+                    let mut desc =
+                        ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
                         && let (Ok(pat_id), Ok(pat_ver)) =
                             (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
@@ -79,7 +81,7 @@ mod producer_descriptor {
     #[cfg(feature = "serde")]
     mod load_from {
         use super::*;
-        use crate::{ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError};
+        use crate::{ArtifactStatus, ArtifactStoreError};
 
         struct CorruptStore {
             digest: ArtifactDigest,
@@ -102,19 +104,22 @@ mod producer_descriptor {
 
         proptest! {
             #[test]
-            fn resolves_stored_descriptors_and_classifies_unavailable_tampered_future_and_invalid(
+            fn resolves_stored_descriptors_and_classifies_unavailable_corrupted_future_and_invalid(
                 provider_raw in "[a-z0-9_-]{1,24}",
                 model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
-                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
+                instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
                 future_ver in 3u16..=20u16,
             ) {
-                if let (Ok(provider), Ok(instr_digest)) = (
-                    ProviderName::try_new(provider_raw),
-                    ArtifactDigest::from_bytes(&prompt_bytes),
-                ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
-                    let mut desc = ProducerDescriptor::new(provider, model, instr_digest);
+                    let instr_digest =
+                        instr_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
+                    let prompt_digest =
+                        prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
+                    let mut desc =
+                        ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
                         && let (Ok(pat_id), Ok(pat_ver)) =
                             (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
@@ -164,6 +169,103 @@ mod producer_descriptor {
                             ProducerDescriptorLookup::InvalidPayload(_)
                         );
                         prop_assert!(is_invalid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod recorded_producer {
+    use super::*;
+
+    mod to_descriptor {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn derives_exact_digests_matching_input_bytes(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
+                instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
+            ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
+                    let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
+                    let mut recorded = RecordedProducer::new(
+                        provider.clone(),
+                        model.clone(),
+                        instr_bytes.clone(),
+                        prompt_bytes.clone(),
+                    );
+                    let mut expected = ProducerDescriptor::new(
+                        provider,
+                        model,
+                        instr_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok()),
+                        prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok()),
+                    );
+                    if let Some((pat_raw, ver_raw)) = pattern_opt
+                        && let (Ok(pat_id), Ok(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                    {
+                        let pat = ProducerPatternRef::new(pat_id, pat_ver);
+                        recorded = recorded.with_pattern(pat.clone());
+                        expected = expected.with_pattern(pat);
+                    }
+                    prop_assert_eq!(recorded.to_descriptor().ok(), Some(expected));
+                }
+            }
+        }
+    }
+
+    mod store_in {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn persists_all_present_artifacts_and_descriptor_canonically(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
+                instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
+            ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
+                    let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
+                    let mut recorded = RecordedProducer::new(
+                        provider,
+                        model,
+                        instr_bytes.clone(),
+                        prompt_bytes.clone(),
+                    );
+                    if let Some((pat_raw, ver_raw)) = pattern_opt
+                        && let (Ok(pat_id), Ok(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                    {
+                        recorded = recorded.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
+                    }
+
+                    let mut store = InMemoryArtifactStore::new();
+                    let stored = recorded.store_in(&mut store);
+                    prop_assert!(stored.is_ok());
+                    if let (Ok(digest), Ok(expected_desc)) = (stored, recorded.to_descriptor()) {
+                        prop_assert_eq!(Some(digest.clone()), expected_desc.content_digest().ok());
+                        if let (Some(bytes), Some(instr_d)) =
+                            (instr_bytes, expected_desc.instruction_digest())
+                        {
+                            prop_assert_eq!(store.get(instr_d), ArtifactLookup::Available(bytes));
+                        }
+                        if let (Some(bytes), Some(prompt_d)) =
+                            (prompt_bytes, expected_desc.prompt_digest())
+                        {
+                            prop_assert_eq!(store.get(prompt_d), ArtifactLookup::Available(bytes));
+                        }
+                        #[cfg(feature = "serde")]
+                        prop_assert_eq!(
+                            ProducerDescriptor::load_from(&store, &digest),
+                            ProducerDescriptorLookup::Available(expected_desc)
+                        );
                     }
                 }
             }

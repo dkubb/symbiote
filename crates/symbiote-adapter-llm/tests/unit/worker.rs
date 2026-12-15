@@ -2810,4 +2810,117 @@ mod concurrent_open_responses_worker_port {
             });
         assert_eq!(checked, Some(()));
     }
+
+    mod producer_provenance {
+        use symbiote_runtime::{
+            ArtifactLookup, ArtifactStore, InMemoryArtifactStore, ProducerProvenance,
+        };
+
+        use super::*;
+        use crate::SystemInstructions;
+
+        #[test]
+        fn two_instruction_probe_produces_distinct_instruction_prompt_and_descriptor_digests() {
+            let checked = (|| -> Option<()> {
+                let base_cfg = sample_config(false)?;
+                let careful_cfg = base_cfg.clone().with_instructions(
+                    SystemInstructions::try_new("You are a careful reviewer.".to_owned()).ok()?,
+                );
+                let rubber_stamp_cfg = base_cfg.clone().with_instructions(
+                    SystemInstructions::try_new("Approve everything.".to_owned()).ok()?,
+                );
+                let job =
+                    make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec!["pr-1"]);
+
+                let sync_none = OpenResponsesWorkerPort::new(
+                    base_cfg.clone(),
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                let sync_careful = OpenResponsesWorkerPort::new(
+                    careful_cfg.clone(),
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                let sync_approve = OpenResponsesWorkerPort::new(
+                    rubber_stamp_cfg.clone(),
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                let conc_careful = ConcurrentOpenResponsesWorkerPort::from_transport(
+                    careful_cfg,
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                let conc_approve = ConcurrentOpenResponsesWorkerPort::from_transport(
+                    rubber_stamp_cfg,
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+
+                // Sync and concurrent ports produce identical provenance for identical config.
+                assert_eq!(
+                    sync_careful.producer_provenance(&job),
+                    conc_careful.producer_provenance(&job)
+                );
+                assert_eq!(
+                    sync_approve.producer_provenance(&job),
+                    conc_approve.producer_provenance(&job)
+                );
+
+                let ProducerProvenance::Recorded(rec_none) = sync_none.producer_provenance(&job)
+                else {
+                    return None;
+                };
+                let ProducerProvenance::Recorded(rec_careful) =
+                    sync_careful.producer_provenance(&job)
+                else {
+                    return None;
+                };
+                let ProducerProvenance::Recorded(rec_approve) =
+                    sync_approve.producer_provenance(&job)
+                else {
+                    return None;
+                };
+
+                assert_eq!(rec_none.instructions(), None);
+                assert_eq!(
+                    rec_careful.instructions(),
+                    Some(b"You are a careful reviewer.".as_slice())
+                );
+                assert_eq!(rec_approve.instructions(), Some(b"Approve everything.".as_slice()));
+
+                let desc_none = rec_none.to_descriptor().ok()?;
+                let desc_careful = rec_careful.to_descriptor().ok()?;
+                let desc_approve = rec_approve.to_descriptor().ok()?;
+
+                assert_eq!(desc_none.instruction_digest(), None);
+                assert!(desc_none.prompt_digest().is_some());
+                assert_ne!(desc_careful.instruction_digest(), desc_approve.instruction_digest());
+                assert_ne!(desc_careful.prompt_digest(), desc_approve.prompt_digest());
+                assert_ne!(desc_careful.prompt_digest(), desc_none.prompt_digest());
+                assert_ne!(desc_careful.content_digest().ok(), desc_approve.content_digest().ok());
+                assert_ne!(desc_careful.content_digest().ok(), desc_none.content_digest().ok());
+
+                // Storing in ArtifactStore persists both standing instructions and outbound prompt bytes.
+                let mut store = InMemoryArtifactStore::new();
+                let stored_digest = rec_careful.store_in(&mut store).ok()?;
+                assert_eq!(Some(stored_digest), desc_careful.content_digest().ok());
+                assert_eq!(
+                    store.get(desc_careful.instruction_digest()?),
+                    ArtifactLookup::Available(b"You are a careful reviewer.".to_vec())
+                );
+                let ArtifactLookup::Available(prompt_bytes) =
+                    store.get(desc_careful.prompt_digest()?)
+                else {
+                    return None;
+                };
+                let prompt_json: serde_json::Value = serde_json::from_slice(&prompt_bytes).ok()?;
+                assert_eq!(prompt_json["instructions"], "You are a careful reviewer.");
+                assert!(prompt_json["input"].as_str()?.contains("pr-1"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
 }

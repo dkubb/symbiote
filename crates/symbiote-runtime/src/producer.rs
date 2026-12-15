@@ -97,13 +97,15 @@ impl ProducerPatternRef {
 }
 
 /// Bounded, content-addressed `ProducerDescriptor` naming the provider, optional
-/// [`ModelName`], instruction [`ArtifactDigest`], and optional versioned
+/// [`ModelName`], optional standing instruction policy [`ArtifactDigest`],
+/// optional rendered outbound prompt [`ArtifactDigest`], and optional versioned
 /// [`ProducerPatternRef`] stored in [`ArtifactStore`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProducerDescriptor {
     provider: ProviderName,
     model: Option<ModelName>,
-    instruction_digest: ArtifactDigest,
+    instruction_digest: Option<ArtifactDigest>,
+    prompt_digest: Option<ArtifactDigest>,
     pattern: Option<ProducerPatternRef>,
 }
 
@@ -114,9 +116,10 @@ impl ProducerDescriptor {
     pub const fn new(
         provider: ProviderName,
         model: Option<ModelName>,
-        instruction_digest: ArtifactDigest,
+        instruction_digest: Option<ArtifactDigest>,
+        prompt_digest: Option<ArtifactDigest>,
     ) -> Self {
-        Self { provider, model, instruction_digest, pattern: None }
+        Self { provider, model, instruction_digest, prompt_digest, pattern: None }
     }
 
     /// Attach an exact versioned [`ProducerPatternRef`] to this [`ProducerDescriptor`].
@@ -141,11 +144,18 @@ impl ProducerDescriptor {
         self.model.as_ref()
     }
 
-    /// Borrow the content-addressed instruction [`ArtifactDigest`].
+    /// Borrow the optional standing instruction policy [`ArtifactDigest`].
     #[inline]
     #[must_use]
-    pub const fn instruction_digest(&self) -> &ArtifactDigest {
-        &self.instruction_digest
+    pub const fn instruction_digest(&self) -> Option<&ArtifactDigest> {
+        self.instruction_digest.as_ref()
+    }
+
+    /// Borrow the optional rendered outbound prompt [`ArtifactDigest`].
+    #[inline]
+    #[must_use]
+    pub const fn prompt_digest(&self) -> Option<&ArtifactDigest> {
+        self.prompt_digest.as_ref()
     }
 
     /// Borrow the optional versioned [`ProducerPatternRef`].
@@ -163,12 +173,17 @@ impl ProducerDescriptor {
     /// or without the `serde` feature enabled.
     #[must_use]
     pub fn encode_canonical_json(&self) -> Vec<u8> {
-        let mut out = String::with_capacity(192);
+        let mut out = String::with_capacity(256);
         let _ = write!(out, r#"{{"format_version":2,"provider":"{}""#, self.provider.as_str());
         if let Some(model) = &self.model {
             let _ = write!(out, r#","model":"{}""#, model.as_str());
         }
-        let _ = write!(out, r#","instruction_digest":"{}""#, self.instruction_digest.as_str());
+        if let Some(instruction_digest) = &self.instruction_digest {
+            let _ = write!(out, r#","instruction_digest":"{}""#, instruction_digest.as_str());
+        }
+        if let Some(prompt_digest) = &self.prompt_digest {
+            let _ = write!(out, r#","prompt_digest":"{}""#, prompt_digest.as_str());
+        }
         if let Some(pattern) = &self.pattern {
             let _ = write!(
                 out,
@@ -206,6 +221,156 @@ impl ProducerDescriptor {
     }
 }
 
+/// External producer provenance inputs persisted content-addressed into [`ArtifactStore`]
+/// before `Coordinator` admits `Command::SubmitJob`.
+///
+/// Pairing the provider, optional [`ModelName`], optional standing instruction
+/// policy bytes, optional rendered outbound prompt bytes, and optional versioned
+/// [`ProducerPatternRef`] guarantees by construction that every `instruction_digest`
+/// and `prompt_digest` recorded on [`ProducerDescriptor`] matches the exact artifact
+/// bytes persisted in [`ArtifactStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordedProducer {
+    provider: ProviderName,
+    model: Option<ModelName>,
+    instructions: Option<Vec<u8>>,
+    prompt: Option<Vec<u8>>,
+    pattern: Option<ProducerPatternRef>,
+}
+
+impl RecordedProducer {
+    /// Construct a [`RecordedProducer`] without a `Pattern` reference.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        provider: ProviderName,
+        model: Option<ModelName>,
+        instructions: Option<Vec<u8>>,
+        prompt: Option<Vec<u8>>,
+    ) -> Self {
+        Self { provider, model, instructions, prompt, pattern: None }
+    }
+
+    /// Attach an exact versioned [`ProducerPatternRef`] to this [`RecordedProducer`].
+    #[inline]
+    #[must_use]
+    pub fn with_pattern(mut self, pattern: ProducerPatternRef) -> Self {
+        self.pattern = Some(pattern);
+        self
+    }
+
+    /// Borrow the validated [`ProviderName`].
+    #[inline]
+    #[must_use]
+    pub const fn provider(&self) -> &ProviderName {
+        &self.provider
+    }
+
+    /// Borrow the optional canonical [`ModelName`].
+    #[inline]
+    #[must_use]
+    pub const fn model(&self) -> Option<&ModelName> {
+        self.model.as_ref()
+    }
+
+    /// Borrow the optional standing instruction policy bytes.
+    #[inline]
+    #[must_use]
+    pub fn instructions(&self) -> Option<&[u8]> {
+        self.instructions.as_deref()
+    }
+
+    /// Borrow the optional rendered outbound prompt bytes.
+    #[inline]
+    #[must_use]
+    pub fn prompt(&self) -> Option<&[u8]> {
+        self.prompt.as_deref()
+    }
+
+    /// Borrow the optional versioned [`ProducerPatternRef`].
+    #[inline]
+    #[must_use]
+    pub const fn pattern(&self) -> Option<&ProducerPatternRef> {
+        self.pattern.as_ref()
+    }
+
+    /// Derive the deterministic [`ProducerDescriptor`] corresponding to these
+    /// provenance inputs without mutating any [`ArtifactStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn to_descriptor(&self) -> Result<ProducerDescriptor, ArtifactDigestError> {
+        let instruction_digest = match &self.instructions {
+            Some(bytes) => Some(ArtifactDigest::from_bytes(bytes)?),
+            None => None,
+        };
+        let prompt_digest = match &self.prompt {
+            Some(bytes) => Some(ArtifactDigest::from_bytes(bytes)?),
+            None => None,
+        };
+        let mut descriptor = ProducerDescriptor::new(
+            self.provider.clone(),
+            self.model.clone(),
+            instruction_digest,
+            prompt_digest,
+        );
+        if let Some(pattern) = &self.pattern {
+            descriptor = descriptor.with_pattern(pattern.clone());
+        }
+        Ok(descriptor)
+    }
+
+    /// Persist optional standing instruction bytes, optional rendered outbound
+    /// prompt bytes, and the resulting canonical [`ProducerDescriptor`] JSON into
+    /// `artifacts` before job submission, returning the descriptor's content-addressed
+    /// [`ArtifactDigest`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ArtifactStoreError`] if persisting instructions, prompt, or
+    /// the descriptor fails.
+    pub fn store_in<A: ArtifactStore>(
+        &self,
+        artifacts: &mut A,
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
+        let instruction_digest = match &self.instructions {
+            Some(bytes) => Some(artifacts.put(bytes)?),
+            None => None,
+        };
+        let prompt_digest = match &self.prompt {
+            Some(bytes) => Some(artifacts.put(bytes)?),
+            None => None,
+        };
+        let mut descriptor = ProducerDescriptor::new(
+            self.provider.clone(),
+            self.model.clone(),
+            instruction_digest,
+            prompt_digest,
+        );
+        if let Some(pattern) = &self.pattern {
+            descriptor = descriptor.with_pattern(pattern.clone());
+        }
+        descriptor.store_in(artifacts)
+    }
+}
+
+/// Closed producer provenance classification returned by
+/// [`crate::WorkerPort::producer_provenance`].
+///
+/// Forces every [`crate::WorkerPort`] to distinguish external producer dispatches
+/// carrying durable instruction/prompt artifacts from synthetic or local steps
+/// requiring no external producer descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProducerProvenance {
+    /// External producer dispatch whose standing instructions, rendered prompt,
+    /// and canonical [`ProducerDescriptor`] must be persisted in [`ArtifactStore`]
+    /// before admitting `Command::SubmitJob`.
+    Recorded(RecordedProducer),
+    /// Synthetic, local, or unrouted execution with no external producer artifacts.
+    Synthetic,
+}
+
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,7 +380,10 @@ struct ProducerDescriptorWire {
     provider: ProviderName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<ModelName>,
-    instruction_digest: ArtifactDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction_digest: Option<ArtifactDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_digest: Option<ArtifactDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pattern: Option<ProducerPatternRef>,
 }
@@ -228,6 +396,7 @@ impl ProducerDescriptorWire {
             provider: desc.provider.clone(),
             model: desc.model.clone(),
             instruction_digest: desc.instruction_digest.clone(),
+            prompt_digest: desc.prompt_digest.clone(),
             pattern: desc.pattern.clone(),
         }
     }
@@ -238,6 +407,7 @@ impl ProducerDescriptorWire {
             provider: self.provider,
             model: self.model,
             instruction_digest: self.instruction_digest,
+            prompt_digest: self.prompt_digest,
             pattern: self.pattern,
         }
     }

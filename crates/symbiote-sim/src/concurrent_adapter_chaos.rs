@@ -263,11 +263,11 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow_mut().bind_session(binding)
     }
 
-    fn producer_descriptor(
+    fn producer_provenance(
         &self,
         job: &DispatchedJob<String>,
-    ) -> Option<symbiote_runtime::ProducerDescriptor> {
-        self.0.borrow().producer_descriptor(job)
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.0.borrow().producer_provenance(job)
     }
 }
 

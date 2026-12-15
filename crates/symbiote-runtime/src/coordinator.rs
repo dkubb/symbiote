@@ -1828,11 +1828,11 @@ where
             capability: *input.capability(),
         });
         let dispatched = DispatchedJob { job_id, scope, transition, input, deadline_epoch_ms };
-        let producer_descriptor_id = match self.worker.producer_descriptor(&dispatched) {
-            Some(descriptor) => {
-                Some(descriptor.store_in(&mut self.artifacts).map_err(RuntimeError::Artifact)?)
+        let producer_descriptor_id = match self.worker.producer_provenance(&dispatched) {
+            crate::producer::ProducerProvenance::Recorded(recorded) => {
+                Some(recorded.store_in(&mut self.artifacts).map_err(RuntimeError::Artifact)?)
             }
-            None => None,
+            crate::producer::ProducerProvenance::Synthetic => None,
         };
         let accepted = self.apply_coordinator_command(Command::SubmitJob {
             job: job_id,

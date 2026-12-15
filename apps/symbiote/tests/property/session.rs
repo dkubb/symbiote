@@ -106,6 +106,13 @@ mod execute_session_with_worker {
     }
 
     impl WorkerPort<String> for PropDelayedWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
             let note = if *job.input.capability() == CAP_PLAN {
                 self.plan_note.clone()

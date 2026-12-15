@@ -348,7 +348,12 @@ fn job_producer_json(producer: &JobProducerProvenance) -> (Option<&str>, Value) 
                     "status": "available",
                     "provider": descriptor.provider().as_str(),
                     "model": descriptor.model().map(symbiote_atlas::ModelName::as_str),
-                    "instruction_digest": descriptor.instruction_digest().as_str(),
+                    "instruction_digest": descriptor
+                        .instruction_digest()
+                        .map(symbiote_kernel::ArtifactDigest::as_str),
+                    "prompt_digest": descriptor
+                        .prompt_digest()
+                        .map(symbiote_kernel::ArtifactDigest::as_str),
                     "pattern": pattern,
                 }),
             )
@@ -438,6 +443,12 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
                 let _ = write!(out, " producer={}", descriptor.provider().as_str());
                 if let Some(model) = descriptor.model() {
                     let _ = write!(out, "/{}", model.as_str());
+                }
+                if let Some(instruction_digest) = descriptor.instruction_digest() {
+                    let _ = write!(out, " instruction_digest={}", instruction_digest.as_str());
+                }
+                if let Some(prompt_digest) = descriptor.prompt_digest() {
+                    let _ = write!(out, " prompt_digest={}", prompt_digest.as_str());
                 }
                 if let Some(pattern) = descriptor.pattern() {
                     let _ = write!(

@@ -439,6 +439,13 @@ mod execute_session_with_worker {
     struct RejectingWorker;
 
     impl WorkerPort<String> for RejectingWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
             Err(WorkerError::DispatchRejected("offline".to_owned()))
         }
@@ -463,6 +470,13 @@ mod execute_session_with_worker {
     }
 
     impl WorkerPort<String> for DelayedWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
             let job_id = job.job_id;
             let note = if *job.input.capability() == CAP_PLAN {
@@ -518,6 +532,13 @@ mod execute_session_with_worker {
     }
 
     impl WorkerPort<String> for StuckWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
             self.pending.push_back(WorkerReport::Started { job: job.job_id });
             self.pending.push_back(WorkerReport::Succeeded {
@@ -865,6 +886,13 @@ mod execute_session_with_worker {
     }
 
     impl WorkerPort<String> for ForkToExitWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
             let cap = *job.input.capability();
             let (delta, expansion) = if cap == CAP_PLAN {

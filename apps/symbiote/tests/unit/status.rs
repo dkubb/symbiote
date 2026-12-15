@@ -182,6 +182,13 @@ impl ScriptedStatusWorker {
 }
 
 impl WorkerPort<String> for ScriptedStatusWorker {
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         Ok(())

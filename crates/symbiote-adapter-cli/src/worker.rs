@@ -10,8 +10,8 @@ use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
-    ArtifactDigest, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant,
-    ProducerDescriptor, ProviderName, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
+    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, ProducerProvenance,
+    ProviderName, RecordedProducer, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
     WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
@@ -907,17 +907,22 @@ fn prepare_cli_job(
     prepare_cli_job_with_route(config, catalog_ids, &route, job)
 }
 
-fn build_cli_producer_descriptor(
+fn build_cli_producer_provenance(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
-) -> Option<ProducerDescriptor> {
+) -> ProducerProvenance {
     let route = resolve_cli_route(task_router, job);
     let instructions = match &route {
-        ResolvedCliRoute::Synthetic(_) | ResolvedCliRoute::UnroutedFailClosed => return None,
+        ResolvedCliRoute::Synthetic(_) | ResolvedCliRoute::UnroutedFailClosed => {
+            return ProducerProvenance::Synthetic;
+        }
         ResolvedCliRoute::Cli(Some(cli_route)) => cli_route.instructions(),
         ResolvedCliRoute::Cli(None) => None,
+    };
+    let Ok(provider) = ProviderName::try_new(config.provider.as_str().to_owned()) else {
+        return ProducerProvenance::Synthetic;
     };
     let prompt = render_routed_job_prompt_for_profile(
         job,
@@ -925,9 +930,13 @@ fn build_cli_producer_descriptor(
         instructions,
         config.provider.schema_profile(),
     );
-    let provider = ProviderName::try_new(config.provider.as_str().to_owned()).ok()?;
-    let instruction_digest = ArtifactDigest::from_bytes(prompt.as_bytes()).ok()?;
-    Some(ProducerDescriptor::new(provider, config.model.clone(), instruction_digest))
+    let standing_instructions = instructions.map(|text| text.as_str().as_bytes().to_vec());
+    ProducerProvenance::Recorded(RecordedProducer::new(
+        provider,
+        config.model.clone(),
+        standing_instructions,
+        Some(prompt.into_bytes()),
+    ))
 }
 
 fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
@@ -1440,8 +1449,8 @@ impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> 
         Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
-        build_cli_producer_descriptor(&self.config, &self.catalog_ids, &self.task_router, job)
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        build_cli_producer_provenance(&self.config, &self.catalog_ids, &self.task_router, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -2146,8 +2155,8 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
-        build_cli_producer_descriptor(&self.config, &self.catalog_ids, &self.task_router, job)
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        build_cli_producer_provenance(&self.config, &self.catalog_ids, &self.task_router, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

@@ -150,6 +150,13 @@ impl WorkerPort<String> for ReconcileWorker {
         self.binding = Some(binding);
         Ok(())
     }
+
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
 }
 
 const fn is_reconcilable_phase(phase: JobPhase) -> bool {

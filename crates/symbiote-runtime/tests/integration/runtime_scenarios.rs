@@ -50,6 +50,13 @@ impl WorkerPort<String> for ScriptedWorker {
         self.cancelled.push(job);
     }
 
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.reports.pop_front()
     }
@@ -1701,6 +1708,13 @@ impl WorkerPort<String> for DurableAckWorker {
         self.cancelled.push(job);
     }
 
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         if let Some(report) = self.unacked.take() {
             return Some(report);
@@ -1982,6 +1996,13 @@ fn rt_19_owned_in_doubt_job_rejects_retry_evidence_and_retry_job() {
         }
 
         fn send_cancel(&mut self, _job: JobId) {}
+
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
 
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             self.reports.pop_front()
@@ -2518,6 +2539,13 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
 
     fn send_cancel(&mut self, job: JobId) {
         let _ = self.cancelled.insert(job);
+    }
+
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -4531,6 +4559,13 @@ mod durable_persistence_scenarios {
 
         fn send_cancel(&mut self, _: JobId) {}
 
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             None
         }
@@ -5936,6 +5971,12 @@ impl WorkerPort<String> for OwningInnerWorker {
     fn send_cancel(&mut self, job: JobId) {
         self.inner.send_cancel(job);
     }
+    fn producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.inner.producer_provenance(job)
+    }
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.inner.poll_report()
     }
@@ -6564,7 +6605,7 @@ fn rt_28_durable_runtime_files_write_v2_load_v0_v1_v2_fixtures_and_reject_future
 }
 
 struct ProvenanceWorker {
-    descriptor: symbiote_runtime::ProducerDescriptor,
+    recorded: symbiote_runtime::RecordedProducer,
     dispatched: Vec<JobId>,
 }
 
@@ -6580,12 +6621,50 @@ impl WorkerPort<String> for ProvenanceWorker {
         None
     }
 
-    fn producer_descriptor(
+    fn producer_provenance(
         &self,
         _job: &DispatchedJob<String>,
-    ) -> Option<symbiote_runtime::ProducerDescriptor> {
-        Some(self.descriptor.clone())
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Recorded(self.recorded.clone())
     }
+}
+
+fn verify_rt_29_artifact_persistence_failure(
+    recorded: symbiote_runtime::RecordedProducer,
+) -> Option<()> {
+    use symbiote_runtime::{ArtifactStoreError, InMemoryArtifactStore, RuntimeError};
+
+    let mut failing = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+        ProvenanceWorker { recorded, dispatched: Vec::new() },
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        ContextStore::new(),
+    )
+    .with_artifact_store(InMemoryArtifactStore::with_max_bytes(4));
+    failing
+        .start_session(
+            SessionId::const_new::<2>(),
+            symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+            Context::try_new(vec!["goal".to_owned()]).ok()?,
+            GuardTag::const_new::<1>(),
+        )
+        .ok()?;
+    drop(failing.tick().ok()?);
+    let events_before = failing.view().event_log().accepted().len();
+    let err = failing.tick();
+    assert!(matches!(
+        err,
+        Err(RuntimeError::Artifact(ArtifactStoreError::PayloadTooLarge { max_bytes: 4, .. }))
+    ));
+    assert_eq!(failing.view().event_log().accepted().len(), events_before);
+    assert_eq!(failing.worker().dispatched, Vec::new());
+    assert_eq!(
+        failing.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+        Some(JobPhase::Created)
+    );
+    Some(())
 }
 
 /// Bound to `spec/features/runtime.feature` (`@RT-29`).
@@ -6593,27 +6672,31 @@ impl WorkerPort<String> for ProvenanceWorker {
 fn rt_29_coordinator_persists_producer_descriptor_in_artifact_store_before_job_submission() {
     use symbiote_atlas::{ModelName, PatternId, PatternVersion};
     use symbiote_runtime::{
-        ArtifactDigest, ArtifactStoreError, InMemoryArtifactStore, ProducerDescriptor,
-        ProducerDescriptorLookup, ProducerPatternRef, ProviderName, RuntimeError,
+        ArtifactLookup, ArtifactStore, InMemoryArtifactStore, ProducerDescriptor,
+        ProducerDescriptorLookup, ProducerPatternRef, ProviderName, RecordedProducer,
     };
 
     let checked = (|| -> Option<()> {
-        let descriptor = ProducerDescriptor::new(
+        let instruction_bytes = b"standing-instruction-policy".to_vec();
+        let prompt_bytes = b"rendered-task-prompt".to_vec();
+        let recorded = RecordedProducer::new(
             ProviderName::try_new("codex".to_owned()).ok()?,
             Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
-            ArtifactDigest::from_bytes(b"rendered-task-prompt").ok()?,
+            Some(instruction_bytes.clone()),
+            Some(prompt_bytes.clone()),
         )
         .with_pattern(ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
             PatternVersion::const_new::<1>(),
         ));
+        let descriptor = recorded.to_descriptor().ok()?;
         let expected_digest = descriptor.content_digest().ok()?;
 
-        // Happy path: Coordinator stores descriptor in ArtifactStore before Fact::JobSubmitted.
+        // Happy path: Coordinator stores instructions, prompt, and descriptor before Fact::JobSubmitted.
         let mut coord = Coordinator::new(
             InMemoryEventLogStore::new(),
             InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-            ProvenanceWorker { descriptor: descriptor.clone(), dispatched: Vec::new() },
+            ProvenanceWorker { recorded: recorded.clone(), dispatched: Vec::new() },
             DeterministicEnv::new(),
             SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
             ContextStore::new(),
@@ -6628,7 +6711,7 @@ fn rt_29_coordinator_persists_producer_descriptor_in_artifact_store_before_job_s
             )
             .ok()?;
 
-        // Tick 1 creates Job 1; Tick 2 persists ProducerDescriptor and submits Job 1.
+        // Tick 1 creates Job 1; Tick 2 persists instruction, prompt, and ProducerDescriptor and submits Job 1.
         drop(coord.tick().ok()?);
         let submitted = coord.tick().ok()?;
         assert!(matches!(
@@ -6655,60 +6738,126 @@ fn rt_29_coordinator_persists_producer_descriptor_in_artifact_store_before_job_s
             ProducerDescriptor::load_from(coord.artifacts(), &expected_digest),
             ProducerDescriptorLookup::Available(descriptor.clone())
         );
+        assert_eq!(
+            coord.artifacts().get(descriptor.instruction_digest()?),
+            ArtifactLookup::Available(instruction_bytes)
+        );
+        assert_eq!(
+            coord.artifacts().get(descriptor.prompt_digest()?),
+            ArtifactLookup::Available(prompt_bytes)
+        );
 
         // Fail-closed path: ArtifactStore rejection blocks SubmitJob and WorkerPort::dispatch.
-        let mut failing = Coordinator::new(
-            InMemoryEventLogStore::new(),
-            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-            ProvenanceWorker { descriptor, dispatched: Vec::new() },
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-            ContextStore::new(),
-        )
-        .with_artifact_store(InMemoryArtifactStore::with_max_bytes(4));
-        failing
-            .start_session(
-                SessionId::const_new::<2>(),
-                symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
-                Context::try_new(vec!["goal".to_owned()]).ok()?,
-                GuardTag::const_new::<1>(),
-            )
-            .ok()?;
-        drop(failing.tick().ok()?);
-        let events_before = failing.view().event_log().accepted().len();
-        let err = failing.tick();
-        assert!(matches!(
-            err,
-            Err(RuntimeError::Artifact(ArtifactStoreError::PayloadTooLarge { max_bytes: 4, .. }))
-        ));
-        assert_eq!(failing.view().event_log().accepted().len(), events_before);
-        assert_eq!(failing.worker().dispatched, Vec::new());
-        assert_eq!(
-            failing.view().job(JobId::const_new::<1>()).map(|j| j.phase),
-            Some(JobPhase::Created)
-        );
-        Some(())
+        verify_rt_29_artifact_persistence_failure(recorded)
     })();
     assert_eq!(checked, Some(()));
 }
 
+fn verify_rt_30_v1_and_v2_durable_resolution(
+    base: &std::path::Path,
+    expected_v1: &symbiote_runtime::ProducerDescriptor,
+    expected_v2: &symbiote_runtime::ProducerDescriptor,
+) -> Option<()> {
+    use std::fs;
+
+    use symbiote_runtime::{
+        ArtifactLookup, ArtifactStatus, ArtifactStore, FormatVersion, PersistedArtifactKind,
+        ProducerDescriptor, ProducerDescriptorLookup, SessionPersistence,
+    };
+
+    const EVENT_LOG_V1_PROV: &str =
+        include_str!("../fixtures/event_log_v1_producer_provenance.jsonl");
+    const EVENT_LOG_V2_PROV: &str =
+        include_str!("../fixtures/event_log_v2_producer_provenance.jsonl");
+    const PRODUCER_V1: &str = include_str!("../fixtures/producer_descriptor_v1.json");
+    const PRODUCER_V2: &str = include_str!("../fixtures/producer_descriptor_v2.json");
+    const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3_unsupported.json");
+
+    // v1 EventLog with producer_descriptor_id resolves via durable FileArtifactStore.
+    let v1_dir = base.join("v1_provenance");
+    let persistence_v1 = SessionPersistence::open(&v1_dir).ok()?;
+    fs::write(persistence_v1.event_log_path(), EVENT_LOG_V1_PROV).ok()?;
+    let mut artifact_store_v1 = persistence_v1.open_artifact_store().ok()?;
+    let stored_v1_digest = artifact_store_v1.put(PRODUCER_V1.as_bytes()).ok()?;
+
+    let v1_snap = persistence_v1.load_readonly_event_log_snapshot().ok()?;
+    let v1_state = ExecutionState::replay(&v1_snap.accepted).ok()?;
+    let replayed_v1_digest =
+        v1_state.view().job(JobId::const_new::<1>())?.producer_descriptor_id.clone()?;
+    assert_eq!(replayed_v1_digest, stored_v1_digest);
+
+    let ro_artifacts_v1 = persistence_v1.open_readonly_artifact_store();
+    assert_eq!(
+        ProducerDescriptor::load_from(&ro_artifacts_v1, &replayed_v1_digest),
+        ProducerDescriptorLookup::Available(expected_v1.clone())
+    );
+
+    // v2 EventLog with producer_descriptor_id resolves descriptor + instruction + prompt artifacts.
+    let v2_dir = base.join("v2_provenance");
+    let persistence = SessionPersistence::open(&v2_dir).ok()?;
+    fs::write(persistence.event_log_path(), EVENT_LOG_V2_PROV).ok()?;
+    let mut artifact_store = persistence.open_artifact_store().ok()?;
+    let stored_instr = artifact_store.put(b"standing-policy-v2").ok()?;
+    let stored_prompt = artifact_store.put(b"rendered-prompt-v2").ok()?;
+    let stored_digest = artifact_store.put(PRODUCER_V2.as_bytes()).ok()?;
+
+    let v2_snap = persistence.load_readonly_event_log_snapshot().ok()?;
+    let v2_state = ExecutionState::replay(&v2_snap.accepted).ok()?;
+    let replayed_digest =
+        v2_state.view().job(JobId::const_new::<1>())?.producer_descriptor_id.clone()?;
+    assert_eq!(replayed_digest, stored_digest);
+
+    let ro_artifacts = persistence.open_readonly_artifact_store();
+    assert_eq!(
+        ProducerDescriptor::load_from(&ro_artifacts, &replayed_digest),
+        ProducerDescriptorLookup::Available(expected_v2.clone())
+    );
+    assert_eq!(expected_v2.instruction_digest(), Some(&stored_instr));
+    assert_eq!(expected_v2.prompt_digest(), Some(&stored_prompt));
+    assert_eq!(
+        ro_artifacts.get(&stored_instr),
+        ArtifactLookup::Available(b"standing-policy-v2".to_vec())
+    );
+    assert_eq!(
+        ro_artifacts.get(&stored_prompt),
+        ArtifactLookup::Available(b"rendered-prompt-v2".to_vec())
+    );
+
+    // Overwriting persisted artifact bytes with mismatched content classifies as Invalid.
+    fs::write(ro_artifacts.artifact_path(&replayed_digest), b"corrupted-bytes").ok()?;
+    assert_eq!(
+        ProducerDescriptor::load_from(&ro_artifacts, &replayed_digest),
+        ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid)
+    );
+
+    // Unsupported future ProducerDescriptor stored on disk fails closed with UnsupportedFormatVersion.
+    let future_digest = artifact_store.put(PRODUCER_V3.as_bytes()).ok()?;
+    assert!(matches!(
+        ProducerDescriptor::load_from(&ro_artifacts, &future_digest),
+        ProducerDescriptorLookup::UnsupportedFormatVersion(err)
+            if err.artifact() == PersistedArtifactKind::ProducerDescriptor
+                && err.found() == 3
+                && err.max_supported() == FormatVersion::CURRENT
+    ));
+    Some(())
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-30`).
 #[test]
-fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_tampering() {
+fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_corruption() {
     use std::fs;
 
     use symbiote_atlas::{ModelName, PatternId, PatternVersion};
     use symbiote_runtime::{
-        ArtifactDigest, ArtifactStatus, ArtifactStore, EVENT_LOG_FILE_NAME, FormatVersion,
-        PersistedArtifactKind, ProducerDescriptor, ProducerDescriptorDecodeError,
-        ProducerDescriptorLookup, ProducerPatternRef, ProviderName, SessionPersistence,
+        ArtifactDigest, EVENT_LOG_FILE_NAME, FormatVersion, PersistedArtifactKind,
+        ProducerDescriptor, ProducerDescriptorDecodeError, ProducerPatternRef, ProviderName,
+        SessionPersistence,
     };
 
     const EVENT_LOG_V0_SUB: &str = include_str!("../fixtures/event_log_v0_job_submitted.jsonl");
-    const EVENT_LOG_V1_PROV: &str =
-        include_str!("../fixtures/event_log_v1_producer_provenance.jsonl");
     const PRODUCER_V0: &str = include_str!("../fixtures/producer_descriptor_v0.json");
     const PRODUCER_V1: &str = include_str!("../fixtures/producer_descriptor_v1.json");
+    const PRODUCER_V2: &str = include_str!("../fixtures/producer_descriptor_v2.json");
     const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3_unsupported.json");
 
     let checked = (|| -> Option<()> {
@@ -6733,11 +6882,13 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
             None
         );
 
-        // 2. Golden ProducerDescriptor v0 & v1 fixtures decode identically and v2 fails closed.
-        let expected_desc = ProducerDescriptor::new(
+        // 2. Golden ProducerDescriptor v0 & v1 decode with instruction_digest and prompt_digest=None;
+        //    v2 decodes with both digests and matches canonical encoding; v3 fails closed.
+        let expected_v1 = ProducerDescriptor::new(
             ProviderName::try_new("codex".to_owned()).ok()?,
             Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
-            ArtifactDigest::from_bytes(b"foobar").ok()?,
+            Some(ArtifactDigest::from_bytes(b"foobar").ok()?),
+            None,
         )
         .with_pattern(ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
@@ -6745,12 +6896,29 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
         ));
         assert_eq!(
             ProducerDescriptor::decode_json(PRODUCER_V0.as_bytes()),
-            Ok(expected_desc.clone())
+            Ok(expected_v1.clone())
         );
         assert_eq!(
             ProducerDescriptor::decode_json(PRODUCER_V1.as_bytes()),
-            Ok(expected_desc.clone())
+            Ok(expected_v1.clone())
         );
+
+        let expected_v2 = ProducerDescriptor::new(
+            ProviderName::try_new("codex".to_owned()).ok()?,
+            Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
+            Some(ArtifactDigest::from_bytes(b"standing-policy-v2").ok()?),
+            Some(ArtifactDigest::from_bytes(b"rendered-prompt-v2").ok()?),
+        )
+        .with_pattern(ProducerPatternRef::new(
+            PatternId::try_new("remediation".to_owned()).ok()?,
+            PatternVersion::const_new::<1>(),
+        ));
+        assert_eq!(
+            ProducerDescriptor::decode_json(PRODUCER_V2.as_bytes()),
+            Ok(expected_v2.clone())
+        );
+        assert_eq!(PRODUCER_V2.as_bytes(), expected_v2.encode_canonical_json().as_slice());
+
         assert!(matches!(
             ProducerDescriptor::decode_json(PRODUCER_V3.as_bytes()),
             Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
@@ -6759,42 +6927,7 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_ta
                     && err.max_supported() == FormatVersion::CURRENT
         ));
 
-        // 3. v1 EventLog with producer_descriptor_id resolves via durable FileArtifactStore.
-        let v1_dir = base.join("v1_provenance");
-        let persistence = SessionPersistence::open(&v1_dir).ok()?;
-        fs::write(persistence.event_log_path(), EVENT_LOG_V1_PROV).ok()?;
-        let mut artifact_store = persistence.open_artifact_store().ok()?;
-        let stored_digest = artifact_store.put(PRODUCER_V1.as_bytes()).ok()?;
-
-        let v1_snap = persistence.load_readonly_event_log_snapshot().ok()?;
-        let v1_state = ExecutionState::replay(&v1_snap.accepted).ok()?;
-        let replayed_digest =
-            v1_state.view().job(JobId::const_new::<1>())?.producer_descriptor_id.clone()?;
-        assert_eq!(replayed_digest, stored_digest);
-
-        let ro_artifacts = persistence.open_readonly_artifact_store();
-        assert_eq!(
-            ProducerDescriptor::load_from(&ro_artifacts, &replayed_digest),
-            ProducerDescriptorLookup::Available(expected_desc)
-        );
-
-        // 4. Tampering with the persisted artifact file classifies as Invalid.
-        fs::write(ro_artifacts.artifact_path(&replayed_digest), b"tampered-bytes").ok()?;
-        assert_eq!(
-            ProducerDescriptor::load_from(&ro_artifacts, &replayed_digest),
-            ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid)
-        );
-
-        // 5. Unsupported future ProducerDescriptor stored on disk fails closed with UnsupportedFormatVersion.
-        let future_digest = artifact_store.put(PRODUCER_V3.as_bytes()).ok()?;
-        assert!(matches!(
-            ProducerDescriptor::load_from(&ro_artifacts, &future_digest),
-            ProducerDescriptorLookup::UnsupportedFormatVersion(err)
-                if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 3
-                    && err.max_supported() == FormatVersion::CURRENT
-        ));
-
+        verify_rt_30_v1_and_v2_durable_resolution(&base, &expected_v1, &expected_v2)?;
         drop(fs::remove_dir_all(&base));
         Some(())
     })();

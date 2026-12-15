@@ -12,9 +12,9 @@ use symbiote_kernel::{
     ScopeInstanceId, ScopeRollup, SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
-#[cfg(not(feature = "file-store"))]
-use symbiote_runtime::ArtifactLookup;
-use symbiote_runtime::{ArtifactStore, EventLogSnapshot, EventLogStore, StoreError};
+use symbiote_runtime::{
+    ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore, StoreError,
+};
 #[cfg(feature = "file-store")]
 use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup};
 use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy, verify_ranked_prefix};
@@ -747,6 +747,32 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
 }
 
 #[cfg(feature = "file-store")]
+fn verify_referenced_artifact<A: ArtifactStore>(
+    job: JobId,
+    label: &'static str,
+    digest: &ArtifactDigest,
+    artifacts: &A,
+) -> Result<(), OracleError> {
+    match artifacts.get(digest) {
+        ArtifactLookup::Available(bytes) => {
+            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
+                return Err(OracleError::ProducerProvenanceMismatch {
+                    job,
+                    detail: format!(
+                        "referenced {label} artifact {digest} bytes failed digest verification"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        ArtifactLookup::Unavailable(status) => Err(OracleError::ProducerProvenanceMismatch {
+            job,
+            detail: format!("referenced {label} artifact {digest} unavailable: {status}"),
+        }),
+    }
+}
+
+#[cfg(feature = "file-store")]
 fn verify_producer_artifact<A: ArtifactStore>(
     job: JobId,
     digest: &ArtifactDigest,
@@ -759,6 +785,12 @@ fn verify_producer_artifact<A: ArtifactStore>(
                     job,
                     detail: format!("decoded descriptor canonical digest mismatch for {digest}"),
                 });
+            }
+            if let Some(instruction_digest) = descriptor.instruction_digest() {
+                verify_referenced_artifact(job, "instruction", instruction_digest, artifacts)?;
+            }
+            if let Some(prompt_digest) = descriptor.prompt_digest() {
+                verify_referenced_artifact(job, "prompt", prompt_digest, artifacts)?;
             }
             Ok(())
         }

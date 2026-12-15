@@ -1,8 +1,8 @@
 Feature: Steppable Runtime Coordinator and injectable effect boundaries
   The Runtime Coordinator advances a Session deterministically one tick at a
   time through injectable effect ports (EventLogStore, ContextStoreSink,
-  WorkerPort, RuntimeEnv, ClockPort, plus standalone ArtifactStore) and
-  PatternCatalog with zero async, network, or filesystem I/O.
+  WorkerPort, RuntimeEnv, ClockPort, and ArtifactStore) and PatternCatalog
+  with zero async, network, or filesystem I/O.
 
   Rule: Coordinator executes atomic WorkflowNet Sessions to completion
 
@@ -295,24 +295,24 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And legacy version 0, version 1, and current version 2 golden fixtures recover with identical Session state and Context entries
       And every unsupported future version fixture fails closed with an unsupported FormatVersion error
 
-  Rule: Coordinator persists ProducerDescriptor in ArtifactStore before admitting Job submission
+  Rule: Coordinator persists ProducerDescriptor and prompt artifacts in ArtifactStore before admitting Job submission
 
     @RT-29
-    Scenario: Coordinator stores ProducerDescriptor content-addressed before submitting a Job and fails closed if artifact persistence fails
-      Given a Coordinator wired with an ArtifactStore and a WorkerPort that supplies a ProducerDescriptor carrying provider, ModelName, instruction digest, and versioned Pattern reference
+    Scenario: Coordinator stores standing instruction, rendered prompt, and ProducerDescriptor content-addressed before submitting a Job and fails closed if artifact persistence fails
+      Given a Coordinator wired with an ArtifactStore and a WorkerPort that supplies recorded producer provenance carrying provider, ModelName, standing instruction bytes, rendered prompt bytes, and versioned Pattern reference
       When Coordinator submits a Created Job
-      Then Coordinator persists the canonical ProducerDescriptor payload in ArtifactStore before admitting Job submission
+      Then Coordinator persists the standing instruction bytes, rendered prompt bytes, and canonical ProducerDescriptor payload in ArtifactStore before admitting Job submission
       And the accepted Job-submitted Fact carries the content-addressed ArtifactDigest matching the stored ProducerDescriptor
-      And resolving that ArtifactDigest through ArtifactStore returns the identical ProducerDescriptor
+      And resolving that ArtifactDigest through ArtifactStore returns the identical ProducerDescriptor whose instruction and prompt digests resolve to the exact stored bytes
       When ArtifactStore rejects persistence before submission
       Then Coordinator returns an artifact store error without emitting a Job-submitted Fact or dispatching the Job
 
   Rule: Durable ArtifactStore and ProducerDescriptor preserve golden compatibility and content-address integrity
 
     @RT-30
-    Scenario: Durable ArtifactStore resolves versioned ProducerDescriptor golden fixtures, decodes legacy Job-submitted logs, and detects tampered or future-version artifacts
-      Given checked-in golden fixtures for legacy Job-submitted logs without producer provenance, version 1 Job-submitted logs with a producer descriptor digest, and version 0, version 1, and unsupported future ProducerDescriptor payloads
-      When durable runtime stores load the legacy and version 1 fixtures through SessionPersistence and durable ArtifactStore
+    Scenario: Durable ArtifactStore resolves versioned ProducerDescriptor golden fixtures, decodes legacy Job-submitted logs, and detects corrupted or future-version artifacts
+      Given checked-in golden fixtures for legacy Job-submitted logs without producer provenance, version 1 and version 2 Job-submitted logs with producer descriptor digests, and version 0, version 1, version 2, and unsupported future ProducerDescriptor payloads
+      When durable runtime stores load the legacy, version 1, and version 2 fixtures through SessionPersistence and durable ArtifactStore
       Then the legacy Job-submitted log replays cleanly with absent producer provenance
-      And the version 1 Job-submitted log replays the exact producer descriptor digest and resolves the matching ProducerDescriptor through durable ArtifactStore
-      And tampering with the persisted artifact file reports an invalid availability classification while an unsupported future ProducerDescriptor fails closed with an unsupported FormatVersion error
+      And the version 1 and version 2 Job-submitted logs replay their exact producer descriptor digests and resolve matching ProducerDescriptors plus stored instruction and prompt artifacts through durable ArtifactStore
+      And overwriting the persisted artifact file with mismatched bytes reports an invalid availability classification while an unsupported future ProducerDescriptor fails closed with an unsupported FormatVersion error

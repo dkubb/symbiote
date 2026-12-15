@@ -15,7 +15,7 @@ use crate::domain::{
     JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot, check_report_seq,
 };
-use crate::producer::ProducerDescriptor;
+use crate::producer::ProducerProvenance;
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,13 +282,12 @@ pub trait WorkerPort<Item> {
         None
     }
 
-    /// Return the typed [`ProducerDescriptor`] describing the provider, optional
-    /// model, instruction digest, and optional versioned `Pattern` provenance for
-    /// `job`, or `None` when this worker supplies no producer provenance metadata.
+    /// Return the explicit [`ProducerProvenance`] classifying whether `job` executes
+    /// through an external producer (supplying standing instruction bytes and rendered
+    /// outbound prompt bytes to persist in [`crate::ArtifactStore`]) or executes
+    /// synthetically/locally without external producer artifacts.
     #[must_use]
-    fn producer_descriptor(&self, _job: &DispatchedJob<Item>) -> Option<ProducerDescriptor> {
-        None
-    }
+    fn producer_provenance(&self, job: &DispatchedJob<Item>) -> ProducerProvenance;
 
     /// Return this worker's current wall-clock timestamp for evaluating
     /// recorded durable `Job` deadlines, or `None` when this worker has no
@@ -821,8 +820,8 @@ where
         self.inner.next_job_deadline(target)
     }
 
-    fn producer_descriptor(&self, job: &DispatchedJob<Item>) -> Option<ProducerDescriptor> {
-        self.inner.producer_descriptor(job)
+    fn producer_provenance(&self, job: &DispatchedJob<Item>) -> ProducerProvenance {
+        self.inner.producer_provenance(job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

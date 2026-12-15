@@ -4,19 +4,44 @@ use symbiote_atlas::{ModelName, PatternId, PatternVersion};
 use symbiote_kernel::ArtifactDigest;
 use verin::DomainType;
 
-use super::{ProducerDescriptor, ProducerPatternRef, ProviderName};
+use super::{
+    ProducerDescriptor, ProducerPatternRef, ProducerProvenance, ProviderName, RecordedProducer,
+};
 #[cfg(feature = "serde")]
 use super::{ProducerDescriptorDecodeError, ProducerDescriptorLookup};
-use crate::artifact_store::{ArtifactStore, ArtifactStoreError, InMemoryArtifactStore};
+use crate::artifact_store::{
+    ArtifactLookup, ArtifactStore, ArtifactStoreError, InMemoryArtifactStore,
+};
 #[cfg(feature = "serde")]
 use crate::domain::{ArtifactStatus, FormatVersion, PersistedArtifactKind};
 
-fn sample_descriptor(with_model: bool, with_pattern: bool) -> Option<ProducerDescriptor> {
+const FLAG_MODEL: u8 = 1 << 0;
+const FLAG_INSTRUCTIONS: u8 = 1 << 1;
+const FLAG_PROMPT: u8 = 1 << 2;
+const FLAG_PATTERN: u8 = 1 << 3;
+const FLAGS_MINIMAL: u8 = 0;
+const FLAGS_V1_FULL: u8 = FLAG_MODEL | FLAG_INSTRUCTIONS | FLAG_PATTERN;
+const FLAGS_FULL: u8 = FLAG_MODEL | FLAG_INSTRUCTIONS | FLAG_PROMPT | FLAG_PATTERN;
+
+fn sample_descriptor(flags: u8) -> Option<ProducerDescriptor> {
     let provider = ProviderName::try_new("codex".to_owned()).ok()?;
-    let model = if with_model { Some(ModelName::try_new("gpt-5".to_owned()).ok()?) } else { None };
-    let digest = ArtifactDigest::from_bytes(b"rendered-instruction-v1").ok()?;
-    let mut desc = ProducerDescriptor::new(provider, model, digest);
-    if with_pattern {
+    let model = if flags & FLAG_MODEL != 0 {
+        Some(ModelName::try_new("gpt-5".to_owned()).ok()?)
+    } else {
+        None
+    };
+    let instruction_digest = if flags & FLAG_INSTRUCTIONS != 0 {
+        Some(ArtifactDigest::from_bytes(b"standing-instruction-policy-v2").ok()?)
+    } else {
+        None
+    };
+    let prompt_digest = if flags & FLAG_PROMPT != 0 {
+        Some(ArtifactDigest::from_bytes(b"rendered-prompt-v2").ok()?)
+    } else {
+        None
+    };
+    let mut desc = ProducerDescriptor::new(provider, model, instruction_digest, prompt_digest);
+    if flags & FLAG_PATTERN != 0 {
         let pattern = ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
             PatternVersion::const_new::<2>(),
@@ -24,6 +49,30 @@ fn sample_descriptor(with_model: bool, with_pattern: bool) -> Option<ProducerDes
         desc = desc.with_pattern(pattern);
     }
     Some(desc)
+}
+
+fn sample_recorded(flags: u8) -> Option<RecordedProducer> {
+    let provider = ProviderName::try_new("codex".to_owned()).ok()?;
+    let model = if flags & FLAG_MODEL != 0 {
+        Some(ModelName::try_new("gpt-5".to_owned()).ok()?)
+    } else {
+        None
+    };
+    let instructions = if flags & FLAG_INSTRUCTIONS != 0 {
+        Some(b"standing-instruction-policy-v2".to_vec())
+    } else {
+        None
+    };
+    let prompt = if flags & FLAG_PROMPT != 0 { Some(b"rendered-prompt-v2".to_vec()) } else { None };
+    let mut recorded = RecordedProducer::new(provider, model, instructions, prompt);
+    if flags & FLAG_PATTERN != 0 {
+        let pattern = ProducerPatternRef::new(
+            PatternId::try_new("remediation".to_owned()).ok()?,
+            PatternVersion::const_new::<2>(),
+        );
+        recorded = recorded.with_pattern(pattern);
+    }
+    Some(recorded)
 }
 
 mod provider_name {
@@ -92,31 +141,38 @@ mod producer_descriptor {
 
     #[test]
     fn constructs_accessors_and_canonical_json_encoding() {
-        let checked =
-            (|| -> Option<()> {
-                let minimal = sample_descriptor(false, false)?;
-                assert_eq!(minimal.provider().as_str(), "codex");
-                assert_eq!(minimal.model(), None);
-                assert_eq!(minimal.pattern(), None);
-                let min_json = String::from_utf8(minimal.encode_canonical_json()).ok()?;
-                assert!(min_json.starts_with(
-                    r#"{"format_version":2,"provider":"codex","instruction_digest":""#
-                ));
-                assert!(!min_json.contains("\"model\""));
-                assert!(!min_json.contains("\"pattern\""));
+        let checked = (|| -> Option<()> {
+            let minimal = sample_descriptor(FLAGS_MINIMAL)?;
+            assert_eq!(minimal.provider().as_str(), "codex");
+            assert_eq!(minimal.model(), None);
+            assert_eq!(minimal.instruction_digest(), None);
+            assert_eq!(minimal.prompt_digest(), None);
+            assert_eq!(minimal.pattern(), None);
+            let min_json = String::from_utf8(minimal.encode_canonical_json()).ok()?;
+            assert_eq!(min_json, r#"{"format_version":2,"provider":"codex"}"#);
 
-                let full = sample_descriptor(true, true)?;
-                assert_eq!(full.model().map(ModelName::as_str), Some("gpt-5"));
-                assert_eq!(
-                    full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
-                    Some(("remediation", 2))
-                );
-                let full_json = String::from_utf8(full.encode_canonical_json()).ok()?;
-                assert!(full_json.contains(r#""model":"gpt-5""#));
-                assert!(full_json.contains(r#""pattern":{"id":"remediation","version":2}"#));
-                assert_ne!(minimal.content_digest().ok(), full.content_digest().ok());
-                Some(())
-            })();
+            let full = sample_descriptor(FLAGS_FULL)?;
+            assert_eq!(full.model().map(ModelName::as_str), Some("gpt-5"));
+            assert_eq!(
+                full.instruction_digest(),
+                ArtifactDigest::from_bytes(b"standing-instruction-policy-v2").ok().as_ref()
+            );
+            assert_eq!(
+                full.prompt_digest(),
+                ArtifactDigest::from_bytes(b"rendered-prompt-v2").ok().as_ref()
+            );
+            assert_eq!(
+                full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
+                Some(("remediation", 2))
+            );
+            let full_json = String::from_utf8(full.encode_canonical_json()).ok()?;
+            assert!(full_json.contains(r#""model":"gpt-5""#));
+            assert!(full_json.contains(r#""instruction_digest":""#));
+            assert!(full_json.contains(r#""prompt_digest":""#));
+            assert!(full_json.contains(r#""pattern":{"id":"remediation","version":2}"#));
+            assert_ne!(minimal.content_digest().ok(), full.content_digest().ok());
+            Some(())
+        })();
         assert_eq!(checked, Some(()));
     }
 
@@ -126,10 +182,8 @@ mod producer_descriptor {
         #[test]
         fn matches_serde_json_serialization_byte_for_byte() {
             let checked = (|| -> Option<()> {
-                for (with_model, with_pattern) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let desc = sample_descriptor(with_model, with_pattern)?;
+                for flags in 0u8..16 {
+                    let desc = sample_descriptor(flags)?;
                     let canonical = desc.encode_canonical_json();
                     #[cfg(feature = "serde")]
                     {
@@ -156,7 +210,7 @@ mod producer_descriptor {
         #[test]
         fn stores_canonically_and_propagates_store_errors() {
             let checked = (|| -> Option<()> {
-                let desc = sample_descriptor(true, true)?;
+                let desc = sample_descriptor(FLAGS_FULL)?;
                 let mut store = InMemoryArtifactStore::new();
                 let digest = desc.store_in(&mut store).ok()?;
                 assert_eq!(Some(digest.clone()), desc.content_digest().ok());
@@ -181,20 +235,21 @@ mod producer_descriptor {
         #[test]
         fn decodes_v0_v1_v2_and_rejects_future_versions_unknown_fields_and_malformed_json() {
             let checked = (|| -> Option<()> {
-                let expected = sample_descriptor(true, true)?;
-                let instr = expected.instruction_digest().as_str().to_owned();
+                let expected_v1 = sample_descriptor(FLAGS_V1_FULL)?;
+                let instr = expected_v1.instruction_digest()?.as_str().to_owned();
                 let v0 = format!(
                     r#"{{"provider":"codex","model":"gpt-5","instruction_digest":"{instr}","pattern":{{"id":"remediation","version":2}}}}"#
                 );
-                assert_eq!(ProducerDescriptor::decode_json(v0.as_bytes()), Ok(expected.clone()));
+                assert_eq!(ProducerDescriptor::decode_json(v0.as_bytes()), Ok(expected_v1.clone()));
 
                 let v1 = format!(
                     r#"{{"format_version":1,"provider":"codex","model":"gpt-5","instruction_digest":"{instr}","pattern":{{"id":"remediation","version":2}}}}"#
                 );
-                assert_eq!(ProducerDescriptor::decode_json(v1.as_bytes()), Ok(expected.clone()));
+                assert_eq!(ProducerDescriptor::decode_json(v1.as_bytes()), Ok(expected_v1));
 
-                let v2 = expected.encode_canonical_json();
-                assert_eq!(ProducerDescriptor::decode_json(&v2), Ok(expected));
+                let expected_v2 = sample_descriptor(FLAGS_FULL)?;
+                let v2 = expected_v2.encode_canonical_json();
+                assert_eq!(ProducerDescriptor::decode_json(&v2), Ok(expected_v2));
 
                 let future = format!(
                     r#"{{"format_version":3,"provider":"codex","instruction_digest":"{instr}","future_field":true}}"#
@@ -212,7 +267,7 @@ mod producer_descriptor {
                 }
 
                 let unknown_field = format!(
-                    r#"{{"format_version":1,"provider":"codex","instruction_digest":"{instr}","extra":1}}"#
+                    r#"{{"format_version":2,"provider":"codex","instruction_digest":"{instr}","extra":1}}"#
                 );
                 let invalid = ProducerDescriptor::decode_json(unknown_field.as_bytes());
                 assert!(matches!(invalid, Err(ProducerDescriptorDecodeError::InvalidPayload(_))));
@@ -238,12 +293,12 @@ mod producer_descriptor {
     mod load_from {
         use super::*;
 
-        struct TamperedArtifactStore {
+        struct CorruptedArtifactStore {
             digest: ArtifactDigest,
             bytes: Vec<u8>,
         }
 
-        impl ArtifactStore for TamperedArtifactStore {
+        impl ArtifactStore for CorruptedArtifactStore {
             fn put(&mut self, _bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
                 Ok(self.digest.clone())
             }
@@ -258,9 +313,9 @@ mod producer_descriptor {
         }
 
         #[test]
-        fn resolves_available_and_classifies_missing_tampered_future_and_invalid_payloads() {
+        fn resolves_available_and_classifies_missing_corrupted_future_and_invalid_payloads() {
             let checked = (|| -> Option<()> {
-                let desc = sample_descriptor(true, true)?;
+                let desc = sample_descriptor(FLAGS_FULL)?;
                 let mut store = InMemoryArtifactStore::new();
                 let digest = desc.store_in(&mut store).ok()?;
 
@@ -287,17 +342,17 @@ mod producer_descriptor {
                 );
                 assert_eq!(missing.status(), ArtifactStatus::DurablyMissing);
 
-                // Tampered bytes whose hash does not match digest fail with Invalid.
-                let tampered = TamperedArtifactStore {
+                // Corrupted bytes whose digest mismatches fail with Invalid.
+                let corrupted = CorruptedArtifactStore {
                     digest: digest.clone(),
-                    bytes: b"tampered-bytes".to_vec(),
+                    bytes: b"mismatched-bytes".to_vec(),
                 };
-                let tampered_lookup = ProducerDescriptor::load_from(&tampered, &digest);
+                let corrupted_lookup = ProducerDescriptor::load_from(&corrupted, &digest);
                 assert_eq!(
-                    tampered_lookup,
+                    corrupted_lookup,
                     ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid)
                 );
-                assert_eq!(tampered_lookup.status(), ArtifactStatus::Invalid);
+                assert_eq!(corrupted_lookup.status(), ArtifactStatus::Invalid);
 
                 // Validly content-addressed blob with unsupported future format_version fails closed.
                 let future_bytes = br#"{"format_version":3,"provider":"codex"}"#;
@@ -316,6 +371,116 @@ mod producer_descriptor {
                 let bad_lookup = ProducerDescriptor::load_from(&store, &bad_digest);
                 assert!(matches!(bad_lookup, ProducerDescriptorLookup::InvalidPayload(_)));
                 assert_eq!(bad_lookup.status(), ArtifactStatus::Invalid);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod recorded_producer {
+    use super::*;
+
+    #[test]
+    fn exposes_accessors_and_derives_matching_descriptor() {
+        let checked = (|| -> Option<()> {
+            let full = sample_recorded(FLAGS_FULL)?;
+            assert_eq!(full.provider().as_str(), "codex");
+            assert_eq!(full.model().map(ModelName::as_str), Some("gpt-5"));
+            assert_eq!(full.instructions(), Some(b"standing-instruction-policy-v2".as_slice()));
+            assert_eq!(full.prompt(), Some(b"rendered-prompt-v2".as_slice()));
+            assert_eq!(
+                full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
+                Some(("remediation", 2))
+            );
+            assert_eq!(full.to_descriptor().ok(), sample_descriptor(FLAGS_FULL));
+
+            let minimal = sample_recorded(FLAGS_MINIMAL)?;
+            assert_eq!(minimal.model(), None);
+            assert_eq!(minimal.instructions(), None);
+            assert_eq!(minimal.prompt(), None);
+            assert_eq!(minimal.pattern(), None);
+            assert_eq!(minimal.to_descriptor().ok(), sample_descriptor(FLAGS_MINIMAL));
+
+            assert_eq!(
+                ProducerProvenance::Recorded(full.clone()),
+                ProducerProvenance::Recorded(full)
+            );
+            assert_ne!(ProducerProvenance::Synthetic, ProducerProvenance::Recorded(minimal));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    mod to_descriptor {
+        use super::*;
+
+        #[test]
+        fn matches_direct_descriptor_construction_across_optional_fields() {
+            let checked = (|| -> Option<()> {
+                for flags in 0u8..16 {
+                    let recorded = sample_recorded(flags)?;
+                    let expected = sample_descriptor(flags)?;
+                    assert_eq!(recorded.to_descriptor(), Ok(expected));
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod store_in {
+        use super::*;
+
+        #[test]
+        fn persists_instructions_prompt_and_descriptor_and_propagates_errors() {
+            let checked = (|| -> Option<()> {
+                let recorded = sample_recorded(FLAGS_FULL)?;
+                let expected_desc = recorded.to_descriptor().ok()?;
+                let mut store = InMemoryArtifactStore::new();
+                let desc_digest = recorded.store_in(&mut store).ok()?;
+
+                assert_eq!(Some(desc_digest.clone()), expected_desc.content_digest().ok());
+                assert_eq!(store.len(), 3);
+                assert_eq!(
+                    store.get(expected_desc.instruction_digest()?),
+                    ArtifactLookup::Available(b"standing-instruction-policy-v2".to_vec())
+                );
+                assert_eq!(
+                    store.get(expected_desc.prompt_digest()?),
+                    ArtifactLookup::Available(b"rendered-prompt-v2".to_vec())
+                );
+                #[cfg(feature = "serde")]
+                assert_eq!(
+                    ProducerDescriptor::load_from(&store, &desc_digest),
+                    ProducerDescriptorLookup::Available(expected_desc)
+                );
+
+                // Minimal without instruction or prompt stores only the descriptor blob.
+                let minimal = sample_recorded(FLAGS_MINIMAL)?;
+                let mut min_store = InMemoryArtifactStore::new();
+                let min_digest = minimal.store_in(&mut min_store).ok()?;
+                assert_eq!(min_store.len(), 1);
+                assert_eq!(Some(min_digest), minimal.to_descriptor().ok()?.content_digest().ok());
+
+                // Payload limit errors on instruction, prompt, or descriptor fail closed.
+                let mut tiny_for_instr = InMemoryArtifactStore::with_max_bytes(4);
+                assert!(matches!(
+                    recorded.store_in(&mut tiny_for_instr),
+                    Err(ArtifactStoreError::PayloadTooLarge { max_bytes: 4, .. })
+                ));
+
+                let mut tiny_for_prompt = InMemoryArtifactStore::with_max_bytes(16);
+                let prompt_only = RecordedProducer::new(
+                    ProviderName::try_new("codex".to_owned()).ok()?,
+                    None,
+                    Some(b"short".to_vec()),
+                    Some(b"this prompt exceeds sixteen bytes".to_vec()),
+                );
+                assert!(matches!(
+                    prompt_only.store_in(&mut tiny_for_prompt),
+                    Err(ArtifactStoreError::PayloadTooLarge { max_bytes: 16, .. })
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

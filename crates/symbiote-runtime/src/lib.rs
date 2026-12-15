@@ -59,7 +59,8 @@ pub use crate::file_store::{
 #[cfg(feature = "serde")]
 pub use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 pub use crate::producer::{
-    ProducerDescriptor, ProducerPatternRef, ProviderName, ProviderNameError,
+    ProducerDescriptor, ProducerPatternRef, ProducerProvenance, ProviderName, ProviderNameError,
+    RecordedProducer,
 };
 #[cfg(feature = "serde")]
 pub use crate::producer::{ProducerDescriptorDecodeError, ProducerDescriptorLookup};

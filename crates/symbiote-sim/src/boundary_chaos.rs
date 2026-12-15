@@ -2414,6 +2414,13 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
     }
+
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
 }
 
 #[cfg(test)]

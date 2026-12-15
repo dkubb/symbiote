@@ -4633,6 +4633,13 @@ tasks:
 
         fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
 
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
             None
         }

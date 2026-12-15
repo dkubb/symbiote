@@ -2744,11 +2744,51 @@ mod verify_producer_provenance {
 
             // Negative control 2: Invalid/corrupt artifact fails closed.
             let mut corrupt_store = coord.artifacts().clone();
-            corrupt_store.set_status_override(digest, ArtifactStatus::Invalid);
+            corrupt_store.set_status_override(digest.clone(), ArtifactStatus::Invalid);
             assert!(matches!(
                 verify_producer_provenance(&coord.view(), &corrupt_store),
                 Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
             ));
+
+            #[cfg(feature = "file-store")]
+            {
+                let symbiote_runtime::ProducerDescriptorLookup::Available(desc) =
+                    symbiote_runtime::ProducerDescriptor::load_from(coord.artifacts(), &digest)
+                else {
+                    return None;
+                };
+                let instr_digest = desc.instruction_digest()?.clone();
+                let prompt_digest = desc.prompt_digest()?.clone();
+
+                // Negative control 3: Missing standing instruction artifact fails closed.
+                let mut missing_instr = coord.artifacts().clone();
+                missing_instr
+                    .set_status_override(instr_digest.clone(), ArtifactStatus::DurablyMissing);
+                assert!(matches!(
+                    verify_producer_provenance(&coord.view(), &missing_instr),
+                    Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
+                        if j == job && detail.contains("instruction")
+                ));
+
+                // Negative control 4: Missing rendered prompt artifact fails closed.
+                let mut missing_prompt = coord.artifacts().clone();
+                missing_prompt
+                    .set_status_override(prompt_digest.clone(), ArtifactStatus::DurablyMissing);
+                assert!(matches!(
+                    verify_producer_provenance(&coord.view(), &missing_prompt),
+                    Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
+                        if j == job && detail.contains("prompt")
+                ));
+
+                // Negative control 5: Invalid/corrupted referenced artifact fails closed.
+                let mut corrupt_prompt = coord.artifacts().clone();
+                corrupt_prompt.set_status_override(prompt_digest, ArtifactStatus::Invalid);
+                assert!(matches!(
+                    verify_producer_provenance(&coord.view(), &corrupt_prompt),
+                    Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
+                        if j == job && detail.contains("prompt")
+                ));
+            }
 
             Some(())
         });

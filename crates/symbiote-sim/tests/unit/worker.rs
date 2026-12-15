@@ -997,5 +997,62 @@ mod sim_worker {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod producer_provenance {
+            use symbiote_runtime::ProducerProvenance;
+
+            use super::*;
+
+            #[test]
+            fn canonical_length_prefixed_framing_prevents_pipe_delimiter_collisions() {
+                let checked = (|| -> Option<()> {
+                    let worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+                    let job_single = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: symbiote_kernel::ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::try_new(vec!["a|b".to_owned()]).ok()?,
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+                    let job_split = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: symbiote_kernel::ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::try_new(vec!["a".to_owned(), "b".to_owned()]).ok()?,
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+
+                    let ProducerProvenance::Recorded(rec_single) =
+                        worker.producer_provenance(&job_single)
+                    else {
+                        return None;
+                    };
+                    let ProducerProvenance::Recorded(rec_split) =
+                        worker.producer_provenance(&job_split)
+                    else {
+                        return None;
+                    };
+
+                    assert!(rec_single.instructions().is_some());
+                    assert!(rec_single.prompt().is_some());
+                    assert_ne!(rec_single.prompt(), rec_split.prompt());
+
+                    let desc_single = rec_single.to_descriptor().ok()?;
+                    let desc_split = rec_split.to_descriptor().ok()?;
+                    assert_eq!(desc_single.provider().as_str(), "sim");
+                    assert_eq!(desc_single.instruction_digest(), desc_split.instruction_digest());
+                    assert_ne!(desc_single.prompt_digest(), desc_split.prompt_digest());
+                    assert_ne!(desc_single.content_digest().ok(), desc_split.content_digest().ok());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }

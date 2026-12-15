@@ -4476,4 +4476,110 @@ mod concurrent_cli_worker_port {
         );
         assert_eq!(port.poll_report(), None);
     }
+
+    mod producer_provenance {
+        use symbiote_runtime::ProducerProvenance;
+
+        use super::*;
+
+        #[test]
+        fn separates_standing_route_instructions_from_prompt_and_classifies_synthetic_and_unrouted()
+        {
+            let checked = (|| -> Option<()> {
+                let cap_with_instr = CapabilityId::const_new::<1>();
+                let cap_no_instr = CapabilityId::const_new::<2>();
+                let cap_synthetic = CapabilityId::const_new::<3>();
+                let cap_unrouted = CapabilityId::const_new::<4>();
+
+                let mut router =
+                    CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+                let instr =
+                    PromptText::try_new("Review strictly for soundness.".to_owned()).ok()?;
+                drop(
+                    router
+                        .insert(
+                            TaskRouteKey::root(TransitionId::const_new::<1>(), cap_with_instr),
+                            TaskRoute::Cli(CliTaskRoute::with_instructions(instr)),
+                        )
+                        .ok()?,
+                );
+                drop(
+                    router
+                        .insert(
+                            TaskRouteKey::root(TransitionId::const_new::<1>(), cap_no_instr),
+                            TaskRoute::Cli(CliTaskRoute::new(None, None)),
+                        )
+                        .ok()?,
+                );
+                drop(
+                    router
+                        .insert(
+                            TaskRouteKey::root(TransitionId::const_new::<1>(), cap_synthetic),
+                            TaskRoute::Synthetic(SyntheticOutcome::empty(
+                                GuardTag::const_new::<1>(),
+                            )),
+                        )
+                        .ok()?,
+                );
+
+                let mut cfg = CliProviderConfig::codex();
+                cfg.model = Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?);
+                let sync_port =
+                    CliWorkerPort::new(cfg.clone(), FakeProcessRunner::new(), Vec::new())
+                        .with_task_router(router.clone());
+                let conc_port =
+                    ConcurrentCliWorkerPort::from_runner(cfg, FakeProcessRunner::new(), Vec::new())
+                        .with_task_router(router);
+
+                let j_instr = make_job(JobId::const_new::<1>(), cap_with_instr, vec!["ctx-1"]);
+                let j_no_instr = make_job(JobId::const_new::<2>(), cap_no_instr, vec!["ctx-1"]);
+                let j_synth = make_job(JobId::const_new::<3>(), cap_synthetic, vec!["ctx-1"]);
+                let j_unrouted = make_job(JobId::const_new::<4>(), cap_unrouted, vec!["ctx-1"]);
+
+                for job in [&j_instr, &j_no_instr, &j_synth, &j_unrouted] {
+                    assert_eq!(
+                        sync_port.producer_provenance(job),
+                        conc_port.producer_provenance(job)
+                    );
+                }
+
+                // Routed CLI with standing instructions records both instruction_digest and prompt_digest.
+                let ProducerProvenance::Recorded(rec_instr) =
+                    sync_port.producer_provenance(&j_instr)
+                else {
+                    return None;
+                };
+                assert_eq!(
+                    rec_instr.instructions(),
+                    Some(b"Review strictly for soundness.".as_slice())
+                );
+                let desc_instr = rec_instr.to_descriptor().ok()?;
+                assert_eq!(desc_instr.provider().as_str(), "codex");
+                assert!(desc_instr.instruction_digest().is_some());
+                assert!(desc_instr.prompt_digest().is_some());
+                assert_ne!(desc_instr.instruction_digest(), desc_instr.prompt_digest());
+
+                // Routed CLI without standing instructions records instruction_digest=None and prompt_digest=Some.
+                let ProducerProvenance::Recorded(rec_no_instr) =
+                    sync_port.producer_provenance(&j_no_instr)
+                else {
+                    return None;
+                };
+                assert_eq!(rec_no_instr.instructions(), None);
+                let desc_no_instr = rec_no_instr.to_descriptor().ok()?;
+                assert_eq!(desc_no_instr.instruction_digest(), None);
+                assert!(desc_no_instr.prompt_digest().is_some());
+                assert_ne!(desc_instr.prompt_digest(), desc_no_instr.prompt_digest());
+
+                // Synthetic route and FailClosed unrouted job classify explicitly as Synthetic.
+                assert_eq!(sync_port.producer_provenance(&j_synth), ProducerProvenance::Synthetic);
+                assert_eq!(
+                    sync_port.producer_provenance(&j_unrouted),
+                    ProducerProvenance::Synthetic
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
 }

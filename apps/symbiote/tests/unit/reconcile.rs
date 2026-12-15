@@ -119,6 +119,13 @@ pub(super) struct ScriptedWorker {
 }
 
 impl symbiote_runtime::WorkerPort<String> for ScriptedWorker {
+    fn producer_provenance(
+        &self,
+        _job: &symbiote_runtime::DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn dispatch(
         &mut self,
         _job: symbiote_runtime::DispatchedJob<String>,

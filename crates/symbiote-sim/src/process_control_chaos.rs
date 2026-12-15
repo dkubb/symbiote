@@ -471,6 +471,13 @@ impl WorkerPort<String> for ProcessControlStagingPort {
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().worker.bind_session(binding)
     }
+
+    fn producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.0.borrow().worker.producer_provenance(job)
+    }
 }
 
 fn verify_sync_abort_exhaustion_and_confirmed_init_cleanup() -> (bool, bool) {

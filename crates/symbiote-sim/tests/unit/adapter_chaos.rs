@@ -251,6 +251,13 @@ mod run_llm_adapter_chaos {
 
         fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
 
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
             self.poll_report_calls += 1;
             self.unacked.take().or_else(|| self.reports.pop_front())
@@ -318,6 +325,13 @@ mod run_llm_adapter_chaos {
         }
 
         fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
 
         fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
             self.reports.pop_front()

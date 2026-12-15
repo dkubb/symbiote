@@ -430,10 +430,15 @@ mod format_session_status {
     fn formats_resolved_and_unavailable_job_producer_provenance_in_text_and_json() {
         let checked = (|| -> Option<()> {
             let state_dir = StateDirPath::from_str(".symbiote/prov").ok()?;
+            let instr_digest =
+                symbiote_kernel::ArtifactDigest::from_bytes(b"standing-policy").ok()?;
+            let prompt_digest =
+                symbiote_kernel::ArtifactDigest::from_bytes(b"rendered-prompt").ok()?;
             let desc = symbiote_runtime::ProducerDescriptor::new(
                 symbiote_runtime::ProviderName::try_new("codex".to_owned()).ok()?,
                 Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?),
-                symbiote_kernel::ArtifactDigest::from_bytes(b"prompt").ok()?,
+                Some(instr_digest.clone()),
+                Some(prompt_digest.clone()),
             )
             .with_pattern(symbiote_runtime::ProducerPatternRef::new(
                 symbiote_atlas::PatternId::try_new("remediation".to_owned()).ok()?,
@@ -464,7 +469,7 @@ mod format_session_status {
                     producer: JobProducerProvenance::Unavailable {
                         descriptor_id: missing_digest.clone(),
                         status: symbiote_runtime::ArtifactStatus::Invalid,
-                        diagnostic: StatusDiagnostic::from_str("tampered blob").ok(),
+                        diagnostic: StatusDiagnostic::from_str("corrupted blob").ok(),
                     },
                 },
             ])
@@ -485,7 +490,10 @@ mod format_session_status {
                 final_context: None,
             };
             let text = super::super::format_session_status(&summary, OutputFormat::Text);
-            assert!(text.contains("producer=codex/gpt-5 pattern=remediation@2"));
+            assert!(text.contains("producer=codex/gpt-5"));
+            assert!(text.contains(&format!("instruction_digest={}", instr_digest.as_str())));
+            assert!(text.contains(&format!("prompt_digest={}", prompt_digest.as_str())));
+            assert!(text.contains("pattern=remediation@2"));
             assert!(text.contains(&format!("producer_digest={}", digest.as_str())));
             assert!(text.contains("producer_status=invalid"));
             assert!(text.contains(&format!("producer_digest={}", missing_digest.as_str())));
@@ -494,11 +502,13 @@ mod format_session_status {
             let val: Value = serde_json::from_str(&json_str).ok()?;
             assert_eq!(val["jobs"][0]["producer_descriptor_id"], digest.as_str());
             assert_eq!(val["jobs"][0]["producer"]["status"], "available");
+            assert_eq!(val["jobs"][0]["producer"]["instruction_digest"], instr_digest.as_str());
+            assert_eq!(val["jobs"][0]["producer"]["prompt_digest"], prompt_digest.as_str());
             assert_eq!(val["jobs"][0]["producer"]["pattern"]["id"], "remediation");
             assert_eq!(val["jobs"][0]["producer"]["pattern"]["version"], 2);
             assert_eq!(val["jobs"][1]["producer_descriptor_id"], missing_digest.as_str());
             assert_eq!(val["jobs"][1]["producer"]["status"], "invalid");
-            assert_eq!(val["jobs"][1]["producer"]["diagnostic"], "tampered blob");
+            assert_eq!(val["jobs"][1]["producer"]["diagnostic"], "corrupted blob");
             Some(())
         })();
         assert_eq!(checked, Some(()));

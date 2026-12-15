@@ -586,6 +586,13 @@ impl AsyncScenarioWorker {
 }
 
 impl WorkerPort<String> for AsyncScenarioWorker {
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         let job_id = job.job_id;
         self.pending.push_back(Some(WorkerReport::Started { job: job_id }));
@@ -821,6 +828,13 @@ fn app_10_completed_session_joins_all_root_exit_tokens() {
     }
 
     impl WorkerPort<String> for MultiExitWorker {
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
         fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
             let cap = *job.input.capability();
             let (delta, expansion) = if cap == CAP_PLAN {
@@ -1173,6 +1187,13 @@ struct ScriptedCrashWorker {
 }
 
 impl symbiote_runtime::WorkerPort<String> for ScriptedCrashWorker {
+    fn producer_provenance(
+        &self,
+        _job: &symbiote_runtime::DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
     fn dispatch(
         &mut self,
         job: symbiote_runtime::DispatchedJob<String>,
@@ -3393,7 +3414,13 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
         assert_eq!(descriptor_id.as_str(), ndjson_digest);
         assert_eq!(descriptor.provider().as_str(), "codex");
         assert_eq!(descriptor.model(), Some(&model));
-        assert_eq!(descriptor.instruction_digest().as_str().len(), 32);
+        let instr_digest = descriptor.instruction_digest()?;
+        let prompt_digest = descriptor.prompt_digest()?;
+        assert_eq!(instr_digest.as_str().len(), 32);
+        assert_eq!(prompt_digest.as_str().len(), 32);
+        assert_ne!(instr_digest, prompt_digest);
+        assert!(artifacts_dir.join(instr_digest.as_str()).is_file());
+        assert!(artifacts_dir.join(prompt_digest.as_str()).is_file());
         assert_eq!(descriptor.pattern(), None);
 
         let json_out = symbiote::format_session_status(&status, OutputFormat::Json);
@@ -3402,9 +3429,13 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
         assert_eq!(parsed["jobs"][0]["producer"]["status"], "available");
         assert_eq!(parsed["jobs"][0]["producer"]["provider"], "codex");
         assert_eq!(parsed["jobs"][0]["producer"]["model"], "gpt-5");
+        assert_eq!(parsed["jobs"][0]["producer"]["instruction_digest"], instr_digest.as_str());
+        assert_eq!(parsed["jobs"][0]["producer"]["prompt_digest"], prompt_digest.as_str());
 
         let text_out = symbiote::format_session_status(&status, OutputFormat::Text);
         assert!(text_out.contains("producer=codex/gpt-5"));
+        assert!(text_out.contains(&format!("instruction_digest={}", instr_digest.as_str())));
+        assert!(text_out.contains(&format!("prompt_digest={}", prompt_digest.as_str())));
         assert!(text_out.contains(&format!("producer_digest={ndjson_digest}")));
         Some(())
     })();

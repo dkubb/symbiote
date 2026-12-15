@@ -219,24 +219,24 @@ Feature: Symbiote composition root and CLI/session policy binary
       And legacy version 0, version 1, and current version 2 golden fixtures resume, inspect, and reconcile cleanly
       And unsupported future versions and malformed FormatVersion values fail closed across run-plan --resume, sym status, and sym reconcile without silently downgrading
 
-  Rule: Durable run-plan persists ProducerDescriptor artifacts and sym status resolves them read-only
+  Rule: Durable run-plan persists ProducerDescriptor and prompt artifacts and sym status resolves them read-only
 
     @APP-24
-    Scenario: Durable run-plan stores ProducerDescriptor blobs through ArtifactStore and sym status resolves provider, ModelName, and instruction digest
+    Scenario: Durable run-plan stores standing instruction, rendered prompt, and ProducerDescriptor blobs through ArtifactStore and sym status resolves provider, ModelName, instruction digest, and prompt digest
       Given a durable run-plan Session with a pinned provider and ModelName
       When run-plan executes the PlanTask through durable Session persistence
       Then the persisted event log records a content-addressed producer descriptor digest on Job submission
-      And durable ArtifactStore persists the canonical ProducerDescriptor payload under the session artifacts directory
-      And sym status resolves the ProducerDescriptor read-only and reports provider, ModelName, instruction digest, and producer descriptor digest in text and JSON output
+      And durable ArtifactStore persists the standing instruction bytes, rendered prompt bytes, and canonical ProducerDescriptor payload under the session artifacts directory
+      And sym status resolves the ProducerDescriptor read-only and reports provider, ModelName, instruction digest, prompt digest, and producer descriptor digest in both text and JSON output
 
-  Rule: sym status reports missing or tampered ProducerDescriptor integrity cleanly and fails closed on future versions
+  Rule: sym status reports missing or corrupted ProducerDescriptor integrity cleanly and fails closed on future versions
 
     @APP-25
-    Scenario: Deleted, tampered, or future-version ProducerDescriptor artifacts are reported accurately by sym status
+    Scenario: Deleted, corrupted, or future-version ProducerDescriptor artifacts are reported accurately by sym status
       Given a completed durable run-plan Session whose Job submission references a persisted ProducerDescriptor digest
       When the persisted artifact file is deleted from the session artifacts directory
       Then sym status reports that Job with unavailable producer status "durably_missing" and preserves the referenced digest
-      When the persisted artifact file is overwritten with tampered bytes
+      When the persisted artifact file is overwritten with bytes whose digest mismatches the recorded digest
       Then sym status reports that Job with unavailable producer status "invalid"
       When the persisted artifact is replaced by an unsupported future FormatVersion payload whose digest matches the Job submission
       Then sym status fails closed with an unsupported FormatVersion error

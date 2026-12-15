@@ -204,6 +204,10 @@ mod worker_port {
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             self.reports.pop_front()
         }
+
+        fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
     }
 
     #[test]
@@ -781,6 +785,10 @@ mod ordered_worker_port {
             self.cancels.push((job, None));
         }
 
+        fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
+
         fn send_cancel_with_token(
             &mut self,
             job: JobId,
@@ -826,6 +834,10 @@ mod ordered_worker_port {
 
             fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
                 None
+            }
+
+            fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
             }
 
             fn session_binding(&self) -> Option<SessionBinding> {

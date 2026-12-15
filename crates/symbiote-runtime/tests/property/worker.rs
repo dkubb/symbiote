@@ -116,6 +116,10 @@ mod worker_port {
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             self.reports.pop_front()
         }
+
+        fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
     }
 
     proptest! {
@@ -602,6 +606,10 @@ mod ordered_worker_port {
             None
         }
 
+        fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
+
         fn session_binding(&self) -> Option<SessionBinding> {
             self.session.binding()
         }
@@ -769,6 +777,10 @@ mod ordered_worker_port {
 
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             None
+        }
+
+        fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
         }
 
         fn next_job_deadline(

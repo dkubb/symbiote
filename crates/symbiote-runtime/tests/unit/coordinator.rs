@@ -48,6 +48,10 @@ impl WorkerPort<String> for MockWorker {
         self.cancelled.push(job);
     }
 
+    fn producer_provenance(&self, _job: &DispatchedJob<String>) -> crate::ProducerProvenance {
+        crate::ProducerProvenance::Synthetic
+    }
+
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.reports.pop_front()
     }
@@ -2807,6 +2811,10 @@ pub(in crate::coordinator) mod coordinator {
             self.cancelled.push(job);
         }
 
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
+
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             if let Some(report) = self.unacked.take() {
                 return Some(report);
@@ -3456,6 +3464,13 @@ pub(in crate::coordinator) mod coordinator {
                 }
 
                 fn send_cancel(&mut self, _job: JobId) {}
+
+                fn producer_provenance(
+                    &self,
+                    _job: &DispatchedJob<String>,
+                ) -> crate::ProducerProvenance {
+                    crate::ProducerProvenance::Synthetic
+                }
 
                 fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                     self.reports.pop_front()
@@ -4735,6 +4750,13 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, _job: JobId) {}
 
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<EqCountingItem>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+
             fn poll_report(&mut self) -> Option<WorkerReport<EqCountingItem>> {
                 self.reports.pop_front()
             }
@@ -5204,6 +5226,13 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.send_cancel(job);
             }
 
+            fn producer_provenance(
+                &self,
+                job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                self.inner.producer_provenance(job)
+            }
+
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 self.inner.poll_report()
             }
@@ -5317,6 +5346,13 @@ pub(in crate::coordinator) mod coordinator {
             }
 
             fn send_cancel(&mut self, _job: JobId) {}
+
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<CollidingItem>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
 
             fn poll_report(&mut self) -> Option<WorkerReport<CollidingItem>> {
                 if let Some(rep) = self.unacked.take() {
@@ -5699,6 +5735,13 @@ pub(in crate::coordinator) mod coordinator {
 
                 fn send_cancel(&mut self, job: JobId) {
                     self.inner.send_cancel(job);
+                }
+
+                fn producer_provenance(
+                    &self,
+                    job: &DispatchedJob<String>,
+                ) -> crate::ProducerProvenance {
+                    self.inner.producer_provenance(job)
                 }
 
                 fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -6229,6 +6272,12 @@ pub(in crate::coordinator) mod coordinator {
             fn send_cancel(&mut self, job: JobId) {
                 self.inner.send_cancel(job);
             }
+            fn producer_provenance(
+                &self,
+                job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                self.inner.producer_provenance(job)
+            }
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 self.inner.poll_report()
             }
@@ -6399,6 +6448,13 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, job: JobId) {
                 self.inner.send_cancel(job);
+            }
+
+            fn producer_provenance(
+                &self,
+                job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                self.inner.producer_provenance(job)
             }
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -7164,6 +7220,10 @@ pub(in crate::coordinator) mod coordinator {
 
         fn send_cancel(&mut self, _job: JobId) {}
 
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> crate::ProducerProvenance {
+            crate::ProducerProvenance::Synthetic
+        }
+
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             self.unacked.take().or_else(|| self.reports.pop_front())
         }
@@ -7403,6 +7463,13 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, job: JobId) {
                 self.inner.send_cancel(job);
+            }
+
+            fn producer_provenance(
+                &self,
+                job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                self.inner.producer_provenance(job)
             }
 
             fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
@@ -8556,6 +8623,13 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, job: JobId) {
                 self.cancelled.push(job);
+            }
+
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<SizedBytesItem>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
             }
 
             fn poll_report(&mut self) -> Option<WorkerReport<SizedBytesItem>> {

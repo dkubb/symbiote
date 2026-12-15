@@ -42,6 +42,10 @@ impl WorkerPort<u16> for PropDurableWorker {
 
     fn send_cancel(&mut self, _job: JobId) {}
 
+    fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
+        crate::ProducerProvenance::Synthetic
+    }
+
     fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
         if let Some(rep) = self.unacked.take() {
             return Some(rep);
@@ -138,6 +142,10 @@ impl WorkerPort<u16> for AutoWorker {
     }
 
     fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+    fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
+        crate::ProducerProvenance::Synthetic
+    }
 
     fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
         self.reports.pop_front()
@@ -523,6 +531,10 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, _job: JobId) {}
 
+            fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+
             fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
                 self.reports.pop_front()
             }
@@ -887,6 +899,10 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, job: JobId) {
                 self.cancelled.push(job);
+            }
+
+            fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
             }
 
             fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
@@ -1306,6 +1322,13 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, _job: JobId) {}
 
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<PropCollidingItem>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+
             fn poll_report(&mut self) -> Option<WorkerReport<PropCollidingItem>> {
                 if let Some(rep) = self.unacked.take() {
                     return Some(rep);
@@ -1354,6 +1377,10 @@ pub(in crate::coordinator) mod coordinator {
 
             fn send_cancel(&mut self, job: JobId) {
                 self.bare_cancels.push(job);
+            }
+
+            fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
             }
 
             fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
