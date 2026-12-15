@@ -396,9 +396,15 @@ fn scopes_for_source_path(rel_path: &Path) -> &'static [GlossaryScope] {
     match (comps.next(), comps.next()) {
         (Some("crates"), Some("symbiote-atlas")) => &[GlossaryScope::Atlas],
         (Some("crates"), Some("symbiote-plan")) => &[GlossaryScope::Plan],
-        (Some("crates"), Some("symbiote-runtime" | "symbiote-sim" | "symbiote-adapter-llm")) => {
-            &[GlossaryScope::Runtime]
-        }
+        (
+            Some("crates"),
+            Some(
+                "symbiote-runtime"
+                | "symbiote-sim"
+                | "symbiote-adapter-llm"
+                | "symbiote-provider-contract",
+            ),
+        ) => &[GlossaryScope::Runtime],
         (Some("crates"), Some("symbiote-adapter-cli")) => {
             &[GlossaryScope::AdapterCli, GlossaryScope::Runtime]
         }
@@ -11426,11 +11432,14 @@ const MAX_SYMBIOTE_CRATE_TIER: u8 = 5;
 
 /// Intentional intra-tier dependency edges that belong to the target architecture.
 ///
-/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`.
-/// `Revisit when:` `symbiote-scheduler` and `symbiote-kernel` move to distinct
+/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`, `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE`.
+/// `Revisit when:` `symbiote-scheduler`/`symbiote-kernel` or
+/// `symbiote-provider-contract`/`symbiote-runtime` move to distinct
 /// architectural tiers in `docs/architecture.md` or merge.
-const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[(&str, &str)] =
-    &[("symbiote-scheduler", "symbiote-kernel")];
+const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[(&str, &str)] = &[
+    ("symbiote-provider-contract", "symbiote-runtime"),
+    ("symbiote-scheduler", "symbiote-kernel"),
+];
 
 /// Shrinking debt allowlist of lateral same-tier workspace dependencies.
 ///

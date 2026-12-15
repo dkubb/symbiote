@@ -107,18 +107,18 @@ verin::verus! {
     /// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
     pub const MAX_COMMAND_STDIN_BYTES: usize = 4_194_304;
 
-    /// Formal proof that every valid [`crate::provider::PromptText`] byte bound
+    /// Formal proof that every valid [`symbiote_provider_contract::PromptText`] byte bound
     /// fits within [`MAX_COMMAND_STDIN_BYTES`] so prompt-to-stdin conversion is
     /// total and infallible.
     pub proof fn lemma_prompt_bytes_fit_in_command_stdin()
         ensures
-            crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+            symbiote_provider_contract::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
     {
     }
 }
 
 const _: () = assert!(
-    crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+    symbiote_provider_contract::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
     "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
 );
 
@@ -328,7 +328,7 @@ impl CommandArgs {
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
         prefix: [&'static str; PREFIX],
         schema_flag: Option<(&'static str, String)>,
-        model: Option<&crate::provider::ModelName>,
+        model: Option<&symbiote_provider_contract::ModelName>,
         extra: &crate::provider::ExtraCliArgs,
         tail: String,
     ) -> Self {
@@ -458,13 +458,13 @@ verin::verus! {
         }
 
         /// Construct a [`CommandStdin`] infallibly from an owned validated
-        /// [`crate::provider::PromptText`].
+        /// [`symbiote_provider_contract::PromptText`].
         #[inline]
         #[must_use]
-        pub fn from_owned_prompt(prompt: crate::provider::PromptText) -> (out: Self)
+        pub fn from_owned_prompt(prompt: symbiote_provider_contract::PromptText) -> (out: Self)
             ensures
                 out@ == prompt@,
-                1 <= out@.len() && out@.len() <= crate::provider::MAX_PROMPT_BYTES,
+                1 <= out@.len() && out@.len() <= symbiote_provider_contract::MAX_PROMPT_BYTES,
                 out@.len() <= MAX_COMMAND_STDIN_BYTES,
         {
             proof {
@@ -524,10 +524,10 @@ impl CommandStdin {
     }
 
     /// Construct a [`CommandStdin`] infallibly by borrowing a validated
-    /// [`crate::provider::PromptText`].
+    /// [`symbiote_provider_contract::PromptText`].
     #[inline]
     #[must_use]
-    pub fn from_prompt(prompt: &crate::provider::PromptText) -> Self {
+    pub fn from_prompt(prompt: &symbiote_provider_contract::PromptText) -> Self {
         Self::from_owned_prompt(prompt.clone())
     }
 }
@@ -561,16 +561,16 @@ impl FromStr for CommandStdin {
     }
 }
 
-impl From<crate::provider::PromptText> for CommandStdin {
+impl From<symbiote_provider_contract::PromptText> for CommandStdin {
     #[inline]
-    fn from(prompt: crate::provider::PromptText) -> Self {
+    fn from(prompt: symbiote_provider_contract::PromptText) -> Self {
         Self::from_owned_prompt(prompt)
     }
 }
 
-impl From<&crate::provider::PromptText> for CommandStdin {
+impl From<&symbiote_provider_contract::PromptText> for CommandStdin {
     #[inline]
-    fn from(prompt: &crate::provider::PromptText) -> Self {
+    fn from(prompt: &symbiote_provider_contract::PromptText) -> Self {
         Self::from_prompt(prompt)
     }
 }

@@ -13,9 +13,10 @@ use super::{
     TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
     render_routed_job_prompt_for_profile,
 };
-use crate::envelope::{ResponseSchemaProfile, render_job_prompt, render_job_prompt_for_profile};
-use crate::provider::PromptText;
 use crate::runner::WorkingDir;
+use symbiote_provider_contract::{
+    PromptText, ResponseSchemaProfile, render_job_prompt, render_job_prompt_for_profile,
+};
 
 mod task_route_key {
     use super::*;

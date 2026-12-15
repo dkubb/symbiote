@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
+use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
     ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
     SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot,
 };
 
-use crate::envelope::parse_provider_response;
 use crate::provider::{
-    CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, PromptText,
+    CliArg, CliGatewayError, CliProviderConfig, CliProviderKind,
     build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::routing::{

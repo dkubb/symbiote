@@ -374,6 +374,7 @@ dependencies = [
  "symbiote-event-log",
  "symbiote-kernel",
  "symbiote-petri",
+ "symbiote-provider-contract",
  "symbiote-runtime",
  "symbiote-scheduler",
  "verin",
@@ -469,6 +470,23 @@ dependencies = [
  "serde_json",
  "symbiote-kernel",
  "symbiote-petri",
+ "verin",
+ "vstd",
+]
+
+[[package]]
+name = "symbiote-provider-contract"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "symbiote-atlas",
+ "symbiote-context",
+ "symbiote-kernel",
+ "symbiote-petri",
+ "symbiote-runtime",
  "verin",
  "vstd",
 ]

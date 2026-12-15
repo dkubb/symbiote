@@ -1,32 +1,19 @@
 use core::str::FromStr;
 
+use symbiote_provider_contract::{
+    ModelName, PromptText, ResponseSchemaProfile, provider_response_json_schema,
+};
 use verin::ClosedSet;
 
 use super::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
-    build_command_spec_with_output_schema, extract_cli_assistant_text,
+    MAX_EXTRA_CLI_ARGS, build_command_spec, build_command_spec_with_output_schema,
+    extract_cli_assistant_text,
 };
 use crate::env_policy::{
     ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
 };
 use crate::runner::{ProgramName, WorkingDir};
-
-mod model_name {
-    use super::*;
-
-    #[test]
-    fn validates_allowed_characters_and_length_bounds() {
-        let trimmed = ModelName::try_new("  openai/gpt-5.4:latest_v1  ".to_owned());
-        assert_eq!(trimmed.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:latest_v1"));
-        assert_eq!(ModelName::from_str("gpt-5.4").as_ref().map(ModelName::as_str), Ok("gpt-5.4"));
-        assert!(ModelName::try_new(String::new()).is_err());
-        assert!(ModelName::try_new("   ".to_owned()).is_err());
-        assert!(ModelName::try_new("a".repeat(129)).is_err());
-        assert!(ModelName::try_new("bad model".to_owned()).is_err());
-        assert!(schemars::schema_for!(ModelName).as_object().is_some());
-    }
-}
 
 mod extra_cli_args {
     use super::*;
@@ -97,37 +84,6 @@ mod extra_cli_args {
         for allowed in ["--json-schema-note", "--output-schema-dir"] {
             if let Ok(arg) = CliArg::from_str(allowed) {
                 assert!(ExtraCliArgs::try_new(vec![arg]).is_ok());
-            }
-        }
-    }
-}
-
-mod prompt_text {
-    use super::*;
-
-    #[test]
-    fn enforces_non_empty_and_upper_byte_bounds() {
-        let ok = PromptText::from_str("Execute Job 1\nwith details");
-        assert_eq!(ok.as_ref().map(PromptText::as_str), Ok("Execute Job 1\nwith details"));
-        assert!(PromptText::try_new(String::new()).is_err());
-        assert!(PromptText::try_new("a".repeat(131_073)).is_err());
-        assert!(schemars::schema_for!(PromptText).as_object().is_some());
-    }
-
-    mod into_command_stdin {
-        use super::*;
-
-        #[test]
-        fn converts_any_valid_prompt_infallibly_preserving_bytes() {
-            let prompt = PromptText::from_str("Execute bounded prompt\nline 2");
-            assert!(prompt.is_ok());
-            if let Ok(prompt) = prompt {
-                let borrowed = crate::runner::CommandStdin::from(&prompt);
-                let owned = crate::runner::CommandStdin::from(prompt.clone());
-                let via_method = prompt.into_command_stdin();
-                assert_eq!(borrowed.as_str(), "Execute bounded prompt\nline 2");
-                assert_eq!(owned, borrowed);
-                assert_eq!(via_method, borrowed);
             }
         }
     }
@@ -215,7 +171,7 @@ mod cli_provider_config {
     fn constructs_path_resolved_defaults_and_round_trips_json() {
         let agy = CliProviderConfig::agy();
         assert_eq!(agy.provider, CliProviderKind::Agy);
-        assert_eq!(agy.provider.schema_profile(), crate::envelope::ResponseSchemaProfile::Standard);
+        assert_eq!(agy.provider.schema_profile(), ResponseSchemaProfile::Standard);
         assert_eq!(agy.program, ProgramName::AGY);
         assert_eq!(agy.execution_mode, CliExecutionMode::ReadOnly);
         assert_eq!(agy.extra_args, ExtraCliArgs::empty());
@@ -232,10 +188,7 @@ mod cli_provider_config {
 
         let codex = CliProviderConfig::codex();
         assert_eq!(codex.provider, CliProviderKind::Codex);
-        assert_eq!(
-            codex.provider.schema_profile(),
-            crate::envelope::ResponseSchemaProfile::OpenAiStrict
-        );
+        assert_eq!(codex.provider.schema_profile(), ResponseSchemaProfile::OpenAiStrict);
         assert_eq!(codex.program, ProgramName::CODEX);
         assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
         assert_eq!(codex.timeout_secs, CliTimeoutSecs::DEFAULT);
@@ -418,7 +371,7 @@ mod build_command_spec {
                 agy_cfg.extra_args = agy_extra;
                 agy_cfg.working_dir = Some(dir);
 
-                let expected_schema = crate::envelope::provider_response_json_schema().to_string();
+                let expected_schema = provider_response_json_schema().to_string();
                 let agy_spec = build_command_spec(&agy_cfg, &dash_prompt);
                 assert_eq!(agy_spec.program.as_str(), "agy");
                 assert_eq!(
@@ -487,7 +440,7 @@ mod build_command_spec {
     #[test]
     fn builds_workspace_write_agy_and_codex_invocations() {
         let checked = PromptText::from_str("hi").ok().map(|hi| {
-            let expected_schema = crate::envelope::provider_response_json_schema().to_string();
+            let expected_schema = provider_response_json_schema().to_string();
             let agy_write_spec = build_command_spec(
                 &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
                 &hi,
@@ -534,7 +487,8 @@ mod build_command_spec {
         let max_extra = CliArg::from_str("--flag")
             .ok()
             .and_then(|arg| ExtraCliArgs::try_new(vec![arg; MAX_EXTRA_CLI_ARGS]).ok());
-        let max_prompt = PromptText::try_new("x".repeat(super::super::MAX_PROMPT_BYTES)).ok();
+        let max_prompt =
+            PromptText::try_new("x".repeat(symbiote_provider_contract::MAX_PROMPT_BYTES)).ok();
         let model = ModelName::from_str("gpt-5.4").ok();
 
         let checked = max_extra.zip(max_prompt).zip(model).map(|((extra, prompt), model)| {
@@ -550,7 +504,10 @@ mod build_command_spec {
             codex_cfg.extra_args = extra;
             let codex_spec = build_command_spec(&codex_cfg, &prompt);
             assert_eq!(codex_spec.args.len(), 7 + 2 + MAX_EXTRA_CLI_ARGS + 1);
-            assert_eq!(codex_spec.stdin.as_str().len(), super::super::MAX_PROMPT_BYTES);
+            assert_eq!(
+                codex_spec.stdin.as_str().len(),
+                symbiote_provider_contract::MAX_PROMPT_BYTES
+            );
 
             if let Ok(schema_path) = CliArg::from_str("/tmp/symbiote-schema.json") {
                 let codex_with_schema =

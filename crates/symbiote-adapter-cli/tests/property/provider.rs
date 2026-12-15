@@ -1,27 +1,10 @@
 use proptest::prelude::*;
+use symbiote_provider_contract::{ModelName, PromptText, provider_response_json_schema};
 
 use super::{
-    CliExecutionMode, CliProviderConfig, CliProviderKind, ModelName, PromptText,
-    build_command_spec, extract_cli_assistant_text,
+    CliExecutionMode, CliProviderConfig, CliProviderKind, build_command_spec,
+    extract_cli_assistant_text,
 };
-
-mod prompt_text {
-    use super::*;
-
-    mod into_command_stdin {
-        use super::*;
-
-        proptest! {
-            #[test]
-            fn preserves_all_valid_prompt_bytes_infallibly(raw in "[^\\x00]{1,128}") {
-                if let Ok(prompt) = PromptText::try_new(raw.clone()) {
-                    let stdin = prompt.into_command_stdin();
-                    prop_assert_eq!(stdin.as_str(), raw.as_str());
-                }
-            }
-        }
-    }
-}
 
 mod cli_execution_mode {
     use super::*;
@@ -63,7 +46,7 @@ mod build_command_spec {
                 let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
                 let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
                 agy_cfg.model.clone_from(&model);
-                let expected_schema = crate::envelope::provider_response_json_schema().to_string();
+                let expected_schema = provider_response_json_schema().to_string();
                 let agy_spec = build_command_spec(&agy_cfg, &prompt);
                 prop_assert_eq!(agy_spec.program.as_str(), "agy");
                 prop_assert_eq!(agy_spec.stdin.as_str(), "");

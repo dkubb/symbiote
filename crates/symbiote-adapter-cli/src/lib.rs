@@ -8,11 +8,17 @@
 
 mod cgroup;
 mod env_policy;
-mod envelope;
 mod provider;
 mod routing;
 mod runner;
 mod worker;
+
+pub use symbiote_provider_contract::{
+    ExpansionDto, MAX_PROMPT_BYTES, ModelName, ParseError, ParsedProviderOutput, PromptText,
+    ProviderResponseDto, ResponseSchemaProfile, parse_provider_response,
+    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
+    render_job_prompt_for_profile,
+};
 
 pub use crate::cgroup::{
     CgroupControlFile, CgroupLeafName, CgroupLeafNameError, CgroupLeafState, CgroupProcsState,
@@ -28,15 +34,10 @@ pub use crate::env_policy::{
     NETWORK_PROXY_ENV_VARS, OperationalEnvProfile, OperationalEnvVarName,
     OperationalEnvVarNameError, SecretEnvVarName,
 };
-pub use crate::envelope::{
-    ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,
-    parse_provider_response, provider_response_json_schema, provider_response_openai_strict_schema,
-    render_job_prompt, render_job_prompt_for_profile,
-};
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, MAX_PROMPT_BYTES, ModelName, PromptText,
-    build_command_spec, build_command_spec_with_output_schema, extract_cli_assistant_text,
+    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, build_command_spec,
+    build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 pub use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,

@@ -2623,7 +2623,7 @@ fn acli_19_stdin_delivery_state_confirmed_termination_and_prompt_to_stdin() {
         return;
     };
     let stdin_from_ref = CommandStdin::from(&prompt);
-    let stdin_from_owned = prompt.into_command_stdin();
+    let stdin_from_owned = CommandStdin::from_owned_prompt(prompt);
     assert_eq!(stdin_from_ref, stdin_from_owned);
 
     let mut runner = StdProcessRunner::new();

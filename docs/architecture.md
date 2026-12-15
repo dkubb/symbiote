@@ -52,9 +52,10 @@ flowchart TB
     sched["symbiote-scheduler"]
   end
 
-  subgraph T2["Tier 2: Plan Compiler and Injectable Runtime"]
+  subgraph T2["Tier 2: Plan Compiler, Runtime, and Shared Provider Contract"]
     plan["symbiote-plan"]
     runtime["symbiote-runtime"]
+    pcontract["symbiote-provider-contract"]
   end
 
   subgraph T3["Tier 3: Provider Adapters"]
@@ -80,6 +81,12 @@ flowchart TB
   runtime --> kernel
   runtime --> sched
   runtime --> atlas
+  pcontract --> runtime
+  pcontract --> atlas
+  pcontract --> kernel
+  pcontract --> petri
+  pcontract --> ctx
+  acli --> pcontract
   acli --> runtime
   acli --> atlas
   acli --> kernel
@@ -107,9 +114,11 @@ each workspace package declares `[package.metadata.symbiote] tier = <0..5>` so
 downward dependency direction (`dep.tier < pkg.tier`), with two explicit
 exceptions:
 
-- **Intentional intra-tier design edge:** `symbiote-scheduler` ->
+- **Intentional intra-tier design edges:** `symbiote-scheduler` ->
     `symbiote-kernel` (Tier 1c read-only capacity policy over Tier 1b
-    `ExecutionView`).
+    `ExecutionView`), and `symbiote-provider-contract` -> `symbiote-runtime`
+    (Tier 2b shared provider wire DTOs and prompt rendering over Tier 2a
+    `DispatchedJob` and `ExpansionProposal`).
 - **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
     `symbiote-adapter-cli` (sharing `PromptText`, `ModelName`,
     `ProviderResponseDto` schemas, and `ProcessRunner` until resolved by
@@ -158,7 +167,7 @@ exceptions:
     four-state `SessionDisposition` (`Selected`, `Blocked`,
     `Stuck(UnmatchedToken)`, `Waiting`).
 
-### Tier 2 — Plan Compiler and Injectable Runtime
+### Tier 2 — Plan Compiler, Injectable Runtime, and Shared Provider Contract
 
 - **`symbiote-plan`:** Pure `#![no_std]` `dag-chart` `plan.yaml` parser,
     acyclic `TaskGraph` validator, `PlanFilter` selector, and `WorkflowNet`
@@ -173,6 +182,14 @@ exceptions:
     `PatternCatalog` from `symbiote-atlas`). `ArtifactStore` currently has zero
     `Coordinator` or `apps/symbiote` callers pending
     `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`.
+- **`symbiote-provider-contract`:** Shared provider wire DTOs
+    (`ProviderResponseDto`, `ExpansionDto`), closed `ResponseSchemaProfile`
+    strict JSON Schema rendering (`provider_response_json_schema`,
+    `provider_response_openai_strict_schema`), fail-closed Anti-Corruption Layer
+    response validation (`parse_provider_response`, `ParsedProviderOutput`,
+    `ParseError`, `parse_strict_json_value`, `serde_json_error_summary`),
+    bounded `PromptText` (`MAX_PROMPT_BYTES`), and re-exported canonical
+    `ModelName` from `symbiote-atlas`.
 
 ### Tier 3 — Provider Adapters
 

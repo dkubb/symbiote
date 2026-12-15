@@ -17,7 +17,7 @@ use super::{
     CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
     ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, MAX_STOPPING_KILL_ATTEMPTS,
 };
-use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
+use crate::provider::{CliProviderConfig, CliProviderKind};
 use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
     UnroutedJobPolicy,
@@ -26,6 +26,7 @@ use crate::runner::{
     CliTimeoutSecs, CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
     ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
 };
+use symbiote_provider_contract::PromptText;
 
 mod cli_failure_class {
     use verin::ClosedSet;
@@ -578,7 +579,7 @@ mod cli_worker_port {
             );
 
             // Job 6: oversized context triggers PromptTooLarge without invoking runner.
-            let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+            let huge = "x".repeat(symbiote_provider_contract::MAX_PROMPT_BYTES + 16);
             let huge_job = make_job(
                 JobId::const_new::<6>(),
                 CapabilityId::const_new::<1>(),
@@ -717,7 +718,7 @@ mod cli_worker_port {
 
         #[test]
         fn evicts_failure_diagnostics_in_fifo_order_not_lowest_job_id() {
-            let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+            let huge = "x".repeat(symbiote_provider_contract::MAX_PROMPT_BYTES + 16);
             let mut sync_port =
                 CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), vec![]);
             let mut conc_port = ConcurrentCliWorkerPort::from_runner(
@@ -1979,7 +1980,7 @@ mod concurrent_cli_worker_port {
             }
         }
 
-        let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+        let expected_schema = symbiote_provider_contract::provider_response_openai_strict_schema();
         let sync_path = Arc::new(Mutex::new(None));
         let sync_schema = Arc::new(Mutex::new(None));
         let mut sync_port = CliWorkerPort::new(
@@ -2049,7 +2050,7 @@ mod concurrent_cli_worker_port {
             }
         }
 
-        let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+        let expected_schema = symbiote_provider_contract::provider_response_openai_strict_schema();
         let conc_path = Arc::new(Mutex::new(None));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut conc_port = ConcurrentCliWorkerPort::new(
@@ -3344,7 +3345,7 @@ mod concurrent_cli_worker_port {
 
     #[test]
     fn agy_workers_embed_standard_schema_matching_json_schema_flag() {
-        let expected = crate::envelope::provider_response_json_schema();
+        let expected = symbiote_provider_contract::provider_response_json_schema();
         let marker = "Return only one JSON object matching this schema:\n";
         let ok_stdout =
             r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"agy-ok\"]}"}"#;
@@ -3446,7 +3447,7 @@ mod concurrent_cli_worker_port {
             }
         }
 
-        let expected = crate::envelope::provider_response_openai_strict_schema();
+        let expected = symbiote_provider_contract::provider_response_openai_strict_schema();
         let marker = "Return only one JSON object matching this schema:\n";
 
         let sync_observed = Arc::new(Mutex::new(Vec::new()));

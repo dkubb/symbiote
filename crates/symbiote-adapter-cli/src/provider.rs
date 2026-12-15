@@ -8,13 +8,13 @@ use core::fmt;
 use core::ops::Deref;
 
 use serde_json::Value;
+use symbiote_provider_contract::{
+    ModelName, PromptText, ResponseSchemaProfile, parse_strict_json_value,
+    provider_response_json_schema, serde_json_error_summary,
+};
 
 use crate::env_policy::{
     ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
-};
-use crate::envelope::{
-    ResponseSchemaProfile, parse_strict_json_value, provider_response_json_schema,
-    serde_json_error_summary,
 };
 use crate::runner::{
     CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir,
@@ -22,18 +22,6 @@ use crate::runner::{
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
 pub const MAX_EXTRA_CLI_ARGS: usize = 64;
-
-/// Validated model identifier submitted to local CLI or `OpenResponses` providers.
-///
-/// Trims leading and trailing ASCII whitespace on construction and permits `1`
-/// to `128` ASCII bytes from `[A-Za-z0-9._:/-]`.
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=128),
-    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModelName(String);
 
 /// Validated single-line extra CLI argument (`1..=4096` printable bytes).
 #[verin::domain(bytes(1..=4096), printable_line)]
@@ -147,28 +135,6 @@ impl schemars::JsonSchema for ExtraCliArgs {
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         ValidExtraCliArgs::json_schema(generator)
-    }
-}
-
-verin::verus! {
-    /// Maximum UTF-8 byte length permitted in [`PromptText`] (`128 KiB`).
-    pub const MAX_PROMPT_BYTES: usize = 131_072;
-}
-
-/// Validated non-empty instruction payload sent to a CLI or HTTP provider (`1..=131_072` bytes).
-#[verin::domain(bytes(1..=131_072))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PromptText(String);
-
-impl PromptText {
-    /// Convert this validated [`PromptText`] infallibly into a [`CommandStdin`].
-    ///
-    /// Verified by Verus via `MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES` so
-    /// prompt-to-stdin conversion cannot fail with an oversize error.
-    #[inline]
-    #[must_use]
-    pub fn into_command_stdin(self) -> CommandStdin {
-        CommandStdin::from_owned_prompt(self)
     }
 }
 

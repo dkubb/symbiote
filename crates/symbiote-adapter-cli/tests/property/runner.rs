@@ -16,7 +16,7 @@ mod command_stdin {
         proptest! {
             #[test]
             fn preserves_prompt_payload_infallibly(raw in "[a-zA-Z0-9 _\\n-]{1,64}") {
-                if let Ok(prompt) = crate::provider::PromptText::try_new(raw.clone()) {
+                if let Ok(prompt) = symbiote_provider_contract::PromptText::try_new(raw.clone()) {
                     let stdin = CommandStdin::from_owned_prompt(prompt);
                     prop_assert_eq!(stdin.as_str(), raw.as_str());
                 }
@@ -30,7 +30,7 @@ mod command_stdin {
         proptest! {
             #[test]
             fn matches_owned_and_borrowed_from_conversions(raw in "[a-zA-Z0-9 _\\n-]{1,64}") {
-                if let Ok(prompt) = crate::provider::PromptText::try_new(raw.clone()) {
+                if let Ok(prompt) = symbiote_provider_contract::PromptText::try_new(raw.clone()) {
                     let via_ref = CommandStdin::from_prompt(&prompt);
                     let via_from_ref = CommandStdin::from(&prompt);
                     let via_from_owned = CommandStdin::from(prompt);

@@ -174,7 +174,8 @@ mod command_stdin {
 
         #[test]
         fn converts_owned_prompt_infallibly_and_preserves_contents() {
-            let prompt = crate::provider::PromptText::try_new("bounded prompt".to_owned());
+            let prompt =
+                symbiote_provider_contract::PromptText::try_new("bounded prompt".to_owned());
             assert!(prompt.is_ok());
             if let Ok(prompt) = prompt {
                 let stdin = CommandStdin::from_owned_prompt(prompt);
@@ -188,7 +189,8 @@ mod command_stdin {
 
         #[test]
         fn converts_borrowed_prompt_infallibly_and_matches_from_impls() {
-            let prompt = crate::provider::PromptText::try_new("borrowed prompt".to_owned());
+            let prompt =
+                symbiote_provider_contract::PromptText::try_new("borrowed prompt".to_owned());
             assert!(prompt.is_ok());
             if let Ok(prompt) = prompt {
                 let from_ref = CommandStdin::from_prompt(&prompt);

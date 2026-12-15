@@ -120,7 +120,13 @@ impl<'de> serde::Deserialize<'de> for StrictJsonValue {
     }
 }
 
-pub(crate) fn parse_strict_json_value(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+/// Parse a JSON document into a [`serde_json::Value`] while rejecting duplicate object keys.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if `input` is malformed JSON, contains non-finite numbers,
+/// or declares duplicate keys inside any JSON object.
+pub fn parse_strict_json_value(input: &str) -> Result<serde_json::Value, serde_json::Error> {
     serde_json::from_str::<StrictJsonValue>(input).map(|strict| strict.0)
 }
 
@@ -434,7 +440,7 @@ const fn json_error_category_label(category: serde_json::error::Category) -> &'s
 /// Format a `serde_json::Error` using only its error category and optional line/column
 /// location so untrusted raw payload strings and field names are never echoed.
 #[must_use]
-pub(crate) fn serde_json_error_summary(err: &serde_json::Error) -> String {
+pub fn serde_json_error_summary(err: &serde_json::Error) -> String {
     let class = json_error_category_label(err.classify());
     if err.line() == 0 && err.column() == 0 {
         format!("json {class} error")

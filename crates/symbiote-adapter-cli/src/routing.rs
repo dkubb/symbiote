@@ -14,10 +14,11 @@ use symbiote_atlas::PatternId;
 use symbiote_context::Context;
 use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_provider_contract::{
+    PromptText, ResponseSchemaProfile, render_job_prompt_for_profile,
+};
 use symbiote_runtime::DispatchedJob;
 
-use crate::envelope::{ResponseSchemaProfile, render_job_prompt_for_profile};
-use crate::provider::PromptText;
 use crate::runner::WorkingDir;
 
 /// Maximum number of scoped task routes permitted in [`CapabilityTaskRouter`].
