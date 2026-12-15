@@ -94,7 +94,7 @@ use verin_verus::{check_verin_crates_enable_verus_with_allowlist, source_uses_ve
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;
-pub(crate) use xtask_docs::check_xtask_command_doc_parity;
+pub(crate) use xtask_docs::{check_xtask_command_doc_parity, is_markdown_separator_cell};
 
 /// Structured constraint provenance for a mechanical `cargo xtask verify` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5,8 +5,20 @@ use std::env;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::domain::{AuditRuleId, SourceColumnNumber, SourceLineNumber};
+
+static SHORT_DIAGNOSTIC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^(.+?):([0-9]+):([0-9]+): ([A-Za-z]+)\[([^\]]+)\]: (.*)$")
+        .expect("SHORT_DIAGNOSTIC_LINE_RE must compile")
+});
 
 /// Execution mode for `cargo xtask primitive-audit`.
 #[verin::closed_set]
@@ -244,19 +256,26 @@ fn parse_short_report(stdout: &str) -> Result<Vec<Finding>, String> {
 
 fn parse_short_line(line: &str) -> Result<Finding, String> {
     // Expected format: `<file>:<line>:<col>: <severity>[<rule_id>]: <message>`
-    let Some((location, rest)) = line.split_once(": ") else {
+    let Some(caps) = SHORT_DIAGNOSTIC_LINE_RE.captures(line) else {
         return Err(format!("unrecognized ast-grep diagnostic line: `{line}`"));
     };
-
-    let mut loc_parts = location.rsplitn(3, ':');
-    let Some(col_raw) = loc_parts.next() else {
-        return Err(format!("missing column in diagnostic location: `{location}`"));
-    };
-    let Some(line_raw) = loc_parts.next() else {
-        return Err(format!("missing line number in diagnostic location: `{location}`"));
-    };
-    let Some(file_raw) = loc_parts.next() else {
-        return Err(format!("missing file path in diagnostic location: `{location}`"));
+    let (
+        Some(file_raw),
+        Some(line_raw),
+        Some(col_raw),
+        Some(sev_raw),
+        Some(rule_id_raw),
+        Some(message),
+    ) = (
+        caps.get(1).map(|m| m.as_str()),
+        caps.get(2).map(|m| m.as_str()),
+        caps.get(3).map(|m| m.as_str()),
+        caps.get(4).map(|m| m.as_str()),
+        caps.get(5).map(|m| m.as_str()),
+        caps.get(6).map(|m| m.as_str()),
+    )
+    else {
+        return Err(format!("unrecognized ast-grep diagnostic line: `{line}`"));
     };
 
     let raw_line_num = line_raw
@@ -270,15 +289,6 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
     let col_num = SourceColumnNumber::try_new(raw_col_num)
         .map_err(|err| format!("out-of-range column number `{col_raw}` in `{line}`: {err}"))?;
 
-    let Some((sev_rule, message)) = rest.split_once(": ") else {
-        return Err(format!("missing rule/message separator in diagnostic: `{line}`"));
-    };
-    let Some((sev_raw, rule_tail)) = sev_rule.split_once('[') else {
-        return Err(format!("missing `[rule-id]` in diagnostic: `{line}`"));
-    };
-    let Some(rule_id_raw) = rule_tail.strip_suffix(']') else {
-        return Err(format!("unterminated `[rule-id]` in diagnostic: `{line}`"));
-    };
     let rule_id = AuditRuleId::try_new(rule_id_raw.to_owned())
         .map_err(|err| format!("invalid `[rule-id]` `{rule_id_raw}` in `{line}`: {err}"))?;
     let severity = DiagnosticSeverity::parse(sev_raw)

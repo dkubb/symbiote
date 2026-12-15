@@ -1896,3 +1896,19 @@ fn rti_env_disables_proptest_failure_persistence_and_pins_coverage_toolchain() {
         ]
     );
 }
+
+#[test]
+fn main_regex_helpers_enforce_ascii_only_digits_and_program_boundaries() {
+    assert!(super::is_negative_numeric_value("-1"));
+    assert!(super::is_negative_numeric_value("-42"));
+    assert!(!super::is_negative_numeric_value("-"));
+    assert!(!super::is_negative_numeric_value("--1"));
+    assert!(!super::is_negative_numeric_value("-\u{0661}"));
+
+    assert!(super::is_python_program("python"));
+    assert!(super::is_python_program("PYTHON3.12"));
+    assert!(super::is_python_program("C:\\Python\\pypy3"));
+    assert!(!super::is_python_program("mypython3"));
+    assert!(!super::is_python_program("python/"));
+    assert!(!super::is_python_program("python\u{0663}"));
+}

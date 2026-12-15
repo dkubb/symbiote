@@ -206,4 +206,18 @@ fn parses_short_report_summarizes_and_enforces_strict_gate() {
     assert!(parse_short_report("malformed line without colon").is_err());
     assert!(parse_short_report("file.rs:notanumber:1: warning[id]: msg").is_err());
     assert!(parse_short_report("file.rs:1:2: unknown[id]: msg").is_err());
+    // Non-ASCII digits must not match ASCII `[0-9]+` line/column capture groups.
+    assert!(parse_short_report("file.rs:\u{0661}:2: warning[id]: msg").is_err());
+
+    // Windows drive-letter colons and diagnostic-like text inside messages parse cleanly.
+    let edge = "C:\\repo\\crates\\symbiote-kernel\\src\\lib.rs:10:5: warning[rule-a]: see other.rs:20:3: error[rule-b]: nested\n";
+    let parsed_edge = parse_short_report(edge);
+    assert!(parsed_edge.is_ok());
+    if let Ok(findings) = parsed_edge {
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].file, "C:\\repo\\crates\\symbiote-kernel\\src\\lib.rs");
+        assert_eq!(*findings[0].line.as_inner(), 10);
+        assert_eq!(*findings[0].column.as_inner(), 5);
+        assert_eq!(findings[0].message, "see other.rs:20:3: error[rule-b]: nested");
+    }
 }

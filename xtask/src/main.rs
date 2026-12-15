@@ -14,9 +14,36 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::str::FromStr as _;
+use std::sync::LazyLock;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use regex_lite::Regex;
 use syn::ext::IdentExt as _;
+
+static NEGATIVE_NUMERIC_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^-[0-9]+$").expect("NEGATIVE_NUMERIC_VALUE_RE must compile")
+});
+
+static PYTHON_PROGRAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?i)(?:^|[/\\])(?:python|pypy)[0-9.]*$").expect("PYTHON_PROGRAM_RE must compile")
+});
+
+// Intentionally unanchored ASCII identifier-run extractor for Tier 0 vocabulary scans.
+static ASCII_IDENT_RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"[A-Za-z0-9_]+").expect("ASCII_IDENT_RUN_RE must compile")
+});
 
 /// Supported `cargo xtask` subcommands.
 #[verin::closed_set]
@@ -721,9 +748,7 @@ fn option_accepts_negative_numeric_value(arg: &str) -> bool {
 }
 
 fn is_negative_numeric_value(value: &str) -> bool {
-    value.strip_prefix('-').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
+    NEGATIVE_NUMERIC_VALUE_RE.is_match(value)
 }
 
 fn parse_emulated_libtest_arg(
@@ -1124,14 +1149,7 @@ fn tokenize_shebang_args(line: &str) -> Vec<String> {
 }
 
 fn is_python_program(token: &str) -> bool {
-    let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
-    if let Some(suffix) = base.strip_prefix("python") {
-        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    }
-    if let Some(suffix) = base.strip_prefix("pypy") {
-        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    }
-    false
+    PYTHON_PROGRAM_RE.is_match(token)
 }
 
 fn extract_shebang_command(tokens: &[String]) -> Option<(&str, &[String])> {
@@ -1322,11 +1340,7 @@ fn discover_all_verus_package_names(repo_root: &Path) -> Result<BTreeSet<String>
 }
 
 fn is_markdown_table_separator(cells: &[&str]) -> bool {
-    !cells.is_empty()
-        && cells.iter().all(|cell| {
-            !cell.is_empty()
-                && cell.chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
-        })
+    !cells.is_empty() && cells.iter().all(|cell| verify_checks::is_markdown_separator_cell(cell))
 }
 
 fn parse_tcb_proof_surface_table(
@@ -2753,18 +2767,8 @@ fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
     let Some((last_needle, prefix_needles)) = needle_words.split_last() else {
         return false;
     };
-    let bytes = haystack.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_ident_char(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && is_ident_char(bytes[i]) {
-            i += 1;
-        }
-        let ident = &haystack[start..i];
+    for m in ASCII_IDENT_RUN_RE.find_iter(haystack) {
+        let ident = m.as_str();
         let standard = split_identifier_words(ident, false);
         if words_match_needle(&standard, prefix_needles, last_needle) {
             return true;
@@ -2777,10 +2781,6 @@ fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
         }
     }
     false
-}
-
-const fn is_ident_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
