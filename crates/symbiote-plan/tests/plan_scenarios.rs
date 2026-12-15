@@ -304,8 +304,46 @@ tasks:
         )?),
         Err(PlanParseError::YamlSyntax { line: 9, .. })
     ));
+    assert_decision_blocks()?;
     assert_bom_handling()?;
     assert_unicode_separators_and_null_tokens()?;
+    Ok(())
+}
+
+fn assert_decision_blocks() -> TestResult {
+    let valid_decision = PlanYaml::try_new(
+        "\
+tasks:
+- id: T-DECISION
+  title: Recorded decision task
+  status: completed
+  decision:
+    answer: Keep strict schema validation
+    decision_maker: Dan Kubb
+    evidence: Recorded during Wave-1 triage
+"
+        .to_owned(),
+    )?;
+    let graph = parse_plan_yaml(&valid_decision)?;
+    assert_eq!(graph.len(), 1);
+    assert_eq!(
+        graph.get(&TaskId::from_str("T-DECISION")?).map(PlanTask::status),
+        Some(TaskStatus::Completed)
+    );
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-Q\n  title: Question\n  status: completed\n  decision:\n    answer: Keep\n    decision_maker: Dan\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::InvalidFieldValue { line: 5, field: "decision", .. })
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-Q\n  title: Question\n  status: completed\n  decision:\n    answer: Keep\n    decision_maker: Dan\n    evidence: Recorded\n    extra_key: nope\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::InvalidFieldValue { line: 9, field: "decision", .. })
+    ));
     Ok(())
 }
 

@@ -153,9 +153,10 @@ impl FromStr for TaskGraph {
 /// Enforces strict fail-closed parsing over the `dag-chart` `tasks:` schema:
 /// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
 /// scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
-/// metadata (`error`, `evidence`, `git_base_revision`, `git_head_revision`, and
-/// `git_prerequisites`) while rejecting unknown keys, duplicate fields, missing
-/// required fields, malformed syntax, and task or dependency overflows.
+/// metadata (`decision`, `error`, `evidence`, `git_base_revision`,
+/// `git_head_revision`, and `git_prerequisites`) while rejecting unknown keys,
+/// duplicate fields, missing required fields, malformed syntax, and task or
+/// dependency overflows.
 /// Execution fields are retained on each [`PlanTask`]; auxiliary audit fields
 /// are validated and not carried into `WorkflowNet` execution.
 ///
@@ -591,6 +592,7 @@ fn canonical_field_name(key: &str) -> Option<&'static str> {
         "git_branch" => Some("git_branch"),
         "git_worktree_path" => Some("git_worktree_path"),
         "assignee" => Some("assignee"),
+        "decision" => Some("decision"),
         "error" => Some("error"),
         "evidence" => Some("evidence"),
         "git_base_revision" => Some("git_base_revision"),
@@ -690,6 +692,9 @@ fn parse_task_field(
         }
         "depends_on" => {
             parse_depends_on_field(cursor, line_no, raw_val, field_indent, builder)?;
+        }
+        "decision" => {
+            parse_decision(cursor, line_no, raw_val, field_indent)?;
         }
         "git_prerequisites" => {
             parse_git_prerequisites(cursor, line_no, raw_val, field_indent)?;
@@ -1837,6 +1842,109 @@ fn parse_git_prerequisite_field(
     } else {
         validate_git_object_id(&val, line_no, "git_prerequisites")?;
     }
+    Ok(())
+}
+
+fn parse_decision(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+) -> Result<(), PlanParseError> {
+    let inline = strip_inline_comment(raw_val);
+    if !inline.is_empty() {
+        if inline == "{}" || is_yaml_null_token(inline) {
+            return Ok(());
+        }
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected block mapping, `{}`, or null for `decision`".to_owned(),
+        });
+    }
+
+    let mut seen_keys: BTreeSet<&'static str> = BTreeSet::new();
+    let mut entry_indent: Option<usize> = None;
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((item_line, line_text)) = cursor.peek() else {
+            break;
+        };
+        if is_doc_marker(line_text, "...") {
+            break;
+        }
+        let indent = leading_spaces(line_text, item_line)?;
+        let content = &line_text[indent..];
+        if indent <= field_indent {
+            break;
+        }
+        let expected_indent = if let Some(ei) = entry_indent {
+            ei
+        } else {
+            entry_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "inconsistent indentation inside `decision` mapping".to_owned(),
+            });
+        }
+        cursor.advance();
+        parse_decision_field(cursor, item_line, content, expected_indent, &mut seen_keys)?;
+    }
+
+    if seen_keys.is_empty() {
+        return Ok(());
+    }
+
+    for required in ["answer", "decision_maker", "evidence"] {
+        if !seen_keys.contains(required) {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: line_no,
+                field: "decision",
+                detail: alloc::format!("decision mapping is missing required field `{required}`"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_decision_field(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    content: &str,
+    entry_indent: usize,
+    seen_keys: &mut BTreeSet<&'static str>,
+) -> Result<(), PlanParseError> {
+    let (raw_key, raw_val) = split_key_value(content, line_no)?;
+    let key = match raw_key {
+        "answer" => "answer",
+        "decision_maker" => "decision_maker",
+        "evidence" => "evidence",
+        _ => {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: line_no,
+                field: "decision",
+                detail: alloc::format!("unknown decision field `{raw_key}`"),
+            });
+        }
+    };
+    if !seen_keys.insert(key) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "decision",
+            detail: alloc::format!("duplicate decision field `{key}`"),
+        });
+    }
+    let val = parse_required_scalar(cursor, line_no, raw_val, entry_indent, "decision")?;
+    let _validated =
+        TaskDescription::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "decision",
+            detail: err.to_string(),
+        })?;
     Ok(())
 }
 
@@ -3617,6 +3725,189 @@ tasks:
             }
         }
     }
+
+    mod parse_plan_yaml {
+        use super::*;
+
+        fn parse_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
+            let yaml = PlanYaml::try_new(String::from(raw))
+                .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
+            parse_plan_yaml(&yaml)
+        }
+
+        #[test]
+        fn parses_valid_decision_blocks_empty_mappings_and_nulls() -> TestResult {
+            let doc = "\
+tasks:
+- id: T-Q-1
+  title: Architectural decision
+  status: completed
+  assignee: https://github.com/dkubb
+  decision:
+    answer: (1) Gate atlas routing behind a feature; (2) Extract leaf crate with Fact::JobSubmitted
+    decision_maker: Dan Kubb (https://github.com/dkubb)
+    evidence: Explicit user answers recorded during triage.
+- id: T-Q-2
+  title: Decision before sibling field and multiline block scalars
+  decision:
+    evidence: |
+      Recorded in review
+      with line two
+    answer: >-
+      Keep single canonical
+      domain type
+    decision_maker:
+      'Dan Kubb'
+  status: completed
+  depends_on: [T-Q-1]
+- id: T-Q-3
+  title: Inline empty and null decision variants
+  status: pending
+  decision: {} # empty decision mapping
+- id: T-Q-4
+  title: Explicit null decision
+  status: pending
+  decision: null
+- id: T-Q-5
+  title: Tilde null decision
+  status: pending
+  decision: ~
+- id: T-Q-6
+  title: Bare empty decision followed by sibling
+  decision:
+  status: pending
+- id: T-Q-7
+  title: Bare empty decision before document end
+  status: pending
+  decision:
+...
+";
+            let graph = parse_str(doc)?;
+            assert_eq!(graph.len(), 7);
+            let q2 = graph.get(&TaskId::from_str("T-Q-2")?).ok_or("missing T-Q-2")?;
+            assert_eq!(q2.status(), TaskStatus::Completed);
+            assert_eq!(q2.depends_on(), &[TaskId::from_str("T-Q-1")?]);
+
+            let at_dots = "\
+tasks:
+- id: T-D1
+  title: Decision at dots
+  status: completed
+  decision:
+    answer: Keep it
+    decision_maker: Dan
+    evidence: Triage notes
+...
+";
+            assert_eq!(parse_str(at_dots)?.len(), 1);
+
+            let at_eof = "\
+tasks:
+- id: T-D2
+  title: Decision at EOF
+  status: completed
+  decision:
+    answer: Keep it
+    decision_maker: Dan
+    evidence: Triage notes";
+            assert_eq!(parse_str(at_eof)?.len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_malformed_incomplete_unknown_and_duplicate_decision_blocks() {
+            for inline_bad in ["approved", "[]", "'yes'"] {
+                let raw = alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Bad inline\n  status: completed\n  decision: {inline_bad}\n"
+                );
+                assert!(matches!(parse_str(&raw), Err(PlanParseError::YamlSyntax { line: 5, .. })));
+            }
+
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Bad indent\n  status: completed\n  decision:\n    answer: ok\n      decision_maker: Dan\n    evidence: note\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Bad dedent\n  status: completed\n  decision:\n      answer: ok\n    decision_maker: Dan\n      evidence: note\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Bad tab\n  status: completed\n  decision:\n\tanswer: ok\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Bad entry\n  status: completed\n  decision:\n    not-a-mapping\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Unknown subfield\n  status: completed\n  decision:\n    answer: ok\n    decision_maker: Dan\n    evidence: note\n    rationale: extra\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 9, field: "decision", ref detail })
+                    if detail.contains("unknown decision field")
+            ));
+
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Dup subfield\n  status: completed\n  decision:\n    answer: first\n    answer: second\n    decision_maker: Dan\n    evidence: note\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 7, field: "decision", ref detail })
+                    if detail.contains("duplicate decision field")
+            ));
+
+            for (omitted, snippet) in [
+                ("answer", "    decision_maker: Dan\n    evidence: note\n"),
+                ("decision_maker", "    answer: ok\n    evidence: note\n"),
+                ("evidence", "    answer: ok\n    decision_maker: Dan\n"),
+            ] {
+                let raw = alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Missing {omitted}\n  status: completed\n  decision:\n{snippet}"
+                );
+                assert!(matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::InvalidFieldValue { line: 5, field: "decision", ref detail })
+                        if detail.contains(omitted)
+                ));
+            }
+
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Null answer\n  status: completed\n  decision:\n    answer: null\n    decision_maker: Dan\n    evidence: note\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "decision", .. })
+            ));
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Blank evidence\n  status: completed\n  decision:\n    answer: ok\n    decision_maker: Dan\n    evidence: '   '\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 8, field: "decision", .. })
+            ));
+            let oversized = "x".repeat(16_385);
+            let raw_oversized = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Huge answer\n  status: completed\n  decision:\n    answer: {oversized}\n    decision_maker: Dan\n    evidence: note\n"
+            );
+            assert!(matches!(
+                parse_str(&raw_oversized),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "decision", .. })
+            ));
+
+            assert!(matches!(
+                parse_str(
+                    "tasks:\n- id: T-1\n  title: Dup decision\n  status: completed\n  decision: {}\n  decision: null\n"
+                ),
+                Err(PlanParseError::DuplicateField { line: 6, ref field }) if field == "decision"
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3847,6 +4138,112 @@ mod proptests {
                 Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
             );
             prop_assert!(matches_line);
+        }
+    }
+
+    mod parse_plan_yaml {
+        use alloc::borrow::ToOwned;
+        use alloc::string::{String, ToString};
+        use core::fmt::Write as _;
+
+        use proptest::prelude::*;
+
+        use crate::domain::{PlanYaml, TaskStatus};
+        use crate::parser::{PlanParseError, parse_plan_yaml};
+
+        fn parse_str(raw: &str) -> Result<crate::graph::TaskGraph, PlanParseError> {
+            let yaml = PlanYaml::try_new(raw.to_owned())
+                .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
+            parse_plan_yaml(&yaml)
+        }
+
+        proptest! {
+            #[test]
+            fn decision_block_accepts_complete_triples_and_rejects_missing_fields(
+                answer in "[A-Za-z0-9 _.-]{1,32}",
+                maker in "[A-Za-z0-9 _.-]{1,24}",
+                evidence in "[A-Za-z0-9 _.-]{1,32}",
+                omit_idx in 0usize..4,
+                trailing_mode in 0usize..3,
+            ) {
+                let answer_t = answer.trim_ascii();
+                let maker_t = maker.trim_ascii();
+                let evidence_t = evidence.trim_ascii();
+                if !answer_t.is_empty() && !maker_t.is_empty() && !evidence_t.is_empty() {
+                    let mut yaml = String::from("tasks:\n- id: T-Q\n  title: Decision\n");
+                    if trailing_mode != 0 {
+                        yaml.push_str("  status: completed\n");
+                    }
+                    yaml.push_str("  decision:\n");
+                    if omit_idx != 0 {
+                        let _ = writeln!(yaml, "    answer: '{answer_t}'");
+                    }
+                    if omit_idx != 1 {
+                        let _ = writeln!(yaml, "    decision_maker: '{maker_t}'");
+                    }
+                    if omit_idx != 2 {
+                        let _ = writeln!(yaml, "    evidence: '{evidence_t}'");
+                    }
+                    match trailing_mode {
+                        0 => yaml.push_str("  status: completed\n"),
+                        1 => yaml.push_str("...\n"),
+                        _ => {}
+                    }
+                    let parsed = parse_str(&yaml);
+                    if omit_idx == 3 {
+                        prop_assert!(parsed.is_ok());
+                        if let Ok(graph) = parsed {
+                            prop_assert_eq!(graph.len(), 1);
+                            prop_assert_eq!(graph.tasks()[0].status(), TaskStatus::Completed);
+                        }
+                    } else {
+                        let is_missing = matches!(
+                            parsed,
+                            Err(PlanParseError::InvalidFieldValue { field: "decision", .. })
+                        );
+                        prop_assert!(is_missing);
+                    }
+                }
+            }
+
+            #[test]
+            fn decision_inline_null_empty_and_malformed_variants_behave_fail_closed(
+                mode in 0usize..12,
+                extra_indent in 1usize..=4,
+            ) {
+                let res = match mode {
+                    0 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: {}\n"),
+                    1 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: null\n"),
+                    2 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: ~\n"),
+                    3 => parse_str("tasks:\n- id: T-1\n  title: T\n  decision:\n  status: completed\n"),
+                    4 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision: scalar\n"),
+                    5 => {
+                        let pad = " ".repeat(4 + extra_indent);
+                        let raw = alloc::format!(
+                            "tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: ok\n{pad}decision_maker: Dan\n    evidence: note\n"
+                        );
+                        parse_str(&raw)
+                    }
+                    6 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n\tanswer: ok\n"),
+                    7 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    not-a-mapping\n"),
+                    8 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: ok\n    decision_maker: Dan\n    evidence: note\n    unknown: x\n"),
+                    9 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: a\n    answer: b\n    decision_maker: Dan\n    evidence: note\n"),
+                    10 => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: null\n    decision_maker: Dan\n    evidence: note\n"),
+                    _ => parse_str("tasks:\n- id: T-1\n  title: T\n  status: completed\n  decision:\n    answer: '   '\n    decision_maker: Dan\n    evidence: note\n"),
+                };
+                if mode <= 3 {
+                    prop_assert!(res.is_ok());
+                } else if mode <= 7 {
+                    let is_syntax = matches!(res, Err(PlanParseError::YamlSyntax { .. }));
+                    prop_assert!(is_syntax);
+                } else {
+                    let is_invalid = matches!(
+                        res,
+                        Err(PlanParseError::InvalidFieldValue { field: "decision", .. })
+                    );
+                    prop_assert!(is_invalid);
+                }
+            }
         }
     }
 }
