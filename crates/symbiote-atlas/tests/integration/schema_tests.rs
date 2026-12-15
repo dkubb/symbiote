@@ -5,9 +5,11 @@
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", feature = "routing"))]
 use symbiote_atlas::builtin_sdlc_patterns;
-use symbiote_atlas::{Pattern, WorkflowAction, WorkflowCostSummary, pattern_json_schema};
+use symbiote_atlas::{Pattern, pattern_json_schema};
+#[cfg(feature = "routing")]
+use symbiote_atlas::{WorkflowAction, WorkflowCostSummary};
 use symbiote_petri::GuardTag;
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -346,6 +348,7 @@ fn pattern_and_nested_object_schemas_close_additional_properties_without_serde()
     assert!(!validate_schema(&schema, &nested_extra));
 }
 
+#[cfg(feature = "routing")]
 #[test]
 fn workflow_action_pattern_schema_validates_native_and_llm_and_rejects_extra_fields() {
     let schema = pattern_json_schema::<WorkflowAction, GuardTag>();
@@ -513,6 +516,7 @@ fn atlas_20_pattern_length_prefixed_schema_id_prevents_delimiter_collisions() {
     assert!(!validate_schema(&framed_pair, &json!([second_pat, second_pat])));
 }
 
+#[cfg(feature = "routing")]
 #[test]
 fn workflow_cost_summary_schema_enforces_zero_budget_coupling_and_documents_arithmetic_boundary() {
     let schema = schemars::schema_for!(WorkflowCostSummary);

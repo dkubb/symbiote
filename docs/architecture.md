@@ -137,10 +137,12 @@ exceptions:
 ### Tier 1 — Pure Execution and Pattern Core
 
 - **`symbiote-atlas`:** Externalized `WorkflowNet` pattern catalog
-    (`PatternId`, `Pattern`, `PatternCatalog` trait, combinators `sequence`,
-    `fan_out_join`, `guarded_branch`, `composite_step`, deterministic model
-    routing/action types, and `schemars` JSON Schema export for LLM structured
-    output). Depends only on `symbiote-petri`.
+    (`PatternId`, `PatternVersion`, canonical `ModelName`, `Pattern`,
+    `PatternCatalog` trait, combinators `sequence`, `fan_out_join`,
+    `guarded_branch`, `composite_step`, and `schemars` JSON Schema export for
+    LLM structured output), plus deterministic model routing, action, and SDLC
+    pattern modules gated behind the non-default `routing` Cargo feature.
+    Depends only on `symbiote-petri`.
 - **`symbiote-kernel`:** Lowered Petri execution authority (`SessionId`,
     `RevisionId`, `JobId`, `CapabilityId`, `OutcomeTag`, `JobPhase`,
     `ScopeInstanceId`). Parses `Command` into sealed `WitnessedTransition`,

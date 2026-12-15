@@ -9,17 +9,22 @@
 
 extern crate alloc;
 
+#[cfg(feature = "routing")]
 mod action;
 mod catalog;
 mod combinators;
 #[cfg(test)]
 #[cfg(feature = "serde")]
+#[cfg(feature = "routing")]
 mod compact_codec;
 mod id;
 mod pattern;
+#[cfg(feature = "routing")]
 mod routing;
+#[cfg(feature = "routing")]
 mod sdlc;
 
+#[cfg(feature = "routing")]
 pub use crate::action::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
@@ -36,10 +41,12 @@ pub use crate::pattern::PatternSerializeError;
 #[cfg(feature = "schemars")]
 pub use crate::pattern::pattern_json_schema;
 pub use crate::pattern::{MAX_PATTERN_JSON_BYTES, Pattern, PatternJson};
+#[cfg(feature = "routing")]
 pub use crate::routing::{
     ActionExecutionPlan, CostSummaryError, MAX_WORKFLOW_TOKEN_BUDGET, ModelRoute, RoutingPolicy,
     WorkflowCostSummary, WorkflowCostSummaryError,
 };
+#[cfg(feature = "routing")]
 pub use crate::sdlc::{
     GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS,
     builtin_sdlc_patterns, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,

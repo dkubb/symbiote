@@ -1,7 +1,7 @@
 //! Compact non-human-readable Serde round-trip tests for `verin::model` types.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "serde")]
+#![cfg(all(feature = "serde", feature = "routing"))]
 
 use core::fmt;
 

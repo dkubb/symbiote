@@ -147,7 +147,11 @@ fn discovers_verus_packages_via_structured_toml_metadata() -> Result<(), String>
         )?;
     assert_eq!(
         discover_verus_packages(&dir.path),
-        Ok(vec![VerusPackage { name: "symbiote-dotted".to_owned(), has_serde: true }])
+        Ok(vec![VerusPackage {
+            name: "symbiote-dotted".to_owned(),
+            has_serde: true,
+            has_routing: false,
+        }])
     );
 
     dir.write("crates/broken/Cargo.toml", "[package\nname = \"oops\"\n")?;

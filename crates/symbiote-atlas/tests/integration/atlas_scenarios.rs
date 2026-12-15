@@ -10,16 +10,19 @@ use std::error::Error;
 use symbiote_atlas::PatternJson;
 #[cfg(feature = "schemars")]
 use symbiote_atlas::pattern_json_schema;
+#[cfg(feature = "routing")]
 use symbiote_atlas::{
-    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, GUARD_PIPELINE_APPROVED,
-    GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog,
-    JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName, ModelRoute, NativeOperation, Pattern,
-    PatternCatalog, PatternId, PatternVersion, ProviderFamily, RoutingPolicy, StepLabel,
-    TokenBudget, WorkflowAction, builtin_sdlc_patterns, composite_step, fan_out_join,
-    fan_out_join_place_count, guarded_branch, guarded_branch_place_count,
+    ActionExecutionPlan, CapabilityClass, GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE,
+    GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS, ModelName, ModelRoute, NativeOperation,
+    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction, builtin_sdlc_patterns,
     register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern, sdlc_implement_and_gate_pattern,
-    sdlc_integrate_pattern, sdlc_review_and_fixup_pattern, sequence, sequence_place_count,
-    with_terminal_branch,
+    sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
+};
+use symbiote_atlas::{
+    CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES,
+    Pattern, PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
+    sequence_place_count, with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, MAX_PLACES, PlaceId, PortKind, TransitionBody, TransitionId,
@@ -400,6 +403,7 @@ fn atlas_13_in_memory_catalog_rejects_duplicate_version() -> TestResult {
 }
 
 /// Scenario `@ATLAS-14`: `WorkflowAction` distinguishes `NativeTransition` and `LlmTransition` in JSON and JSON Schema.
+#[cfg(feature = "routing")]
 #[test]
 fn atlas_14_workflow_action_distinguishes_native_and_llm() -> TestResult {
     let native = WorkflowAction::native(
@@ -450,6 +454,7 @@ fn atlas_14_workflow_action_distinguishes_native_and_llm() -> TestResult {
 }
 
 /// Scenario `@ATLAS-15`: `WorkflowAction` rejects unknown fields, duplicate keys, and invalid domain values.
+#[cfg(feature = "routing")]
 #[cfg(feature = "serde")]
 #[test]
 fn atlas_15_workflow_action_rejects_invalid_json_payloads() {
@@ -469,6 +474,7 @@ fn atlas_15_workflow_action_rejects_invalid_json_payloads() {
     }
 }
 
+#[cfg(feature = "routing")]
 fn sample_routing_policy() -> Result<RoutingPolicy, Box<dyn Error>> {
     let plan = ModelRoute::new(
         ProviderFamily::OpenAi,
@@ -499,6 +505,7 @@ fn sample_routing_policy() -> Result<RoutingPolicy, Box<dyn Error>> {
 }
 
 /// Scenario `@ATLAS-16`: `RoutingPolicy` resolves every `CapabilityClass` totally and plans `NativeTransition` at zero tokens.
+#[cfg(feature = "routing")]
 #[test]
 fn atlas_16_routing_policy_resolves_all_capabilities_and_zero_token_natives() -> TestResult {
     let policy = sample_routing_policy()?;
@@ -530,6 +537,7 @@ fn atlas_16_routing_policy_resolves_all_capabilities_and_zero_token_natives() ->
 }
 
 /// Scenario `@ATLAS-17`: `WorkflowCostSummary` proves zero-token native workflows and monotonic budget reduction.
+#[cfg(feature = "routing")]
 #[test]
 fn atlas_17_workflow_cost_summary_proves_zero_native_cost_and_monotonic_reduction() -> TestResult {
     let policy = sample_routing_policy()?;
@@ -596,6 +604,7 @@ fn atlas_17_workflow_cost_summary_proves_zero_native_cost_and_monotonic_reductio
 }
 
 /// Scenario `@ATLAS-18`: Built-in SDLC patterns satisfy `WorkflowNet` soundness, JSON round-trip, and cost invariants.
+#[cfg(feature = "routing")]
 #[test]
 fn atlas_18_builtin_sdlc_patterns_satisfy_soundness_round_trip_and_cost_invariants() -> TestResult {
     let policy = sample_routing_policy()?;
@@ -709,6 +718,7 @@ fn atlas_18_builtin_sdlc_patterns_satisfy_soundness_round_trip_and_cost_invarian
 }
 
 /// Scenario `@ATLAS-19`: `register_builtin_sdlc_patterns` seeds a `PatternCatalog` deterministically and rejects duplicate seeding.
+#[cfg(feature = "routing")]
 #[test]
 fn atlas_19_register_builtin_sdlc_patterns_seeds_sorted_and_rejects_duplicates() -> TestResult {
     struct RecordingCatalog {

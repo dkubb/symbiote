@@ -187,8 +187,8 @@ pub(crate) fn run_status(
     Ok(())
 }
 
-const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars"];
-const ISOLATED_LIB_CHECK_FEATURES: &[&str] = &["serde", "schemars"];
+const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars", "routing"];
+const ISOLATED_LIB_CHECK_FEATURES: &[&str] = &["serde", "schemars", "routing"];
 
 fn run_check(repo_root: &Path) -> Result<(), String> {
     run_status(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
@@ -2751,6 +2751,7 @@ fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
 struct VerusPackage {
     name: String,
     has_serde: bool,
+    has_routing: bool,
 }
 
 fn parse_manifest_table(cargo_toml: &str) -> Result<toml::Table, String> {
@@ -2809,7 +2810,8 @@ fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String
             let name = table_package_name(&table)
                 .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
             let has_serde = table_has_feature(&table, "serde");
-            packages.push(VerusPackage { name, has_serde });
+            let has_routing = table_has_feature(&table, "routing");
+            packages.push(VerusPackage { name, has_serde, has_routing });
         }
     }
     packages.sort();
@@ -2847,6 +2849,18 @@ fn run_verus(repo_root: &Path) -> Result<(), String> {
         run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus")?;
         if pkg.has_serde {
             run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus,serde")?;
+        }
+        if pkg.has_routing {
+            run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus,routing")?;
+            if pkg.has_serde {
+                run_verus_for_features(
+                    repo_root,
+                    &program,
+                    &envs,
+                    &pkg.name,
+                    "verus,serde,routing",
+                )?;
+            }
         }
     }
     Ok(())

@@ -16,6 +16,7 @@ verify = true
 
 [features]
 default  = ["serde", "schemars"]
+routing  = []
 verus    = ["verin/verus", "symbiote-petri/verus", "dep:vstd"]
 serde    = ["verin/serde", "symbiote-petri/serde", "dep:serde", "dep:serde_json"]
 schemars = ["verin/schemars", "symbiote-petri/schemars", "dep:schemars"]
