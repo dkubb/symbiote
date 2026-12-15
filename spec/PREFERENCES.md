@@ -283,6 +283,34 @@ Verus gates over time. Every ratified entry carries structured provenance
       `prose/rubric` (`active`).
     - `Revisit when:` `apps/symbiote` outgrows `clap` derive ergonomics or
       migrates to an alternative typed CLI parser.
+- **Parsing and pattern-matching hierarchy (`regex-lite` in `xtask`):** Choose
+    the narrowest proper parsing tool so `xtask` checks do not regress into
+    bespoke string-scanning loops:
+    1. **Structured formats:** Always use a real parser (`syn` for Rust AST,
+       `toml` for `Cargo.toml`, `yaml-rust2` for YAML and frontmatter,
+       `serde_json` for JSON, and `clap` for CLI arguments). Never parse nested
+       or structured syntax with regular expressions or substring loops.
+    1. **Regular token, line, or pattern extraction in `xtask`:** Once
+       `regex-lite` is added (`planned (T-REFACTOR-XTASK-REGEX-LITE)`), default
+       to `regex-lite` compiled once via `std::sync::LazyLock<Regex>` instead of
+       hand-rolled `chars()`, `find()`, or `split()` scanning loops. Follow
+       `regex-review` rules: use explicit ASCII classes (`[0-9]`,
+       `[A-Za-z0-9_]`) instead of ambiguous Unicode shorthands, anchor
+       full-match validators (`^...$`), bound quantifiers where input has a
+       known maximum, and unit-test edge cases.
+    1. **Runtime crates (`crates/*`, `apps/symbiote`):** Keep free of `regex`
+       and `regex-lite` dependencies to preserve lean binaries and transparent
+       Verus proofs. Use hand-rolled byte or char loops only for trivial single
+       predicates (`starts_with`, `strip_prefix`, `bytes().all`) or
+       Verus-verified runtime parsers.
+    - `origin_task`: `T-REFACTOR-XTASK-REGEX-LITE` (ratified by Dan for `xtask`
+      scanner maintainability).
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc` pre-context
+      and trailing review) (`active`); `xtask` `regex-lite` adoption
+      (`planned (T-REFACTOR-XTASK-REGEX-LITE)`).
+    - `Revisit when:` `xtask` migrates to a parser combinator or a custom
+      `dylint` rule mechanically flags multi-branch hand-rolled string scanners
+      in `xtask`.
 - **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
     primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing

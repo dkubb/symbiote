@@ -110,6 +110,8 @@ Compose these existing skills for their owned methods:
   communicates its intent to a fresh lower-power agent.
 - `codex-coordination` — delegating bounded tasks or read-only trailing code
   reviews to `codex` CLI subagents in the background.
+- `regex-review` — validating `xtask` regular expression patterns for explicit
+  ASCII character classes, anchoring, and bounded quantifiers.
 - `trailblazer` — running Symbiote development as pipelined parallel worktree
   lanes (fast foreground trailblazer lane plus trailing review, verification,
   fixup/backfill, fold, and integration lanes).

@@ -127,7 +127,11 @@ background (`daas`: seek perspectives that challenge shared assumptions):
   be affected. For every bug fix, explicitly audit the representation-and-twins
   gate: *"Could a tighter type, closed set, typestate, or Verus invariant make
   this bug unrepresentable instead of a point runtime check, and were all twin
-  stores, readers, or callers updated together?"*
+  stores, readers, or callers updated together?"* For `xtask` changes, also
+  audit the parsing hierarchy in `spec/PREFERENCES.md` (structured parser over
+  regex, `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops
+  once `T-REFACTOR-XTASK-REGEX-LITE` lands, and `regex-review` rules for
+  explicit ASCII classes, anchoring, and bounds).
 - **Advisory output, immediate plan capture, and pre-publication barrier**:
   reviewers return prioritized, evidence-backed findings, counterexamples, and
   questions rather than silently changing code or taking control of `plan.yaml`.
