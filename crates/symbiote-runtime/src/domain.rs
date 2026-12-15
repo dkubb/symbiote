@@ -260,12 +260,9 @@ verin::verus! {
         /// Construct a [`SessionOriginDigest`] from a raw 128-bit hash value.
         #[inline]
         #[must_use]
-        #[cfg_attr(
-            not(verus_keep_ghost),
-            expect(
-                clippy::cast_possible_truncation,
-                reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
-            )
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
         )]
         pub const fn from_u128(value: u128) -> (out: Self)
             ensures
@@ -342,12 +339,9 @@ verin::verus! {
         /// Construct a [`WorkerReportDigest`] from a raw 128-bit hash value.
         #[inline]
         #[must_use]
-        #[cfg_attr(
-            not(verus_keep_ghost),
-            expect(
-                clippy::cast_possible_truncation,
-                reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
-            )
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
         )]
         pub const fn from_u128(value: u128) -> (out: Self)
             ensures

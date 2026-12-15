@@ -71,12 +71,9 @@ impl MonotonicInstant {
     /// Return elapsed milliseconds since `earlier`, saturating at `0` when `self < earlier`.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(verus_keep_ghost),
-        expect(
-            clippy::implicit_saturating_sub,
-            reason = "explicit comparison allows Verus to verify saturating subtraction in const fn"
-        )
+    #[expect(
+        clippy::implicit_saturating_sub,
+        reason = "explicit comparison allows Verus to verify saturating subtraction in const fn"
     )]
     pub const fn saturating_duration_since(self, earlier: Self) -> (out: u64)
         ensures
