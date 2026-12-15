@@ -205,8 +205,8 @@ and apply the triad according to task maturity and boundary criticality:
 - **Explicit compatibility versioning at persisted and CLI output boundaries**:
   give every persisted on-disk session file (`event_log.jsonl`,
   `contexts.jsonl`, `plan_bindings.json`, and future session files) and
-  machine-readable CLI output (`sym status --json`, `run-plan` NDJSON;
-  `planned (T-MODEL-CLI-OUTPUT-FORMAT-VERSIONING)`) an explicit
+  machine-readable CLI output (`sym status --json`, `run-plan` NDJSON, and
+  other JSON subcommand outputs) an explicit
   `format_version` discriminator plus checked-in golden compatibility fixtures;
   never infer legacy versions solely from omitted `#[serde(default)]` fields.
   Per-request JSON Schema-negotiated provider wire DTOs (such as

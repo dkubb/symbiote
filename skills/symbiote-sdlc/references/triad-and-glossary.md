@@ -46,8 +46,8 @@ Rules:
 - **Version persisted and CLI output contracts explicitly:** every persisted
   on-disk session file (`event_log.jsonl`, `contexts.jsonl`,
   `plan_bindings.json`, and future session files) and machine-readable CLI
-  output (`sym status --json`, `run-plan` NDJSON;
-  `planned (T-MODEL-CLI-OUTPUT-FORMAT-VERSIONING)`) must carry an explicit
+  output (`sym status --json`, `run-plan` NDJSON, and other JSON subcommand
+  outputs) must carry an explicit
   `format_version` discriminator plus checked-in golden compatibility fixtures
   under `tests/`. Never infer legacy formats solely from omitted
   `#[serde(default)]` fields. Per-request JSON Schema-negotiated provider wire
