@@ -1,0 +1,284 @@
+use core::str::FromStr;
+
+use verin::ClosedSet;
+
+use super::{
+    AdmissionCount, AvailableCapacity, BlockedCounts, BlockedCountsError, Capacity,
+    CreatedJobCount, CreatedQueueState, DispositionKind, ReadyWorkState, TieBreakKey,
+    UnmatchedTokenState,
+};
+
+mod admission_count {
+    use super::*;
+
+    #[test]
+    fn enforces_bounds_0_to_2_147_483_647() {
+        let zero = AdmissionCount::const_new::<0>();
+        let above_legacy = AdmissionCount::const_new::<100_000>();
+        let max = AdmissionCount::const_new::<2_147_483_647>();
+        assert_eq!(zero.as_usize(), 0);
+        assert_eq!(above_legacy.as_usize(), 100_000);
+        assert_eq!(max.as_usize(), 2_147_483_647);
+        assert_eq!(AdmissionCount::try_new(4).map(AdmissionCount::as_usize), Ok(4));
+        assert!(AdmissionCount::try_new(2_147_483_648).is_err());
+    }
+}
+
+mod created_job_count {
+    use super::*;
+
+    #[test]
+    fn enforces_bounds_0_to_2_147_483_647() {
+        let zero = CreatedJobCount::const_new::<0>();
+        let above_legacy = CreatedJobCount::const_new::<100_000>();
+        let max = CreatedJobCount::const_new::<2_147_483_647>();
+        assert_eq!(zero.as_usize(), 0);
+        assert_eq!(above_legacy.as_usize(), 100_000);
+        assert_eq!(max.as_usize(), 2_147_483_647);
+        assert_eq!(CreatedJobCount::try_new(7).map(CreatedJobCount::as_usize), Ok(7));
+        assert!(CreatedJobCount::try_new(2_147_483_648).is_err());
+    }
+}
+
+mod available_capacity {
+    use super::*;
+
+    #[test]
+    fn enforces_bounds_0_to_1024() {
+        let zero = AvailableCapacity::const_new::<0>();
+        let max = AvailableCapacity::const_new::<1024>();
+        assert_eq!(zero.as_usize(), 0);
+        assert_eq!(max.as_usize(), 1024);
+        assert_eq!(AvailableCapacity::try_new(16).map(AvailableCapacity::as_usize), Ok(16));
+        assert!(AvailableCapacity::try_new(1025).is_err());
+    }
+}
+
+mod blocked_counts {
+    use super::*;
+
+    #[test]
+    fn accepts_non_empty_counts_and_rejects_zero_zero() {
+        let c1 = BlockedCounts::try_new(
+            AdmissionCount::const_new::<1>(),
+            CreatedJobCount::const_new::<0>(),
+        );
+        let c2 = BlockedCounts::try_new(
+            AdmissionCount::const_new::<0>(),
+            CreatedJobCount::const_new::<2>(),
+        );
+        let c3 = BlockedCounts::try_new(
+            AdmissionCount::const_new::<3>(),
+            CreatedJobCount::const_new::<4>(),
+        );
+        assert_eq!(c1.map(|c| (c.admitted().as_usize(), c.queued().as_usize())), Ok((1, 0)));
+        assert_eq!(c2.map(|c| (c.admitted().as_usize(), c.queued().as_usize())), Ok((0, 2)));
+        assert_eq!(
+            c3.map(BlockedCounts::into_parts),
+            Ok((AdmissionCount::const_new::<3>(), CreatedJobCount::const_new::<4>()))
+        );
+        assert_eq!(
+            BlockedCounts::try_new(
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>()
+            ),
+            Err(BlockedCountsError::NoBlockedWork)
+        );
+        assert!(
+            BlockedCounts::try_new_all(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<0>()
+            )
+            .is_ok()
+        );
+        assert!(
+            BlockedCounts::try_new_all(
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>()
+            )
+            .is_err()
+        );
+        assert!(
+            BlockedCounts::try_new_all_capped(
+                4,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<1>()
+            )
+            .is_ok()
+        );
+        assert!(
+            BlockedCounts::try_new_all_capped(
+                4,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>()
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_zero_zero_wire_value() {
+        let counts = BlockedCounts::try_new(
+            AdmissionCount::const_new::<2>(),
+            CreatedJobCount::const_new::<3>(),
+        );
+        assert!(counts.is_ok());
+        if let Ok(counts) = counts {
+            let encoded = serde_json::to_string(&counts);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<BlockedCounts>(&json).ok(), Some(counts));
+            }
+        }
+        assert!(serde_json::from_str::<BlockedCounts>(r#"{"admitted":0,"queued":0}"#).is_err());
+        assert!(
+            serde_json::from_str::<BlockedCounts>(r#"{"admitted":2147483648,"queued":0}"#).is_err()
+        );
+    }
+}
+
+mod queue_and_work_states {
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_wire_values() {
+        assert_eq!(
+            CreatedQueueState::members(),
+            &[CreatedQueueState::Empty, CreatedQueueState::NonEmpty]
+        );
+        for (idx, &state) in CreatedQueueState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(CreatedQueueState::parse(state.as_str()), Ok(state));
+            assert_eq!(CreatedQueueState::from_str(state.as_str()), Ok(state));
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert!(CreatedQueueState::parse("bad").is_err());
+
+        assert_eq!(
+            UnmatchedTokenState::members(),
+            &[UnmatchedTokenState::None, UnmatchedTokenState::Present]
+        );
+        for (idx, &state) in UnmatchedTokenState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(UnmatchedTokenState::parse(state.as_str()), Ok(state));
+            assert_eq!(UnmatchedTokenState::from_str(state.as_str()), Ok(state));
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert!(UnmatchedTokenState::parse("bad").is_err());
+
+        assert_eq!(ReadyWorkState::members(), &[ReadyWorkState::None, ReadyWorkState::Available]);
+        for (idx, &state) in ReadyWorkState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(ReadyWorkState::parse(state.as_str()), Ok(state));
+            assert_eq!(ReadyWorkState::from_str(state.as_str()), Ok(state));
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert!(ReadyWorkState::parse("bad").is_err());
+    }
+}
+
+mod tie_break_key {
+    use super::*;
+
+    #[test]
+    fn validates_field_bounds_and_exposes_named_accessors() {
+        let valid = TieBreakKey::try_new(3, 5, 9);
+        assert_eq!(valid.map(|k| (*k.rank_key(), *k.causal_depth(), *k.job_id())), Ok((3, 5, 9)));
+        assert!(TieBreakKey::try_new(0, 0, 0).is_err());
+        assert!(TieBreakKey::try_new(0, 65_536, 1).is_err());
+        assert!(TieBreakKey::try_new(u64::MAX, 0, 1).is_err());
+        assert!(TieBreakKey::try_new(0, 0, u64::MAX).is_err());
+    }
+}
+
+mod capacity {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_bounds_and_rejects_out_of_range() {
+        let min = Capacity::const_new::<1>();
+        let max = Capacity::const_new::<1024>();
+        assert_eq!(*min.as_inner(), 1);
+        assert_eq!(max.into_inner(), 1024);
+        assert_eq!(Capacity::try_new(1), Ok(min));
+        assert_eq!(Capacity::try_new(1024), Ok(max));
+        assert_eq!(Capacity::try_from(1usize), Ok(min));
+        assert_eq!(Capacity::from_str("64").ok(), Capacity::try_new(64).ok());
+        assert_eq!(min.to_string(), "1");
+        assert!(Capacity::try_new(0).is_err());
+        assert!(Capacity::try_new(1025).is_err());
+        assert!(Capacity::from_str("0").is_err());
+        assert!(Capacity::from_str("1025").is_err());
+        assert!(Capacity::from_str("invalid").is_err());
+        assert!(min < max);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_out_of_range() {
+        let cap = Capacity::const_new::<8>();
+        assert_eq!(serde_json::to_string(&cap).ok().as_deref(), Some("8"));
+        assert_eq!(serde_json::from_str::<Capacity>("8").ok(), Some(cap));
+        assert!(serde_json::from_str::<Capacity>("0").is_err());
+        assert!(serde_json::from_str::<Capacity>("1025").is_err());
+        assert!(serde_json::from_str::<Capacity>("\"8\"").is_err());
+    }
+
+    mod as_usize {
+        use super::*;
+
+        #[test]
+        fn returns_underlying_capacity_bound() {
+            assert_eq!(Capacity::const_new::<1>().as_usize(), 1);
+            assert_eq!(Capacity::const_new::<32>().as_usize(), 32);
+            assert_eq!(Capacity::const_new::<1024>().as_usize(), 1024);
+        }
+    }
+}
+
+mod disposition_kind {
+    use super::*;
+
+    #[test]
+    fn enforces_four_state_closed_set_and_priority_order() {
+        assert_eq!(
+            DispositionKind::members(),
+            &[
+                DispositionKind::Selected,
+                DispositionKind::Blocked,
+                DispositionKind::Stuck,
+                DispositionKind::Waiting,
+            ]
+        );
+        for (idx, &kind) in DispositionKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(DispositionKind::verus_from_index(idx), Some(kind));
+            assert_eq!(DispositionKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(DispositionKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(DispositionKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(DispositionKind::verus_from_index(4), None);
+        assert_eq!(DispositionKind::verus_parse_bytes(b"unknown"), None);
+        assert!(DispositionKind::parse("unknown").is_err());
+        assert!(DispositionKind::from_str("unknown").is_err());
+        assert!(DispositionKind::Selected < DispositionKind::Blocked);
+        assert!(DispositionKind::Blocked < DispositionKind::Stuck);
+        assert!(DispositionKind::Stuck < DispositionKind::Waiting);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_unknown_wire_values() {
+        for &kind in DispositionKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<DispositionKind>(&json).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<DispositionKind>("\"unknown\"").is_err());
+    }
+}

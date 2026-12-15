@@ -36,3 +36,7 @@ symbiote-petri     = { path = "../symbiote-petri", default-features = false }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "scheduler_scenarios"
+path = "tests/integration/scheduler_scenarios.rs"

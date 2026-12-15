@@ -1,0 +1,553 @@
+use symbiote_context::ContextId;
+use symbiote_event_log::{CausalDepth, EventId};
+use symbiote_kernel::{
+    CapabilityId, Command, CreatedJobSummary, INITIAL_REVISION_ID, JobId, KernelToken,
+    ROOT_SCOPE_ID, ScopeInstanceId, SessionId, UnmatchedDataToken,
+};
+use symbiote_petri::{GuardTag, PlaceId, TransitionId};
+
+use super::test_support::{
+    apply_all, build_enlarged_created_state, build_parallel_state, build_ready_work_state,
+    guarded_with_sibling, single_atomic_workflow,
+};
+use super::{
+    MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition, UnmatchedTokenBatch,
+    UnmatchedTokenBatchError, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+};
+use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
+use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+
+fn summary(job_id: u64, capability: u16, depth: u32) -> CreatedJobSummary {
+    CreatedJobSummary {
+        job_id: JobId::try_new(job_id).unwrap_or(JobId::const_new::<1>()),
+        scope: ROOT_SCOPE_ID,
+        revision: INITIAL_REVISION_ID,
+        transition: TransitionId::const_new::<1>(),
+        capability: CapabilityId::try_new(capability).unwrap_or(CapabilityId::const_new::<1>()),
+        causal_depth: CausalDepth::try_new(depth).unwrap_or(CausalDepth::ZERO),
+    }
+}
+
+struct ReverseCapabilityRanker;
+
+impl Ranker for ReverseCapabilityRanker {
+    type Key = core::cmp::Reverse<CapabilityId>;
+
+    fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
+        core::cmp::Reverse(job.capability)
+    }
+}
+
+mod selected_batch {
+    use super::*;
+
+    #[test]
+    fn validates_non_empty_bounds_uniqueness_and_conversions() {
+        assert_eq!(SelectedBatch::try_new(Vec::new()), Err(SelectedBatchError::Empty));
+        assert!(SelectedBatchError::Empty.to_string().contains("at least one"));
+
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(
+            SelectedBatch::try_new(vec![j1, j1]),
+            Err(SelectedBatchError::DuplicateJobId(j1))
+        );
+        assert!(SelectedBatchError::DuplicateJobId(j1).to_string().contains("duplicate"));
+
+        let oversized: Vec<JobId> = (1u64..=(MAX_SELECTED_BATCH as u64 + 1))
+            .filter_map(|raw| JobId::try_new(raw).ok())
+            .collect();
+        assert_eq!(
+            SelectedBatch::try_new(oversized),
+            Err(SelectedBatchError::TooMany {
+                count: MAX_SELECTED_BATCH + 1,
+                max: MAX_SELECTED_BATCH,
+            })
+        );
+        assert!(
+            SelectedBatchError::TooMany { count: 1025, max: 1024 }
+                .to_string()
+                .contains("exceeds maximum")
+        );
+
+        let batch = SelectedBatch::try_new(vec![j2, j1]);
+        assert!(batch.is_ok());
+        if let Ok(batch) = batch {
+            assert_eq!(batch.as_slice(), &[j2, j1]);
+            assert_eq!(batch.as_ref(), &[j2, j1]);
+            let borrowed: Vec<JobId> = (&batch).into_iter().copied().collect();
+            assert_eq!(borrowed, vec![j2, j1]);
+            let owned_iter: Vec<JobId> = batch.clone().into_iter().collect();
+            assert_eq!(owned_iter, vec![j2, j1]);
+            assert_eq!(batch.into_vec(), vec![j2, j1]);
+        }
+    }
+}
+
+mod unmatched_token_batch {
+    use super::*;
+
+    #[test]
+    fn validates_non_empty_slot_uniqueness_and_conversions() {
+        assert_eq!(UnmatchedTokenBatch::try_new(Vec::new()), Err(UnmatchedTokenBatchError::Empty));
+        assert!(UnmatchedTokenBatchError::Empty.to_string().contains("at least one"));
+
+        if let Ok(eid) = EventId::try_new(1, 1) {
+            let tok0 = UnmatchedDataToken {
+                scope: ROOT_SCOPE_ID,
+                place: PlaceId::const_new::<1>(),
+                token_index: 0,
+                token: KernelToken::new(
+                    eid,
+                    ContextId::const_new::<1>(),
+                    GuardTag::const_new::<1>(),
+                ),
+            };
+            let tok1 = UnmatchedDataToken { token_index: 1, ..tok0 };
+            let dup_err = UnmatchedTokenBatch::try_new(vec![tok0, tok0]);
+            assert_eq!(dup_err, Err(UnmatchedTokenBatchError::DuplicateToken(tok0)));
+            if let Err(err) = dup_err {
+                assert!(err.to_string().contains("repeats unmatched token"));
+            }
+
+            let batch = UnmatchedTokenBatch::try_new(vec![tok0, tok1]);
+            assert!(batch.is_ok());
+            if let Ok(batch) = batch {
+                assert_eq!(batch.as_slice(), &[tok0, tok1]);
+                assert_eq!(batch.as_ref(), &[tok0, tok1]);
+                let borrowed: Vec<UnmatchedDataToken> = (&batch).into_iter().copied().collect();
+                assert_eq!(borrowed, vec![tok0, tok1]);
+                let owned_iter: Vec<UnmatchedDataToken> = batch.clone().into_iter().collect();
+                assert_eq!(owned_iter, vec![tok0, tok1]);
+                assert_eq!(batch.into_vec(), vec![tok0, tok1]);
+            }
+        }
+    }
+}
+
+mod session_disposition {
+    use super::*;
+
+    mod kind {
+        use super::*;
+
+        #[test]
+        fn maps_every_variant_to_matching_disposition_kind() {
+            let selected_batch = SelectedBatch::try_new(vec![JobId::const_new::<1>()]);
+            let blocked_counts = BlockedCounts::try_new(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<2>(),
+            );
+            let checked =
+                EventId::try_new(1, 1).ok().zip(blocked_counts.ok()).zip(selected_batch.ok()).map(
+                    |((eid, counts), batch)| {
+                        let selected = SessionDisposition::Selected(batch);
+                        assert_eq!(selected.kind(), DispositionKind::Selected);
+                        let blocked = SessionDisposition::Blocked(counts);
+                        assert_eq!(blocked.kind(), DispositionKind::Blocked);
+                        let tok = UnmatchedDataToken {
+                            scope: ROOT_SCOPE_ID,
+                            place: PlaceId::const_new::<1>(),
+                            token_index: 0,
+                            token: KernelToken::new(
+                                eid,
+                                ContextId::const_new::<1>(),
+                                GuardTag::const_new::<1>(),
+                            ),
+                        };
+                        if let Ok(stuck_batch) = UnmatchedTokenBatch::try_new(vec![tok]) {
+                            let stuck = SessionDisposition::Stuck(stuck_batch);
+                            assert_eq!(stuck.kind(), DispositionKind::Stuck);
+                        }
+                    },
+                );
+            assert_eq!(checked, Some(()));
+            assert_eq!(SessionDisposition::Waiting.kind(), DispositionKind::Waiting);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_for_all_variants_and_rejects_empty_or_duplicate_batches() {
+        let blocked = BlockedCounts::try_new(
+            AdmissionCount::const_new::<1>(),
+            CreatedJobCount::const_new::<3>(),
+        )
+        .ok();
+        let selected = SelectedBatch::try_new(vec![JobId::const_new::<2>()]).ok();
+        let tok = EventId::try_new(1, 1).ok().map(|eid| UnmatchedDataToken {
+            scope: ROOT_SCOPE_ID,
+            place: PlaceId::const_new::<1>(),
+            token_index: 0,
+            token: KernelToken::new(eid, ContextId::const_new::<1>(), GuardTag::const_new::<1>()),
+        });
+        let stuck = tok.and_then(|t| UnmatchedTokenBatch::try_new(vec![t]).ok());
+
+        let checked = blocked.zip(selected).zip(stuck).map(|((counts, sel), st)| {
+            let cases = [
+                SessionDisposition::Selected(sel),
+                SessionDisposition::Blocked(counts),
+                SessionDisposition::Stuck(st),
+                SessionDisposition::Waiting,
+            ];
+            for case in cases {
+                let round_tripped = serde_json::to_string(&case)
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<SessionDisposition>(&json).ok());
+                assert_eq!(round_tripped, Some(case));
+            }
+        });
+        assert_eq!(checked, Some(()));
+
+        // Standalone Serde holes from Astra audit must fail closed.
+        assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[]}"#).is_err());
+        assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[1,1]}"#).is_err());
+        assert!(serde_json::from_str::<SessionDisposition>(r#"{"Stuck":[]}"#).is_err());
+        if let Some(t) = tok
+            && let Ok(dup_wire) = serde_json::to_string(&serde_json::json!({ "Stuck": [t, t] }))
+        {
+            assert!(serde_json::from_str::<SessionDisposition>(&dup_wire).is_err());
+        }
+    }
+}
+
+mod rank_created_jobs {
+    use super::*;
+
+    #[test]
+    fn returns_empty_vec_for_empty_slice() {
+        assert_eq!(rank_created_jobs(&[], &CausalFifoRanker), Vec::new());
+    }
+
+    #[test]
+    fn breaks_ties_by_causal_depth_then_job_id_regardless_of_input_order() {
+        let j1 = summary(10, 5, 2);
+        let j2 = summary(4, 2, 1);
+        let j3 = summary(2, 9, 1);
+        let j4 = summary(7, 1, 2);
+        let expected = vec![j3.job_id, j2.job_id, j4.job_id, j1.job_id];
+
+        assert_eq!(rank_created_jobs(&[j1, j2, j3, j4], &CausalFifoRanker), expected);
+        assert_eq!(rank_created_jobs(&[j4, j3, j2, j1], &CausalFifoRanker), expected);
+        assert_eq!(rank_created_jobs(&[j2, j1, j4, j3], &CausalFifoRanker), expected);
+    }
+
+    #[test]
+    fn orders_by_ranker_key_before_causal_depth_and_job_id() {
+        let j1 = summary(1, 3, 0);
+        let j2 = summary(5, 1, 4);
+        let j3 = summary(2, 1, 4);
+        let j4 = summary(9, 1, 2);
+
+        assert_eq!(
+            rank_created_jobs(&[j1, j2, j3, j4], &CapabilityPriorityRanker),
+            vec![j4.job_id, j3.job_id, j2.job_id, j1.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[j1, j2, j3, j4], &ReverseCapabilityRanker),
+            vec![j1.job_id, j4.job_id, j3.job_id, j2.job_id]
+        );
+    }
+
+    #[test]
+    fn preserves_all_six_jobs_without_truncation() {
+        let jobs = [
+            summary(6, 3, 2),
+            summary(5, 1, 2),
+            summary(4, 4, 1),
+            summary(3, 2, 1),
+            summary(2, 5, 0),
+            summary(1, 2, 0),
+        ];
+        assert_eq!(
+            rank_created_jobs(&jobs, &CausalFifoRanker),
+            vec![
+                jobs[5].job_id,
+                jobs[4].job_id,
+                jobs[3].job_id,
+                jobs[2].job_id,
+                jobs[1].job_id,
+                jobs[0].job_id,
+            ]
+        );
+        assert_eq!(
+            rank_created_jobs(&jobs, &CapabilityPriorityRanker),
+            vec![
+                jobs[1].job_id,
+                jobs[5].job_id,
+                jobs[3].job_id,
+                jobs[0].job_id,
+                jobs[2].job_id,
+                jobs[4].job_id,
+            ]
+        );
+    }
+}
+
+mod plan_submissions {
+    use super::*;
+
+    #[test]
+    fn selects_ranked_prefix_and_blocks_at_capacity() {
+        let checked = build_parallel_state(3, 0)
+            .zip(build_parallel_state(3, 1))
+            .zip(build_parallel_state(3, 2))
+            .map(|((zero_admitted, one_admitted), two_admitted)| {
+                let fifo_cap2 = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                assert_eq!(
+                    Ok(plan_submissions(&zero_admitted.view(), &fifo_cap2)),
+                    SelectedBatch::try_new(vec![JobId::const_new::<2>(), JobId::const_new::<3>(),])
+                        .map(SessionDisposition::Selected)
+                );
+
+                // Branch capabilities are descending: J2=cap 4, J3=cap 3, J4=cap 2.
+                let cap_prio_2 =
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                assert_eq!(
+                    Ok(plan_submissions(&zero_admitted.view(), &cap_prio_2)),
+                    SelectedBatch::try_new(vec![JobId::const_new::<4>(), JobId::const_new::<3>(),])
+                        .map(SessionDisposition::Selected)
+                );
+                assert_eq!(
+                    Ok(plan_submissions(&one_admitted.view(), &cap_prio_2)),
+                    SelectedBatch::try_new(vec![JobId::const_new::<4>()])
+                        .map(SessionDisposition::Selected)
+                );
+                assert_eq!(
+                    Ok(plan_submissions(&two_admitted.view(), &cap_prio_2)),
+                    BlockedCounts::try_new(
+                        AdmissionCount::const_new::<2>(),
+                        CreatedJobCount::const_new::<1>(),
+                    )
+                    .map(SessionDisposition::Blocked)
+                );
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn classifies_unstarted_as_waiting_and_unmatched_as_stuck() {
+        let policy = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+        let checked =
+            build_ready_work_state(0).zip(build_ready_work_state(1)).map(|(empty, stuck_state)| {
+                assert_eq!(plan_submissions(&empty.view(), &policy), SessionDisposition::Waiting);
+                let disp = plan_submissions(&stuck_state.view(), &policy);
+                assert_eq!(disp.kind(), DispositionKind::Stuck);
+                assert!(matches!(disp, SessionDisposition::Stuck(tokens) if tokens.len() == 1));
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn suppresses_stuck_when_atomic_transition_or_expansion_is_ready() {
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let policy = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+        let base_cmds = |workflow| {
+            vec![
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: None,
+                },
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::MarkRunning { job: JobId::const_new::<1>() },
+                Command::ReportSuccess {
+                    job: JobId::const_new::<1>(),
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                },
+            ]
+        };
+
+        let checked = guarded_with_sibling(false)
+            .zip(single_atomic_workflow(CapabilityId::const_new::<8>(), None))
+            .and_then(|(wf, exp)| {
+                let mut exp_cmds = base_cmds(wf.clone());
+                exp_cmds.extend([
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<2>(),
+                        transition: TransitionId::const_new::<3>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<2>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<2>(),
+                        outcome: tag,
+                        output_context_id: ctx,
+                        proposed_expansion: Some(exp),
+                    },
+                ]);
+                apply_all(base_cmds(wf)).zip(apply_all(exp_cmds))
+            })
+            .map(|(ready_atomic, pending_exp)| {
+                assert_eq!(ready_atomic.view().unmatched_guarded_tokens().len(), 1);
+                assert_eq!(ready_atomic.view().ready_atomic_transitions().len(), 1);
+                assert_eq!(
+                    plan_submissions(&ready_atomic.view(), &policy),
+                    SessionDisposition::Waiting
+                );
+
+                assert_eq!(pending_exp.view().unmatched_guarded_tokens().len(), 1);
+                assert_eq!(pending_exp.view().ready_atomic_transitions().len(), 0);
+                assert_eq!(pending_exp.view().ready_composite_entries().len(), 0);
+                assert_eq!(pending_exp.view().ready_composite_exits().len(), 0);
+                assert_eq!(pending_exp.view().pending_expansions().len(), 1);
+                assert_eq!(
+                    plan_submissions(&pending_exp.view(), &policy),
+                    SessionDisposition::Waiting
+                );
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn suppresses_stuck_when_composite_entry_or_exit_is_ready() {
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let policy = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+        let child_scope = ScopeInstanceId::const_new::<2>();
+        let base_cmds = |workflow| {
+            vec![
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: None,
+                },
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                Command::MarkRunning { job: JobId::const_new::<1>() },
+                Command::ReportSuccess {
+                    job: JobId::const_new::<1>(),
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                },
+            ]
+        };
+
+        let checked = guarded_with_sibling(true)
+            .and_then(|wf| {
+                let mut exit_cmds = base_cmds(wf.clone());
+                exit_cmds.extend([
+                    Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope,
+                        transition: TransitionId::const_new::<3>(),
+                        selected_indices: vec![0],
+                        entry_context_id: ctx,
+                    },
+                    Command::CreateJob {
+                        scope: child_scope,
+                        job: JobId::const_new::<2>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<2>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<2>(),
+                        outcome: tag,
+                        output_context_id: ctx,
+                        proposed_expansion: None,
+                    },
+                ]);
+                apply_all(base_cmds(wf)).zip(apply_all(exit_cmds))
+            })
+            .map(|(ready_entry, ready_exit)| {
+                assert_eq!(ready_entry.view().unmatched_guarded_tokens().len(), 1);
+                assert_eq!(ready_entry.view().ready_atomic_transitions().len(), 0);
+                assert_eq!(ready_entry.view().ready_composite_entries().len(), 1);
+                assert_eq!(
+                    plan_submissions(&ready_entry.view(), &policy),
+                    SessionDisposition::Waiting
+                );
+
+                assert_eq!(ready_exit.view().unmatched_guarded_tokens().len(), 1);
+                assert_eq!(ready_exit.view().ready_atomic_transitions().len(), 0);
+                assert_eq!(ready_exit.view().ready_composite_entries().len(), 0);
+                assert_eq!(ready_exit.view().ready_composite_exits().len(), 1);
+                assert_eq!(
+                    plan_submissions(&ready_exit.view(), &policy),
+                    SessionDisposition::Waiting
+                );
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn preserves_exact_blocked_counts_above_65536_on_enlarged_event_log() {
+        let checked = build_enlarged_created_state(65_538).map(|state| {
+            let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+            let disposition = plan_submissions(&state.view(), &policy);
+            assert!(matches!(
+                disposition,
+                SessionDisposition::Blocked(counts)
+                    if counts.admitted().as_usize() == 1
+                        && counts.queued().as_usize() == 65_537
+            ));
+        });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod verify_ranked_prefix {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_prefixes_and_rejects_skips_reorders_duplicates_and_overflow() {
+        let checked = build_parallel_state(3, 0).zip(build_parallel_state(3, 2)).map(
+            |(zero_admitted, two_admitted)| {
+                // Under CapabilityPriorityRanker, ranked order is [J4, J3, J2].
+                let cap2 =
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                let view = zero_admitted.view();
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                let j4 = JobId::const_new::<4>();
+                let unknown = JobId::const_new::<99>();
+
+                // Valid prefixes within capacity 2.
+                assert!(verify_ranked_prefix(&view, &cap2, &[]));
+                assert!(verify_ranked_prefix(&view, &cap2, &[j4]));
+                assert!(verify_ranked_prefix(&view, &cap2, &[j4, j3]));
+
+                // Over capacity (len 3 > cap 2).
+                assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j3, j2]));
+                // Skips highest-ranked J4.
+                assert!(!verify_ranked_prefix(&view, &cap2, &[j3]));
+                assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j2]));
+                // Reordered batch.
+                assert!(!verify_ranked_prefix(&view, &cap2, &[j3, j4]));
+                // Duplicate JobId.
+                assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j4]));
+                // Unknown JobId.
+                assert!(!verify_ranked_prefix(&view, &cap2, &[unknown]));
+
+                // Exhausted capacity (admitted = 2, cap = 2) allows only empty batch.
+                let full_view = two_admitted.view();
+                assert!(verify_ranked_prefix(&full_view, &cap2, &[]));
+                assert!(!verify_ranked_prefix(&full_view, &cap2, &[j4]));
+            },
+        );
+        assert_eq!(checked, Some(()));
+    }
+}

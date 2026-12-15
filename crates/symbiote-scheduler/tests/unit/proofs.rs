@@ -1,0 +1,254 @@
+use super::{
+    classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
+    selected_count,
+};
+use crate::domain::{
+    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+};
+
+mod remaining_capacity {
+    use super::*;
+
+    #[test]
+    fn computes_exact_difference_and_saturates_at_zero() {
+        let cap = Capacity::const_new::<4>();
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<0>()), 4);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<1>()), 3);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<3>()), 1);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<4>()), 0);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<5>()), 0);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<100_000>()), 0);
+        assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<2_147_483_647>()), 0);
+    }
+}
+
+mod selected_count {
+    use super::*;
+
+    #[test]
+    fn caps_created_count_to_remaining_capacity() {
+        let cap = Capacity::const_new::<4>();
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>()
+            ),
+            0
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<2>()
+            ),
+            2
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<4>()
+            ),
+            4
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<9>()
+            ),
+            4
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<3>(),
+                CreatedJobCount::const_new::<5>()
+            ),
+            1
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<4>(),
+                CreatedJobCount::const_new::<5>()
+            ),
+            0
+        );
+        assert_eq!(
+            selected_count(
+                cap,
+                AdmissionCount::const_new::<7>(),
+                CreatedJobCount::const_new::<5>()
+            ),
+            0
+        );
+    }
+}
+
+mod selected_batch_limit {
+    use super::*;
+
+    #[test]
+    fn returns_verified_capacity_iff_created_and_remaining_capacity_are_positive() {
+        let cap = Capacity::const_new::<4>();
+        assert_eq!(
+            selected_batch_limit(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>()
+            ),
+            None
+        );
+        assert_eq!(
+            selected_batch_limit(
+                cap,
+                AdmissionCount::const_new::<4>(),
+                CreatedJobCount::const_new::<3>()
+            ),
+            None
+        );
+        assert_eq!(
+            selected_batch_limit(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<2>()
+            ),
+            Some(Capacity::const_new::<2>())
+        );
+        assert_eq!(
+            selected_batch_limit(
+                cap,
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<9>()
+            ),
+            Some(Capacity::const_new::<3>())
+        );
+    }
+}
+
+mod classify_disposition {
+    use super::*;
+
+    #[test]
+    fn enforces_selected_blocked_stuck_waiting_priority() {
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::NonEmpty,
+                AvailableCapacity::const_new::<1>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Selected
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::NonEmpty,
+                AvailableCapacity::const_new::<2>(),
+                AdmissionCount::const_new::<3>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::Available,
+            ),
+            DispositionKind::Selected
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::NonEmpty,
+                AvailableCapacity::const_new::<0>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Blocked
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::NonEmpty,
+                AvailableCapacity::const_new::<0>(),
+                AdmissionCount::const_new::<2>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Blocked
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::Empty,
+                AvailableCapacity::const_new::<4>(),
+                AdmissionCount::const_new::<1>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Blocked
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::Empty,
+                AvailableCapacity::const_new::<4>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Stuck
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::Empty,
+                AvailableCapacity::const_new::<4>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::Available,
+            ),
+            DispositionKind::Waiting
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::Empty,
+                AvailableCapacity::const_new::<4>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::None,
+                ReadyWorkState::None,
+            ),
+            DispositionKind::Waiting
+        );
+        assert_eq!(
+            classify_disposition(
+                CreatedQueueState::Empty,
+                AvailableCapacity::const_new::<4>(),
+                AdmissionCount::const_new::<0>(),
+                UnmatchedTokenState::None,
+                ReadyWorkState::Available,
+            ),
+            DispositionKind::Waiting
+        );
+    }
+}
+
+mod compare_tie_break {
+    use super::*;
+
+    #[test]
+    fn orders_by_rank_then_causal_depth_then_job_id() {
+        let keys = (
+            TieBreakKey::try_new(1, 9, 9).ok(),
+            TieBreakKey::try_new(2, 0, 1).ok(),
+            TieBreakKey::try_new(1, 2, 9).ok(),
+            TieBreakKey::try_new(1, 3, 1).ok(),
+            TieBreakKey::try_new(1, 2, 3).ok(),
+            TieBreakKey::try_new(1, 2, 4).ok(),
+        );
+        assert!(matches!(keys, (Some(_), Some(_), Some(_), Some(_), Some(_), Some(_))));
+        if let (Some(k199), Some(k201), Some(k129), Some(k131), Some(k123), Some(k124)) = keys {
+            assert!(compare_tie_break(k199, k201));
+            assert!(!compare_tie_break(k201, k199));
+            assert!(compare_tie_break(k129, k131));
+            assert!(!compare_tie_break(k131, k129));
+            assert!(compare_tie_break(k123, k124));
+            assert!(!compare_tie_break(k124, k123));
+            assert!(!compare_tie_break(k123, k123));
+        }
+    }
+}

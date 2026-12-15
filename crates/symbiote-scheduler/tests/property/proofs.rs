@@ -1,0 +1,163 @@
+use proptest::prelude::*;
+
+use super::{
+    classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
+    selected_count,
+};
+use crate::domain::{
+    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+};
+
+mod remaining_capacity {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_saturating_subtraction_and_bounds(
+            cap_raw in 1usize..=1024,
+            admitted_raw in 0usize..=2048,
+        ) {
+            if let (Ok(cap), Ok(admitted)) =
+                (Capacity::try_new(cap_raw), AdmissionCount::try_new(admitted_raw))
+            {
+                let rem = remaining_capacity(cap, admitted);
+                prop_assert_eq!(rem, cap_raw.saturating_sub(admitted_raw));
+                prop_assert!(rem <= cap_raw);
+                if admitted_raw <= cap_raw {
+                    prop_assert_eq!(rem + admitted_raw, cap_raw);
+                } else {
+                    prop_assert_eq!(rem, 0);
+                }
+            }
+        }
+    }
+}
+
+mod selected_count {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn never_exceeds_remaining_capacity_or_created_count(
+            cap_raw in 1usize..=1024,
+            admitted_raw in 0usize..=2048,
+            created_raw in 0usize..=2048,
+        ) {
+            if let (Ok(cap), Ok(admitted), Ok(created)) = (
+                Capacity::try_new(cap_raw),
+                AdmissionCount::try_new(admitted_raw),
+                CreatedJobCount::try_new(created_raw),
+            ) {
+                let rem = remaining_capacity(cap, admitted);
+                let chosen = selected_count(cap, admitted, created);
+                prop_assert_eq!(chosen, created_raw.min(rem));
+                prop_assert!(chosen <= rem);
+                prop_assert!(chosen <= created_raw);
+                if admitted_raw <= cap_raw {
+                    prop_assert!(chosen + admitted_raw <= cap_raw);
+                }
+            }
+        }
+    }
+}
+
+mod selected_batch_limit {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_positive_selected_count_exact_value(
+            cap_raw in 1usize..=1024,
+            admitted_raw in 0usize..=2048,
+            created_raw in 0usize..=2048,
+        ) {
+            if let (Ok(cap), Ok(admitted), Ok(created)) = (
+                Capacity::try_new(cap_raw),
+                AdmissionCount::try_new(admitted_raw),
+                CreatedJobCount::try_new(created_raw),
+            ) {
+                let count = selected_count(cap, admitted, created);
+                let limit = selected_batch_limit(cap, admitted, created);
+                prop_assert_eq!(limit.map(Capacity::as_usize), (count > 0).then_some(count));
+            }
+        }
+    }
+}
+
+mod classify_disposition {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn obeys_exact_four_state_priority_biconditionals(
+            created_idx in 0usize..2,
+            available_raw in 0usize..=8,
+            admitted_raw in 0usize..=8,
+            unmatched_idx in 0usize..2,
+            ready_idx in 0usize..2,
+        ) {
+            if let (Ok(available), Ok(admitted)) = (
+                AvailableCapacity::try_new(available_raw),
+                AdmissionCount::try_new(admitted_raw),
+            ) {
+                let created_queue = CreatedQueueState::members()[created_idx];
+                let unmatched_tokens = UnmatchedTokenState::members()[unmatched_idx];
+                let ready_work = ReadyWorkState::members()[ready_idx];
+
+                let kind = classify_disposition(
+                    created_queue,
+                    available,
+                    admitted,
+                    unmatched_tokens,
+                    ready_work,
+                );
+                let has_created = created_queue == CreatedQueueState::NonEmpty;
+                let has_unmatched = unmatched_tokens == UnmatchedTokenState::Present;
+                let has_ready = ready_work == ReadyWorkState::Available;
+
+                let is_selected = has_created && available_raw > 0;
+                let is_blocked = !is_selected && (has_created || admitted_raw > 0);
+                let is_stuck = !has_created && admitted_raw == 0 && has_unmatched && !has_ready;
+                let is_waiting =
+                    !has_created && admitted_raw == 0 && (!has_unmatched || has_ready);
+
+                prop_assert_eq!(kind == DispositionKind::Selected, is_selected);
+                prop_assert_eq!(kind == DispositionKind::Blocked, is_blocked);
+                prop_assert_eq!(kind == DispositionKind::Stuck, is_stuck);
+                prop_assert_eq!(kind == DispositionKind::Waiting, is_waiting);
+            }
+        }
+    }
+}
+
+mod compare_tie_break {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn satisfies_strict_total_order_laws(
+            a_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+            b_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+            c_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+        ) {
+            if let (Ok(a), Ok(b), Ok(c)) = (
+                TieBreakKey::try_new(a_raw.0, a_raw.1, a_raw.2),
+                TieBreakKey::try_new(b_raw.0, b_raw.1, b_raw.2),
+                TieBreakKey::try_new(c_raw.0, c_raw.1, c_raw.2),
+            ) {
+                prop_assert_eq!(compare_tie_break(a, b), a_raw < b_raw);
+                prop_assert!(!compare_tie_break(a, a));
+                if compare_tie_break(a, b) {
+                    prop_assert!(!compare_tie_break(b, a));
+                }
+                if compare_tie_break(a, b) && compare_tie_break(b, c) {
+                    prop_assert!(compare_tie_break(a, c));
+                }
+                if a != b {
+                    prop_assert!(compare_tie_break(a, b) ^ compare_tie_break(b, a));
+                }
+            }
+        }
+    }
+}
