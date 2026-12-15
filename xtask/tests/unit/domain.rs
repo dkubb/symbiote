@@ -1,17 +1,26 @@
 use super::{
-    AuditRuleId, AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
-    DepSection, FullGitSha, GherkinStepKeyword, GitOid, GlossaryScope, NonEmptyProvenanceField,
-    PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag, SourceColumnNumber, SourceLineNumber,
-    StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier,
+    AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain,
+    CoverageTotals, CrateEdge, CrateTier, DepSection, FullGitSha, GherkinStepKeyword, GitOid,
+    GlossaryScope, NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind,
+    ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
+    VerusLinkageTier,
 };
 
 #[test]
-fn coverage_axis_closed_set_round_trips_and_formats_display_names() {
+fn coverage_axis_and_mode_closed_sets_round_trip_and_format_display_names() {
     for &axis in CoverageAxis::members() {
         assert_eq!(CoverageAxis::parse(axis.as_str()), Ok(axis));
         assert_ne!(axis.display_name(), "");
     }
     assert!(CoverageAxis::parse("unknown").is_err());
+
+    for &mode in CoverageMode::members() {
+        assert_eq!(CoverageMode::parse(mode.as_str()), Ok(mode));
+    }
+    assert_eq!(CoverageMode::parse("strict"), Ok(CoverageMode::Strict));
+    assert_eq!(CoverageMode::parse("floor"), Ok(CoverageMode::Floor));
+    assert_eq!(CoverageMode::parse("report-only"), Ok(CoverageMode::ReportOnly));
+    assert!(CoverageMode::parse("unknown").is_err());
 }
 
 #[test]
@@ -100,6 +109,53 @@ fn coverage_totals_tracks_non_vacuous_and_strict_gates() -> Result<(), String> {
         assert_eq!(sum.axis(CoverageAxis::Regions).total_count(), 20);
         assert!(sum.passes_strict());
     }
+    Ok(())
+}
+
+#[test]
+fn coverage_floor_enforces_axis_limits_non_vacuity_and_ratchet_detection() -> Result<(), String> {
+    let floor = CoverageFloor::from_limits(10, 2, 8, 4);
+    assert_eq!(floor.axis_limit(CoverageAxis::Regions), 10);
+    assert_eq!(floor.axis_limit(CoverageAxis::Functions), 2);
+    assert_eq!(floor.axis_limit(CoverageAxis::Lines), 8);
+    assert_eq!(floor.axis_limit(CoverageAxis::Branches), 4);
+
+    let at_floor = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    assert!(floor.passes_floor(at_floor));
+    assert!(!floor.can_ratchet(at_floor));
+
+    let below_floor = CoverageTotals::new(
+        AxisCounts::try_new(100, 91, 9).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    assert!(floor.passes_floor(below_floor));
+    assert!(floor.can_ratchet(below_floor));
+
+    let exceeds_branches = CoverageTotals::new(
+        AxisCounts::try_new(100, 95, 5).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 20, 0).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 80, 0).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 35, 5).map_err(|e| e.to_string())?,
+    );
+    assert!(floor.exceeds(CoverageAxis::Branches, exceeds_branches.axis(CoverageAxis::Branches)));
+    assert!(!floor.passes_floor(exceeds_branches));
+    assert!(!floor.can_ratchet(exceeds_branches));
+
+    let vacuous = CoverageTotals::new(
+        AxisCounts::try_new(100, 100, 0).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 20, 0).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 80, 0).map_err(|e| e.to_string())?,
+        AxisCounts::zero(),
+    );
+    assert!(!floor.passes_floor(vacuous));
+    assert!(!floor.can_ratchet(vacuous));
     Ok(())
 }
 

@@ -1,6 +1,9 @@
 use proptest::prelude::*;
 
-use super::{AxisCounts, CoverageTotals, CrateTier, GitOid, ScenarioTag, TierDependencyKind};
+use super::{
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageTotals, CrateTier, GitOid, ScenarioTag,
+    TierDependencyKind,
+};
 
 proptest! {
     #[test]
@@ -59,6 +62,49 @@ proptest! {
         if let (Ok(r), Ok(f), Ok(l), Ok(b)) = (r, f, l, b) {
             let totals = CoverageTotals::new(r, f, l, b);
             prop_assert_eq!(totals.passes_strict(), totals.is_non_vacuous() && !totals.has_misses());
+        }
+    }
+
+    #[test]
+    fn coverage_floor_predicates_match_per_axis_limits_and_strict_implication(
+        r_cov in 0u64..100,
+        r_miss in 0u64..20,
+        f_cov in 0u64..100,
+        f_miss in 0u64..20,
+        l_cov in 0u64..100,
+        l_miss in 0u64..20,
+        b_cov in 0u64..100,
+        b_miss in 0u64..20,
+        r_lim in 0u64..20,
+        f_lim in 0u64..20,
+        l_lim in 0u64..20,
+        b_lim in 0u64..20,
+    ) {
+        let floor = CoverageFloor::from_limits(r_lim, f_lim, l_lim, b_lim);
+        let r = AxisCounts::try_new(r_cov + r_miss, r_cov, r_miss);
+        let f = AxisCounts::try_new(f_cov + f_miss, f_cov, f_miss);
+        let l = AxisCounts::try_new(l_cov + l_miss, l_cov, l_miss);
+        let b = AxisCounts::try_new(b_cov + b_miss, b_cov, b_miss);
+        if let (Ok(r), Ok(f), Ok(l), Ok(b)) = (r, f, l, b) {
+            let totals = CoverageTotals::new(r, f, l, b);
+            for &kind in CoverageAxis::members() {
+                prop_assert_eq!(
+                    floor.exceeds(kind, totals.axis(kind)),
+                    totals.axis(kind).missed_count() > floor.axis_limit(kind)
+                );
+            }
+            let expected_pass = totals.is_non_vacuous()
+                && r_miss <= r_lim
+                && f_miss <= f_lim
+                && l_miss <= l_lim
+                && b_miss <= b_lim;
+            prop_assert_eq!(floor.passes_floor(totals), expected_pass);
+            if totals.passes_strict() {
+                prop_assert!(floor.passes_floor(totals));
+            }
+            let expected_ratchet = expected_pass
+                && (r_miss < r_lim || f_miss < f_lim || l_miss < l_lim || b_miss < b_lim);
+            prop_assert_eq!(floor.can_ratchet(totals), expected_ratchet);
         }
     }
 

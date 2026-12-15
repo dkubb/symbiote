@@ -46,7 +46,7 @@ enum TaskCommand {
     /// Run Verus formal verification on Verus-enabled crates.
     #[verin(wire = "verus")]
     Verus,
-    /// Run LLVM-cov coverage summary across the workspace.
+    /// Run LLVM-cov coverage gate (`--floor`, `--report-only`, or strict default) across the workspace.
     #[verin(wire = "coverage")]
     Coverage,
     /// Run opt-in DST-only LLVM-cov coverage across production crates.
@@ -107,8 +107,12 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!("Usage: cargo xtask <command>");
     eprintln!("Commands:");
-    for variant in TaskCommand::members() {
-        eprintln!("  {}", variant.as_str());
+    for &variant in TaskCommand::members() {
+        if variant == TaskCommand::Coverage {
+            eprintln!("  coverage [--floor|--report-only]");
+        } else {
+            eprintln!("  {}", variant.as_str());
+        }
     }
 }
 

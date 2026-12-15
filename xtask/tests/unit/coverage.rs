@@ -1,9 +1,10 @@
 use std::ffi::{OsStr, OsString};
 
 use super::{
-    AxisCounts, CoverageMode, CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN,
-    build_command_specs, decode_report_stdout, evaluate_gate, format_report, parse_llvm_cov_totals,
-    parse_mode, resolve_coverage_toolchain,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
+    DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR, build_command_specs,
+    decode_report_stdout, evaluate_gate, evaluate_gate_with_floor, format_report,
+    format_report_with_floor, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
 };
 
 fn sample_json(
@@ -43,12 +44,22 @@ fn sample_json(
 }
 
 #[test]
-fn parses_strict_and_report_only_modes_and_rejects_unknown_flags() {
+fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
     assert_eq!(parse_mode(&[]), Ok(CoverageMode::Strict));
+    assert_eq!(parse_mode(&["--floor".to_owned()]), Ok(CoverageMode::Floor));
     assert_eq!(parse_mode(&["--report-only".to_owned()]), Ok(CoverageMode::ReportOnly));
     assert_eq!(parse_mode(&["--allow-below".to_owned()]), Ok(CoverageMode::ReportOnly));
     assert!(parse_mode(&["--unknown".to_owned()]).is_err());
+    assert!(parse_mode(&["--floor".to_owned(), "--extra".to_owned()]).is_err());
     assert!(parse_mode(&["--report-only".to_owned(), "--extra".to_owned()]).is_err());
+}
+
+#[test]
+fn workspace_coverage_floor_pins_d1766bcb_baseline_limits() {
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 2_883);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 290);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_120);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 863);
 }
 
 #[test]
@@ -165,7 +176,7 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
 
     for (axis_name, payload) in cases {
         let totals = parse_llvm_cov_totals(&payload)?;
-        for mode in [CoverageMode::Strict, CoverageMode::ReportOnly] {
+        for mode in [CoverageMode::Strict, CoverageMode::Floor, CoverageMode::ReportOnly] {
             let err = evaluate_gate(totals, mode);
             assert!(
                 err.as_ref().is_err_and(|msg| msg.contains("vacuous")
@@ -176,6 +187,69 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
         }
         let rendered = format_report(totals, CoverageMode::ReportOnly, &toolchain);
         assert!(rendered.contains("0.00% (vacuous)"));
+    }
+    Ok(())
+}
+
+#[test]
+fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
+-> Result<(), String> {
+    let floor = CoverageFloor::from_limits(10, 2, 8, 4);
+    let toolchain = CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned())
+        .map_err(|e| e.to_string())?;
+
+    let exact_payload = sample_json((100, 90, 10), (20, 18), (80, 72), (40, 36, 4));
+    let exact_totals = parse_llvm_cov_totals(&exact_payload)?;
+    assert_eq!(evaluate_gate_with_floor(exact_totals, CoverageMode::Floor, floor), Ok(()));
+    let exact_report =
+        format_report_with_floor(exact_totals, CoverageMode::Floor, &toolchain, floor);
+    assert!(exact_report.contains("mode=floor"));
+    assert!(exact_report.contains("Floor"));
+    assert!(exact_report.contains("<= 10"));
+    assert!(exact_report.contains("<= 2"));
+    assert!(exact_report.contains("<= 8"));
+    assert!(exact_report.contains("<= 4"));
+    assert!(!exact_report.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
+
+    let below_payload = sample_json((100, 91, 9), (20, 19), (80, 72), (40, 37, 3));
+    let below_totals = parse_llvm_cov_totals(&below_payload)?;
+    assert_eq!(evaluate_gate_with_floor(below_totals, CoverageMode::Floor, floor), Ok(()));
+    let below_report =
+        format_report_with_floor(below_totals, CoverageMode::Floor, &toolchain, floor);
+    assert!(below_report.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
+    assert!(below_report.contains("regions=9, functions=1, lines=8, branches=3"));
+
+    let over_by_one_cases = [
+        (
+            "regions",
+            "11 missed > floor 10",
+            sample_json((100, 89, 11), (20, 18), (80, 72), (40, 36, 4)),
+        ),
+        (
+            "functions",
+            "3 missed > floor 2",
+            sample_json((100, 90, 10), (20, 17), (80, 72), (40, 36, 4)),
+        ),
+        (
+            "lines",
+            "9 missed > floor 8",
+            sample_json((100, 90, 10), (20, 18), (80, 71), (40, 36, 4)),
+        ),
+        (
+            "branches",
+            "5 missed > floor 4",
+            sample_json((100, 90, 10), (20, 18), (80, 72), (40, 35, 5)),
+        ),
+    ];
+    for (axis_name, expected_fragment, payload) in over_by_one_cases {
+        let totals = parse_llvm_cov_totals(&payload)?;
+        let err = evaluate_gate_with_floor(totals, CoverageMode::Floor, floor);
+        assert!(
+            err.as_ref().is_err_and(|msg| msg.contains(axis_name)
+                && msg.contains(expected_fragment)
+                && msg.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`")),
+            "expected floor failure for {axis_name} (`{expected_fragment}`), got: {err:?}"
+        );
     }
     Ok(())
 }
@@ -508,6 +582,43 @@ esac
         );
         assert_eq!(report_res, Ok(()));
         assert!(String::from_utf8_lossy(&report_out).contains("mode=report-only"));
+
+        let mut floor_pass_out = Vec::new();
+        let floor_pass_res = run_with_cargo(
+            &repo_dir,
+            &["--floor".to_owned()],
+            None,
+            cargo_path.as_os_str(),
+            &envs,
+            &mut floor_pass_out,
+        );
+        assert_eq!(floor_pass_res, Ok(()));
+        let floor_pass_rendered = String::from_utf8_lossy(&floor_pass_out);
+        assert!(floor_pass_rendered.contains("mode=floor"));
+        assert!(floor_pass_rendered.contains("<= 863"));
+        assert!(floor_pass_rendered.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
+
+        let over_floor_json =
+            sample_json((10_000, 7_116, 2_884), (1_000, 710), (8_000, 5_880), (2_000, 1_137, 863));
+        let over_dir = TestTempDir::new("gate-floor-fail")?;
+        let (over_repo, over_cargo, over_log, over_json) =
+            install_fake_cargo(&over_dir, &over_floor_json)?;
+        let over_envs = base_envs(&over_log, &over_json, "ok");
+        let mut floor_fail_out = Vec::new();
+        let floor_fail_res = run_with_cargo(
+            &over_repo,
+            &["--floor".to_owned()],
+            None,
+            over_cargo.as_os_str(),
+            &over_envs,
+            &mut floor_fail_out,
+        );
+        assert!(
+            floor_fail_res
+                .as_ref()
+                .is_err_and(|msg| msg.contains("regions: 2884 missed > floor 2883")),
+            "expected --floor regression failure, got: {floor_fail_res:?}"
+        );
         Ok(())
     }
 

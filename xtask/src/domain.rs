@@ -36,6 +36,21 @@ impl CoverageAxis {
     }
 }
 
+/// Execution mode for `cargo xtask coverage`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoverageMode {
+    /// Fail non-zero if any region, function, line, or branch is missed.
+    #[verin(wire = "strict")]
+    Strict,
+    /// Fail non-zero if any axis exceeds its checked-in missed-count floor.
+    #[verin(wire = "floor")]
+    Floor,
+    /// Print the coverage summary without failing on missed counts.
+    #[verin(wire = "report-only")]
+    ReportOnly,
+}
+
 /// Validated Rustup toolchain identifier for `cargo xtask coverage` (`1..=128` ASCII bytes).
 #[verin::domain(
     normalize(trim_ascii),
@@ -122,6 +137,21 @@ impl Default for CoverageTotals {
     fn default() -> Self {
         Self::zero()
     }
+}
+
+/// Four-axis coverage regression floor specifying the maximum allowed missed
+/// count on each LLVM-cov metric axis for `cargo xtask coverage --floor`.
+#[verin::model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageFloor {
+    /// Maximum allowed missed regions.
+    max_missed_regions: u64,
+    /// Maximum allowed missed functions.
+    max_missed_functions: u64,
+    /// Maximum allowed missed lines.
+    max_missed_lines: u64,
+    /// Maximum allowed missed branches.
+    max_missed_branches: u64,
 }
 
 /// Bounded architectural crate tier declared in `[package.metadata.symbiote] tier = 0..=5`.
@@ -767,6 +797,122 @@ verin::verus! {
                 }
                 _ => None,
             }
+        }
+    }
+
+    impl CoverageFloor {
+        /// Specification helper returning the max-allowed missed count for `kind`.
+        pub open spec fn spec_axis_limit(self, kind: CoverageAxis) -> u64 {
+            match kind {
+                CoverageAxis::Regions => self.spec_max_missed_regions(),
+                CoverageAxis::Functions => self.spec_max_missed_functions(),
+                CoverageAxis::Lines => self.spec_max_missed_lines(),
+                CoverageAxis::Branches => self.spec_max_missed_branches(),
+            }
+        }
+
+        /// Specification predicate: `true` when `axis` misses exceed this floor's limit for `kind`.
+        pub open spec fn spec_exceeds(self, kind: CoverageAxis, axis: AxisCounts) -> bool {
+            axis.spec_notcovered() > self.spec_axis_limit(kind)
+        }
+
+        /// Specification predicate: `true` when `totals` is non-vacuous and no axis exceeds its floor limit.
+        pub open spec fn spec_passes_floor(self, totals: CoverageTotals) -> bool {
+            totals.spec_is_non_vacuous()
+                && !self.spec_exceeds(CoverageAxis::Regions, totals.spec_regions())
+                && !self.spec_exceeds(CoverageAxis::Functions, totals.spec_functions())
+                && !self.spec_exceeds(CoverageAxis::Lines, totals.spec_lines())
+                && !self.spec_exceeds(CoverageAxis::Branches, totals.spec_branches())
+        }
+
+        /// Specification predicate: `true` when `totals` passes this floor and strictly
+        /// improves below the floor on at least one axis.
+        pub open spec fn spec_can_ratchet(self, totals: CoverageTotals) -> bool {
+            self.spec_passes_floor(totals)
+                && (totals.spec_regions().spec_notcovered() < self.spec_max_missed_regions()
+                    || totals.spec_functions().spec_notcovered() < self.spec_max_missed_functions()
+                    || totals.spec_lines().spec_notcovered() < self.spec_max_missed_lines()
+                    || totals.spec_branches().spec_notcovered() < self.spec_max_missed_branches())
+        }
+
+        /// Construct a [`CoverageFloor`] from explicit per-axis missed-count limits.
+        #[inline]
+        #[must_use]
+        pub const fn from_limits(
+            max_missed_regions: u64,
+            max_missed_functions: u64,
+            max_missed_lines: u64,
+            max_missed_branches: u64,
+        ) -> (out: Self)
+            ensures
+                out.spec_max_missed_regions() == max_missed_regions,
+                out.spec_max_missed_functions() == max_missed_functions,
+                out.spec_max_missed_lines() == max_missed_lines,
+                out.spec_max_missed_branches() == max_missed_branches,
+        {
+            Self::new(
+                max_missed_regions,
+                max_missed_functions,
+                max_missed_lines,
+                max_missed_branches,
+            )
+        }
+
+        /// Return the maximum allowed missed count for `kind`.
+        #[inline]
+        #[must_use]
+        pub const fn axis_limit(self, kind: CoverageAxis) -> (out: u64)
+            ensures
+                out == self.spec_axis_limit(kind),
+        {
+            match kind {
+                CoverageAxis::Regions => self.max_missed_regions,
+                CoverageAxis::Functions => self.max_missed_functions,
+                CoverageAxis::Lines => self.max_missed_lines,
+                CoverageAxis::Branches => self.max_missed_branches,
+            }
+        }
+
+        /// Return `true` when `axis` misses exceed the floor limit for `kind`.
+        #[inline]
+        #[must_use]
+        pub const fn exceeds(self, kind: CoverageAxis, axis: AxisCounts) -> (out: bool)
+            ensures
+                out == self.spec_exceeds(kind, axis),
+                out <==> axis.spec_notcovered() > self.spec_axis_limit(kind),
+        {
+            axis.missed_count() > self.axis_limit(kind)
+        }
+
+        /// Return `true` when `totals` is non-vacuous and every axis stays at or below its floor limit.
+        #[inline]
+        #[must_use]
+        pub const fn passes_floor(self, totals: CoverageTotals) -> (out: bool)
+            ensures
+                out == self.spec_passes_floor(totals),
+                totals.spec_passes_strict() ==> out,
+        {
+            totals.is_non_vacuous()
+                && !self.exceeds(CoverageAxis::Regions, totals.axis(CoverageAxis::Regions))
+                && !self.exceeds(CoverageAxis::Functions, totals.axis(CoverageAxis::Functions))
+                && !self.exceeds(CoverageAxis::Lines, totals.axis(CoverageAxis::Lines))
+                && !self.exceeds(CoverageAxis::Branches, totals.axis(CoverageAxis::Branches))
+        }
+
+        /// Return `true` when `totals` passes this floor and strictly improves below
+        /// at least one axis limit (indicating the floor can be ratcheted down).
+        #[inline]
+        #[must_use]
+        pub const fn can_ratchet(self, totals: CoverageTotals) -> (out: bool)
+            ensures
+                out == self.spec_can_ratchet(totals),
+                out ==> self.spec_passes_floor(totals),
+        {
+            self.passes_floor(totals)
+                && (totals.axis(CoverageAxis::Regions).missed_count() < self.max_missed_regions
+                    || totals.axis(CoverageAxis::Functions).missed_count() < self.max_missed_functions
+                    || totals.axis(CoverageAxis::Lines).missed_count() < self.max_missed_lines
+                    || totals.axis(CoverageAxis::Branches).missed_count() < self.max_missed_branches)
         }
     }
 

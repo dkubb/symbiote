@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub use crate::domain::{AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals};
+pub use crate::domain::{
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
+};
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
 pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
@@ -15,17 +17,12 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
-/// Execution mode for `cargo xtask coverage`.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoverageMode {
-    /// Fail non-zero if any region, function, line, or branch is missed.
-    #[verin(wire = "strict")]
-    Strict,
-    /// Print the coverage summary without failing on missed counts.
-    #[verin(wire = "report-only")]
-    ReportOnly,
-}
+/// Checked-in 4-axis coverage regression floor pinned to the `d1766bcb`
+/// production-only CI measurement (`T-TEST-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward whenever coverage improves.
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor =
+    CoverageFloor::from_limits(2_883, 290, 2_120, 863);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSpec {
@@ -128,14 +125,17 @@ fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, St
 /// instrumentation, and strict 4-axis zero-miss gating by default.
 ///
 /// Set `LLVM_COV_TOOLCHAIN` to override the default pinned nightly toolchain.
-/// Pass `--report-only` or `--allow-below` to print the 4-axis summary without
-/// failing on missed counts (vacuous zero-instrumented axes still fail loudly).
+/// Pass `--floor` to enforce the checked-in [`WORKSPACE_COVERAGE_FLOOR`]
+/// regression limits, or `--report-only` / `--allow-below` to print the 4-axis
+/// summary without failing on missed counts (vacuous zero-instrumented axes
+/// still fail loudly in all modes).
 ///
 /// # Errors
 ///
 /// Returns an error if CLI flags or `LLVM_COV_TOOLCHAIN` are invalid,
 /// `cargo llvm-cov` fails, the JSON summary cannot be parsed, any axis reports
-/// zero instrumented items (including zero branches), or any axis has missed
+/// zero instrumented items (including zero branches), any axis exceeds
+/// [`WORKSPACE_COVERAGE_FLOOR`] in `--floor` mode, or any axis has missed
 /// coverage in strict mode.
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let env_override = env::var_os(COVERAGE_TOOLCHAIN_ENV);
@@ -199,17 +199,26 @@ fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<Coverage
 fn parse_mode(extra_args: &[String]) -> Result<CoverageMode, String> {
     match extra_args {
         [] => Ok(CoverageMode::Strict),
+        [flag] if flag == "--floor" => Ok(CoverageMode::Floor),
         [flag] if flag == "--report-only" || flag == "--allow-below" => {
             Ok(CoverageMode::ReportOnly)
         }
         _ => Err(format!(
-            "unsupported coverage arguments: `{}`; expected none, `--report-only`, or `--allow-below`",
+            "unsupported coverage arguments: `{}`; expected none, `--floor`, `--report-only`, or `--allow-below`",
             extra_args.join(" ")
         )),
     }
 }
 
 fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
+    evaluate_gate_with_floor(totals, mode, WORKSPACE_COVERAGE_FLOOR)
+}
+
+fn evaluate_gate_with_floor(
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    floor: CoverageFloor,
+) -> Result<(), String> {
     if !totals.is_non_vacuous() {
         let mut vacuous = Vec::new();
         for &kind in CoverageAxis::members() {
@@ -223,34 +232,69 @@ fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), Strin
         ));
     }
 
-    if mode == CoverageMode::ReportOnly || totals.passes_strict() {
-        return Ok(());
-    }
-
-    let mut failed = Vec::new();
-    for &kind in CoverageAxis::members() {
-        let axis = totals.axis(kind);
-        if axis.has_misses() {
-            failed.push(format!(
-                "{}: {} missed ({}/{})",
-                kind.as_str(),
-                axis.missed_count(),
-                axis.covered_count(),
-                axis.total_count()
-            ));
+    match mode {
+        CoverageMode::ReportOnly => Ok(()),
+        CoverageMode::Floor => {
+            if floor.passes_floor(totals) {
+                return Ok(());
+            }
+            let mut regressed = Vec::new();
+            for &kind in CoverageAxis::members() {
+                let axis = totals.axis(kind);
+                if floor.exceeds(kind, axis) {
+                    regressed.push(format!(
+                        "{}: {} missed > floor {} ({}/{})",
+                        kind.as_str(),
+                        axis.missed_count(),
+                        floor.axis_limit(kind),
+                        axis.covered_count(),
+                        axis.total_count(),
+                    ));
+                }
+            }
+            Err(format!(
+                "coverage floor gate failed (ratchet `WORKSPACE_COVERAGE_FLOOR` down when missed counts drop below the floor; pass `--report-only` for inspection): {}",
+                regressed.join(", ")
+            ))
+        }
+        CoverageMode::Strict => {
+            if totals.passes_strict() {
+                return Ok(());
+            }
+            let mut failed = Vec::new();
+            for &kind in CoverageAxis::members() {
+                let axis = totals.axis(kind);
+                if axis.has_misses() {
+                    failed.push(format!(
+                        "{}: {} missed ({}/{})",
+                        kind.as_str(),
+                        axis.missed_count(),
+                        axis.covered_count(),
+                        axis.total_count()
+                    ));
+                }
+            }
+            Err(format!(
+                "coverage gate failed (pass `--floor` for regression gating or `--report-only` for baseline inspection): {}",
+                failed.join(", ")
+            ))
         }
     }
-
-    Err(format!(
-        "coverage gate failed (pass `--report-only` or `--allow-below` for baseline inspection): {}",
-        failed.join(", ")
-    ))
 }
 
 fn format_report(
     totals: CoverageTotals,
     mode: CoverageMode,
     toolchain: &CoverageToolchain,
+) -> String {
+    format_report_with_floor(totals, mode, toolchain, WORKSPACE_COVERAGE_FLOOR)
+}
+
+fn format_report_with_floor(
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    toolchain: &CoverageToolchain,
+    floor: CoverageFloor,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -259,6 +303,39 @@ fn format_report(
         mode.as_str(),
         toolchain.as_str(),
     );
+    if mode == CoverageMode::Floor {
+        let _ = writeln!(
+            out,
+            "{:<12} {:>10} {:>10} {:>10} {:>12} {:>16}",
+            "Axis", "Total", "Covered", "Missed", "Floor", "Cover"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(75));
+        for &kind in CoverageAxis::members() {
+            let axis = totals.axis(kind);
+            let limit = format!("<= {}", floor.axis_limit(kind));
+            let _ = writeln!(
+                out,
+                "{:<12} {:>10} {:>10} {:>10} {:>12} {:>16}",
+                kind.display_name(),
+                axis.total_count(),
+                axis.covered_count(),
+                axis.missed_count(),
+                limit,
+                axis.format_pct(),
+            );
+        }
+        if floor.can_ratchet(totals) {
+            let _ = writeln!(
+                out,
+                "note: missed counts dropped below floor (regions={}, functions={}, lines={}, branches={}); ratchet `WORKSPACE_COVERAGE_FLOOR` down in `xtask/src/coverage.rs`.",
+                totals.axis(CoverageAxis::Regions).missed_count(),
+                totals.axis(CoverageAxis::Functions).missed_count(),
+                totals.axis(CoverageAxis::Lines).missed_count(),
+                totals.axis(CoverageAxis::Branches).missed_count(),
+            );
+        }
+        return out;
+    }
     let _ = writeln!(
         out,
         "{:<12} {:>10} {:>10} {:>10} {:>16}",
