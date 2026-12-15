@@ -1552,3 +1552,27 @@ fn allm_12_curl_transport_forwards_proxy_and_ca_while_isolating_provider_secrets
         assert!(status.is_ok_and(|s| s.success()));
     }
 }
+
+#[test]
+fn shared_http_transport_executes_request_with_production_instant_anchor() {
+    use symbiote_adapter_llm::SharedHttpTransport;
+
+    let checked = EndpointUrl::from_str("https://api.example.com/v1/responses")
+        .ok()
+        .zip(HttpBody::try_new(r#"{"ping":true}"#.to_owned()).ok())
+        .zip(response_body(r#"{"ok":true}"#))
+        .map(|((url, body), resp_body)| {
+            let mut fake = FakeHttpTransport::new();
+            fake.push_json_ok(resp_body);
+            let mut shared = SharedHttpTransport::new(fake);
+            let req = HttpRequest {
+                url,
+                headers: HttpHeaders::for_json_request(None),
+                body,
+                timeout_secs: TimeoutSecs::const_new::<10>(),
+            };
+            let resp = shared.post_json(&req);
+            assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(r#"{"ok":true}"#));
+        });
+    assert_eq!(checked, Some(()));
+}

@@ -637,8 +637,12 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     fn poll_step<C: ClockPort>(&mut self, job_id: JobId, clock: &C) -> Option<CompletedHttpJob> {
         match self.state {
             LiveExchangeState::Running => self.poll_running(job_id, clock),
-            LiveExchangeState::Stopping { .. } => self.poll_stopping(job_id, clock),
-            LiveExchangeState::UnconfirmedStop { .. } => self.poll_unconfirmed_stop(job_id, clock),
+            LiveExchangeState::Stopping { reason, attempts_remaining } => {
+                self.poll_stopping(job_id, reason, attempts_remaining, clock)
+            }
+            LiveExchangeState::UnconfirmedStop { reason } => {
+                self.poll_unconfirmed_stop(job_id, reason, clock)
+            }
         }
     }
 
@@ -691,16 +695,14 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     fn poll_stopping<C: ClockPort>(
         &mut self,
         job_id: JobId,
+        reason: HttpStopReason,
+        attempts_remaining: StoppingCancelAttempts,
         clock: &C,
     ) -> Option<CompletedHttpJob> {
-        let LiveExchangeState::Stopping { reason, attempts_remaining } = &mut self.state else {
-            return None;
-        };
-
         if self.handle.cancel().is_ok() {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
-                *reason,
+                reason,
                 clock,
                 self.deadline,
                 self.deadline_epoch_ms,
@@ -711,7 +713,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             HttpStopStatus::ConfirmedWithResponse(response) => {
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
-                    *reason,
+                    reason,
                     &response,
                     clock,
                     self.deadline,
@@ -721,7 +723,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             HttpStopStatus::ConfirmedStopped => {
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
-                    *reason,
+                    reason,
                     clock,
                     self.deadline,
                     self.deadline_epoch_ms,
@@ -731,10 +733,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
 
         if let Some(next) = attempts_remaining.decrement() {
-            *attempts_remaining = next;
+            self.state = LiveExchangeState::Stopping { reason, attempts_remaining: next };
         } else {
-            let parked_reason = *reason;
-            self.state = LiveExchangeState::UnconfirmedStop { reason: parked_reason };
+            self.state = LiveExchangeState::UnconfirmedStop { reason };
         }
         None
     }
@@ -742,12 +743,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     fn poll_unconfirmed_stop<C: ClockPort>(
         &mut self,
         job_id: JobId,
+        reason: HttpStopReason,
         clock: &C,
     ) -> Option<CompletedHttpJob> {
-        let LiveExchangeState::UnconfirmedStop { reason } = self.state else {
-            return None;
-        };
-
         match self.handle.poll_stop_status() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
                 Some(Self::complete_after_confirmed_exit(

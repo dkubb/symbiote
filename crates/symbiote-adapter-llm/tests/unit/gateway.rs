@@ -349,4 +349,58 @@ mod extract_output_text {
             }
         }
     }
+
+    #[test]
+    fn rejects_malformed_map_entries_direct_dto_duplicates_and_non_finite_strict_json() {
+        use serde::de::Deserialize as _;
+        use serde::de::value::{Error as ValueError, F64Deserializer};
+
+        use super::super::StrictJsonValue;
+
+        // Direct ContentPartDto deserialization must reject duplicate keys, bad keys, and bad nested values.
+        assert_eq!(
+            serde_json::from_str::<ContentPartDto>(r#"{"type":"output_text","text":"hi"}"#).ok(),
+            Some(ContentPartDto::OutputText { text: "hi".to_owned() })
+        );
+        assert_eq!(
+            serde_json::from_str::<ContentPartDto>(r#"{"type":"refusal","refusal":"no"}"#).ok(),
+            Some(ContentPartDto::Refusal { refusal: "no".to_owned() })
+        );
+        assert_eq!(
+            serde_json::from_str::<ContentPartDto>(r#"{"type":"unknown"}"#).ok(),
+            Some(ContentPartDto::Other)
+        );
+        for bad_part in [
+            "{1:2}",
+            r#"{"type":"output_text","text":"a","text":"b"}"#,
+            r#"{"type":"output_text","extra":{"k":1,"k":2}}"#,
+            r#"{"text":"missing-type"}"#,
+            r#"{"type":"output_text"}"#,
+            r#"{"type":"refusal","refusal":42}"#,
+        ] {
+            assert!(serde_json::from_str::<ContentPartDto>(bad_part).is_err());
+        }
+
+        // Malformed map keys and mismatched field types on StrictJsonValue, OutputItemDto, ApiErrorDto, ResponsesResponseDto.
+        for bad_strict in ["{1:2}", r#"{"a":{"k":1,"k":2}}"#] {
+            assert!(serde_json::from_str::<StrictJsonValue>(bad_strict).is_err());
+        }
+        assert!(serde_json::from_str::<OutputItemDto>("{1:2}").is_err());
+        for bad_api_err in ["{1:2}", r#"{"code":123,"message":"m"}"#, r#"{"message":123}"#] {
+            assert!(serde_json::from_str::<ApiErrorDto>(bad_api_err).is_err());
+        }
+        for bad_resp in
+            ["{1:2}", r#"{"id":123,"status":"completed"}"#, r#"{"id":"r1","status":123}"#]
+        {
+            assert!(serde_json::from_str::<ResponsesResponseDto>(bad_resp).is_err());
+        }
+
+        // StrictJsonValue rejects non-finite f64 values and formats expecting() on unsupported visitor input.
+        let nan_err = StrictJsonValue::deserialize(F64Deserializer::<ValueError>::new(f64::NAN));
+        assert!(nan_err.is_err());
+        let bytes_err = StrictJsonValue::deserialize(serde::de::value::BytesDeserializer::<
+            ValueError,
+        >::new(b"raw"));
+        assert!(bytes_err.err().is_some_and(|e| e.to_string().contains("duplicate object keys")));
+    }
 }

@@ -244,6 +244,58 @@ mod transport_error {
             let dyn_err: &dyn core::error::Error = &err;
             assert_eq!(dyn_err.to_string(), err.to_string());
         }
+        let unconfirmed = TransportError::UnconfirmedTermination("stuck".to_owned());
+        assert!(unconfirmed.to_string().contains("stuck"));
+    }
+
+    #[test]
+    fn validates_verin_domain_serde_from_str_and_transport_error_helpers() {
+        use symbiote_adapter_cli::{ProcessError, ProcessFailure};
+
+        use super::super::{
+            CustomHeaderName, CustomHeaderPlainValue, MAX_HTTP_RESPONSE_BODY_BYTES,
+            TransportFailure, adopt_transport_failure_stop_handle, map_process_error,
+            map_process_failure, parse_curl_stdout,
+        };
+
+        assert_eq!(HttpStatusCode::from_str("200"), Ok(HttpStatusCode::OK));
+        assert!(HttpStatusCode::from_str("999").is_err());
+        assert!(HttpStatusCode::from_str("abc").is_err());
+        assert!(serde_json::from_str::<HttpStatusCode>("\"bad\"").is_err());
+
+        assert!(serde_json::from_str::<CustomHeaderName>("\"X-Custom\"").is_ok());
+        assert!(serde_json::from_str::<CustomHeaderName>("123").is_err());
+        assert!(serde_json::from_str::<CustomHeaderPlainValue>("\"plain\"").is_ok());
+        assert!(serde_json::from_str::<CustomHeaderPlainValue>("123").is_err());
+        assert!(serde_json::from_str::<HttpBody>("\"{}\"").is_ok());
+        assert!(serde_json::from_str::<HttpBody>("123").is_err());
+        assert!(serde_json::from_str::<HttpResponseBody>("\"{}\"").is_ok());
+        assert!(serde_json::from_str::<HttpResponseBody>("123").is_err());
+
+        assert_eq!(
+            map_process_error(&ProcessError::NoScriptedResponse),
+            TransportError::IoFailed("curl runner had no scripted response".to_owned())
+        );
+        let mapped_none = map_process_failure(ProcessFailure::Unconfirmed {
+            error: ProcessError::UnconfirmedTermination("still live".to_owned()),
+            stop_handle: None,
+        });
+        assert!(matches!(
+            mapped_none,
+            TransportFailure::Unconfirmed {
+                error: TransportError::UnconfirmedTermination(_),
+                stop_handle: None,
+            }
+        ));
+
+        let adopted_none = adopt_transport_failure_stop_handle(TransportFailure::Unconfirmed {
+            error: TransportError::UnconfirmedTermination("no handle".to_owned()),
+            stop_handle: None,
+        });
+        assert_eq!(adopted_none, TransportError::UnconfirmedTermination("no handle".to_owned()));
+
+        let oversized = format!("{}\n200", "a".repeat(MAX_HTTP_RESPONSE_BODY_BYTES + 1));
+        assert!(matches!(parse_curl_stdout(&oversized), Err(TransportError::InvalidResponse(_))));
     }
 }
 
@@ -937,6 +989,143 @@ mod curl_http_transport {
                 assert_eq!(checked, Some(()));
             }
         }
+    }
+
+    struct MatrixProcHandle {
+        steps: VecDeque<
+            Result<Option<symbiote_adapter_cli::ProcessOutput>, symbiote_adapter_cli::ProcessError>,
+        >,
+    }
+
+    impl symbiote_adapter_cli::SpawnedProcess for MatrixProcHandle {
+        fn try_wait(
+            &mut self,
+        ) -> Result<Option<symbiote_adapter_cli::ProcessOutput>, symbiote_adapter_cli::ProcessError>
+        {
+            self.steps.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn kill(&mut self) -> Result<(), symbiote_adapter_cli::ProcessError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    enum RunnerReply {
+        Ok,
+        None,
+        Err,
+    }
+
+    #[derive(Clone)]
+    struct CancelAwareRunner {
+        reply: RunnerReply,
+    }
+
+    impl symbiote_adapter_cli::ProcessRunner for CancelAwareRunner {
+        fn run(
+            &mut self,
+            _spec: &symbiote_adapter_cli::CommandSpec,
+        ) -> Result<symbiote_adapter_cli::ProcessOutput, symbiote_adapter_cli::ProcessError>
+        {
+            Ok(symbiote_adapter_cli::ProcessOutput::new(
+                symbiote_adapter_cli::ProcessExit::SUCCESS,
+                "{}\n200",
+                "",
+            ))
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &symbiote_adapter_cli::CommandSpec,
+            _env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+            _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<symbiote_adapter_cli::ProcessOutput>, symbiote_adapter_cli::ProcessFailure>
+        {
+            match self.reply {
+                RunnerReply::None => Ok(None),
+                RunnerReply::Err => Err(symbiote_adapter_cli::ProcessFailure::from_error(
+                    symbiote_adapter_cli::ProcessError::NoScriptedResponse,
+                )),
+                RunnerReply::Ok => self
+                    .run(spec)
+                    .map(Some)
+                    .map_err(symbiote_adapter_cli::ProcessFailure::from_error),
+            }
+        }
+    }
+
+    #[test]
+    fn covers_insecure_prepare_threaded_cancelled_and_spawned_err_paths() {
+        use symbiote_adapter_cli::{ProcessError, ProcessOutput};
+
+        use super::super::{CurlSpawnedRequest, TransportFailure};
+
+        let checked = EndpointUrl::from_str("http://remote.example.com/v1/responses")
+            .ok()
+            .zip(BearerToken::from_str("sk-plaintext").ok())
+            .zip(HttpBody::try_new(r#"{"a":1}"#.to_owned()).ok())
+            .zip(sample_request(Vec::new(), r#"{"ok":1}"#))
+            .map(|(((insecure_url, token), body), valid_req)| {
+                let insecure_req = HttpRequest {
+                    url: insecure_url,
+                    headers: HttpHeaders::for_json_request(Some(token)),
+                    body,
+                    timeout_secs: TimeoutSecs::const_new::<10>(),
+                };
+                let mut curl_fake = CurlHttpTransport::new(FakeProcessRunner::new());
+                let fallback = curl_fake.clone();
+                let prepared = curl_fake.prepare_threaded_with(&insecure_req, fallback.clone());
+                assert_eq!(prepared, fallback);
+
+                let mut curl = CurlHttpTransport::new(CancelAwareRunner { reply: RunnerReply::Ok });
+                let cancelled = AtomicBool::new(true);
+                assert!(matches!(
+                    curl.post_json_with_stop_handle(&valid_req, None, Some(&cancelled)),
+                    Ok(None)
+                ));
+                let not_cancelled = AtomicBool::new(false);
+                assert!(matches!(
+                    curl.post_json_with_stop_handle(&insecure_req, None, Some(&not_cancelled)),
+                    Err(TransportFailure::Terminal(TransportError::InsecureAuthorizationEndpoint))
+                ));
+                assert!(matches!(
+                    curl.post_json_with_stop_handle(&valid_req, None, Some(&not_cancelled)),
+                    Ok(Some(_))
+                ));
+                let mut curl_none =
+                    CurlHttpTransport::new(CancelAwareRunner { reply: RunnerReply::None });
+                assert!(matches!(
+                    curl_none.post_json_with_stop_handle(&valid_req, None, Some(&not_cancelled)),
+                    Ok(None)
+                ));
+                let mut curl_err =
+                    CurlHttpTransport::new(CancelAwareRunner { reply: RunnerReply::Err });
+                assert!(matches!(
+                    curl_err.post_json_with_stop_handle(&valid_req, None, Some(&not_cancelled)),
+                    Err(TransportFailure::Terminal(TransportError::IoFailed(_)))
+                ));
+
+                let mut spawned = CurlSpawnedRequest {
+                    handle: MatrixProcHandle {
+                        steps: VecDeque::from([
+                            Ok(None),
+                            Err(ProcessError::IoFailed("pipe".to_owned())),
+                            Ok(Some(ProcessOutput::new(
+                                symbiote_adapter_cli::ProcessExit::SUCCESS,
+                                "{}\n200",
+                                "",
+                            ))),
+                        ]),
+                    },
+                };
+                assert_eq!(spawned.try_poll(), Ok(None));
+                assert!(matches!(spawned.try_poll(), Err(TransportError::IoFailed(_))));
+                assert!(matches!(spawned.try_poll(), Ok(Some(_))));
+            });
+        assert_eq!(checked, Some(()));
     }
 }
 
@@ -1814,7 +2003,7 @@ mod threaded_http_transport_spawner {
                 Some(cap30),
                 None,
                 &anchor1,
-                || {
+                &mut || {
                     let _ = clk1.advance_millis(1_200);
                 },
             );
@@ -1832,7 +2021,7 @@ mod threaded_http_transport_spawner {
                 Some(cap30),
                 None,
                 &anchor2,
-                || {
+                &mut || {
                     let _ = clk2.advance_millis(300);
                 },
             );
@@ -1855,7 +2044,7 @@ mod threaded_http_transport_spawner {
                 Some(cap),
                 Some(750),
                 &anchor3,
-                || {
+                &mut || {
                     let _ = clk3.advance_millis(750);
                 },
             );
@@ -2076,7 +2265,7 @@ mod threaded_http_transport_spawner {
                     let status = h.cancel();
                     if status.is_err()
                         && h.poll_stop_status() == super::super::HttpStopStatus::StillRunning
-                        && h.exited_rx.is_none()
+                        && !matches!(h.state, super::super::ThreadedHttpStopState::Running)
                     {
                         break;
                     }
@@ -2680,6 +2869,247 @@ mod threaded_http_transport_spawner {
         });
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn adopt_orphan_http_stop_handle_polls_until_confirmed_stopped() {
+        use std::sync::atomic::AtomicU8;
+        use std::sync::mpsc;
+
+        use super::super::{
+            BoxedSpawnedHttpRequest, HttpStopStatus, TransportFailure,
+            adopt_transport_failure_stop_handle,
+        };
+
+        struct DelayedStopHandle {
+            polls: Arc<AtomicU8>,
+            done_tx: Option<mpsc::SyncSender<()>>,
+        }
+
+        impl SpawnedHttpRequest for DelayedStopHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Err(TransportError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> HttpStopStatus {
+                let n = self.polls.fetch_add(1, AtomicOrdering::AcqRel);
+                if n == 0 {
+                    HttpStopStatus::StillRunning
+                } else {
+                    if let Some(tx) = self.done_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    HttpStopStatus::ConfirmedStopped
+                }
+            }
+        }
+
+        let polls = Arc::new(AtomicU8::new(0));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let err = adopt_transport_failure_stop_handle(TransportFailure::with_unconfirmed_stop(
+            TransportError::UnconfirmedTermination("reaper-loop".to_owned()),
+            BoxedSpawnedHttpRequest::new(Box::new(DelayedStopHandle {
+                polls: Arc::clone(&polls),
+                done_tx: Some(done_tx),
+            })),
+        ));
+        assert_eq!(err, TransportError::UnconfirmedTermination("reaper-loop".to_owned()));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert!(polls.load(AtomicOrdering::Acquire) >= 2);
+    }
+
+    struct ControllableStopHandle {
+        cancel_ok: Arc<AtomicBool>,
+        status: Arc<Mutex<super::super::HttpStopStatus>>,
+    }
+
+    impl SpawnedHttpRequest for ControllableStopHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            if self.cancel_ok.load(AtomicOrdering::Acquire) {
+                Ok(())
+            } else {
+                Err(TransportError::IoFailed("still busy".to_owned()))
+            }
+        }
+
+        fn poll_stop_status(&mut self) -> super::super::HttpStopStatus {
+            self.status
+                .lock()
+                .map_or(super::super::HttpStopStatus::Inconclusive, |guard| guard.clone())
+        }
+    }
+
+    #[derive(Clone)]
+    enum ThreadedMode {
+        OkResponse(HttpResponse),
+        OkNone,
+        UnconfirmedWithHandle {
+            cancel_ok: Arc<AtomicBool>,
+            status: Arc<Mutex<super::super::HttpStopStatus>>,
+        },
+        WaitThenCancelSuppressed {
+            entered: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            release: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+            resp: HttpResponse,
+        },
+        WaitBeforeStart {
+            release: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+            resp: HttpResponse,
+        },
+    }
+
+    #[derive(Clone)]
+    struct MatrixThreadedTransport {
+        modes: Arc<Mutex<VecDeque<ThreadedMode>>>,
+    }
+
+    impl HttpTransport for MatrixThreadedTransport {
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::NoScriptedResponse)
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, super::super::TransportFailure> {
+            let mode = self.modes.lock().ok().and_then(|mut q| q.pop_front());
+            match mode {
+                Some(ThreadedMode::OkResponse(r)) => Ok(Some(r)),
+                Some(ThreadedMode::OkNone) => Ok(None),
+                Some(ThreadedMode::UnconfirmedWithHandle { cancel_ok, status }) => {
+                    Err(super::super::TransportFailure::with_unconfirmed_stop(
+                        TransportError::UnconfirmedTermination("unconfirmed".to_owned()),
+                        super::super::BoxedSpawnedHttpRequest::new(Box::new(
+                            ControllableStopHandle { cancel_ok, status },
+                        )),
+                    ))
+                }
+                Some(ThreadedMode::WaitThenCancelSuppressed { entered, release, resp }) => {
+                    if let Some(tx) = entered.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    Ok(Some(resp))
+                }
+                Some(ThreadedMode::WaitBeforeStart { release, resp }) => {
+                    if let Some(rx) = release.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    Ok(Some(resp))
+                }
+                None => Err(super::super::TransportFailure::Terminal(
+                    TransportError::NoScriptedResponse,
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_http_handle_covers_all_stop_states_and_worker_closure_branches() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        use super::super::{HttpStopStatus, ThreadedHttpHandle};
+
+        let wait_until_exit =
+            |h: &mut ThreadedHttpHandle| -> Result<Option<HttpResponse>, TransportError> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match h.try_poll() {
+                        Ok(None) => {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        other => return other,
+                    }
+                }
+            };
+
+        let checked = sample_request(Vec::new(), r#"{"m":1}"#).zip(try_body(r#"{"ok":true}"#)).map(
+            |(req, body)| {
+                let resp = HttpResponse { status_code: HttpStatusCode::OK, body };
+                let cancel_ok = Arc::new(AtomicBool::new(false));
+                let stop_status = Arc::new(Mutex::new(HttpStopStatus::Inconclusive));
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+                let modes = Arc::new(Mutex::new(VecDeque::from([
+                    ThreadedMode::OkResponse(resp.clone()),
+                    ThreadedMode::OkNone,
+                    ThreadedMode::UnconfirmedWithHandle {
+                        cancel_ok: Arc::clone(&cancel_ok),
+                        status: Arc::clone(&stop_status),
+                    },
+                    ThreadedMode::WaitThenCancelSuppressed {
+                        entered: Arc::new(Mutex::new(Some(entered_tx))),
+                        release: Arc::new(Mutex::new(Some(release_rx))),
+                        resp: resp.clone(),
+                    },
+                    ThreadedMode::OkResponse(resp.clone()),
+                ])));
+                let mut spawner =
+                    ThreadedHttpTransportSpawner::new(MatrixThreadedTransport { modes });
+
+                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                    assert!(matches!(wait_until_exit(&mut h), Ok(Some(_))));
+                }
+                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                    assert!(matches!(wait_until_exit(&mut h), Err(TransportError::IoFailed(_))));
+                }
+                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                    assert!(matches!(
+                        wait_until_exit(&mut h),
+                        Err(TransportError::UnconfirmedTermination(_))
+                    ));
+                    assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+                    assert_eq!(h.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    cancel_ok.store(true, AtomicOrdering::Release);
+                    assert_eq!(h.cancel(), Ok(()));
+                    assert_eq!(h.poll_stop_status(), HttpStopStatus::ConfirmedStopped);
+                }
+                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(h.cancel().is_err());
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h.poll_stop_status() != HttpStopStatus::ConfirmedStopped {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                if let Ok(mut h) = spawner.spawn_post_json_with_budget(&req, 0) {
+                    assert!(matches!(wait_until_exit(&mut h), Err(TransportError::TimedOut(_))));
+                }
+                for _ in 0..8 {
+                    let (r_tx, r_rx) = mpsc::sync_channel::<()>(1);
+                    let mut fast = ThreadedHttpTransportSpawner::new(MatrixThreadedTransport {
+                        modes: Arc::new(Mutex::new(VecDeque::from([
+                            ThreadedMode::WaitBeforeStart {
+                                release: Arc::new(Mutex::new(Some(r_rx))),
+                                resp: resp.clone(),
+                            },
+                        ]))),
+                    });
+                    if let Ok(mut h) = fast.spawn_post_json(&req) {
+                        drop(h.cancel());
+                        drop(r_tx);
+                    }
+                }
+            },
+        );
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod boxed_spawned_http_request {
@@ -3111,6 +3541,64 @@ mod shared_http_transport {
                         ok.as_ref().ok().and_then(|o| o.as_ref()).map(|r| r.body.as_str()),
                         Some(r#"{"res":5}"#)
                     );
+
+                    if let Some(body) = try_body(r#"{"reply":1}"#) {
+                        let mut fake_def = FakeHttpTransport::new();
+                        fake_def.push_json_ok(body.clone());
+                        fake_def.push_json_ok(body.clone());
+                        fake_def.push_json_ok(body.clone());
+                        assert!(matches!(
+                            fake_def.post_json_with_stop_handle(&req, None, Some(&flag)),
+                            Ok(Some(_))
+                        ));
+                        assert!(matches!(
+                            fake_def.post_json_with_stop_handle(&req, Some(500), None),
+                            Ok(Some(_))
+                        ));
+                        assert!(matches!(
+                            fake_def.post_json_with_stop_handle(&req, None, None),
+                            Ok(Some(_))
+                        ));
+
+                        fake_def.push_json_ok(body.clone());
+                        let mut prepared =
+                            fake_def.prepare_threaded_with(&req, FakeHttpTransport::new());
+                        assert!(prepared.post_json(&req).is_ok());
+
+                        fake_def.push_json_ok(body.clone());
+                        fake_def.push_json_ok(body.clone());
+                        let mut spawner = ThreadedHttpTransportSpawner::new(fake_def.clone());
+                        for budget in [None, Some(500)] {
+                            let handle_res = spawner.spawn_post_json_with_stop_handle(&req, budget);
+                            assert!(handle_res.is_ok());
+                            if let Ok(mut handle) = handle_res {
+                                assert!(format!("{handle:?}").contains("ThreadedHttpHandle"));
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(5);
+                                loop {
+                                    if let Ok(Some(resp)) = handle.try_poll() {
+                                        assert_eq!(resp.status_code, HttpStatusCode::OK);
+                                        break;
+                                    }
+                                    assert!(std::time::Instant::now() < deadline);
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                assert!(format!("{handle:?}").contains("completed: true"));
+                            }
+                        }
+
+                        let mut instant_fake = FakeHttpTransport::new();
+                        instant_fake.push_json_ok(body.clone());
+                        let mut shared_instant = SharedHttpTransport::new(instant_fake);
+                        assert!(shared_instant.post_json(&req).is_ok());
+
+                        let mut manual_fake = FakeHttpTransport::new();
+                        manual_fake.push_json_ok(body);
+                        let clk = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
+                        let mut shared_manual =
+                            SharedHttpTransport::new(manual_fake).with_test_clock(clk);
+                        assert!(shared_manual.post_json(&req).is_ok());
+                    }
                 });
                 assert_eq!(checked, Some(()));
             }

@@ -1630,8 +1630,8 @@ fn build_curl_command_spec_with_max_time(
     program: &ProgramName,
     stdin: CommandStdin,
     max_time_arg: String,
-) -> Result<CommandSpec, TransportError> {
-    let args = CommandArgs::try_new(vec![
+) -> CommandSpec {
+    let args = CommandArgs::from_array([
         "-q".to_owned(),
         "-sS".to_owned(),
         "-X".to_owned(),
@@ -1642,9 +1642,8 @@ fn build_curl_command_spec_with_max_time(
         "\n%{http_code}".to_owned(),
         "-K".to_owned(),
         "-".to_owned(),
-    ])
-    .map_err(|err| TransportError::IoFailed(err.to_string()))?;
-    Ok(CommandSpec { program: program.clone(), args, stdin, working_dir: None })
+    ]);
+    CommandSpec { program: program.clone(), args, stdin, working_dir: None }
 }
 
 fn build_curl_command_spec(
@@ -1654,11 +1653,11 @@ fn build_curl_command_spec(
     validate_transport_security(request)?;
     let stdin_raw = build_curl_stdin_config(request);
     let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
-    build_curl_command_spec_with_max_time(
+    Ok(build_curl_command_spec_with_max_time(
         program,
         stdin,
         request.timeout_secs.into_inner().to_string(),
-    )
+    ))
 }
 
 fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, TransportError> {
@@ -1838,7 +1837,7 @@ fn prepare_curl_dispatch_with_anchor(
     runner_cap: Option<CliTimeoutSecs>,
     budget_ms: Option<u64>,
     anchor: &SharedHttpBudgetAnchor,
-    setup_hook: impl FnOnce(),
+    setup_hook: &mut dyn FnMut(),
 ) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
     let request_budget_ms = curl_request_budget_ms(request, runner_cap, budget_ms);
     if request_budget_ms == 0 {
@@ -1856,7 +1855,7 @@ fn prepare_curl_dispatch_with_anchor(
         program,
         stdin,
         format_curl_max_time(remaining_request_ms),
-    )?;
+    );
     let budget_mode =
         if budget_ms.is_some() { CurlBudgetMode::ExactBudget } else { CurlBudgetMode::WithGrace };
     let (timeout, process_budget_ms) =
@@ -1871,7 +1870,7 @@ fn prepare_curl_dispatch(
     budget_ms: Option<u64>,
 ) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
     let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
-    prepare_curl_dispatch_with_anchor(program, request, runner_cap, budget_ms, &anchor, || {})
+    prepare_curl_dispatch_with_anchor(program, request, runner_cap, budget_ms, &anchor, &mut || {})
 }
 
 impl<R: ProcessRunner> CurlHttpTransport<R> {
@@ -2073,7 +2072,7 @@ enum ThreadedHttpStopState {
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<ThreadedHttpOutcome>>,
     state: ThreadedHttpStopState,
-    exited_rx: Option<mpsc::Receiver<()>>,
+    exited_rx: mpsc::Receiver<()>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -2102,16 +2101,8 @@ impl ThreadedHttpHandle {
         self.cancelled.load(AtomicOrdering::Acquire)
     }
 
-    fn check_thread_exited(&mut self) -> bool {
-        let Some(exited_rx) = self.exited_rx.as_ref() else {
-            return true;
-        };
-        if exited_rx.try_recv().is_ok() {
-            self.exited_rx = None;
-            true
-        } else {
-            false
-        }
+    fn check_thread_exited(&self) -> bool {
+        self.exited_rx.try_recv().is_ok()
     }
 
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<HttpResponse, TransportError>> {
@@ -2343,7 +2334,7 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         Ok(ThreadedHttpHandle {
             receiver: Some(rx),
             state: ThreadedHttpStopState::Running,
-            exited_rx: Some(exited_rx),
+            exited_rx,
             cancelled,
         })
     }

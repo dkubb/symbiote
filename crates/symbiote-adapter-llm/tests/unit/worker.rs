@@ -439,6 +439,285 @@ mod open_responses_worker_port {
             assert_eq!(checked, Some(()));
         }
     }
+
+    struct ScriptedSyncStopHandle {
+        polls: VecDeque<crate::transport::HttpStopStatus>,
+    }
+
+    impl SpawnedHttpRequest for ScriptedSyncStopHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+            self.polls.pop_front().unwrap_or(crate::transport::HttpStopStatus::ConfirmedStopped)
+        }
+    }
+
+    enum SyncStep {
+        OkResponse {
+            advance_ms: u64,
+            resp: HttpResponse,
+        },
+        OkNone,
+        Terminal(TransportError),
+        Unconfirmed {
+            advance_ms: u64,
+            error: TransportError,
+            stop_handle: Option<crate::transport::BoxedSpawnedHttpRequest>,
+        },
+    }
+
+    struct MatrixSyncTransport {
+        clock: Arc<ManualClock>,
+        steps: VecDeque<SyncStep>,
+    }
+
+    impl HttpTransport for MatrixSyncTransport {
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::NoScriptedResponse)
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
+            match self.steps.pop_front() {
+                Some(SyncStep::OkResponse { advance_ms, resp }) => {
+                    if advance_ms > 0 {
+                        let _ = self.clock.advance_millis(advance_ms);
+                    }
+                    Ok(Some(resp))
+                }
+                Some(SyncStep::OkNone) => Ok(None),
+                Some(SyncStep::Terminal(err)) => {
+                    Err(crate::transport::TransportFailure::Terminal(err))
+                }
+                Some(SyncStep::Unconfirmed { advance_ms, error, stop_handle }) => {
+                    if advance_ms > 0 {
+                        let _ = self.clock.advance_millis(advance_ms);
+                    }
+                    Err(crate::transport::TransportFailure::Unconfirmed { error, stop_handle })
+                }
+                None => Err(crate::transport::TransportFailure::Terminal(
+                    TransportError::NoScriptedResponse,
+                )),
+            }
+        }
+    }
+
+    fn sync_ok_http_response() -> Option<HttpResponse> {
+        let body = try_body(completed_envelope(r#"{"outcome":1,"context_delta":[]}"#))?;
+        Some(HttpResponse { status_code: HttpStatusCode::OK, body })
+    }
+
+    fn sync_jid(id: u64) -> JobId {
+        JobId::try_new(id).unwrap_or(JobId::const_new::<1>())
+    }
+
+    fn sync_job_with_deadline(
+        id: u64,
+        deadline: Option<symbiote_runtime::EpochMillis>,
+        payload: &str,
+    ) -> DispatchedJob<String> {
+        let mut job = make_job(sync_jid(id), CapabilityId::const_new::<1>(), vec![payload]);
+        job.deadline_epoch_ms = deadline;
+        job
+    }
+
+    #[test]
+    fn sync_worker_matrix_covers_execute_cancel_ownership_and_retention() {
+        use symbiote_runtime::{EpochMillis, WorkerRetentionState};
+
+        use super::super::{StoppingCancelAttempts, UnconfirmedHttpSlot};
+
+        assert!(StoppingCancelAttempts::from_str("1").is_ok());
+        assert!(StoppingCancelAttempts::from_str("0").is_err());
+        assert!(StoppingCancelAttempts::from_str("nope").is_err());
+        let empty_slot = UnconfirmedHttpSlot(None);
+        assert!(format!("{empty_slot:?}").contains("false"));
+
+        let checked = sample_config(false).zip(sync_ok_http_response()).map(|(cfg, resp)| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(10_000),
+            ));
+            let steps = VecDeque::from([
+                SyncStep::OkResponse { advance_ms: 0, resp: resp.clone() },
+                SyncStep::OkNone,
+                SyncStep::Terminal(TransportError::IoFailed("boom".to_owned())),
+                SyncStep::OkResponse { advance_ms: 5_000, resp },
+            ]);
+            let transport = MatrixSyncTransport { clock: Arc::clone(&clock), steps };
+            let mut worker = OpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(TimeoutSecs::const_new::<2>()),
+                transport,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            assert_eq!(worker.clock().now_epoch_millis(), EpochMillis::from_millis(10_000));
+            assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+
+            let big = "x".repeat(140_000);
+            assert_eq!(worker.dispatch(sync_job_with_deadline(1, None, &big)), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(1) }));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: sync_jid(1),
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+
+            assert_eq!(
+                worker.dispatch(sync_job_with_deadline(
+                    2,
+                    Some(EpochMillis::from_millis(10_000)),
+                    "a",
+                )),
+                Ok(())
+            );
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(2) }));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: sync_jid(2), reason: FailureKind::TimedOut })
+            );
+
+            assert_eq!(worker.dispatch(sync_job_with_deadline(3, None, "ok")), Ok(()));
+            assert_eq!(worker.job_ownership(sync_jid(3)), WorkerJobOwnership::Owned);
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            let durable = worker.poll_durable_report();
+            assert_eq!(durable, Some(WorkerReport::Started { job: sync_jid(3) }));
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(worker.job_ownership(sync_jid(3)), WorkerJobOwnership::Owned);
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(3) }));
+            assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+            assert_eq!(worker.dispatch(sync_job_with_deadline(4, None, "cancel-me")), Ok(()));
+            worker.send_cancel(sync_jid(999));
+            worker.send_cancel(sync_jid(4));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(4) }));
+            assert_eq!(worker.job_ownership(sync_jid(4)), WorkerJobOwnership::Owned);
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: sync_jid(4) })
+            );
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: sync_jid(4), reason: FailureKind::Cancelled })
+            );
+
+            for id in [5u64, 6u64] {
+                assert_eq!(worker.dispatch(sync_job_with_deadline(id, None, "err")), Ok(()));
+                assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(id) }));
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: sync_jid(id),
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+            }
+
+            let future = EpochMillis::from_millis(clock.now_epoch_millis().as_millis() + 1_000);
+            assert_eq!(worker.dispatch(sync_job_with_deadline(7, Some(future), "slow")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(7) }));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: sync_jid(7), reason: FailureKind::TimedOut })
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn sync_worker_matrix_covers_unconfirmed_stops_and_oversized_endpoint() {
+        use symbiote_runtime::{EpochMillis, WorkerRetentionState};
+
+        use crate::transport::{BoxedSpawnedHttpRequest, HttpStopStatus};
+
+        let checked = sample_config(false).map(|cfg| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(10_000),
+            ));
+            let stop_polls = ScriptedSyncStopHandle {
+                polls: VecDeque::from([
+                    HttpStopStatus::StillRunning,
+                    HttpStopStatus::ConfirmedStopped,
+                ]),
+            };
+            let steps = VecDeque::from([
+                SyncStep::Unconfirmed {
+                    advance_ms: 0,
+                    error: TransportError::UnconfirmedTermination("no-handle".to_owned()),
+                    stop_handle: None,
+                },
+                SyncStep::Unconfirmed {
+                    advance_ms: 5_000,
+                    error: TransportError::IoFailed("stuck".to_owned()),
+                    stop_handle: Some(BoxedSpawnedHttpRequest::new(Box::new(stop_polls))),
+                },
+            ]);
+            let transport = MatrixSyncTransport { clock: Arc::clone(&clock), steps };
+            let mut worker = OpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(TimeoutSecs::const_new::<2>()),
+                transport,
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+
+            assert_eq!(worker.dispatch(sync_job_with_deadline(8, None, "unconf-none")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(8) }));
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(worker.job_ownership(sync_jid(8)), WorkerJobOwnership::Owned);
+            assert_eq!(worker.job_ownership(sync_jid(999)), WorkerJobOwnership::Unknown);
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(worker.poll_report(), None);
+
+            let future2 = EpochMillis::from_millis(clock.now_epoch_millis().as_millis() + 1_000);
+            assert_eq!(worker.dispatch(sync_job_with_deadline(9, Some(future2), "unconf")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(9) }));
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: sync_jid(9), reason: FailureKind::TimedOut })
+            );
+
+            let long_path = "a".repeat(2044 - "https://example.com/".len());
+            if let Ok(long_url) = EndpointUrl::from_str(&format!("https://example.com/{long_path}"))
+                && let Ok(model) = ModelName::from_str("gpt-5.4")
+            {
+                let mut long_worker = OpenResponsesWorkerPort::with_clock(
+                    OpenResponsesConfig::new(long_url, model),
+                    MatrixSyncTransport { clock: Arc::clone(&clock), steps: VecDeque::new() },
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
+                assert_eq!(long_worker.dispatch(sync_job_with_deadline(10, None, "hi")), Ok(()));
+                assert_eq!(
+                    long_worker.poll_report(),
+                    Some(WorkerReport::Started { job: sync_jid(10) })
+                );
+                assert_eq!(
+                    long_worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: sync_jid(10),
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+            }
+        });
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod concurrent_open_responses_worker_port {
@@ -2966,5 +3245,431 @@ mod concurrent_open_responses_worker_port {
             })();
             assert_eq!(checked, Some(()));
         }
+    }
+
+    struct MatrixHttpHandle {
+        clock: Arc<ManualClock>,
+        polls: VecDeque<(u64, Result<Option<HttpResponse>, TransportError>)>,
+        cancels: VecDeque<(u64, Result<(), TransportError>)>,
+        stop_statuses: VecDeque<(u64, crate::transport::HttpStopStatus)>,
+    }
+
+    impl MatrixHttpHandle {
+        fn new(clock: Arc<ManualClock>) -> Self {
+            Self {
+                clock,
+                polls: VecDeque::new(),
+                cancels: VecDeque::new(),
+                stop_statuses: VecDeque::new(),
+            }
+        }
+    }
+
+    impl SpawnedHttpRequest for MatrixHttpHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            let (adv, res) = self.polls.pop_front().unwrap_or((0, Ok(None)));
+            if adv > 0 {
+                let _ = self.clock.advance_millis(adv);
+            }
+            res
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            let (adv, res) = self.cancels.pop_front().unwrap_or((0, Ok(())));
+            if adv > 0 {
+                let _ = self.clock.advance_millis(adv);
+            }
+            res
+        }
+
+        fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+            let (adv, status) = self
+                .stop_statuses
+                .pop_front()
+                .unwrap_or((0, crate::transport::HttpStopStatus::StillRunning));
+            if adv > 0 {
+                let _ = self.clock.advance_millis(adv);
+            }
+            status
+        }
+    }
+
+    struct MatrixHttpSpawner {
+        outcomes: VecDeque<Result<MatrixHttpHandle, crate::transport::TransportFailure>>,
+    }
+
+    impl HttpTransportSpawner for MatrixHttpSpawner {
+        type Handle = MatrixHttpHandle;
+
+        fn spawn_post_json(
+            &mut self,
+            _request: &HttpRequest,
+        ) -> Result<Self::Handle, TransportError> {
+            Err(TransportError::NoScriptedResponse)
+        }
+
+        fn spawn_post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, crate::transport::TransportFailure> {
+            self.outcomes.pop_front().unwrap_or_else(|| {
+                Err(crate::transport::TransportFailure::Terminal(
+                    TransportError::NoScriptedResponse,
+                ))
+            })
+        }
+    }
+
+    struct MatrixScriptedStopHandle {
+        polls: VecDeque<crate::transport::HttpStopStatus>,
+    }
+
+    impl SpawnedHttpRequest for MatrixScriptedStopHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+            self.polls.pop_front().unwrap_or(crate::transport::HttpStopStatus::ConfirmedStopped)
+        }
+    }
+
+    fn matrix_ok_http_response() -> Option<HttpResponse> {
+        let body = try_body(completed_envelope(r#"{"outcome":1,"context_delta":[]}"#))?;
+        Some(HttpResponse { status_code: HttpStatusCode::OK, body })
+    }
+
+    fn matrix_jid(id: u64) -> JobId {
+        JobId::try_new(id).unwrap_or(JobId::const_new::<1>())
+    }
+
+    fn matrix_job_with_deadline(
+        id: u64,
+        deadline: Option<symbiote_runtime::EpochMillis>,
+        payload: &str,
+    ) -> DispatchedJob<String> {
+        let mut job = make_job(matrix_jid(id), CapabilityId::const_new::<1>(), vec![payload]);
+        job.deadline_epoch_ms = deadline;
+        job
+    }
+
+    fn make_matrix_concurrent_worker(
+        cfg: OpenResponsesConfig,
+        clock: Arc<ManualClock>,
+    ) -> ConcurrentOpenResponsesWorkerPort<MatrixHttpSpawner, Arc<ManualClock>> {
+        ConcurrentOpenResponsesWorkerPort::with_clock(
+            cfg.with_timeout_secs(TimeoutSecs::const_new::<2>()),
+            MatrixHttpSpawner { outcomes: VecDeque::new() },
+            clock,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn concurrent_worker_matrix_covers_dispatch_init_stops_and_retention() {
+        use symbiote_runtime::{EpochMillis, WorkerRetentionState};
+
+        use crate::transport::{BoxedSpawnedHttpRequest, HttpStopStatus, TransportFailure};
+
+        let checked = sample_config(false).map(|cfg| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(100_000),
+            ));
+            let mut worker = make_matrix_concurrent_worker(cfg, Arc::clone(&clock));
+            assert_eq!(worker.current_epoch_millis(), Some(EpochMillis::from_millis(100_000)));
+            assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+
+            let big = "x".repeat(140_000);
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(1, None, &big)), Ok(()));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: matrix_jid(1),
+                    reason: FailureKind::ValidationRejected,
+                })
+            );
+
+            assert_eq!(
+                worker.dispatch(matrix_job_with_deadline(
+                    2,
+                    Some(EpochMillis::from_millis(100_000)),
+                    "p",
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(2), reason: FailureKind::TimedOut })
+            );
+
+            worker.spawner_mut().outcomes.push_back(Err(TransportFailure::Terminal(
+                TransportError::IoFailed("no".to_owned()),
+            )));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(3, None, "p")), Ok(()));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: matrix_jid(3),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+
+            let init_stop = MatrixScriptedStopHandle {
+                polls: VecDeque::from([
+                    HttpStopStatus::StillRunning,
+                    HttpStopStatus::ConfirmedStopped,
+                ]),
+            };
+            worker.spawner_mut().outcomes.push_back(Err(TransportFailure::with_unconfirmed_stop(
+                TransportError::UnconfirmedTermination("init".to_owned()),
+                BoxedSpawnedHttpRequest::new(Box::new(init_stop)),
+            )));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(4, None, "p")), Ok(()));
+            assert!(matches!(
+                worker.dispatch(matrix_job_with_deadline(4, None, "p")),
+                Err(WorkerError::DispatchRejected(_))
+            ));
+            worker.send_cancel(matrix_jid(999));
+            worker.send_cancel(matrix_jid(4));
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(
+                worker.poll_durable_report(),
+                Some(WorkerReport::Started { job: matrix_jid(4) })
+            );
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(4) }));
+            assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: matrix_jid(4),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn concurrent_worker_matrix_covers_running_poll_errors_and_timeouts() {
+        use symbiote_runtime::EpochMillis;
+
+        use crate::transport::HttpStopStatus;
+
+        let checked = sample_config(false).zip(matrix_ok_http_response()).map(|(cfg, resp)| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(100_000),
+            ));
+            let mut worker = make_matrix_concurrent_worker(cfg, Arc::clone(&clock));
+
+            let mut h5 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h5.polls.push_back((0, Ok(None)));
+            h5.polls.push_back((0, Ok(Some(resp.clone()))));
+            worker.spawner_mut().outcomes.push_back(Ok(h5));
+            let d5 = EpochMillis::from_millis(clock.now_epoch_millis().as_millis() + 2_000);
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(5, Some(d5), "ok")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(5) }));
+            assert_eq!(worker.poll_report(), None);
+            assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+            let mut h6 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h6.polls.push_back((3_000, Ok(Some(resp.clone()))));
+            worker.spawner_mut().outcomes.push_back(Ok(h6));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(6, None, "late")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(6) }));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(6), reason: FailureKind::TimedOut })
+            );
+
+            let h7 = MatrixHttpHandle::new(Arc::clone(&clock));
+            worker.spawner_mut().outcomes.push_back(Ok(h7));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(7, None, "exp-ok")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(7) }));
+            let _ = clock.advance_millis(3_000);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(7), reason: FailureKind::TimedOut })
+            );
+
+            let mut h8 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h8.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h8.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h8.stop_statuses.push_back((0, HttpStopStatus::ConfirmedStopped));
+            worker.spawner_mut().outcomes.push_back(Ok(h8));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(8, None, "exp-stop")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(8) }));
+            let _ = clock.advance_millis(3_000);
+            assert_eq!(worker.poll_report(), None);
+            worker.send_cancel(matrix_jid(8));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(8), reason: FailureKind::TimedOut })
+            );
+
+            let mut h9 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h9.polls.push_back((0, Err(TransportError::IoFailed("net".to_owned()))));
+            h9.cancels.push_back((0, Ok(())));
+            worker.spawner_mut().outcomes.push_back(Ok(h9));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(9, None, "err-ok")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(9) }));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: matrix_jid(9),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+
+            let mut h10 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h10.polls.push_back((0, Err(TransportError::IoFailed("net2".to_owned()))));
+            h10.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h10.cancels.push_back((0, Ok(())));
+            worker.spawner_mut().outcomes.push_back(Ok(h10));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(10, None, "poll-fail")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(10) }));
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: matrix_jid(10),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+
+            let mut h11 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h11.polls.push_back((0, Err(TransportError::TimedOut("t".to_owned()))));
+            h11.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h11.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h11.stop_statuses.push_back((0, HttpStopStatus::ConfirmedWithResponse(resp)));
+            worker.spawner_mut().outcomes.push_back(Ok(h11));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(11, None, "to-resp")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(11) }));
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(11), reason: FailureKind::TimedOut })
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn concurrent_worker_matrix_covers_cancel_retries_and_unconfirmed_stop_paths() {
+        use symbiote_runtime::EpochMillis;
+
+        use crate::transport::HttpStopStatus;
+
+        let checked = sample_config(false).zip(matrix_ok_http_response()).map(|(cfg, resp)| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(100_000),
+            ));
+            let mut worker = make_matrix_concurrent_worker(cfg, Arc::clone(&clock));
+
+            let h12 = MatrixHttpHandle::new(Arc::clone(&clock));
+            worker.spawner_mut().outcomes.push_back(Ok(h12));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(12, None, "c-ok")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(12) }));
+            worker.send_cancel(matrix_jid(12));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: matrix_jid(12) })
+            );
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(12), reason: FailureKind::Cancelled })
+            );
+
+            let h13 = MatrixHttpHandle::new(Arc::clone(&clock));
+            worker.spawner_mut().outcomes.push_back(Ok(h13));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(13, None, "c-exp")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(13) }));
+            let _ = clock.advance_millis(3_000);
+            worker.send_cancel(matrix_jid(13));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(13), reason: FailureKind::TimedOut })
+            );
+
+            let mut h14 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h14.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h14.cancels.push_back((0, Ok(())));
+            worker.spawner_mut().outcomes.push_back(Ok(h14));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(14, None, "c-retry")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(14) }));
+            worker.send_cancel(matrix_jid(14));
+            worker.send_cancel(matrix_jid(14));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: matrix_jid(14) })
+            );
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(14), reason: FailureKind::Cancelled })
+            );
+
+            let mut h15 = MatrixHttpHandle::new(Arc::clone(&clock));
+            for _ in 0..=MAX_STOPPING_CANCEL_ATTEMPTS {
+                h15.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            }
+            h15.stop_statuses.push_back((0, HttpStopStatus::StillRunning));
+            h15.stop_statuses.push_back((0, HttpStopStatus::ConfirmedStopped));
+            worker.spawner_mut().outcomes.push_back(Ok(h15));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(15, None, "c-exhaust")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(15) }));
+            for _ in 0..=MAX_STOPPING_CANCEL_ATTEMPTS {
+                worker.send_cancel(matrix_jid(15));
+            }
+            worker.send_cancel(matrix_jid(15));
+            assert_eq!(worker.poll_report(), None);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: matrix_jid(15) })
+            );
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(15), reason: FailureKind::Cancelled })
+            );
+
+            let mut h16 = MatrixHttpHandle::new(Arc::clone(&clock));
+            for _ in 0..=MAX_STOPPING_CANCEL_ATTEMPTS {
+                h16.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            }
+            for _ in 0..MAX_STOPPING_CANCEL_ATTEMPTS {
+                h16.stop_statuses.push_back((0, HttpStopStatus::StillRunning));
+            }
+            h16.stop_statuses.push_back((0, HttpStopStatus::ConfirmedWithResponse(resp.clone())));
+            worker.spawner_mut().outcomes.push_back(Ok(h16));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(16, None, "u-resp-ok")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(16) }));
+            worker.send_cancel(matrix_jid(16));
+            for _ in 0..MAX_STOPPING_CANCEL_ATTEMPTS {
+                assert_eq!(worker.poll_report(), None);
+            }
+            assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+            let mut h17 = MatrixHttpHandle::new(Arc::clone(&clock));
+            h17.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h17.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
+            h17.stop_statuses.push_back((3_000, HttpStopStatus::ConfirmedWithResponse(resp)));
+            worker.spawner_mut().outcomes.push_back(Ok(h17));
+            assert_eq!(worker.dispatch(matrix_job_with_deadline(17, None, "u-resp-exp")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: matrix_jid(17) }));
+            worker.send_cancel(matrix_jid(17));
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: matrix_jid(17), reason: FailureKind::TimedOut })
+            );
+        });
+        assert_eq!(checked, Some(()));
     }
 }

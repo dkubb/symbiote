@@ -54,6 +54,7 @@ mod bearer_token {
             Some("sk-json")
         );
         assert!(serde_json::from_str::<BearerToken>("\"bad\\nline\"").is_err());
+        assert!(serde_json::from_str::<BearerToken>("123").is_err());
     }
 }
 
@@ -67,6 +68,8 @@ mod system_instructions {
         assert!(SystemInstructions::try_new(String::new()).is_err());
         assert!(SystemInstructions::try_new("   ".to_owned()).is_err());
         assert!(SystemInstructions::try_new("a".repeat(32_769)).is_err());
+        assert!(serde_json::from_str::<SystemInstructions>("\"Return strict JSON.\"").is_ok());
+        assert!(serde_json::from_str::<SystemInstructions>("123").is_err());
         assert!(schemars::schema_for!(SystemInstructions).as_object().is_some());
     }
 }
@@ -105,6 +108,7 @@ mod http_scheme {
             fn accepts_http_and_https_hosts_and_rejects_invalid_schemes_or_whitespace() {
                 assert_eq!(HttpScheme::check("http://127.0.0.1:8080"), Ok(()));
                 assert_eq!(HttpScheme::check("https://api.example.com/v1"), Ok(()));
+                assert_eq!(HttpScheme::check("https://my-api.example.com/v1"), Ok(()));
                 assert_eq!(HttpScheme::check("https://api.example.com./v1?x=1"), Ok(()));
                 assert_eq!(HttpScheme::check("http://[::1]:8080/v1"), Ok(()));
                 assert_eq!(HttpScheme::check("https://[2001:db8::1]/v1%20a?k=v"), Ok(()));
@@ -130,6 +134,14 @@ mod http_scheme {
                     Err(HttpSchemeError::InvalidHost)
                 );
                 assert_eq!(HttpScheme::check("https://-bad/v1"), Err(HttpSchemeError::InvalidHost));
+                assert_eq!(
+                    HttpScheme::check("https://bad_host.example.com/v1"),
+                    Err(HttpSchemeError::InvalidHost)
+                );
+                assert_eq!(
+                    HttpScheme::check("https://bad_host.example.com:8080/v1"),
+                    Err(HttpSchemeError::InvalidHost)
+                );
                 assert_eq!(HttpScheme::check("https://[::1/v1"), Err(HttpSchemeError::InvalidHost));
                 assert_eq!(
                     HttpScheme::check("https://[not-ipv6]/v1"),
@@ -145,6 +157,10 @@ mod http_scheme {
                 );
                 assert_eq!(
                     HttpScheme::check("https://example.com:0/v1"),
+                    Err(HttpSchemeError::InvalidPort)
+                );
+                assert_eq!(
+                    HttpScheme::check("https://example.com:abc/v1"),
                     Err(HttpSchemeError::InvalidPort)
                 );
                 assert_eq!(
