@@ -1,0 +1,996 @@
+use super::*;
+
+#[test]
+fn concrete_port_manifests_are_sorted_and_unique() {
+    for pair in super::CONCRETE_REAL_WORLD_PORTS.windows(2) {
+        let a = (pair[0].crate_name, pair[0].type_name);
+        let b = (pair[1].crate_name, pair[1].type_name);
+        assert!(a < b, "CONCRETE_REAL_WORLD_PORTS unsorted or duplicate: `{a:?}` >= `{b:?}`");
+    }
+    for entry in super::CONCRETE_REAL_WORLD_PORTS {
+        for pair in entry.implemented_ports.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "implemented_ports for `{}::{}` unsorted: `{}` >= `{}`",
+                entry.crate_name,
+                entry.type_name,
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    for pair in super::EXEMPT_PORT_IMPLEMENTATIONS.windows(2) {
+        let a = (pair[0].crate_name, pair[0].type_name, pair[0].port_trait);
+        let b = (pair[1].crate_name, pair[1].type_name, pair[1].port_trait);
+        assert!(a < b, "EXEMPT_PORT_IMPLEMENTATIONS unsorted or duplicate: `{a:?}` >= `{b:?}`");
+    }
+    for pair in super::COMPOSITION_ROOT_ALLOWLIST.windows(2) {
+        assert!(
+            pair[0].rel_file < pair[1].rel_file,
+            "COMPOSITION_ROOT_ALLOWLIST unsorted: `{}` >= `{}`",
+            pair[0].rel_file,
+            pair[1].rel_file
+        );
+    }
+    for entry in super::COMPOSITION_ROOT_ALLOWLIST {
+        for pair in entry.allowed_ports.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "allowed_ports for `{}` unsorted: `{}` >= `{}`",
+                entry.rel_file,
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn composition_root_isolation_rejects_non_root_construction_and_allows_roots_and_tests()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-isolation")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    for (label, snippet, expected_port) in [
+        (
+            "associated constructor",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::new(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "qualified constructor",
+            "pub fn bad() { let _ = demo_cli::StdProcessRunner::new(); }\n",
+            "demo-cli::StdProcessRunner",
+        ),
+        (
+            "unit struct expression",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock; }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "aliased import",
+            "use demo_rt::SystemClock as Clock;\npub fn bad() { let _ = Clock::new(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "type alias",
+            "type MyRunner = demo_cli::StdProcessRunner;\npub fn bad() { let _ = MyRunner::new(); }\n",
+            "demo-cli::StdProcessRunner",
+        ),
+        (
+            "out-of-order chained type aliases",
+            "type A = B;\ntype B = demo_rt::SystemClock;\npub fn bad() { let _ = A::new(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "out-of-order chained type aliases through glob",
+            "use demo_rt::*;\ntype A = B;\ntype B = SystemClock;\npub fn bad() { let _ = A::new(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "qualified self trait default",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = <SystemClock as Default>::default(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "glob multi-segment associated constructor",
+            "use demo_rt::*;\npub fn bad() { let _ = SystemClock::new(); }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "direct super path expression",
+            "use demo_rt::SystemClock as Real;\nmod child { pub fn bad() { let _ = super::Real::new(); } }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "macro argument",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = vec![SystemClock::new()]; }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "repeat-form macro argument",
+            "pub fn bad() { let _ = vec![demo_rt::SystemClock::new(); 2]; }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "matches macro expression argument",
+            "pub fn bad() { let _ = matches!(demo_rt::SystemClock::new(), _); }\n",
+            "demo-rt::SystemClock",
+        ),
+    ] {
+        dir.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition-root check"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains(expected_port),
+            "case `{label}` expected path and `{expected_port}`, got: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_rejects_file_artifact_store_construction_outside_roots()
+-> Result<(), String> {
+    let dir = TempDir::new("composition-root-file-artifact-store")?;
+    dir.write("crates/symbiote-runtime/Cargo.toml", "[package]\nname = \"symbiote-runtime\"\n")?;
+    dir.write(
+        "crates/symbiote-runtime/src/lib.rs",
+        "pub mod artifact_store;\npub mod file_store;\npub use artifact_store::ArtifactStore;\npub use file_store::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/artifact_store.rs",
+        "pub trait ArtifactStore { fn put(&self); }\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store.rs",
+        concat!(
+            "mod artifact;\n",
+            "pub use self::artifact::FileArtifactStore;\n",
+            "pub struct SessionPersistence;\n",
+            "impl SessionPersistence {\n",
+            "    pub fn open_artifact_store(&self) -> FileArtifactStore { FileArtifactStore::open(\"x\") }\n",
+            "    pub fn open_readonly_artifact_store(&self) -> FileArtifactStore { FileArtifactStore::open_readonly(\"x\") }\n",
+            "}\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        concat!(
+            "use crate::artifact_store::ArtifactStore;\n",
+            "pub struct FileArtifactStore;\n",
+            "impl FileArtifactStore {\n",
+            "    pub fn open(_dir: &str) -> Self { Self }\n",
+            "    pub fn open_readonly(_dir: &str) -> Self { Self }\n",
+            "}\n",
+            "impl ArtifactStore for FileArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write("crates/demo-consumer/src/lib.rs", "pub fn noop() {}\n")?;
+
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
+    }];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "crates/symbiote-runtime/src/file_store.rs",
+        allowed_ports: &["FileArtifactStore"],
+    }];
+
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    for (label, snippet) in [
+        (
+            "FileArtifactStore::open",
+            "use symbiote_runtime::FileArtifactStore;\npub fn bad() { let _ = FileArtifactStore::open(\"x\"); }\n",
+        ),
+        (
+            "FileArtifactStore::open_readonly",
+            "pub fn bad() { let _ = symbiote_runtime::FileArtifactStore::open_readonly(\"x\"); }\n",
+        ),
+    ] {
+        dir.write("crates/demo-consumer/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` outside composition roots to fail"))?;
+        assert!(
+            err.contains("crates/demo-consumer/src/lib.rs")
+                && err.contains("symbiote-runtime::FileArtifactStore"),
+            "case `{label}` unexpected error: {err}"
+        );
+    }
+
+    assert!(
+        super::CONCRETE_REAL_WORLD_PORTS.iter().any(|entry| {
+            entry.crate_name == "symbiote-runtime"
+                && entry.type_name == "FileArtifactStore"
+                && entry.defining_file == "crates/symbiote-runtime/src/file_store/artifact.rs"
+                && entry.implemented_ports == ["ArtifactStore"]
+        }),
+        "FileArtifactStore must be registered in CONCRETE_REAL_WORLD_PORTS"
+    );
+
+    Ok(())
+}
+
+fn setup_port_classification_fixture(label: &str) -> Result<TempDir, String> {
+    let dir = TempDir::new(label)?;
+    dir.write("crates/symbiote-runtime/Cargo.toml", "[package]\nname = \"symbiote-runtime\"\n")?;
+    dir.write(
+        "crates/symbiote-runtime/src/lib.rs",
+        "pub mod artifact_store;\npub mod file_store;\npub use artifact_store::{ArtifactStore, InMemoryArtifactStore};\npub use file_store::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/artifact_store.rs",
+        concat!(
+            "pub trait ArtifactStore { fn put(&self); }\n",
+            "pub struct InMemoryArtifactStore;\n",
+            "impl ArtifactStore for InMemoryArtifactStore { fn put(&self) {} }\n",
+            "impl<A: ArtifactStore + ?Sized> ArtifactStore for &A { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store.rs",
+        "mod artifact;\npub use self::artifact::FileArtifactStore;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        concat!(
+            "use crate::artifact_store::ArtifactStore;\n",
+            "pub struct FileArtifactStore;\n",
+            "impl FileArtifactStore { pub fn open(_dir: &str) -> Self { Self } }\n",
+            "impl ArtifactStore for FileArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    // Simulator implementations in `symbiote-sim` are excluded from non-sim classification.
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "use symbiote_runtime::ArtifactStore;\n",
+            "pub struct SimArtifactStore;\n",
+            "impl ArtifactStore for SimArtifactStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write("crates/demo-consumer/src/lib.rs", "pub fn ok() {}\n")?;
+    Ok(dir)
+}
+
+#[test]
+fn composition_root_isolation_rejects_unclassified_non_sim_port_impl() -> Result<(), String> {
+    let dir = setup_port_classification_fixture("composition-root-unclassified-port")?;
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ArtifactStore",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
+    }];
+    let exempt = [super::ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "InMemoryArtifactStore",
+        port_trait: "ArtifactStore",
+        rationale: "in-memory store with no disk I/O",
+    }];
+
+    assert_eq!(
+        super::check_composition_root_isolation_with_classification(
+            &dir.path,
+            &concrete,
+            &[],
+            &port_manifest,
+            &exempt,
+        ),
+        Ok(())
+    );
+
+    dir.write(
+        "crates/demo-consumer/src/lib.rs",
+        concat!(
+            "use symbiote_runtime::ArtifactStore;\n",
+            "pub struct UnclassifiedStore;\n",
+            "impl ArtifactStore for UnclassifiedStore { fn put(&self) {} }\n",
+        ),
+    )?;
+    let unclassified_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected unclassified port impl to fail".to_owned())?;
+    assert!(
+        unclassified_err.contains("unclassified concrete port implementation")
+            && unclassified_err.contains("demo-consumer::UnclassifiedStore")
+            && unclassified_err.contains("ArtifactStore"),
+        "unexpected error for unclassified impl: {unclassified_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_rejects_stale_and_conflicting_port_classifications()
+-> Result<(), String> {
+    let dir = setup_port_classification_fixture("composition-root-stale-port")?;
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
+        trait_name: "ArtifactStore",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileArtifactStore",
+        defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        implemented_ports: &["ArtifactStore"],
+    }];
+    let exempt = [super::ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "InMemoryArtifactStore",
+        port_trait: "ArtifactStore",
+        rationale: "in-memory store with no disk I/O",
+    }];
+
+    let stale_exempt = [
+        exempt[0],
+        super::ExemptPortImplementation {
+            crate_name: "symbiote-runtime",
+            type_name: "GhostArtifactStore",
+            port_trait: "ArtifactStore",
+            rationale: "stale test entry",
+        },
+    ];
+    let stale_exempt_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &stale_exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected stale EXEMPT_PORT_IMPLEMENTATIONS entry to fail".to_owned())?;
+    assert!(
+        stale_exempt_err.contains("stale `EXEMPT_PORT_IMPLEMENTATIONS`")
+            && stale_exempt_err.contains("GhostArtifactStore"),
+        "unexpected error for stale exempt entry: {stale_exempt_err}"
+    );
+
+    let conflicting_exempt = [
+        exempt[0],
+        super::ExemptPortImplementation {
+            crate_name: "symbiote-runtime",
+            type_name: "FileArtifactStore",
+            port_trait: "ArtifactStore",
+            rationale: "conflicting entry",
+        },
+    ];
+    let conflict_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &conflicting_exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected conflicting port classification to fail".to_owned())?;
+    assert!(
+        conflict_err.contains("conflicting port classification")
+            && conflict_err.contains("FileArtifactStore"),
+        "unexpected error for conflicting entry: {conflict_err}"
+    );
+
+    dir.write(
+        "crates/symbiote-runtime/src/file_store/artifact.rs",
+        "pub struct FileArtifactStore;\nimpl FileArtifactStore { pub fn open(_dir: &str) -> Self { Self } }\n",
+    )?;
+    let stale_concrete_err = super::check_composition_root_isolation_with_classification(
+        &dir.path,
+        &concrete,
+        &[],
+        &port_manifest,
+        &exempt,
+    )
+    .err()
+    .ok_or_else(|| "expected stale CONCRETE_REAL_WORLD_PORTS impl entry to fail".to_owned())?;
+    assert!(
+        stale_concrete_err.contains("stale `CONCRETE_REAL_WORLD_PORTS`")
+            && stale_concrete_err.contains("FileArtifactStore")
+            && stale_concrete_err.contains("ArtifactStore"),
+        "unexpected error for stale concrete port impl: {stale_concrete_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_enforces_shrinking_allowlist_and_valid_definitions()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-stale")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Stale allowance must fail once the file stops constructing that concrete port.
+    dir.write(
+        "apps/demo-app/src/lib.rs",
+        "use demo_rt::SystemClock;\npub fn wire() { let _ = SystemClock::new(); }\n",
+    )?;
+    let stale_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected stale composition-root allowance to fail".to_owned())?;
+    assert!(
+        stale_err.contains("stale `COMPOSITION_ROOT_ALLOWLIST`")
+            && stale_err.contains("StdProcessRunner"),
+        "unexpected error: {stale_err}"
+    );
+
+    // Stale concrete port definition must fail if renamed or removed.
+    dir.write("crates/demo-rt/src/clock.rs", "pub struct RenamedClock;\n")?;
+    let def_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected missing concrete port definition to fail".to_owned())?;
+    assert!(
+        def_err.contains("stale `CONCRETE_REAL_WORLD_PORTS`") && def_err.contains("SystemClock"),
+        "unexpected error: {def_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_inherits_parent_scope_into_out_of_line_child_and_skips_test_files()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-out-of-line-parent")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Disconnected or `#![cfg(test)]` files under `src/` must not false-positive.
+    dir.write(
+        "crates/demo-core/src/orphan.rs",
+        "pub fn ok_orphan() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    dir.write(
+        "crates/demo-core/src/lib.rs",
+        "mod test_only;\n#[cfg(test)]\ninclude!(\"test_inc.rs\");\n",
+    )?;
+    dir.write(
+        "crates/demo-core/src/test_only.rs",
+        "#![cfg(test)]\npub fn ok() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    dir.write(
+        "crates/demo-core/src/test_inc.rs",
+        "pub fn ok_inc() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    // Out-of-line `mod child;` using `use super::Real;` must detect the concrete constructor.
+    dir.write("crates/demo-core/src/lib.rs", "use demo_rt::SystemClock as Real;\nmod child;\n")?;
+    dir.write(
+        "crates/demo-core/src/child.rs",
+        "use super::Real;\npub fn bad() { let _ = Real::new(); }\n",
+    )?;
+    let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected out-of-line child super alias to fail".to_owned())?;
+    assert!(
+        err.contains("crates/demo-core/src/child.rs") && err.contains("demo-rt::SystemClock"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_scans_nested_constructors_inside_exempt_struct_literals()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-nested-struct")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, runner_src) in [
+        (
+            "explicit exempt struct literal field",
+            concat!(
+                "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                "impl StdProcessRunner {\n",
+                "    pub fn new() -> Self {\n",
+                "        crate::StdProcessRunner { clock: demo_rt::SystemClock::new() }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "Self exempt struct literal field",
+            concat!(
+                "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                "impl crate::StdProcessRunner {\n",
+                "    pub fn new() -> Self {\n",
+                "        Self { clock: demo_rt::SystemClock::new() }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "exempt struct literal rest base expression",
+            concat!(
+                "pub struct StdProcessRunner { pub clock: demo_rt::SystemClock }\n",
+                "fn mk(_c: demo_rt::SystemClock) -> StdProcessRunner { loop {} }\n",
+                "impl crate::StdProcessRunner {\n",
+                "    pub fn new() -> Self {\n",
+                "        Self { ..mk(demo_rt::SystemClock::new()) }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        dir.write("crates/demo-cli/src/runner.rs", runner_src)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-cli/src/runner.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` expected runner.rs and SystemClock, got: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_preserves_multi_segment_glob_candidates_through_type_aliases()
+-> Result<(), String> {
+    let comp = setup_composition_root_fixture("multi-seg-glob-alias")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_cli::*;\n",
+            "use demo_rt::*;\n",
+            "type A = B;\n",
+            "type B = clock::SystemClock;\n",
+            "pub fn bad() { let _ = A::new(); }\n",
+        ),
+    )?;
+    let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| {
+            "expected multi-segment glob chained type alias violation to fail".to_owned()
+        })?;
+    assert!(
+        err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn constructor_scan_resolves_type_aliases_in_return_types() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("ctor-return-alias")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write(
+        "crates/demo-rt/src/clock.rs",
+        concat!(
+            "pub trait ClockPort { fn now(&self) -> u64; }\n",
+            "#[derive(Clone, Default)]\n",
+            "pub struct SystemClock;\n",
+            "pub type ClockAlias = SystemClock;\n",
+            "pub type ClockResult = Result<ClockAlias, ()>;\n",
+            "impl SystemClock {\n",
+            "    pub fn new() -> Self { SystemClock }\n",
+            "    pub fn build() -> ClockAlias { SystemClock }\n",
+            "    pub fn try_build() -> ClockResult { Ok(SystemClock) }\n",
+            "    pub fn read_readonly() -> u64 { 0 }\n",
+            "}\n",
+            "impl ClockPort for SystemClock {\n",
+            "    fn now(&self) -> u64 { 0 }\n",
+            "}\n",
+        ),
+    )?;
+
+    for (label, snippet) in [
+        (
+            "direct return alias constructor",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::build(); }\n",
+        ),
+        (
+            "chained Result return alias constructor",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::try_build(); }\n",
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn constructor_scan_classifies_derived_non_constructors_and_unresolved_calls() -> Result<(), String>
+{
+    let comp = setup_composition_root_fixture("ctor-derived-traits")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write(
+        "crates/demo-rt/src/clock.rs",
+        concat!(
+            "pub trait ClockPort { fn now(&self) -> u64; }\n",
+            "#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
+            "pub struct SystemClock;\n",
+            "impl SystemClock {\n",
+            "    pub fn new() -> Self { SystemClock }\n",
+            "    pub fn read_readonly() -> u64 { 0 }\n",
+            "}\n",
+            "impl ClockPort for SystemClock {\n",
+            "    fn now(&self) -> u64 { 0 }\n",
+            "}\n",
+        ),
+    )?;
+
+    let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+    assert_eq!(info.classify_assoc("new"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("default"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("eq"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("clone"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("cmp"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("hash"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("fmt"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("unknown_ext_ctor"), super::AssocCallKind::Unresolved);
+
+    // Derived trait non-constructing associated calls must NOT false-positive.
+    comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use core::fmt::{self, Debug};\n",
+                "use core::hash::{Hash, Hasher};\n",
+                "use demo_rt::SystemClock;\n",
+                "pub fn inspect(left: &SystemClock, right: &SystemClock, h: &mut impl Hasher, f: &mut fmt::Formatter<'_>) {\n",
+                "    let _ = SystemClock::eq(left, right);\n",
+                "    let _ = SystemClock::ne(left, right);\n",
+                "    let _ = SystemClock::clone(left);\n",
+                "    let _ = SystemClock::cmp(left, right);\n",
+                "    let _ = SystemClock::partial_cmp(left, right);\n",
+                "    let _ = SystemClock::hash(left, h);\n",
+                "    let _ = SystemClock::fmt(left, f);\n",
+                "    let _ = <SystemClock as PartialEq>::eq(left, right);\n",
+                "    let _ = <SystemClock as Clone>::clone(left);\n",
+                "}\n",
+            ),
+        )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    // Derived `Default::default` and unresolved associated calls still fail closed.
+    for (label, snippet) in [
+        (
+            "derived Default::default",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::default(); }\n",
+        ),
+        (
+            "unresolved associated call",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::unknown_ext_ctor(); }\n",
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn constructor_scan_resolves_namespace_qualified_return_type_aliases() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("ctor-ns-return-alias")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write(
+        "crates/demo-rt/src/clock.rs",
+        concat!(
+            "pub trait ClockPort { fn now(&self) -> u64; }\n",
+            "#[derive(Clone, Default)]\n",
+            "pub struct SystemClock;\n",
+            "mod aliases {\n",
+            "    pub type Clock = super::SystemClock;\n",
+            "    pub type ClockResult = Result<Clock, ()>;\n",
+            "}\n",
+            "mod other {\n",
+            "    pub type Clock = u64;\n",
+            "}\n",
+            "impl SystemClock {\n",
+            "    pub fn new() -> Self { SystemClock }\n",
+            "    pub fn build() -> aliases::Clock { SystemClock }\n",
+            "    pub fn try_build() -> aliases::ClockResult { Ok(SystemClock) }\n",
+            "    pub fn read_other() -> other::Clock { 0 }\n",
+            "}\n",
+            "impl ClockPort for SystemClock {\n",
+            "    fn now(&self) -> u64 { 0 }\n",
+            "}\n",
+        ),
+    )?;
+
+    let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+    assert_eq!(info.classify_assoc("build"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("try_build"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("read_other"), super::AssocCallKind::KnownNonConstructor);
+
+    // Calling `read_other` (returning `other::Clock = u64`) is NOT a constructor violation.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        "use demo_rt::SystemClock;\npub fn ok() { let _ = SystemClock::read_other(); }\n",
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    // Calling `build` or `try_build` (returning `aliases::Clock` / `aliases::ClockResult`) fails.
+    for (label, snippet) in [
+        (
+            "namespace-qualified return alias",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::build(); }\n",
+        ),
+        (
+            "chained namespace-qualified Result alias",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::try_build(); }\n",
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("trait-alias-qualified-ctor")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Aliasing `core::default::Default as Debug` MUST NOT suppress `<SystemClock as Debug>::default()`.
+    for (label, snippet) in [
+        (
+            "Default aliased as Debug",
+            concat!(
+                "use core::default::Default as Debug;\n",
+                "use demo_rt::SystemClock;\n",
+                "pub fn bad() { let _ = <SystemClock as Debug>::default(); }\n",
+            ),
+        ),
+        (
+            "custom factory trait aliased as PartialEq",
+            concat!(
+                "use demo_rt::SystemClock;\n",
+                "trait Factory { fn make() -> SystemClock; }\n",
+                "use self::Factory as PartialEq;\n",
+                "pub fn bad() { let _ = <SystemClock as PartialEq>::make(); }\n",
+            ),
+        ),
+        (
+            "local shadowed Debug trait with unknown constructor method",
+            concat!(
+                "use demo_rt::SystemClock;\n",
+                "trait Debug { fn make() -> SystemClock; }\n",
+                "pub fn bad() { let _ = <SystemClock as Debug>::make(); }\n",
+            ),
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    // Legitimate aliased `core::fmt::Debug as Dbg` calling verified `fmt` stays allowed.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use core::fmt::{self, Debug as Dbg};\n",
+            "use demo_rt::SystemClock;\n",
+            "pub fn ok(clock: &SystemClock, f: &mut fmt::Formatter<'_>) {\n",
+            "    let _ = <SystemClock as Dbg>::fmt(clock, f);\n",
+            "}\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    Ok(())
+}

@@ -1,0 +1,582 @@
+use super::*;
+
+#[test]
+fn recursive_super_imports_preserve_all_parent_glob_candidates() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("recursive-super-globs")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Explicit `use super::SystemClock;` with multiple parent globs (`demo_cli::*` before
+    // `demo_rt::*`) must preserve the `demo_rt::SystemClock` candidate.
+    comp.write("crates/demo-core/src/lib.rs", "use demo_cli::*;\nuse demo_rt::*;\nmod child;\n")?;
+    comp.write(
+        "crates/demo-core/src/child.rs",
+        "use super::SystemClock;\npub fn bad() { let _ = SystemClock::new(); }\n",
+    )?;
+    let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected super import from second parent glob to fail".to_owned())?;
+    assert!(
+        err.contains("crates/demo-core/src/child.rs") && err.contains("demo-rt::SystemClock"),
+        "unexpected error: {err}"
+    );
+
+    // Nested `use super::super::Real;` resolves grandparent aliases recursively.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_rt::SystemClock as Real;\n",
+            "mod mid {\n",
+            "    mod leaf {\n",
+            "        use super::super::Real;\n",
+            "        pub fn bad() { let _ = Real::new(); }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    let nested_err =
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected super::super::Real import violation to fail".to_owned())?;
+    assert!(
+        nested_err.contains("crates/demo-core/src/lib.rs")
+            && nested_err.contains("demo-rt::SystemClock"),
+        "unexpected error: {nested_err}"
+    );
+
+    // Nested `use super::super::*;` inherits grandparent bindings across multiple globs.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_cli::*;\n",
+            "use demo_rt::*;\n",
+            "mod mid {\n",
+            "    mod leaf {\n",
+            "        use super::super::*;\n",
+            "        pub fn bad() { let _ = SystemClock::new(); }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    let super_glob_err =
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected super::super::* import violation to fail".to_owned())?;
+    assert!(
+        super_glob_err.contains("crates/demo-core/src/lib.rs")
+            && super_glob_err.contains("demo-rt::SystemClock"),
+        "unexpected error: {super_glob_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn forwarding_and_shadowed_macro_rules_fail_closed_with_scoped_safety() -> Result<(), String> {
+    let dir = TempDir::new("macro-rules-scoped-safety")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Forwarding `$item:item` macro MUST fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! emit { ($item:item) => { $item }; }\n",
+            "emit! { pub trait HiddenPort {} }\n",
+        ),
+    )?;
+    let item_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected $item:item forwarding macro to fail closed".to_owned())?;
+    assert!(
+        item_err.contains("unsupported item macro invocation `emit!`"),
+        "unexpected error: {item_err}"
+    );
+
+    // Forwarding `$($t:tt)*` macro MUST fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! emit_tt { ($($t:tt)*) => { $($t)* }; }\n",
+            "emit_tt! { pub trait HiddenPort {} }\n",
+        ),
+    )?;
+    let tt_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected $t:tt forwarding macro to fail closed".to_owned())?;
+    assert!(
+        tt_err.contains("unsupported item macro invocation `emit_tt!`"),
+        "unexpected error: {tt_err}"
+    );
+
+    // Shadowing an earlier safe macro with an unsafe macro in a child module MUST fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! m { () => {}; }\n",
+            "mod child {\n",
+            "    macro_rules! m { () => { pub trait HiddenPort {} }; }\n",
+            "    m!();\n",
+            "}\n",
+        ),
+    )?;
+    let shadow_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected shadowed unsafe macro in child mod to fail closed".to_owned())?;
+    assert!(
+        shadow_err.contains("unsupported item macro invocation `m!`"),
+        "unexpected error: {shadow_err}"
+    );
+
+    // Safe macro in one Cargo target (`src/lib.rs`) MUST NOT leak into another (`src/main.rs`).
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\nmacro_rules! helper { ($ty:ty) => { impl Copy for $ty {} }; }\n",
+    )?;
+    dir.write("crates/demo-rt/src/main.rs", "helper!(u8);\nfn main() {}\n")?;
+    let target_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected safe macro in lib.rs not to leak into main.rs".to_owned())?;
+    assert!(
+        target_err.contains("unsupported item macro invocation `helper!`"),
+        "unexpected error: {target_err}"
+    );
+
+    // Safe non-forwarding `$ty:ty` macro invoked in the same scope succeeds.
+    dir.write("crates/demo-rt/src/main.rs", "fn main() {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "trait Marker {}\n",
+            "macro_rules! impl_marker { ($($ty:ty),+) => { $(impl Marker for $ty {})+ }; }\n",
+            "impl_marker!(u8, u16);\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn function_local_super_imports_preserve_enclosing_module_ancestry() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("fn-local-super-ancestry")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, snippet) in [
+        (
+            "function-local use super::SystemClock",
+            concat!(
+                "use demo_cli::*;\n",
+                "use demo_rt::*;\n",
+                "mod child {\n",
+                "    pub fn bad() {\n",
+                "        use super::SystemClock;\n",
+                "        let _ = SystemClock::new();\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "function-local use super::super::*",
+            concat!(
+                "use demo_cli::*;\n",
+                "use demo_rt::*;\n",
+                "mod mid {\n",
+                "    mod leaf {\n",
+                "        pub fn bad() {\n",
+                "            use super::super::*;\n",
+                "            let _ = SystemClock::new();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "nested block use super::SystemClock",
+            concat!(
+                "use demo_cli::*;\n",
+                "use demo_rt::*;\n",
+                "mod child {\n",
+                "    pub fn bad() {\n",
+                "        {\n",
+                "            use super::SystemClock;\n",
+                "            let _ = SystemClock::new();\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn self_qualified_included_local_module_cannot_masquerade_as_external_crate() -> Result<(), String>
+{
+    let dir = TempDir::new("self-local-mod-shadow")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/local_mod.inc",
+        "mod demo_rt {\n    pub(super) trait ClockPort {}\n}\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "include!(\"local_mod.inc\");\n",
+            "use self::demo_rt::ClockPort;\n",
+            "struct Sim;\n",
+            "impl ClockPort for Sim {}\n",
+        ),
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+        "expected included local mod demo_rt via self:: not to satisfy parity".to_owned()
+    })?;
+    assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+    // Direct `impl self::demo_rt::ClockPort for Sim {}` also must not masquerade as external.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "include!(\"local_mod.inc\");\n",
+            "struct Sim;\n",
+            "impl self::demo_rt::ClockPort for Sim {}\n",
+        ),
+    )?;
+    let direct_err =
+        super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected direct self::demo_rt::ClockPort not to satisfy parity".to_owned()
+        })?;
+    assert!(direct_err.contains("demo-rt::ClockPort"), "unexpected error: {direct_err}");
+
+    // Explicit leading-colon `use ::demo_rt::ClockPort;` bypasses local `mod demo_rt`.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "include!(\"local_mod.inc\");\n",
+            "use ::demo_rt::ClockPort;\n",
+            "struct Sim;\n",
+            "impl ClockPort for Sim {}\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Legitimate `use demo_rt as rt; use self::rt::ClockPort;` still resolves to `demo_rt`.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "use demo_rt as rt;\n",
+            "use self::rt::ClockPort;\n",
+            "struct Sim;\n",
+            "impl ClockPort for Sim {}\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn import_candidate_retention_does_not_truncate_at_64_and_fails_closed_on_overflow()
+-> Result<(), String> {
+    let comp = setup_composition_root_fixture("many-glob-candidates")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // 63 unrelated globs followed by `demo_rt::*` puts `demo_rt::clock::SystemClock`
+    // at candidate slot #65 (after raw `clock::SystemClock`), which must still be caught.
+    let mut src = String::new();
+    for idx in 0..63 {
+        use std::fmt::Write as _;
+        let _ = writeln!(src, "use unrelated_{idx}::*;");
+    }
+    src.push_str("use demo_rt::*;\n");
+    src.push_str("type ClockAlias = clock::SystemClock;\n");
+    src.push_str("pub fn bad() { let _ = ClockAlias::new(); }\n");
+    comp.write("crates/demo-core/src/lib.rs", &src)?;
+    let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected candidate #65 after 63 unrelated globs to fail".to_owned())?;
+    assert!(
+        err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+        "unexpected error: {err}"
+    );
+
+    // Overflowing the bounded candidate collector returns an explicit fail-closed diagnostic.
+    let mut resolved = Vec::new();
+    super::push_unique_resolved_bounded(
+        &mut resolved,
+        vec!["a".to_owned()],
+        super::CfgExpr::True,
+        1,
+    )?;
+    let overflow_err = super::push_unique_resolved_bounded(
+        &mut resolved,
+        vec!["b".to_owned()],
+        super::CfgExpr::True,
+        1,
+    )
+    .err()
+    .ok_or_else(|| "expected bounded candidate overflow to return error".to_owned())?;
+    assert!(
+        overflow_err.contains("incomplete import resolution"),
+        "unexpected overflow error: {overflow_err}"
+    );
+
+    let mut targets = Vec::new();
+    super::push_unique_target_bounded(
+        &mut targets,
+        super::ImportTarget {
+            path: vec!["a".to_owned()],
+            absolute: false,
+            cfg: super::CfgExpr::True,
+        },
+        1,
+    )?;
+    let target_overflow_err = super::push_unique_target_bounded(
+        &mut targets,
+        super::ImportTarget {
+            path: vec!["b".to_owned()],
+            absolute: false,
+            cfg: super::CfgExpr::True,
+        },
+        1,
+    )
+    .err()
+    .ok_or_else(|| "expected bounded target overflow to return error".to_owned())?;
+    assert!(
+        target_overflow_err.contains("incomplete import resolution"),
+        "unexpected target overflow error: {target_overflow_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn reexport_fixpoint_resolves_independently_of_module_alphabetical_order() -> Result<(), String> {
+    let dir = TempDir::new("reexport-order-independent")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // `a` precedes `z` alphabetically in `BTreeMap`, yet `a` explicitly reexports from `z`,
+    // which reexports from `inner`, and root globs `a::*`.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "mod inner { pub trait ClockPort {} }\n",
+            "pub mod z { pub use crate::inner::ClockPort; }\n",
+            "pub mod a { pub use crate::z::ClockPort; }\n",
+            "pub use a::*;\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Genuine ambiguity between two distinct glob reexports still fails closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub mod v2 { pub trait ClockPort {} }\n",
+            "pub mod v3 { pub use std::cmp::Eq as ClockPort; }\n",
+            "pub use v2::*;\n",
+            "pub use v3::*;\n",
+        ),
+    )?;
+    let ambig_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected ambiguous glob reexport at root to fail parity".to_owned())?;
+    assert!(ambig_err.contains("demo-rt::ClockPort"), "unexpected error: {ambig_err}");
+
+    Ok(())
+}
+
+#[test]
+fn speculative_glob_candidates_validate_intermediate_module_paths() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("speculative-glob-intermediate")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // `demo_rt::other_crate::SystemClock` does NOT exist in `demo_rt`, so speculative glob
+    // expansion must not produce a false positive for `other_crate::SystemClock`.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_rt::*;\n",
+            "type A = other_crate::SystemClock;\n",
+            "pub fn ok() { let _ = A::new(); }\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    // Real `demo_rt::clock::SystemClock` via `use demo_rt::*;` still fails isolation.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_rt::*;\n",
+            "type A = clock::SystemClock;\n",
+            "pub fn bad() { let _ = A::new(); }\n",
+        ),
+    )?;
+    let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected valid demo_rt::clock::SystemClock glob path to fail".to_owned())?;
+    assert!(
+        err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn forwarded_ident_metavariables_in_macro_rules_fail_closed() -> Result<(), String> {
+    let dir = TempDir::new("macro-rules-ident-forward")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    for (label, lib_src, macro_name) in [
+        (
+            "forwarded ident emitting pub trait",
+            concat!(
+                "pub trait ClockPort {}\n",
+                "macro_rules! emit { ($kw:ident) => { pub $kw HiddenPort {} }; }\n",
+                "emit!(trait);\n",
+            ),
+            "emit!",
+        ),
+        (
+            "forwarded ident emitting mod",
+            concat!(
+                "pub trait ClockPort {}\n",
+                "macro_rules! emit_mod { ($kw:ident) => { $kw hidden; }; }\n",
+                "emit_mod!(mod);\n",
+            ),
+            "emit_mod!",
+        ),
+    ] {
+        dir.write("crates/demo-rt/src/lib.rs", lib_src)?;
+        let err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail closed"))?;
+        assert!(
+            err.contains(&format!("unsupported item macro invocation `{macro_name}`")),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}

@@ -1,0 +1,455 @@
+use super::*;
+
+#[test]
+fn public_trait_manifest_is_sorted_and_unique() {
+    for pair in super::PUBLIC_TRAIT_MANIFEST.windows(2) {
+        let a = (pair[0].crate_name, pair[0].trait_name);
+        let b = (pair[1].crate_name, pair[1].trait_name);
+        assert!(a < b, "PUBLIC_TRAIT_MANIFEST unsorted or duplicate: `{a:?}` >= `{b:?}`");
+    }
+}
+
+#[test]
+fn port_parity_rejects_unclassified_pub_trait_and_stale_manifest_entry() -> Result<(), String> {
+    let dir = TempDir::new("port-parity-manifest")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write(
+            "crates/demo-rt/src/lib.rs",
+            "pub trait ClockPort {}\npub trait PureDomain {}\n#[cfg(test)]\npub trait TestOnlyTrait {}\n",
+        )?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "use demo_rt::ClockPort;\nstruct SimClock;\nimpl ClockPort for SimClock {}\n",
+    )?;
+
+    let valid_manifest = [
+        super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        },
+        super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "PureDomain",
+            kind: super::PublicTraitKind::DomainTrait,
+        },
+    ];
+    assert_eq!(super::check_port_parity_with(&dir.path, &valid_manifest), Ok(()));
+
+    // Adding a new unclassified `pub trait` must fail loudly.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\npub trait PureDomain {}\npub trait SneakyPort {}\n",
+    )?;
+    let unclassified_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+        .err()
+        .ok_or_else(|| "expected unclassified pub trait to fail".to_owned())?;
+    assert!(
+        unclassified_err.contains("SneakyPort") && unclassified_err.contains("unclassified"),
+        "unexpected error: {unclassified_err}"
+    );
+
+    // Removing a trait declared in the manifest must fail as a stale entry.
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    let stale_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+        .err()
+        .ok_or_else(|| "expected stale manifest entry to fail".to_owned())?;
+    assert!(
+        stale_err.contains("PureDomain") && stale_err.contains("stale"),
+        "unexpected error: {stale_err}"
+    );
+
+    // Also detect `pub trait` declarations brought in via `include!()`.
+    dir.write("crates/demo-rt/src/extra.inc", "pub trait IncludedPort {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\npub trait PureDomain {}\ninclude!(\"extra.inc\");\n",
+    )?;
+    let inc_err = super::check_port_parity_with(&dir.path, &valid_manifest)
+        .err()
+        .ok_or_else(|| "expected included pub trait to fail".to_owned())?;
+    assert!(inc_err.contains("IncludedPort"), "unexpected error: {inc_err}");
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_rejects_missing_or_shadowed_sim_impl_and_accepts_aliases() -> Result<(), String> {
+    let dir = TempDir::new("port-parity-sim-impls")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\npub trait StoragePort {}\npub trait TransportPort {}\n",
+    )?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+
+    let manifest = [
+        super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        },
+        super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "StoragePort",
+            kind: super::PublicTraitKind::Port,
+        },
+        super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "TransportPort",
+            kind: super::PublicTraitKind::Port,
+        },
+    ];
+
+    // Local shadowing trait (including alongside `use demo_rt::*;`) and `#[cfg(test)]` impl
+    // must NOT satisfy parity.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "use demo_rt::*;\n",
+            "trait ClockPort {}\n",
+            "struct FakeClock;\n",
+            "impl ClockPort for FakeClock {}\n",
+            "mod shadowed_super {\n",
+            "    use super::*;\n",
+            "    trait TransportPort {}\n",
+            "    struct LocalTransport;\n",
+            "    impl TransportPort for LocalTransport {}\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use demo_rt::StoragePort;\n",
+            "    struct TestStore;\n",
+            "    impl StoragePort for TestStore {}\n",
+            "}\n",
+        ),
+    )?;
+    let missing_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected missing sim port impls to fail".to_owned())?;
+    assert!(
+        missing_err.contains("demo-rt::ClockPort")
+            && missing_err.contains("demo-rt::StoragePort")
+            && missing_err.contains("demo-rt::TransportPort"),
+        "unexpected error: {missing_err}"
+    );
+
+    // Path-qualified, renamed-trait alias, and aliased-crate `impl` blocks must all pass.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "use demo_rt::ClockPort as SimClockTrait;\n",
+            "use demo_rt as rt;\n",
+            "struct SimClock;\n",
+            "impl SimClockTrait for SimClock {}\n",
+            "struct SimStore;\n",
+            "impl rt::StoragePort for SimStore {}\n",
+            "include!(\"transport_impl.inc\");\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/transport_impl.inc",
+        "struct SimTransport;\nimpl ::demo_rt::TransportPort for SimTransport {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn port_parity_ignores_disconnected_and_test_only_included_or_inner_cfg_files() -> Result<(), String>
+{
+    let dir = TempDir::new("port-parity-reachability")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    // Disconnected file in `demo-rt/src/` must not trigger an unclassified pub trait error.
+    dir.write("crates/demo-rt/src/orphan.rs", "pub trait OrphanTrait {}\n")?;
+    // Inner `#![cfg(test)]` module must not register a production trait.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\nmod test_only;\n#[cfg(test)]\nmod test_parent;\n",
+    )?;
+    dir.write("crates/demo-rt/src/test_only.rs", "#![cfg(test)]\npub trait InnerCfgTrait {}\n")?;
+    dir.write("crates/demo-rt/src/test_parent.rs", "mod nested_test;\n")?;
+    dir.write("crates/demo-rt/src/test_parent/nested_test.rs", "pub trait NestedTestTrait {}\n")?;
+
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    // `#[cfg(test)] include!("test_clock.rs");` and disconnected `orphan_clock.rs` must NOT satisfy parity.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "#[cfg(test)]\ninclude!(\"test_clock.rs\");\nmod inner_test_clock;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/test_clock.rs",
+        "struct FakeClock;\nimpl demo_rt::ClockPort for FakeClock {}\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/orphan_clock.rs",
+        "struct OrphanClock;\nimpl demo_rt::ClockPort for OrphanClock {}\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/inner_test_clock.rs",
+        "#![cfg(test)]\nstruct InnerClock;\nimpl demo_rt::ClockPort for InnerClock {}\n",
+    )?;
+
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected test-only and disconnected sim files to fail parity".to_owned())?;
+    assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+    // Out-of-line `mod child;` must inherit parent `use` alias for `use super::RealPort;`.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "use demo_rt::ClockPort as RealPort;\nmod child;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/child.rs",
+        "use super::RealPort;\nstruct ChildClock;\nimpl RealPort for ChildClock {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn port_parity_handles_cfg_any_cfg_attr_concat_literals_and_macro_rules_fail_closed()
+-> Result<(), String> {
+    let dir = TempDir::new("port-parity-cfg-and-include")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // `#[cfg(any())]` and `#[cfg_attr(all(), cfg(test))]` must NOT credit production parity.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "#[cfg(any())]\n",
+            "impl demo_rt::ClockPort for () {}\n",
+            "#[cfg_attr(all(), cfg(test))]\n",
+            "impl demo_rt::ClockPort for u8 {}\n",
+            "#[cfg_attr(not(test), cfg_attr(all(), cfg(any())))]\n",
+            "impl demo_rt::ClockPort for u16 {}\n",
+        ),
+    )?;
+    let cfg_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected cfg(any()) and cfg_attr(all(), cfg(test)) to fail".to_owned())?;
+    assert!(cfg_err.contains("demo-rt::ClockPort"), "unexpected error: {cfg_err}");
+
+    // Valid sim impl for the remaining trait-discovery checks.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct SimClock;\nimpl demo_rt::ClockPort for SimClock {}\n",
+    )?;
+
+    // Numeric/char/bool literals inside `include!(concat!(...))` must be discovered.
+    dir.write("crates/demo-rt/src/ports1xtrue.inc", "pub trait ConcatPort {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\ninclude!(concat!(\"ports\", 1, 'x', true, \".inc\"));\n",
+    )?;
+    let concat_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected concat literal include pub trait to fail".to_owned())?;
+    assert!(concat_err.contains("ConcatPort"), "unexpected error: {concat_err}");
+
+    // `#[cfg_attr(feature = "alternate", path = "alternate.inc")] mod ports;` must be discovered.
+    dir.write("crates/demo-rt/src/ports.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/demo-rt/src/alternate.inc", "pub trait AlternatePort {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "#[cfg_attr(feature = \"alternate\", path = \"alternate.inc\")]\nmod ports;\n",
+    )?;
+    let alt_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected cfg_attr path alternate module pub trait to fail".to_owned())?;
+    assert!(alt_err.contains("AlternatePort"), "unexpected error: {alt_err}");
+
+    // Unsupported `include!` expression must fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\ninclude!(env!(\"OUT_DIR\"));\n",
+    )?;
+    let inc_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected unsupported include! to fail closed".to_owned())?;
+    assert!(inc_err.contains("unsupported `include!`"), "unexpected error: {inc_err}");
+
+    // `macro_rules!` generating a `pub trait` must fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! mk_port { () => { pub trait HiddenPort {} }; }\n",
+            "mk_port!();\n",
+        ),
+    )?;
+    let mac_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected macro_rules! trait generator to fail closed".to_owned())?;
+    assert!(
+        mac_err.contains("unsupported item macro invocation `mk_port!`"),
+        "unexpected error: {mac_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_rejects_duplicate_pub_trait_names_and_requires_exact_module_path()
+-> Result<(), String> {
+    let dir = TempDir::new("port-parity-module-identity")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Two distinct `pub trait ClockPort` declarations across modules must NOT collapse.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\npub mod v2 {\n    pub trait ClockPort {}\n}\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct SimClock;\nimpl demo_rt::ClockPort for SimClock {}\n",
+    )?;
+    let dup_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected duplicate pub trait in separate modules to fail".to_owned())?;
+    assert!(
+        dup_err.contains("ambiguous duplicate `pub trait ClockPort`")
+            && dup_err.contains("demo-rt::v2"),
+        "unexpected error: {dup_err}"
+    );
+
+    // Single module-scoped trait without root re-export must reject wrong module path impls.
+    dir.write("crates/demo-rt/src/lib.rs", "pub mod v2 {\n    pub trait ClockPort {}\n}\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct SimClock;\nimpl demo_rt::v1::ClockPort for SimClock {}\n",
+    )?;
+    let wrong_mod_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected wrong module path impl to fail parity".to_owned())?;
+    assert!(wrong_mod_err.contains("demo-rt::ClockPort"), "unexpected error: {wrong_mod_err}");
+
+    // Exact defining module path satisfies parity.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct SimClock;\nimpl demo_rt::v2::ClockPort for SimClock {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_resolves_transitive_reexports_and_explicit_glob_shadowing() -> Result<(), String> {
+    let dir = TempDir::new("port-parity-reexport-identity")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Explicit external reexport shadows root glob `pub use v2::*;`.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub mod v2 {\n",
+            "    pub trait ClockPort {}\n",
+            "    pub struct Marker;\n",
+            "}\n",
+            "pub use v2::*;\n",
+            "pub use std::cmp::Eq as ClockPort;\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "#[derive(PartialEq)]\nstruct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let shadow_err =
+        super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected explicit reexport shadowing root glob to reject demo_rt::ClockPort".to_owned()
+        })?;
+    assert!(shadow_err.contains("demo-rt::ClockPort"), "unexpected error: {shadow_err}");
+
+    // Leading-colon explicit reexport also shadows root glob.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub mod v2 { pub trait ClockPort {} }\n",
+            "pub use v2::*;\n",
+            "pub use ::std::cmp::Eq as ClockPort;\n",
+        ),
+    )?;
+    let leading_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected leading-colon explicit reexport to shadow glob".to_owned())?;
+    assert!(leading_err.contains("demo-rt::ClockPort"), "unexpected error: {leading_err}");
+
+    // Intermediate module shadowing propagates to root glob.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub mod v2 { pub trait ClockPort {} }\n",
+            "pub mod mid {\n",
+            "    pub use super::v2::*;\n",
+            "    pub use std::cmp::Eq as ClockPort;\n",
+            "}\n",
+            "pub use mid::*;\n",
+        ),
+    )?;
+    let mid_shadow_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected intermediate module shadowing to block root glob".to_owned())?;
+    assert!(mid_shadow_err.contains("demo-rt::ClockPort"), "unexpected error: {mid_shadow_err}");
+
+    // Legitimate chained reexport through intermediate module succeeds at both root and mid.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "mod inner { pub trait ClockPort {} }\n",
+            "pub mod mid { pub use crate::inner::ClockPort; }\n",
+            "pub use mid::ClockPort;\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::mid::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Chained glob reexport through intermediate module also succeeds.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "mod inner { pub trait ClockPort {} }\n",
+            "pub mod mid { pub use super::inner::*; }\n",
+            "pub use mid::*;\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}

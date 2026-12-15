@@ -360,5 +360,5 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/verify_checks.rs"]
+#[path = "../../tests/unit/verify_checks/mod.rs"]
 mod tests;
