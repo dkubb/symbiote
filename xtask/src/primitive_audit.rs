@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::domain::{AuditRuleId, SourceColumnNumber, SourceLineNumber};
+
 /// Execution mode for `cargo xtask primitive-audit`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +42,10 @@ pub enum DiagnosticSeverity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     file: String,
-    line: usize,
-    column: usize,
+    line: SourceLineNumber,
+    column: SourceColumnNumber,
     severity: DiagnosticSeverity,
-    rule_id: String,
+    rule_id: AuditRuleId,
     message: String,
 }
 
@@ -60,7 +62,7 @@ impl Finding {
 pub struct AuditSummary {
     total: usize,
     by_severity: BTreeMap<DiagnosticSeverity, usize>,
-    by_rule: BTreeMap<String, usize>,
+    by_rule: BTreeMap<AuditRuleId, usize>,
     by_crate: BTreeMap<String, usize>,
 }
 
@@ -257,12 +259,16 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
         return Err(format!("missing file path in diagnostic location: `{location}`"));
     };
 
-    let line_num = line_raw
+    let raw_line_num = line_raw
         .parse::<usize>()
         .map_err(|err| format!("invalid line number `{line_raw}` in `{line}`: {err}"))?;
-    let col_num = col_raw
+    let line_num = SourceLineNumber::try_new(raw_line_num)
+        .map_err(|err| format!("out-of-range line number `{line_raw}` in `{line}`: {err}"))?;
+    let raw_col_num = col_raw
         .parse::<usize>()
         .map_err(|err| format!("invalid column number `{col_raw}` in `{line}`: {err}"))?;
+    let col_num = SourceColumnNumber::try_new(raw_col_num)
+        .map_err(|err| format!("out-of-range column number `{col_raw}` in `{line}`: {err}"))?;
 
     let Some((sev_rule, message)) = rest.split_once(": ") else {
         return Err(format!("missing rule/message separator in diagnostic: `{line}`"));
@@ -270,9 +276,11 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
     let Some((sev_raw, rule_tail)) = sev_rule.split_once('[') else {
         return Err(format!("missing `[rule-id]` in diagnostic: `{line}`"));
     };
-    let Some(rule_id) = rule_tail.strip_suffix(']') else {
+    let Some(rule_id_raw) = rule_tail.strip_suffix(']') else {
         return Err(format!("unterminated `[rule-id]` in diagnostic: `{line}`"));
     };
+    let rule_id = AuditRuleId::try_new(rule_id_raw.to_owned())
+        .map_err(|err| format!("invalid `[rule-id]` `{rule_id_raw}` in `{line}`: {err}"))?;
     let severity = DiagnosticSeverity::parse(sev_raw)
         .map_err(|_| format!("unknown diagnostic severity `{sev_raw}` in `{line}`"))?;
 
@@ -281,7 +289,7 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
         line: line_num,
         column: col_num,
         severity,
-        rule_id: rule_id.to_owned(),
+        rule_id,
         message: message.to_owned(),
     })
 }

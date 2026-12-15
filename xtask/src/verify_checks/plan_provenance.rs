@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 
 use yaml_rust2::{Yaml, YamlLoader};
 
+use crate::domain::{GitOid, TaskId};
+
 /// Shrinking allow-list of completed `plan.yaml` tasks with pre-existing
 /// zero-padded unresolvable `git_head_revision` OIDs (emptied once all broken
 /// OIDs were repaired).
@@ -27,9 +29,14 @@ const PLAN_BROKEN_OID_ALLOWLIST: &[&str] = &[];
 /// Revisit when: keep permanently empty; no completed task may omit evidence.
 const PLAN_MISSING_EVIDENCE_ALLOWLIST: &[&str] = &[];
 
+enum ParsedPlanOid {
+    Valid(GitOid),
+    InvalidSyntax(String),
+}
+
 struct CompletedPlanTask {
-    id: String,
-    git_head_revision: Option<String>,
+    id: TaskId,
+    git_head_revision: Option<ParsedPlanOid>,
     has_evidence_or_waiver: bool,
     is_decision_record: bool,
 }
@@ -58,11 +65,18 @@ pub(super) fn check_plan_yaml_provenance_with(
         .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
     let completed = parse_completed_plan_tasks(&plan_path, &content)?;
 
-    let missing_ev_allowed: BTreeSet<&str> = missing_evidence_allowlist.iter().copied().collect();
+    let missing_ev_allowed: BTreeSet<TaskId> = missing_evidence_allowlist
+        .iter()
+        .map(|raw| {
+            TaskId::try_new((*raw).to_owned()).map_err(|err| {
+                format!("invalid PLAN_MISSING_EVIDENCE_ALLOWLIST entry `{raw}`: {err}")
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let mut observed_missing_ev = BTreeSet::new();
     for task in &completed {
         if !task.has_evidence_or_waiver {
-            if missing_ev_allowed.contains(task.id.as_str()) {
+            if missing_ev_allowed.contains(&task.id) {
                 observed_missing_ev.insert(task.id.clone());
             } else {
                 return Err(format!(
@@ -73,7 +87,7 @@ pub(super) fn check_plan_yaml_provenance_with(
             }
         }
     }
-    for &allowed in missing_evidence_allowlist {
+    for allowed in &missing_ev_allowed {
         if !observed_missing_ev.contains(allowed) {
             return Err(format!(
                 "stale PLAN_MISSING_EVIDENCE_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks/plan_provenance.rs` to tighten the ratchet"
@@ -81,34 +95,41 @@ pub(super) fn check_plan_yaml_provenance_with(
         }
     }
 
-    let syntax_valid_oids: Vec<&str> = completed
+    let syntax_valid_oids: Vec<&GitOid> = completed
         .iter()
-        .filter_map(|task| task.git_head_revision.as_deref())
-        .filter(|rev| is_valid_git_oid_syntax(rev))
+        .filter_map(|task| match task.git_head_revision.as_ref() {
+            Some(ParsedPlanOid::Valid(oid)) => Some(oid),
+            _ => None,
+        })
         .collect();
     let is_shallow = is_git_shallow_repository(repo_root)?;
-    let resolved_commits: BTreeSet<String> = if is_shallow {
+    let resolved_commits: BTreeSet<GitOid> = if is_shallow {
         BTreeSet::new()
     } else {
         resolve_git_commit_oids_batch(repo_root, &syntax_valid_oids)?
     };
 
-    let broken_oid_allowed: BTreeSet<&str> = broken_oid_allowlist.iter().copied().collect();
+    let broken_oid_allowed: BTreeSet<TaskId> = broken_oid_allowlist
+        .iter()
+        .map(|raw| {
+            TaskId::try_new((*raw).to_owned())
+                .map_err(|err| format!("invalid PLAN_BROKEN_OID_ALLOWLIST entry `{raw}`: {err}"))
+        })
+        .collect::<Result<_, _>>()?;
     let mut observed_broken_oids = BTreeSet::new();
     for task in &completed {
-        let oid_problem = match task.git_head_revision.as_deref() {
+        let oid_problem = match task.git_head_revision.as_ref() {
             None if task.is_decision_record => None,
             None => Some("missing `git_head_revision`".to_owned()),
-            Some(rev) if !is_valid_git_oid_syntax(rev) => {
-                Some(format!("invalid OID syntax `{rev}`"))
-            }
-            Some(rev) if is_shallow => is_zero_padded_placeholder_oid(rev)
-                .then(|| format!("zero-padded placeholder OID `{rev}`")),
-            Some(rev) => (!resolved_commits.contains(rev))
-                .then(|| format!("unresolvable commit OID `{rev}`")),
+            Some(ParsedPlanOid::InvalidSyntax(rev)) => Some(format!("invalid OID syntax `{rev}`")),
+            Some(ParsedPlanOid::Valid(oid)) if is_shallow => oid
+                .is_zero_padded_placeholder()
+                .then(|| format!("zero-padded placeholder OID `{oid}`")),
+            Some(ParsedPlanOid::Valid(oid)) => (!resolved_commits.contains(oid))
+                .then(|| format!("unresolvable commit OID `{oid}`")),
         };
         if let Some(reason) = oid_problem {
-            if broken_oid_allowed.contains(task.id.as_str()) {
+            if broken_oid_allowed.contains(&task.id) {
                 observed_broken_oids.insert(task.id.clone());
             } else {
                 return Err(format!(
@@ -119,7 +140,7 @@ pub(super) fn check_plan_yaml_provenance_with(
             }
         }
     }
-    for &allowed in broken_oid_allowlist {
+    for allowed in &broken_oid_allowed {
         if !observed_broken_oids.contains(allowed) {
             return Err(format!(
                 "stale PLAN_BROKEN_OID_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks/plan_provenance.rs` to tighten the ratchet"
@@ -172,28 +193,32 @@ fn parse_completed_plan_tasks(
                 plan_path.display(),
             ));
         };
-        let Some(id) = map.get(&id_key).and_then(Yaml::as_str).map(str::trim) else {
+        let Some(raw_id) = map.get(&id_key).and_then(Yaml::as_str) else {
             return Err(format!(
                 "task entry #{idx} in `{}` is missing string `id`",
                 plan_path.display(),
             ));
         };
-        if id.is_empty() {
-            return Err(format!("task entry #{idx} in `{}` has empty `id`", plan_path.display()));
-        }
-        if !seen_ids.insert(id.to_owned()) {
+        let id = TaskId::try_new(raw_id.to_owned()).map_err(|err| {
+            format!(
+                "task entry #{idx} in `{}` has invalid or empty `id` `{raw_id}`: {err}",
+                plan_path.display()
+            )
+        })?;
+        if !seen_ids.insert(id.clone()) {
             return Err(format!("duplicate task `id` `{id}` in `{}`", plan_path.display()));
         }
         let status = map.get(&status_key).and_then(Yaml::as_str).map_or("", str::trim);
         if status != "completed" {
             continue;
         }
-        let git_head_revision = map
-            .get(&rev_key)
-            .and_then(Yaml::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let git_head_revision =
+            map.get(&rev_key).and_then(Yaml::as_str).map(str::trim).filter(|s| !s.is_empty()).map(
+                |raw| match GitOid::try_new(raw.to_owned()) {
+                    Ok(oid) => ParsedPlanOid::Valid(oid),
+                    Err(_) => ParsedPlanOid::InvalidSyntax(raw.to_owned()),
+                },
+            );
         let has_evidence = map.get(&ev_key).is_some_and(yaml_value_is_non_empty);
         let has_waiver = map.get(&waived_key).is_some_and(yaml_value_is_non_empty);
         let is_decision_record = map.get(&decision_key).and_then(Yaml::as_hash).is_some_and(|d| {
@@ -202,7 +227,7 @@ fn parse_completed_plan_tasks(
                 && d.get(&ev_key).is_some_and(yaml_value_is_non_empty)
         });
         completed.push(CompletedPlanTask {
-            id: id.to_owned(),
+            id,
             git_head_revision,
             has_evidence_or_waiver: has_evidence || has_waiver || is_decision_record,
             is_decision_record,
@@ -210,14 +235,6 @@ fn parse_completed_plan_tasks(
     }
 
     Ok(completed)
-}
-
-fn is_valid_git_oid_syntax(rev: &str) -> bool {
-    (7..=40).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_zero_padded_placeholder_oid(rev: &str) -> bool {
-    rev.len() == 40 && rev.ends_with("0000000000000000")
 }
 
 fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {
@@ -240,10 +257,10 @@ fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {
 
 fn resolve_git_commit_oids_batch(
     repo_root: &Path,
-    oids: &[&str],
-) -> Result<BTreeSet<String>, String> {
-    let mut unique: Vec<&str> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    oids: &[&GitOid],
+) -> Result<BTreeSet<GitOid>, String> {
+    let mut unique: Vec<&GitOid> = Vec::new();
+    let mut seen: BTreeSet<&GitOid> = BTreeSet::new();
     for &oid in oids {
         if seen.insert(oid) {
             unique.push(oid);
@@ -288,9 +305,9 @@ fn resolve_git_commit_oids_batch(
     }
 
     let mut resolved = BTreeSet::new();
-    for (oid, line) in unique.iter().zip(lines.iter()) {
+    for (&oid, line) in unique.iter().zip(lines.iter()) {
         if line.trim() == "commit" {
-            resolved.insert((*oid).to_owned());
+            resolved.insert(oid.clone());
         }
     }
     Ok(resolved)

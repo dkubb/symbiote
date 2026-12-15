@@ -9,6 +9,7 @@ use syn::spanned::Spanned as _;
 use syn::visit::{self, Visit};
 
 use crate::collect_files;
+use crate::domain::{GherkinStepKeyword, ScenarioTag};
 
 use super::rust_lexer::is_ident_start;
 use super::syn_helpers::unraw_ident;
@@ -28,7 +29,7 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
     collect_files(&features_dir, &mut feature_files)?;
     feature_files.sort();
 
-    let mut declared: BTreeMap<String, String> = BTreeMap::new();
+    let mut declared: BTreeMap<ScenarioTag, String> = BTreeMap::new();
     for file in feature_files {
         if file.extension().and_then(|e| e.to_str()) != Some("feature") {
             continue;
@@ -39,7 +40,7 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             if !line.trim_start().starts_with('@') {
                 continue;
             }
-            for tag in extract_scenario_tags(line) {
+            for tag in extract_scenario_tags_typed(line) {
                 let loc = format!("{}:{}", file.display(), line_idx + 1);
                 if let Some(prev_loc) = declared.insert(tag.clone(), loc.clone()) {
                     return Err(format!(
@@ -50,8 +51,8 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
         }
     }
 
-    let mut referenced_anywhere: BTreeMap<String, String> = BTreeMap::new();
-    let mut bound_executable: BTreeMap<String, String> = BTreeMap::new();
+    let mut referenced_anywhere: BTreeMap<ScenarioTag, String> = BTreeMap::new();
+    let mut bound_executable: BTreeMap<ScenarioTag, String> = BTreeMap::new();
     for root in ["crates", "apps"] {
         let mut rs_files = Vec::new();
         collect_files(&repo_root.join(root), &mut rs_files)?;
@@ -62,9 +63,9 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            let mut file_tags: Vec<(usize, String)> = Vec::new();
+            let mut file_tags: Vec<(usize, ScenarioTag)> = Vec::new();
             for (line_idx, line) in content.lines().enumerate() {
-                for tag in extract_scenario_tags(line) {
+                for tag in extract_scenario_tags_typed(line) {
                     let line_no = line_idx + 1;
                     let loc = format!("{}:{line_no}", file.display());
                     referenced_anywhere.entry(tag.clone()).or_insert(loc);
@@ -269,9 +270,9 @@ fn collect_executable_test_line_ranges(source: &str) -> Result<Vec<(usize, usize
     Ok(collector.ranges)
 }
 
-/// Extract `@[A-Z]+-[0-9]+` scenario tags from a line, ignoring email-like or
-/// identifier-embedded occurrences.
-pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
+/// Extract validated [`ScenarioTag`] values (`@[A-Z]+-[0-9]+`) from a line,
+/// ignoring email-like or identifier-embedded occurrences.
+fn extract_scenario_tags_typed(line: &str) -> Vec<ScenarioTag> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut tags = Vec::new();
@@ -303,8 +304,11 @@ pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
         }
         let next_ok =
             j == len || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-');
-        if j > digits_start && next_ok {
-            tags.push(line[i..j].to_owned());
+        if j > digits_start
+            && next_ok
+            && let Ok(tag) = ScenarioTag::parse_tag(&line[i..j])
+        {
+            tags.push(tag);
             i = j;
         } else {
             i += 1;
@@ -314,8 +318,11 @@ pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
     tags
 }
 
-/// Gherkin step keywords audited for Rust symbol and test-double leakage.
-const GHERKIN_STEP_KEYWORDS: &[&str] = &["Given", "When", "Then", "And", "But"];
+/// Extract `@[A-Z]+-[0-9]+` scenario tags as canonical strings for tests.
+#[cfg(test)]
+pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
+    extract_scenario_tags_typed(line).into_iter().map(|tag| tag.to_string()).collect()
+}
 
 /// Forbidden test-double identifier prefixes in Gherkin step lines.
 const FORBIDDEN_GHERKIN_TEST_DOUBLE_PREFIXES: &[&str] =
@@ -359,8 +366,8 @@ pub(crate) fn check_gherkin_no_implementation_leakage(repo_root: &Path) -> Resul
 /// lines.
 pub(super) fn extract_gherkin_step_text(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
-    for keyword in GHERKIN_STEP_KEYWORDS {
-        if let Some(rest) = trimmed.strip_prefix(keyword)
+    for &keyword in GherkinStepKeyword::members() {
+        if let Some(rest) = trimmed.strip_prefix(keyword.as_str())
             && rest.as_bytes().first().is_some_and(|b| matches!(b, b' ' | b'\t'))
         {
             return Some(rest.trim_start());

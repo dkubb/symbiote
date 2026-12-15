@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use super::{AxisCounts, CoverageTotals, CrateTier, TierDependencyKind};
+use super::{AxisCounts, CoverageTotals, CrateTier, GitOid, ScenarioTag, TierDependencyKind};
 
 proptest! {
     #[test]
@@ -83,6 +83,35 @@ proptest! {
             };
             prop_assert_eq!(kind, expected);
             prop_assert_eq!(from.is_strictly_downward(to), kind == TierDependencyKind::Downward);
+        }
+    }
+
+    #[test]
+    fn git_oid_placeholder_predicate_matches_suffix_oracle(
+        prefix in "[0-9a-fA-F]{24}",
+        suffix in prop_oneof![Just("0000000000000000".to_owned()), "[0-9a-fA-F]{16}"],
+    ) {
+        let full = format!("{prefix}{suffix}");
+        let oid = GitOid::try_new(full.clone());
+        prop_assert!(oid.is_ok());
+        if let Ok(oid) = oid {
+            prop_assert_eq!(
+                oid.is_zero_padded_placeholder(),
+                full.len() == 40 && full.ends_with("0000000000000000")
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_tag_parse_and_display_round_trip(
+        prefix in "[A-Z]{1,12}",
+        digits in "[0-9]{1,6}",
+    ) {
+        let raw = format!("@{prefix}-{digits}");
+        let parsed = ScenarioTag::parse_tag(&raw);
+        prop_assert!(parsed.is_ok());
+        if let Ok(tag) = parsed {
+            prop_assert_eq!(tag.to_string(), raw);
         }
     }
 }

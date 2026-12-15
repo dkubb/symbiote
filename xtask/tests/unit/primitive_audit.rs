@@ -172,7 +172,7 @@ fn parses_short_report_summarizes_and_enforces_strict_gate() {
     if let Ok(findings) = parsed {
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].file, "apps/symbiote/src/format.rs");
-        assert_eq!(findings[0].line, 63);
+        assert_eq!(*findings[0].line.as_inner(), 63);
         assert_eq!(findings[0].severity, DiagnosticSeverity::Warning);
         assert_eq!(findings[2].file, "crates/symbiote-adapter-llm/src/config.rs");
         assert_eq!(findings[2].severity, DiagnosticSeverity::Error);
@@ -182,8 +182,13 @@ fn parses_short_report_summarizes_and_enforces_strict_gate() {
         assert_eq!(summary.total, 3);
         assert_eq!(summary.by_severity.get(&DiagnosticSeverity::Error), Some(&1));
         assert_eq!(summary.by_severity.get(&DiagnosticSeverity::Warning), Some(&2));
-        assert_eq!(summary.by_rule.get("pub-fn-bool-param"), Some(&2));
-        assert_eq!(summary.by_rule.get("secret-field-unredacted"), Some(&1));
+        let bool_rule = crate::domain::AuditRuleId::try_new("pub-fn-bool-param".to_owned());
+        let secret_rule = crate::domain::AuditRuleId::try_new("secret-field-unredacted".to_owned());
+        assert!(bool_rule.is_ok() && secret_rule.is_ok());
+        if let (Ok(bool_rule), Ok(secret_rule)) = (bool_rule, secret_rule) {
+            assert_eq!(summary.by_rule.get(&bool_rule), Some(&2));
+            assert_eq!(summary.by_rule.get(&secret_rule), Some(&1));
+        }
         assert_eq!(summary.by_crate.get("symbiote"), Some(&2));
         assert_eq!(summary.by_crate.get("symbiote-adapter-llm"), Some(&1));
 

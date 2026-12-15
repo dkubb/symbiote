@@ -9,6 +9,7 @@ use std::path::Path;
 use syn::visit::{self, Visit};
 
 use crate::collect_files;
+use crate::domain::{NonEmptyProvenanceField, ProvenanceKey};
 
 use super::glossary::is_word_or_hyphen_char;
 use super::syn_helpers::unraw_ident;
@@ -123,23 +124,6 @@ pub(super) fn check_constraint_provenance_with(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProvenanceKey {
-    OriginTask,
-    EnforcementOwner,
-    RevisitWhen,
-}
-
-impl ProvenanceKey {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::OriginTask => "origin_task",
-            Self::EnforcementOwner => "enforcement_owner",
-            Self::RevisitWhen => "Revisit when:",
-        }
-    }
-}
-
 fn validate_preferences_provenance(path: &Path, content: &str) -> Result<(), String> {
     let mut entries: Vec<(usize, Vec<&str>)> = Vec::new();
     let mut active_fence: Option<(u8, usize)> = None;
@@ -246,7 +230,7 @@ fn validate_single_preference_entry(
                 if slot.is_some() {
                     return Err(format!(
                         "duplicate `{}` metadata in preference `{title}` at `{}:{start_line}`",
-                        key.label(),
+                        key.as_str(),
                         path.display(),
                     ));
                 }
@@ -282,13 +266,13 @@ fn validate_single_preference_entry(
         }
     }
 
-    validate_non_placeholder_metadata(
+    drop(validate_non_placeholder_metadata(
         path,
         start_line,
         &title,
         ProvenanceKey::OriginTask,
         origin_task.as_deref(),
-    )?;
+    )?);
     let owner_val = validate_non_placeholder_metadata(
         path,
         start_line,
@@ -296,14 +280,14 @@ fn validate_single_preference_entry(
         ProvenanceKey::EnforcementOwner,
         enforcement_owner.as_deref(),
     )?;
-    validate_enforcement_owner_status(path, start_line, &title, owner_val)?;
-    validate_non_placeholder_metadata(
+    validate_enforcement_owner_status(path, start_line, &title, owner_val.as_str())?;
+    drop(validate_non_placeholder_metadata(
         path,
         start_line,
         &title,
         ProvenanceKey::RevisitWhen,
         revisit_when.as_deref(),
-    )?;
+    )?);
 
     Ok(())
 }
@@ -342,30 +326,36 @@ fn parse_preference_metadata_bullet(body: &str) -> Option<(ProvenanceKey, &str)>
     Some((key, raw_val.trim()))
 }
 
-fn validate_non_placeholder_metadata<'a>(
+fn validate_non_placeholder_metadata(
     path: &Path,
     start_line: usize,
     title: &str,
     key: ProvenanceKey,
-    value: Option<&'a str>,
-) -> Result<&'a str, String> {
+    value: Option<&str>,
+) -> Result<NonEmptyProvenanceField, String> {
     let Some(raw) = value else {
         return Err(format!(
             "preference `{title}` at `{}:{start_line}` is missing `{}` provenance metadata",
             path.display(),
-            key.label(),
+            key.as_str(),
         ));
     };
-    let trimmed = raw.trim();
-    let normalized = trimmed.trim_matches(['`', '.', ' ']).to_ascii_lowercase();
-    if trimmed.is_empty() || matches!(normalized.as_str(), "tbd" | "todo" | "none" | "n/a") {
-        return Err(format!(
-            "preference `{title}` at `{}:{start_line}` has empty or placeholder `{}` value `{trimmed}`",
+    let field = NonEmptyProvenanceField::try_new(raw.to_owned()).map_err(|_| {
+        format!(
+            "preference `{title}` at `{}:{start_line}` has empty or placeholder `{}` value `{}`",
             path.display(),
-            key.label(),
+            key.as_str(),
+            raw.trim(),
+        )
+    })?;
+    if field.is_placeholder() {
+        return Err(format!(
+            "preference `{title}` at `{}:{start_line}` has empty or placeholder `{}` value `{field}`",
+            path.display(),
+            key.as_str(),
         ));
     }
-    Ok(trimmed)
+    Ok(field)
 }
 
 fn validate_enforcement_owner_status(
@@ -437,32 +427,25 @@ fn validate_verify_check_descriptors(
 
     let mut seen_names = BTreeSet::new();
     for descriptor in descriptors {
-        let name = descriptor.name.trim();
-        if name.is_empty() {
-            return Err(format!("`{manifest_name}` contains a descriptor with an empty `name`"));
-        }
-        if !seen_names.insert(name) {
+        let name = NonEmptyProvenanceField::try_new(descriptor.name.to_owned())
+            .map_err(|_| format!("`{manifest_name}` contains a descriptor with an empty `name`"))?;
+        if !seen_names.insert(name.clone()) {
             return Err(format!("duplicate `{manifest_name}` entry `{name}`"));
         }
-        if descriptor.origin_task.trim().is_empty() {
-            return Err(format!(
-                "`{manifest_name}` entry `{name}` has an empty `origin_task` field"
-            ));
-        }
-        if descriptor.enforcement_owner.trim().is_empty() {
-            return Err(format!(
-                "`{manifest_name}` entry `{name}` has an empty `enforcement_owner` field"
-            ));
-        }
-        if descriptor.revisit_when.trim().is_empty() {
-            return Err(format!(
-                "`{manifest_name}` entry `{name}` has an empty `revisit_when` field"
-            ));
-        }
+        drop(NonEmptyProvenanceField::try_new(descriptor.origin_task.to_owned()).map_err(
+            |_| format!("`{manifest_name}` entry `{name}` has an empty `origin_task` field"),
+        )?);
+        drop(NonEmptyProvenanceField::try_new(descriptor.enforcement_owner.to_owned()).map_err(
+            |_| format!("`{manifest_name}` entry `{name}` has an empty `enforcement_owner` field"),
+        )?);
+        drop(NonEmptyProvenanceField::try_new(descriptor.revisit_when.to_owned()).map_err(
+            |_| format!("`{manifest_name}` entry `{name}` has an empty `revisit_when` field"),
+        )?);
     }
 
     for check_name in &invoked {
-        if !seen_names.contains(check_name.as_str()) {
+        let found = seen_names.iter().any(|desc_name| desc_name.as_str() == check_name.as_str());
+        if !found {
             return Err(format!(
                 "missing `{manifest_name}` provenance descriptor for `{check_name}` invoked by `fn {fn_name}` in `{}`",
                 source_path.display(),
@@ -471,7 +454,7 @@ fn validate_verify_check_descriptors(
     }
 
     for desc_name in &seen_names {
-        if !invoked.contains(*desc_name) {
+        if !invoked.contains(desc_name.as_str()) {
             return Err(format!(
                 "stale `{manifest_name}` provenance descriptor `{desc_name}` is not invoked by `fn {fn_name}` in `{}`",
                 source_path.display(),
@@ -542,29 +525,27 @@ fn validate_allowlist_provenance_descriptors(
 
     let mut seen_allowlists = BTreeSet::new();
     for descriptor in allowlist_descriptors {
-        validate_allowlist_descriptor_fields(
+        let name = validate_allowlist_descriptor_fields(
             repo_root,
             "ALLOWLIST_PROVENANCE_DESCRIPTORS",
             descriptor,
             &mut seen_allowlists,
         )?;
-        let Some(actual_file) = discovered.get(descriptor.name.trim()) else {
+        let Some(actual_file) = discovered.get(name.as_str()) else {
             return Err(format!(
-                "stale `ALLOWLIST_PROVENANCE_DESCRIPTORS` entry `{}` has no matching allowlist constant in `xtask/src/`",
-                descriptor.name.trim(),
+                "stale `ALLOWLIST_PROVENANCE_DESCRIPTORS` entry `{name}` has no matching allowlist constant in `xtask/src/`",
             ));
         };
         if actual_file != descriptor.source_file.trim() {
             return Err(format!(
-                "`ALLOWLIST_PROVENANCE_DESCRIPTORS` entry `{}` declares `source_file = \"{}\"` but constant lives in `{actual_file}`",
-                descriptor.name.trim(),
+                "`ALLOWLIST_PROVENANCE_DESCRIPTORS` entry `{name}` declares `source_file = \"{}\"` but constant lives in `{actual_file}`",
                 descriptor.source_file.trim(),
             ));
         }
     }
 
     for (const_name, rel_path) in &discovered {
-        if !seen_allowlists.contains(const_name.as_str()) {
+        if !seen_allowlists.iter().any(|seen| seen.as_str() == const_name.as_str()) {
             return Err(format!(
                 "missing `ALLOWLIST_PROVENANCE_DESCRIPTORS` provenance entry for allowlist constant `{const_name}` in `{rel_path}`"
             ));
@@ -579,49 +560,45 @@ fn validate_allowlist_provenance_descriptors(
     }
     let mut seen_primitive_exemptions = BTreeSet::new();
     for descriptor in primitive_audit_descriptors {
-        validate_allowlist_descriptor_fields(
+        drop(validate_allowlist_descriptor_fields(
             repo_root,
             "PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS",
             descriptor,
             &mut seen_primitive_exemptions,
-        )?;
+        )?);
     }
 
     Ok(())
 }
 
-fn validate_allowlist_descriptor_fields<'a>(
+fn validate_allowlist_descriptor_fields(
     repo_root: &Path,
     manifest_name: &str,
-    descriptor: &'a AllowlistProvenanceDescriptor,
-    seen: &mut BTreeSet<&'a str>,
-) -> Result<(), String> {
-    let name = descriptor.name.trim();
-    if name.is_empty() {
-        return Err(format!("`{manifest_name}` contains a descriptor with an empty `name`"));
-    }
-    if !seen.insert(name) {
+    descriptor: &AllowlistProvenanceDescriptor,
+    seen: &mut BTreeSet<NonEmptyProvenanceField>,
+) -> Result<NonEmptyProvenanceField, String> {
+    let name = NonEmptyProvenanceField::try_new(descriptor.name.to_owned())
+        .map_err(|_| format!("`{manifest_name}` contains a descriptor with an empty `name`"))?;
+    if !seen.insert(name.clone()) {
         return Err(format!("duplicate `{manifest_name}` entry `{name}`"));
     }
-    let source_file = descriptor.source_file.trim();
-    if source_file.is_empty() {
-        return Err(format!("`{manifest_name}` entry `{name}` has an empty `source_file` field"));
-    }
-    if !repo_root.join(source_file).is_file() {
+    let source_file =
+        NonEmptyProvenanceField::try_new(descriptor.source_file.to_owned()).map_err(|_| {
+            format!("`{manifest_name}` entry `{name}` has an empty `source_file` field")
+        })?;
+    if !repo_root.join(source_file.as_str()).is_file() {
         return Err(format!(
             "`{manifest_name}` entry `{name}` references missing `source_file` `{source_file}`"
         ));
     }
-    if descriptor.origin_task.trim().is_empty() {
-        return Err(format!("`{manifest_name}` entry `{name}` has an empty `origin_task` field"));
-    }
-    if descriptor.enforcement_owner.trim().is_empty() {
-        return Err(format!(
-            "`{manifest_name}` entry `{name}` has an empty `enforcement_owner` field"
-        ));
-    }
-    if descriptor.revisit_when.trim().is_empty() {
-        return Err(format!("`{manifest_name}` entry `{name}` has an empty `revisit_when` field"));
-    }
-    Ok(())
+    drop(NonEmptyProvenanceField::try_new(descriptor.origin_task.to_owned()).map_err(|_| {
+        format!("`{manifest_name}` entry `{name}` has an empty `origin_task` field")
+    })?);
+    drop(NonEmptyProvenanceField::try_new(descriptor.enforcement_owner.to_owned()).map_err(
+        |_| format!("`{manifest_name}` entry `{name}` has an empty `enforcement_owner` field"),
+    )?);
+    drop(NonEmptyProvenanceField::try_new(descriptor.revisit_when.to_owned()).map_err(|_| {
+        format!("`{manifest_name}` entry `{name}` has an empty `revisit_when` field")
+    })?);
+    Ok(name)
 }

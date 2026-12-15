@@ -269,6 +269,139 @@ pub enum VerusLinkageTier {
     ModelAndTestsDst,
 }
 
+/// Validated Git object identifier (`7..=40` ASCII hexadecimal characters).
+#[verin::domain(bytes(7..=40), each_char(ascii_hexdigit))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitOid(String);
+
+/// Validated immutable 40-character lowercase Git commit SHA (used for `verin` rev pins).
+#[verin::domain(bytes(40), each_char(ascii_hexdigit_lower))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FullGitSha(String);
+
+/// Normalized, bounded `plan.yaml` task identifier (`1..=128` ASCII bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskId(String);
+
+/// Uppercase ASCII prefix of a Gherkin [`ScenarioTag`] (`1..=32` bytes).
+#[verin::domain(bytes(1..=32), each_char(ascii_uppercase))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScenarioTagPrefix(String);
+
+/// ASCII numeric suffix of a Gherkin [`ScenarioTag`] (`1..=16` bytes).
+#[verin::domain(bytes(1..=16), each_char(ascii_digit))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScenarioTagDigits(String);
+
+/// Validated Gherkin scenario tag in canonical `@PREFIX-NN` form.
+#[verin::model]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScenarioTag {
+    /// Non-empty uppercase ASCII feature prefix (`A..=Z`).
+    prefix: ScenarioTagPrefix,
+    /// Non-empty ASCII numeric scenario suffix (`0..=9`).
+    digits: ScenarioTagDigits,
+}
+
+impl ScenarioTag {
+    /// Parse a canonical `@PREFIX-NN` scenario tag string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` does not start with `'@'`, lacks a `'-'` separator,
+    /// or violates [`ScenarioTagPrefix`] / [`ScenarioTagDigits`] bounds.
+    pub(crate) fn parse_tag(raw: &str) -> Result<Self, String> {
+        let body = raw
+            .strip_prefix('@')
+            .ok_or_else(|| format!("scenario tag `{raw}` must start with `@`"))?;
+        let (prefix_raw, digits_raw) =
+            body.split_once('-').ok_or_else(|| format!("scenario tag `{raw}` must contain `-`"))?;
+        let prefix = ScenarioTagPrefix::try_new(prefix_raw.to_owned()).map_err(|err| {
+            format!("invalid scenario tag prefix `{prefix_raw}` in `{raw}`: {err}")
+        })?;
+        let digits = ScenarioTagDigits::try_new(digits_raw.to_owned()).map_err(|err| {
+            format!("invalid scenario tag digits `{digits_raw}` in `{raw}`: {err}")
+        })?;
+        Ok(Self::new(prefix, digits))
+    }
+}
+
+impl fmt::Display for ScenarioTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}-{}", self.prefix(), self.digits())
+    }
+}
+
+/// Closed set of Gherkin step keywords audited for implementation leakage.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GherkinStepKeyword {
+    /// `Given` precondition step.
+    #[verin(wire = "Given")]
+    Given,
+    /// `When` action step.
+    #[verin(wire = "When")]
+    When,
+    /// `Then` outcome step.
+    #[verin(wire = "Then")]
+    Then,
+    /// `And` continuation step.
+    #[verin(wire = "And")]
+    And,
+    /// `But` negative continuation step.
+    #[verin(wire = "But")]
+    But,
+}
+
+/// Closed set of structured provenance metadata keys enforced in `spec/PREFERENCES.md`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProvenanceKey {
+    /// Motivating task identifier (`origin_task`).
+    #[verin(wire = "origin_task")]
+    OriginTask,
+    /// Owning enforcement surface and status (`enforcement_owner`).
+    #[verin(wire = "enforcement_owner")]
+    EnforcementOwner,
+    /// Concrete revision or retirement trigger (`Revisit when:`).
+    #[verin(wire = "Revisit when:")]
+    RevisitWhen,
+}
+
+/// Normalized non-empty structured provenance metadata field (`1..=1024` UTF-8 bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonEmptyProvenanceField(String);
+
+impl NonEmptyProvenanceField {
+    /// Return `true` when this field is a forbidden placeholder (`tbd`, `todo`, `none`, `n/a`).
+    #[must_use]
+    pub fn is_placeholder(&self) -> bool {
+        let normalized = self.as_str().trim_matches(['`', '.', ' ']).to_ascii_lowercase();
+        matches!(normalized.as_str(), "tbd" | "todo" | "none" | "n/a")
+    }
+}
+
+/// One-based source line number (`1..=10_000_000`).
+#[verin::domain(1..=10_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceLineNumber(usize);
+
+/// One-based source column number (`1..=1_000_000`).
+#[verin::domain(1..=1_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceColumnNumber(usize);
+
+/// Validated `ast-grep` diagnostic rule identifier (`1..=128` ASCII alphanumeric, `-`, or `_`).
+#[verin::domain(bytes(1..=128), each_char(ascii_alphanumeric | '-' | '_'))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AuditRuleId(String);
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
@@ -719,6 +852,46 @@ verin::verus! {
                 out == self.spec_requires_sim_impl(),
         {
             matches!(self, Self::Port)
+        }
+    }
+
+    impl GitOid {
+        /// Specification predicate: `true` when this OID is a 40-character placeholder
+        /// whose final 16 hexadecimal bytes are all `'0'`.
+        pub open spec fn spec_is_zero_padded_placeholder(self) -> bool {
+            self@.len() == 40
+                && forall|i: int| 24 <= i < 40 ==> #[trigger] self@[i] == b'0'
+        }
+
+        /// Return `true` when this OID is a 40-character zero-padded placeholder ending in
+        /// sixteen `'0'` bytes (`"0000000000000000"`).
+        ///
+        /// Verus proves panic-free byte indexing and exact equivalence with
+        /// [`Self::spec_is_zero_padded_placeholder`] using explicit trigger annotations.
+        #[must_use]
+        pub fn is_zero_padded_placeholder(&self) -> (out: bool)
+            ensures
+                out == self.spec_is_zero_padded_placeholder(),
+        {
+            let bytes = self.as_str().as_bytes();
+            if bytes.len() != 40 {
+                return false;
+            }
+            let mut i: usize = 24;
+            while i < 40
+                invariant
+                    bytes@ == self@,
+                    bytes.len() == 40,
+                    24 <= i <= 40,
+                    forall|j: int| 24 <= j < i as int ==> #[trigger] self@[j] == b'0',
+                decreases 40 - i,
+            {
+                if bytes[i] != b'0' {
+                    return false;
+                }
+                i += 1;
+            }
+            true
         }
     }
 }

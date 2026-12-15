@@ -1,7 +1,8 @@
 use super::{
-    AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier, DepSection,
-    GlossaryScope, PackageName, PublicTraitKind, StaticCrateEdge, TierDependencyKind,
-    VerusLinkageTier,
+    AuditRuleId, AxisCounts, CoverageAxis, CoverageToolchain, CoverageTotals, CrateEdge, CrateTier,
+    DepSection, FullGitSha, GherkinStepKeyword, GitOid, GlossaryScope, NonEmptyProvenanceField,
+    PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag, SourceColumnNumber, SourceLineNumber,
+    StaticCrateEdge, TaskId, TierDependencyKind, VerusLinkageTier,
 };
 
 #[test]
@@ -166,4 +167,76 @@ fn architecture_and_manifest_closed_sets_round_trip() {
     for &kind in TierDependencyKind::members() {
         assert_eq!(TierDependencyKind::parse(kind.as_str()), Ok(kind));
     }
+    for &kw in GherkinStepKeyword::members() {
+        assert_eq!(GherkinStepKeyword::parse(kw.as_str()), Ok(kw));
+    }
+    for &key in ProvenanceKey::members() {
+        assert_eq!(ProvenanceKey::parse(key.as_str()), Ok(key));
+    }
+}
+
+#[test]
+fn git_oid_full_sha_and_zero_padded_placeholder_checks() -> Result<(), String> {
+    let short_oid = GitOid::try_new("8a4d624".to_owned()).map_err(|e| e.to_string())?;
+    assert!(!short_oid.is_zero_padded_placeholder());
+
+    let valid_full = GitOid::try_new("125026ed390ff25d6d20344377719a699ed61cb8".to_owned())
+        .map_err(|e| e.to_string())?;
+    assert!(!valid_full.is_zero_padded_placeholder());
+
+    let placeholder = GitOid::try_new("125026ed390ff25d6d2034430000000000000000".to_owned())
+        .map_err(|e| e.to_string())?;
+    assert!(placeholder.is_zero_padded_placeholder());
+
+    let non_placeholder_last =
+        GitOid::try_new("125026ed390ff25d6d2034430000000000000001".to_owned())
+            .map_err(|e| e.to_string())?;
+    assert!(!non_placeholder_last.is_zero_padded_placeholder());
+
+    assert!(GitOid::try_new("123456".to_owned()).is_err());
+    assert!(GitOid::try_new("1".repeat(41)).is_err());
+    assert!(GitOid::try_new("123456g".to_owned()).is_err());
+
+    assert!(FullGitSha::try_new("125026ed390ff25d6d20344377719a699ed61cb8".to_owned()).is_ok());
+    assert!(FullGitSha::try_new("125026ED390ff25d6d20344377719a699ed61cb8".to_owned()).is_err());
+    assert!(FullGitSha::try_new("125026ed".to_owned()).is_err());
+    Ok(())
+}
+
+#[test]
+fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), String> {
+    let task_id = TaskId::try_new("  T-MODEL-XTASK-VERIN-AND-VERUS  ".to_owned())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(task_id.as_str(), "T-MODEL-XTASK-VERIN-AND-VERUS");
+    assert!(TaskId::try_new("   ".to_owned()).is_err());
+    assert!(TaskId::try_new("bad task id".to_owned()).is_err());
+
+    let tag = ScenarioTag::parse_tag("@PETRI-01")?;
+    assert_eq!(tag.prefix().as_str(), "PETRI");
+    assert_eq!(tag.digits().as_str(), "01");
+    assert_eq!(format!("{tag}"), "@PETRI-01");
+    assert!(ScenarioTag::parse_tag("PETRI-01").is_err());
+    assert!(ScenarioTag::parse_tag("@petri-01").is_err());
+    assert!(ScenarioTag::parse_tag("@PETRI-").is_err());
+    assert!(ScenarioTag::parse_tag("@-01").is_err());
+
+    let field = NonEmptyProvenanceField::try_new("  T-AUDIT-VERIN  ".to_owned())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(field.as_str(), "T-AUDIT-VERIN");
+    assert!(!field.is_placeholder());
+    for raw in ["TBD", "`todo`", "none.", "N/A"] {
+        let placeholder =
+            NonEmptyProvenanceField::try_new(raw.to_owned()).map_err(|e| e.to_string())?;
+        assert!(placeholder.is_placeholder(), "expected placeholder for `{raw}`");
+    }
+    assert!(NonEmptyProvenanceField::try_new("   ".to_owned()).is_err());
+
+    assert!(SourceLineNumber::try_new(0).is_err());
+    assert!(SourceLineNumber::try_new(1).is_ok());
+    assert!(SourceColumnNumber::try_new(0).is_err());
+    assert!(SourceColumnNumber::try_new(1).is_ok());
+    assert!(AuditRuleId::try_new("pub-struct-bare-int-field".to_owned()).is_ok());
+    assert!(AuditRuleId::try_new(String::new()).is_err());
+    assert!(AuditRuleId::try_new("bad rule".to_owned()).is_err());
+    Ok(())
 }

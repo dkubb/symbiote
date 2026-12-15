@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::domain::DepSection;
+use crate::domain::{DepSection, FullGitSha};
 
 use super::workspace::discover_workspace_member_manifests;
 
@@ -251,10 +251,6 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn is_full_lowercase_git_sha(rev: &str) -> bool {
-    rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn check_manifest_no_legacy_verin_paths(manifest_path: &Path, raw: &str) -> Result<(), String> {
     let normalized = raw.replace('\\', "/");
     for marker in FORBIDDEN_MANIFEST_VERIN_PATH_MARKERS {
@@ -320,19 +316,19 @@ fn is_verin_dependency(dep_key: &str, dep_val: &toml::Value) -> bool {
         || spec.get("git").and_then(toml::Value::as_str).is_some_and(is_verin_git_url)
 }
 
-fn validate_verin_git_pin_spec(spec: &toml::Value, label: &str) -> Result<String, String> {
+fn validate_verin_git_pin_spec(spec: &toml::Value, label: &str) -> Result<FullGitSha, String> {
     let Some(table) = spec.as_table() else {
         return Err(format!("{label} must be an inline or standard TOML table"));
     };
     if table.get("git").and_then(toml::Value::as_str) != Some(VERIN_GIT_URL) {
         return Err(format!("{label} must set `git = \"{VERIN_GIT_URL}\"`"));
     }
-    let Some(rev) = table.get("rev").and_then(toml::Value::as_str) else {
+    let Some(raw_rev) = table.get("rev").and_then(toml::Value::as_str) else {
         return Err(format!("{label} must pin an immutable 40-char `rev`"));
     };
-    if !is_full_lowercase_git_sha(rev) {
-        return Err(format!("{label} `rev = \"{rev}\"` must be a 40-char lowercase git SHA"));
-    }
+    let rev = FullGitSha::try_new(raw_rev.to_owned()).map_err(|_| {
+        format!("{label} `rev = \"{raw_rev}\"` must be a 40-char lowercase git SHA")
+    })?;
     for forbidden in ["path", "branch", "tag", "version", "workspace"] {
         if table.contains_key(forbidden) {
             return Err(format!("{label} must not set `{forbidden}` alongside a git `rev` pin"));
@@ -341,10 +337,10 @@ fn validate_verin_git_pin_spec(spec: &toml::Value, label: &str) -> Result<String
     if table.get("default-features").and_then(toml::Value::as_bool) != Some(false) {
         return Err(format!("{label} must set `default-features = false`"));
     }
-    Ok(rev.to_owned())
+    Ok(rev)
 }
 
-fn extract_root_verin_pin(root: &toml::Table, path: &Path) -> Result<String, String> {
+fn extract_root_verin_pin(root: &toml::Table, path: &Path) -> Result<FullGitSha, String> {
     let Some(ws_deps) = root
         .get("workspace")
         .and_then(toml::Value::as_table)
@@ -382,7 +378,7 @@ fn extract_root_verin_pin(root: &toml::Table, path: &Path) -> Result<String, Str
 fn check_xtask_verin_pin(
     xtask: &toml::Table,
     path: &Path,
-    expected_rev: &str,
+    expected_rev: &FullGitSha,
 ) -> Result<(), String> {
     let Some(deps) = xtask.get("dependencies").and_then(toml::Value::as_table) else {
         return Err(format!("`{}` must define `[dependencies]`", path.display()));
@@ -394,7 +390,7 @@ fn check_xtask_verin_pin(
         verin_spec,
         &format!("`{}` `[dependencies].verin`", path.display()),
     )?;
-    if rev != expected_rev {
+    if &rev != expected_rev {
         return Err(format!(
             "`{}` pins `verin` rev `{rev}` but root `Cargo.toml` pins `{expected_rev}`",
             path.display(),
@@ -514,7 +510,7 @@ fn contains_hex_bounded_token(text: &str, token: &str) -> bool {
 fn check_lockfile_verin_pin(
     lock_path: &Path,
     lock_raw: &str,
-    expected_rev: &str,
+    expected_rev: &FullGitSha,
 ) -> Result<(), String> {
     let lock_table: toml::Table = toml::from_str(lock_raw)
         .map_err(|err| format!("failed to parse `{}`: {err}", lock_path.display()))?;
@@ -558,7 +554,7 @@ fn check_lockfile_verin_pin(
 fn check_verification_doc_verin_pin(
     docs_path: &Path,
     docs_md: &str,
-    expected_rev: &str,
+    expected_rev: &FullGitSha,
 ) -> Result<(), String> {
     let normalized = docs_md.replace('\\', "/");
     if normalized.contains(".tools/verin-pin") {
@@ -570,7 +566,7 @@ fn check_verification_doc_verin_pin(
     if !docs_md.contains(VERIN_GIT_URL) {
         return Err(format!("`{}` must reference `{VERIN_GIT_URL}`", docs_path.display()));
     }
-    if !contains_hex_bounded_token(docs_md, expected_rev) {
+    if !contains_hex_bounded_token(docs_md, expected_rev.as_str()) {
         return Err(format!(
             "`{}` does not reference exact pinned `verin` rev `{expected_rev}`",
             docs_path.display(),
