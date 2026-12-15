@@ -2,15 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use symbiote_atlas::{PatternId, sequence};
+use symbiote_atlas::{ModelName, PatternId, sequence};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
+    ArtifactDigest, CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId,
+    ScopeInstanceId,
 };
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort,
-    WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    DispatchedJob, ExpansionProposal, ProducerDescriptor, ProducerPatternRef, ProviderName,
+    SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::fault::{FaultProfile, Percent};
@@ -790,6 +792,30 @@ impl WorkerPort<String> for SimWorker {
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
+    }
+
+    fn producer_descriptor(&self, job: &DispatchedJob<String>) -> Option<ProducerDescriptor> {
+        let provider = ProviderName::try_new("sim".to_owned()).ok()?;
+        let model = ModelName::try_new("sim-model-v1".to_owned()).ok();
+        let cap = *job.input.capability();
+        let mut payload = format!(
+            "scope={}|transition={}|capability={}",
+            job.scope.into_inner(),
+            job.transition.into_inner(),
+            cap.into_inner()
+        );
+        for item in job.input.context().items() {
+            payload.push('|');
+            payload.push_str(item);
+        }
+        let instruction_digest = ArtifactDigest::from_bytes(payload.as_bytes()).ok()?;
+        let mut descriptor = ProducerDescriptor::new(provider, model, instruction_digest);
+        if let Some(ExpansionProposal::PatternRef { id, version: Some(version) }) =
+            self.behaviors.get(&cap).and_then(|behavior| behavior.expansion.as_ref())
+        {
+            descriptor = descriptor.with_pattern(ProducerPatternRef::new(id.clone(), *version));
+        }
+        Some(descriptor)
     }
 }
 

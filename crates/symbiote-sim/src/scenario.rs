@@ -14,15 +14,17 @@ use symbiote_petri::{
     GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
-    TickOutcome,
+    ArtifactStore, Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal,
+    NoopContextSink, RuntimeError, TickKind, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
-use crate::fault::FaultProfile;
+use crate::fault::{FaultProfile, Percent};
 use crate::oracle::{
-    OracleError, check_step_invariants, check_store_parity, verify_replay_confluence,
+    OracleError, check_step_invariants, check_store_parity, verify_producer_provenance,
+    verify_replay_confluence,
 };
+use crate::ports::SimArtifactStore;
 use crate::rng::{SimRng, SimSeed};
 use crate::store::{
     FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
@@ -339,6 +341,8 @@ impl DemoScenario {
             SimSeed(seed.as_u64() ^ 0x6a09_e667_f3bc_c908),
             profile.store_fault_pct,
         );
+        let artifacts =
+            SimArtifactStore::new(SimSeed(seed.as_u64() ^ 0xbb67_ae85_84ca_a73b), Percent::ZERO);
         let mut coord = Coordinator::new(
             store,
             catalog.clone(),
@@ -346,7 +350,8 @@ impl DemoScenario {
             DeterministicEnv::new(),
             policy,
             ContextStore::new(),
-        );
+        )
+        .with_artifact_store(artifacts);
         let mut store_faults_recovered = 0usize;
         start_session_with_retries(
             &mut coord,
@@ -469,6 +474,7 @@ impl DemoScenario {
     ) -> Result<SimCoordinator, SimError> {
         let durable_store = coord.store().clone();
         let durable_contexts = coord.contexts().clone();
+        let durable_artifacts = coord.artifacts().clone();
         let surviving_worker = coord.worker().clone();
         drop(coord);
 
@@ -480,13 +486,14 @@ impl DemoScenario {
             SchedulerPolicy::new(self.capacity, CausalFifoRanker),
             durable_contexts,
         )
-        .map_err(SimError::Runtime)?;
+        .map_err(SimError::Runtime)?
+        .with_artifact_store(durable_artifacts);
         check_step_invariants(&recovered.view(), self.capacity).map_err(SimError::Oracle)?;
         check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
         Ok(recovered)
     }
 
-    fn finalize_report<S: EventLogStore>(
+    fn finalize_report<S: EventLogStore, A: ArtifactStore>(
         &self,
         seed: SimSeed,
         ticks: usize,
@@ -499,9 +506,13 @@ impl DemoScenario {
             SimWorker,
             DeterministicEnv,
             CausalFifoRanker,
+            NoopContextSink,
+            A,
         >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SimReport, SimError> {
+        let _resolved_provenance = verify_producer_provenance(&coord.view(), coord.artifacts())
+            .map_err(SimError::Oracle)?;
         let snapshot = coord
             .store()
             .load_snapshot()
@@ -558,6 +569,8 @@ type SimCoordinator = Coordinator<
     SimWorker,
     DeterministicEnv,
     CausalFifoRanker,
+    NoopContextSink,
+    SimArtifactStore,
 >;
 
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {

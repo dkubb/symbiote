@@ -2,7 +2,7 @@
 //!
 //! This Tier 2 crate defines Verus-verified runtime domain types, six
 //! injectable Sans-I/O effect ports (`EventLogStore`, `ContextStoreSink`,
-//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, and standalone `ArtifactStore`)
+//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, and `ArtifactStore`)
 //! plus re-exported `PatternCatalog`, a deterministic steppable `Coordinator`
 //! with zero Tokio, network, or filesystem I/O, and optional `serde`-gated
 //! durable on-disk persistence stores.

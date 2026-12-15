@@ -40,7 +40,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use crate::fault::FaultProfile;
 use crate::oracle::{
     OracleError, check_step_invariants_with_contexts, check_store_parity,
-    verify_replay_confluence_with_contexts,
+    verify_producer_provenance, verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
@@ -261,6 +261,13 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         binding: symbiote_runtime::SessionBinding,
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().bind_session(binding)
+    }
+
+    fn producer_descriptor(
+        &self,
+        job: &DispatchedJob<String>,
+    ) -> Option<symbiote_runtime::ProducerDescriptor> {
+        self.0.borrow().producer_descriptor(job)
     }
 }
 
@@ -1021,6 +1028,13 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
     let snapshot =
         coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let resolved_provenance =
+        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
+    if resolved_provenance == 0 {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "concurrent_adapter_producer_provenance_empty",
+        }));
+    }
     let conf = verify_replay_confluence_with_contexts(
         &snapshot,
         coord.contexts(),
@@ -1069,6 +1083,7 @@ fn recover_concurrent_coord<W: WorkerPort<String>>(
 ) -> Result<ConcCoordinator<W>, SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
+    let durable_artifacts = coord.artifacts().clone();
     drop(coord);
     let recovered = Coordinator::recover(
         durable_store,
@@ -1078,7 +1093,8 @@ fn recover_concurrent_coord<W: WorkerPort<String>>(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?;
+    .map_err(SimError::Runtime)?
+    .with_artifact_store(durable_artifacts);
     check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
         .map_err(SimError::Oracle)?;
     check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;

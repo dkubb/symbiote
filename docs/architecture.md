@@ -179,13 +179,16 @@ exceptions:
     `TaskBinding` metadata. Depends only on `symbiote-petri` and
     `symbiote-kernel`.
 - **`symbiote-runtime`:** Steppable `Coordinator` (`recover` via replay,
-    `tick`), optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
-    `FileContextLog`, `SessionPersistence`), and six injectable effect ports
-    (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`,
-    `ClockPort`, and standalone `ArtifactStore`, plus re-exported
-    `PatternCatalog` from `symbiote-atlas`). `ArtifactStore` currently has zero
-    `Coordinator` or `apps/symbiote` callers pending
-    `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`.
+    `tick`), bounded `ProducerDescriptor` provenance records (`ProviderName`,
+    canonical `ModelName`, `instruction_digest`, optional `ProducerPatternRef`),
+    optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
+    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and six
+    injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`,
+    `RuntimeEnv`, `ClockPort`, and `ArtifactStore`, plus re-exported
+    `PatternCatalog` from `symbiote-atlas`). `Coordinator` persists canonical
+    `ProducerDescriptor` payloads through `ArtifactStore` before admitting
+    `Fact::JobSubmitted` with `producer_descriptor_id`, and `apps/symbiote`
+    persists and audits them via `SessionPersistence`.
 - **`symbiote-provider-contract`:** Shared provider wire DTOs
     (`ProviderResponseDto`, `ExpansionDto`), closed `ResponseSchemaProfile`
     strict JSON Schema rendering (`provider_response_json_schema`,
@@ -258,7 +261,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | `symbiote-context` | `ContextItemBytes` | `DomainTrait` | Pure byte-length measurement contract for bounded `Context` item accounting. |
 | `symbiote-event-log` | `CausalRecord` | `DomainTrait` | Pure causal ancestor accessor contract for `EventLog` payloads. |
 | `symbiote-petri` | `GuardedToken` | `DomainTrait` | Pure guard-tag accessor contract for colored `Token` matching in `PetriNet`. |
-| `symbiote-runtime` | `ArtifactStore` | `Port` | Content-addressed artifact storage port (standalone; zero `Coordinator` or `apps/symbiote` callers pending `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`). |
+| `symbiote-runtime` | `ArtifactStore` | `Port` | Content-addressed artifact storage port wired into `Coordinator`, `apps/symbiote`, and `symbiote-sim` for `ProducerDescriptor` provenance persistence and read-only audit resolution. |
 | `symbiote-runtime` | `ClockPort` | `Port` | Monotonic clock seam for bounded retry/deadline timing without wall-clock coupling. |
 | `symbiote-runtime` | `ContextStoreSink` | `Port` | Append-only durable sink persisting newly derived `Context` values. |
 | `symbiote-runtime` | `EventLogStore` | `Port` | Durable persistence boundary for `Accepted` facts, rejected `EventId`s, and snapshots. |

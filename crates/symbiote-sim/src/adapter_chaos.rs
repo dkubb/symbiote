@@ -30,7 +30,9 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
+use crate::oracle::{
+    check_step_invariants, check_store_parity, verify_producer_provenance, verify_replay_confluence,
+};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
@@ -185,6 +187,13 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().bind_session(binding)
     }
+
+    fn producer_descriptor(
+        &self,
+        job: &DispatchedJob<String>,
+    ) -> Option<symbiote_runtime::ProducerDescriptor> {
+        self.0.borrow().producer_descriptor(job)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +335,13 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
         binding: symbiote_runtime::SessionBinding,
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.inner.bind_session(binding)
+    }
+
+    fn producer_descriptor(
+        &self,
+        job: &DispatchedJob<String>,
+    ) -> Option<symbiote_runtime::ProducerDescriptor> {
+        self.inner.producer_descriptor(job)
     }
 }
 
@@ -803,6 +819,7 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
 ) -> Result<AdapterCoordinator<W>, SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
+    let durable_artifacts = coord.artifacts().clone();
     drop(coord);
     let recovered = Coordinator::recover(
         durable_store,
@@ -812,7 +829,8 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?;
+    .map_err(SimError::Runtime)?
+    .with_artifact_store(durable_artifacts);
     check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
     check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
     Ok(recovered)
@@ -834,6 +852,13 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
 ) -> Result<AdapterChaosReport, SimError> {
     let snapshot =
         coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let resolved_provenance =
+        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
+    if resolved_provenance == 0 {
+        return Err(SimError::Oracle(crate::oracle::OracleError::StateMismatch {
+            field: "adapter_producer_provenance_empty",
+        }));
+    }
     verify_replay_confluence(&snapshot, seed.as_u64() ^ 0x369d_ea0f_31a5_3f85, 8)
         .map_err(SimError::Oracle)
         .map(|conf| {

@@ -6,8 +6,8 @@ use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{CapabilityId, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, EventLogSnapshot, EventLogStore, InMemoryEventLogStore, RuntimeEnv, RuntimeError,
-    StoreError, TickOutcome, WorkerPort,
+    ArtifactStore, ContextStoreSink, Coordinator, EventLogSnapshot, EventLogStore,
+    InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, TickOutcome, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, Ranker};
 
@@ -44,8 +44,8 @@ pub(crate) fn retry_store_write<C, T>(
 
 /// Start a `Session` on `coord`, retrying across transient `RuntimeError::Store`
 /// faults while enforcing step invariants and store parity on every attempt.
-pub(crate) fn start_session_with_retries<Item, P, W, E, R>(
-    coord: &mut Coordinator<Item, FaultyEventLogStore, P, W, E, R>,
+pub(crate) fn start_session_with_retries<Item, P, W, E, R, C, A>(
+    coord: &mut Coordinator<Item, FaultyEventLogStore, P, W, E, R, C, A>,
     session: SessionId,
     workflow: WorkflowNet<CapabilityId, GuardTag>,
     initial_context: Context<Item>,
@@ -57,6 +57,8 @@ where
     Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
     W: WorkerPort<Item>,
     E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
 {
     if coord.store().fault_pct().is_zero() {
         drop(
@@ -83,8 +85,8 @@ where
 /// Step `coord.tick()` once, handling transient `RuntimeError::Store` faults by
 /// verifying step invariants and store parity and returning `Ok(None)` so the
 /// caller retries the tick without dropping buffered worker reports.
-pub(crate) fn step_tick_with_store_parity<Item, S, P, W, E, R>(
-    coord: &mut Coordinator<Item, S, P, W, E, R>,
+pub(crate) fn step_tick_with_store_parity<Item, S, P, W, E, R, C, A>(
+    coord: &mut Coordinator<Item, S, P, W, E, R, C, A>,
     capacity: Capacity,
     ticks: &mut usize,
     store_faults_recovered: &mut usize,
@@ -96,6 +98,8 @@ where
     W: WorkerPort<Item>,
     E: RuntimeEnv,
     R: Ranker,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
 {
     let result = coord.tick();
     *ticks += 1;

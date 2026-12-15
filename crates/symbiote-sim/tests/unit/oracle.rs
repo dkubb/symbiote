@@ -262,6 +262,10 @@ mod oracle_error {
                 OracleError::StoreLoadFailed(StoreError::Backend("io failed".to_owned())),
                 OracleError::StoreSnapshotMismatch { detail: "accepted" },
                 OracleError::RankedPrefixViolation { submitted: vec![JobId::const_new::<2>()] },
+                OracleError::ProducerProvenanceMismatch {
+                    job: JobId::const_new::<3>(),
+                    detail: "missing descriptor".to_owned(),
+                },
             ];
             for err in cases {
                 assert_eq!(err.clone(), err);
@@ -2653,5 +2657,146 @@ mod state_fingerprint {
             });
             assert_eq!(checked, Some(()));
         }
+    }
+}
+
+mod verify_producer_provenance {
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::{CapabilityId, Fact, SessionId};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        ArtifactStatus, ArtifactStoreError, Coordinator, DeterministicEnv, InMemoryEventLogStore,
+        RuntimeError, TickOutcome,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::*;
+    use crate::{
+        CapabilityBehavior, FaultProfile, Percent, SimArtifactStore, SimSeed, SimWorker,
+        verify_producer_provenance,
+    };
+
+    #[test]
+    fn resolves_and_preserves_producer_provenance_across_replay_and_rejects_faults() {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+        let checked = wf.and_then(|workflow| {
+            let mut worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+            let _ = worker.register_capability(
+                CapabilityId::const_new::<1>(),
+                CapabilityBehavior::ok("done"),
+            );
+            let artifacts = SimArtifactStore::new(SimSeed(11), Percent::ZERO);
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            )
+            .with_artifact_store(artifacts);
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        workflow,
+                        init,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            // Tick 1 creates job; tick 2 submits job and persists ProducerDescriptor.
+            let _t1 = coord.tick().ok()?;
+            let t2 = coord.tick().ok()?;
+            let TickOutcome::Progressed(accepted) = t2 else {
+                return None;
+            };
+            let Fact::JobSubmitted { job, producer_descriptor_id: Some(digest), .. } =
+                accepted.payload().clone()
+            else {
+                return None;
+            };
+
+            // Positive control: live view + artifact store verify cleanly.
+            assert_eq!(
+                InvariantOracle::verify_producer_provenance(&coord.view(), coord.artifacts()),
+                Ok(1)
+            );
+
+            // Replay confluence preserves producer_descriptor_id identically.
+            let snap = coord.store().load_snapshot().ok()?;
+            let conf = verify_replay_confluence(&snap, 99, 6).ok()?;
+            assert_eq!(
+                conf.fingerprint.jobs.get(&job).and_then(|r| r.producer_descriptor_id.clone()),
+                Some(digest.clone())
+            );
+
+            // Negative control 1: DurablyMissing artifact fails closed.
+            let mut missing_store = coord.artifacts().clone();
+            missing_store.set_status_override(digest.clone(), ArtifactStatus::DurablyMissing);
+            assert!(matches!(
+                verify_producer_provenance(&coord.view(), &missing_store),
+                Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
+            ));
+
+            // Negative control 2: Invalid/corrupt artifact fails closed.
+            let mut corrupt_store = coord.artifacts().clone();
+            corrupt_store.set_status_override(digest, ArtifactStatus::Invalid);
+            assert!(matches!(
+                verify_producer_provenance(&coord.view(), &corrupt_store),
+                Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
+            ));
+
+            Some(())
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fault_injecting_artifact_store_fails_closed_without_mutating_event_log() {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+        let checked = wf.and_then(|workflow| {
+            let mut worker = SimWorker::new(SimSeed(19), FaultProfile::clean());
+            let _ = worker.register_capability(
+                CapabilityId::const_new::<1>(),
+                CapabilityBehavior::ok("done"),
+            );
+            let artifacts = SimArtifactStore::new(SimSeed(23), Percent::HUNDRED);
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            )
+            .with_artifact_store(artifacts);
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        workflow,
+                        init,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            // Tick 1 creates the job.
+            drop(coord.tick().ok()?);
+            let events_before = coord.view().event_log().accepted().len();
+
+            // Tick 2 attempts to submit the job, hits 100% artifact store fault, and fails closed.
+            let err = coord.tick();
+            assert!(matches!(err, Err(RuntimeError::Artifact(ArtifactStoreError::Backend(_)))));
+            assert_eq!(coord.view().event_log().accepted().len(), events_before);
+            assert_eq!(coord.view().admission_count(), 0);
+            Some(())
+        });
+        assert_eq!(checked, Some(()));
     }
 }

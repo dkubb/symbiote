@@ -7,12 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use symbiote_context::{ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
-    CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId, JobRecord,
-    KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId, ScopeInstanceId,
-    ScopeRollup, SessionId, SpliceAdmissibility, UnmatchedDataToken,
+    ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId,
+    JobRecord, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId,
+    ScopeInstanceId, ScopeRollup, SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
-use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
+#[cfg(not(feature = "file-store"))]
+use symbiote_runtime::ArtifactLookup;
+use symbiote_runtime::{ArtifactStore, EventLogSnapshot, EventLogStore, StoreError};
+#[cfg(feature = "file-store")]
+use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup};
 use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy, verify_ranked_prefix};
 
 use crate::rng::{SimRng, SimSeed};
@@ -48,6 +52,14 @@ pub enum OracleError {
         /// Submitted `JobId` batch that failed ranked-prefix verification.
         submitted: Vec<JobId>,
     },
+    /// Persisted `producer_descriptor_id` on `Fact::JobSubmitted` diverged from `JobRecord`
+    /// or failed content-addressed resolution/integrity verification in [`ArtifactStore`].
+    ProducerProvenanceMismatch {
+        /// `JobId` whose producer provenance check failed.
+        job: JobId,
+        /// Human-readable diagnostic describing the provenance mismatch.
+        detail: String,
+    },
 }
 
 impl fmt::Display for OracleError {
@@ -71,6 +83,9 @@ impl fmt::Display for OracleError {
             }
             Self::RankedPrefixViolation { submitted } => {
                 write!(f, "submitted batch {submitted:?} violated ranked-prefix admission contract")
+            }
+            Self::ProducerProvenanceMismatch { job, detail } => {
+                write!(f, "producer provenance mismatch for job {job}: {detail}")
             }
         }
     }
@@ -332,6 +347,22 @@ impl InvariantOracle {
         trials: usize,
     ) -> Result<ConfluenceReport, OracleError> {
         verify_replay_confluence_with_contexts(snapshot, contexts, seed, trials)
+    }
+
+    /// Independently verify every `Fact::JobSubmitted.producer_descriptor_id` in `view`
+    /// matches its derived `JobRecord` and resolves cleanly with intact content digest
+    /// from `artifacts`, returning the count of resolved descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError::ProducerProvenanceMismatch`] if any job record disagrees
+    /// with its `Fact::JobSubmitted` digest or if the referenced artifact is missing,
+    /// corrupted, unsupported, or fails canonical digest parity.
+    pub fn verify_producer_provenance<A: ArtifactStore>(
+        view: &ExecutionView<'_>,
+        artifacts: &A,
+    ) -> Result<usize, OracleError> {
+        verify_producer_provenance(view, artifacts)
     }
 }
 
@@ -674,6 +705,105 @@ pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash + ContextI
             distinct_linearizations: distinct.len(),
             fingerprint: baseline_fp,
         })
+}
+
+/// Independently verify every `Fact::JobSubmitted.producer_descriptor_id` in `view`
+/// matches its derived `JobRecord` and resolves cleanly with intact content digest
+/// from `artifacts`, returning the count of resolved descriptors.
+///
+/// # Errors
+///
+/// Returns [`OracleError::ProducerProvenanceMismatch`] if any job record disagrees
+/// with its `Fact::JobSubmitted` digest or if the referenced artifact is missing,
+/// corrupted, unsupported, or fails canonical digest parity.
+pub fn verify_producer_provenance<A: ArtifactStore>(
+    view: &ExecutionView<'_>,
+    artifacts: &A,
+) -> Result<usize, OracleError> {
+    let mut resolved = 0usize;
+    for accepted in view.event_log().accepted() {
+        let Fact::JobSubmitted { job, producer_descriptor_id, .. } = accepted.payload() else {
+            continue;
+        };
+        let Some(record) = view.job(*job) else {
+            return Err(OracleError::ProducerProvenanceMismatch {
+                job: *job,
+                detail: "submitted job missing from ExecutionView".to_owned(),
+            });
+        };
+        if record.producer_descriptor_id != *producer_descriptor_id {
+            return Err(OracleError::ProducerProvenanceMismatch {
+                job: *job,
+                detail: "JobRecord.producer_descriptor_id diverged from Fact::JobSubmitted"
+                    .to_owned(),
+            });
+        }
+        if let Some(digest) = producer_descriptor_id {
+            verify_producer_artifact(*job, digest, artifacts)?;
+            resolved += 1;
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(feature = "file-store")]
+fn verify_producer_artifact<A: ArtifactStore>(
+    job: JobId,
+    digest: &ArtifactDigest,
+    artifacts: &A,
+) -> Result<(), OracleError> {
+    match ProducerDescriptor::load_from(artifacts, digest) {
+        ProducerDescriptorLookup::Available(descriptor) => {
+            if descriptor.content_digest().ok().as_ref() != Some(digest) {
+                return Err(OracleError::ProducerProvenanceMismatch {
+                    job,
+                    detail: format!("decoded descriptor canonical digest mismatch for {digest}"),
+                });
+            }
+            Ok(())
+        }
+        ProducerDescriptorLookup::Unavailable(status) => {
+            Err(OracleError::ProducerProvenanceMismatch {
+                job,
+                detail: format!("artifact {digest} unavailable: {status}"),
+            })
+        }
+        ProducerDescriptorLookup::UnsupportedFormatVersion(err) => {
+            Err(OracleError::ProducerProvenanceMismatch { job, detail: err.to_string() })
+        }
+        ProducerDescriptorLookup::InvalidPayload(detail) => {
+            Err(OracleError::ProducerProvenanceMismatch { job, detail })
+        }
+    }
+}
+
+#[cfg(not(feature = "file-store"))]
+fn verify_producer_artifact<A: ArtifactStore>(
+    job: JobId,
+    digest: &ArtifactDigest,
+    artifacts: &A,
+) -> Result<(), OracleError> {
+    match artifacts.get(digest) {
+        ArtifactLookup::Available(bytes) => {
+            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
+                return Err(OracleError::ProducerProvenanceMismatch {
+                    job,
+                    detail: format!("artifact bytes failed digest check for {digest}"),
+                });
+            }
+            if !(bytes.starts_with(b"{") && bytes.ends_with(b"}")) {
+                return Err(OracleError::ProducerProvenanceMismatch {
+                    job,
+                    detail: format!("artifact {digest} is not a JSON object"),
+                });
+            }
+            Ok(())
+        }
+        ArtifactLookup::Unavailable(status) => Err(OracleError::ProducerProvenanceMismatch {
+            job,
+            detail: format!("artifact {digest} unavailable: {status}"),
+        }),
+    }
 }
 
 fn add_edge(adj: &mut [BTreeSet<usize>], in_degree: &mut [usize], from: usize, to: usize) {

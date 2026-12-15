@@ -14,15 +14,15 @@ use symbiote_kernel::{CapabilityId, ExecutionState, Fact, SessionId};
 use symbiote_petri::GuardTag;
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore,
-    FileContextLog, FileEventLogStore, InMemoryEventLogStore, RuntimeError, SessionPersistence,
-    TickKind, TickOutcome, load_context_store,
+    FileArtifactStore, FileContextLog, FileEventLogStore, InMemoryEventLogStore, RuntimeError,
+    SessionPersistence, TickKind, TickOutcome, load_context_store,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::{FaultProfile, Percent};
 use crate::oracle::{
     OracleError, check_last_submission_ranked_prefix, check_step_invariants_with_contexts,
-    check_store_parity, verify_replay_confluence_with_contexts,
+    check_store_parity, verify_producer_provenance, verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{DemoScenario, EXPECTED_DEMO_CONTEXT, SimError};
@@ -110,6 +110,7 @@ type DiskCoordinator = Coordinator<
     DeterministicEnv,
     CausalFifoRanker,
     FileContextLog,
+    FileArtifactStore,
 >;
 
 fn recover_from_disk(
@@ -122,6 +123,9 @@ fn recover_from_disk(
     let (context_log, contexts) = persistence
         .open_context_log::<String>()
         .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let artifacts = persistence
+        .open_artifact_store()
+        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
     let coord = Coordinator::recover_with_context_sink(
         event_store,
         DemoScenario::build_catalog(),
@@ -131,7 +135,8 @@ fn recover_from_disk(
         contexts,
         context_log,
     )
-    .map_err(SimError::Runtime)?;
+    .map_err(SimError::Runtime)?
+    .with_artifact_store(artifacts);
     check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
         .map_err(SimError::Oracle)?;
     check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
@@ -160,14 +165,59 @@ fn verify_readonly_live_observability(
     let ro_ctx = ro
         .load_readonly_contexts::<String>()
         .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-    if ro_snap.accepted.len() != expected_accepted_len
-        || ExecutionState::replay_with_contexts(&ro_snap.accepted, &ro_ctx).is_err()
-    {
+    if ro_snap.accepted.len() != expected_accepted_len {
         return Err(SimError::Oracle(OracleError::StoreSnapshotMismatch {
             detail: "readonly_live_observability",
         }));
     }
+    let replayed =
+        ExecutionState::replay_with_contexts(&ro_snap.accepted, &ro_ctx).map_err(|_| {
+            SimError::Oracle(OracleError::StoreSnapshotMismatch {
+                detail: "readonly_live_observability",
+            })
+        })?;
+    let ro_artifacts = ro.open_readonly_artifact_store();
+    let _resolved =
+        verify_producer_provenance(&replayed.view(), &ro_artifacts).map_err(SimError::Oracle)?;
     Ok(())
+}
+
+fn finalize_disk_run_result(
+    coord: DiskCoordinator,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    ticks: usize,
+    disk_reopens: usize,
+    reports_refused: usize,
+) -> Result<DiskRunResult, SimError> {
+    let resolved_provenance =
+        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
+    if resolved_provenance == 0 {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "disk_producer_provenance_empty",
+        }));
+    }
+    let snapshot =
+        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let splices_admitted = snapshot
+        .accepted
+        .iter()
+        .filter(|ev| matches!(ev.payload(), Fact::SpliceAdmitted { .. }))
+        .count();
+    let final_context_items = exit_tokens
+        .first()
+        .and_then(|tok| coord.contexts().get(*tok.data()))
+        .map_or_default(|c| c.items().to_vec());
+    let final_contexts = coord.contexts().clone();
+    drop(coord);
+    Ok(DiskRunResult {
+        ticks,
+        disk_reopens,
+        splices_admitted,
+        reports_refused,
+        snapshot,
+        contexts: final_contexts,
+        final_context_items,
+    })
 }
 
 fn run_disk_backed_demo(
@@ -183,11 +233,14 @@ fn run_disk_backed_demo(
     let (context_log, contexts) = persistence
         .open_context_log::<String>()
         .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let artifacts = persistence
+        .open_artifact_store()
+        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
     let worker = DemoScenario::build_worker(SimSeed(seed), profile)
         .with_variable_latency(true)
         .with_hostile_report_pct(Percent::const_new::<25>());
 
-    let mut coord = Coordinator::with_context_sink(
+    let mut coord = Coordinator::with_context_sink_and_artifact_store(
         event_store,
         DemoScenario::build_catalog(),
         worker,
@@ -195,6 +248,7 @@ fn run_disk_backed_demo(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         contexts,
         context_log,
+        artifacts,
     );
     let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
     drop(
@@ -227,30 +281,13 @@ fn run_disk_backed_demo(
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                let snapshot = coord
-                    .store()
-                    .load_snapshot()
-                    .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-                let splices_admitted = snapshot
-                    .accepted
-                    .iter()
-                    .filter(|ev| matches!(ev.payload(), Fact::SpliceAdmitted { .. }))
-                    .count();
-                let final_context_items = exit_tokens
-                    .first()
-                    .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .map_or_default(|c| c.items().to_vec());
-                let final_contexts = coord.contexts().clone();
-                drop(coord);
-                return Ok(DiskRunResult {
+                return finalize_disk_run_result(
+                    coord,
+                    &exit_tokens,
                     ticks,
                     disk_reopens,
-                    splices_admitted,
                     reports_refused,
-                    snapshot,
-                    contexts: final_contexts,
-                    final_context_items,
-                });
+                );
             }
             TickOutcome::Progressed(accepted) => {
                 if matches!(accepted.payload(), Fact::JobSubmitted { .. }) {
@@ -373,6 +410,7 @@ fn run_in_memory_twin(
             let store = coord.store().clone();
             let worker_state = coord.worker().clone();
             let contexts = coord.contexts().clone();
+            let artifacts = coord.artifacts().clone();
             drop(coord);
             coord = Coordinator::recover(
                 store,
@@ -382,7 +420,8 @@ fn run_in_memory_twin(
                 SchedulerPolicy::new(capacity, CausalFifoRanker),
                 contexts,
             )
-            .map_err(SimError::Runtime)?;
+            .map_err(SimError::Runtime)?
+            .with_artifact_store(artifacts);
             reopens += 1;
         }
     }
