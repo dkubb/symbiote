@@ -1487,3 +1487,19 @@ mod process_spawner {
         }
     }
 }
+
+mod command_args {
+    use super::*;
+
+    mod from_array {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_exact_elements_in_order(a in "[a-z0-9_-]{1,16}", b in "[a-z0-9_-]{1,16}") {
+                let args = CommandArgs::from_array([a.clone(), b.clone()]);
+                prop_assert_eq!(args.as_slice(), &[a, b]);
+            }
+        }
+    }
+}

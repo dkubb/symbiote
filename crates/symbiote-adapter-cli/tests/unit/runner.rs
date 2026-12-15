@@ -119,6 +119,16 @@ mod command_args {
         );
         assert!(schemars::schema_for!(CommandArgs).as_object().is_some());
     }
+
+    mod from_array {
+        use super::*;
+
+        #[test]
+        fn builds_bounded_args_from_compile_time_array() {
+            let args = CommandArgs::from_array(["-q".to_owned(), "-sS".to_owned()]);
+            assert_eq!(args.as_slice(), &["-q".to_owned(), "-sS".to_owned()]);
+        }
+    }
 }
 
 mod command_stdin {

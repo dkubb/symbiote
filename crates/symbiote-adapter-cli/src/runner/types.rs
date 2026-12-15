@@ -298,6 +298,16 @@ impl CommandArgs {
             .map_err(|err| CommandArgsError(err.to_string()))
     }
 
+    /// Construct [`CommandArgs`] infallibly from a fixed-size array whose length
+    /// is verified at compile time against [`MAX_COMMAND_ARGS`].
+    #[must_use]
+    pub fn from_array<const N: usize>(args: [String; N]) -> Self {
+        const {
+            assert!(N <= MAX_COMMAND_ARGS, "command arguments must fit within MAX_COMMAND_ARGS");
+        }
+        Self { items: args.into_iter().collect() }
+    }
+
     /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
     /// schema flag pair, an optional validated model, bounded
     /// [`crate::provider::ExtraCliArgs`], and one tail argument.
