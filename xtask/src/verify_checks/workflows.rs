@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex_lite::Regex;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::Marker;
 use yaml_rust2::{Yaml, YamlLoader};
@@ -12,6 +14,66 @@ use yaml_rust2::{Yaml, YamlLoader};
 use crate::collect_files;
 
 const LOCKFILE_REL_PATH: &str = ".github/workflows/actions.lock";
+
+static LOCKFILE_COMMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^sha1-[0-9a-f]{40}$").expect("LOCKFILE_COMMIT_RE must compile")
+});
+
+static HEX_SHA40_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[0-9A-Fa-f]{40}$").expect("HEX_SHA40_RE must compile")
+});
+
+static LOCKFILE_PIN_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^((?:[^ \t\n\r\x0c/A-Z]+)/(?:[^ \t\n\r\x0c/A-Z]+))@([^ \t\n\r\x0c@]+)$")
+        .expect("LOCKFILE_PIN_KEY_RE must compile")
+});
+
+/// Validates an explicit `SemVer` 2.0.0 `v<version>` tag (with optional slash-delimited
+/// prefix segments such as `verify/v0.5.1`). Rejects leading zeros in core and pure-numeric
+/// prerelease identifiers, `.`/`..` path segments, and non-ASCII characters.
+static EXPLICIT_VERSION_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(concat!(
+        r"^",
+        r"(?:(?:\.{0,2}[0-9A-Za-z_-][0-9A-Za-z._-]*|\.{3,}[0-9A-Za-z._-]*)/)*",
+        r"v",
+        r"(?:",
+        r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}",
+        r"|",
+        r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+        r"(?:-(?:(?:0|[1-9][0-9]*)|[0-9-]*[A-Za-z][0-9A-Za-z-]*|-[0-9-]*[0-9][0-9-]*|[0-9]+-[0-9-]*)(?:\.(?:(?:0|[1-9][0-9]*)|[0-9-]*[A-Za-z][0-9A-Za-z-]*|-[0-9-]*[0-9][0-9-]*|[0-9]+-[0-9-]*))*)?",
+        r"(?:\+-*[0-9A-Za-z][0-9A-Za-z-]*(?:\.-*[0-9A-Za-z][0-9A-Za-z-]*)*)?",
+        r")",
+        r"$",
+    ))
+    .expect("EXPLICIT_VERSION_TAG_RE must compile")
+});
+
+// Intentionally unanchored token scanner matching `-latest` or `:latest`
+// runner/image tags delimited by YAML whitespace or flow/quote punctuation.
+static LATEST_TAG_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r#"(?i)([^ \t\n\r\x0c\[\]{},"']*[-:]latest):*(?:$|[ \t\n\r\x0c\[\]{},"'])"#)
+        .expect("LATEST_TAG_TOKEN_RE must compile")
+});
 
 /// Floating Git refs forbidden in workflow `uses:` clauses.
 const FLOATING_GIT_REFS: &[&str] =
@@ -310,39 +372,36 @@ fn parse_single_locked_dependency(
 }
 
 fn validate_lockfile_pin_key<'a>(path: &Path, key: &'a str) -> Result<(&'a str, &'a str), String> {
-    let Some((nwo, git_ref)) = key.rsplit_once('@') else {
+    let Some((nwo, _)) = key.rsplit_once('@') else {
         return Err(format!(
             "invalid actions lockfile `{}`: pin key `{key}` is missing `@<ref>`",
             path.display()
         ));
     };
     let mut parts = nwo.split('/');
-    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+    if !matches!((parts.next(), parts.next(), parts.next()), (Some(_), Some(_), None)) {
         return Err(format!(
             "invalid actions lockfile `{}`: pin key `{key}` must have `owner/repo@ref` format",
             path.display()
         ));
-    };
-    if owner.is_empty()
-        || repo.is_empty()
-        || git_ref.is_empty()
-        || owner.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_uppercase())
-        || repo.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_uppercase())
-        || git_ref.bytes().any(|b| b.is_ascii_whitespace())
-    {
+    }
+    let Some(caps) = LOCKFILE_PIN_KEY_RE.captures(key) else {
         return Err(format!(
             "invalid actions lockfile `{}`: pin key `{key}` must use lowercase `owner/repo@ref` without whitespace",
             path.display()
         ));
-    }
-    Ok((nwo, git_ref))
+    };
+    let (Some(matched_nwo), Some(matched_ref)) = (caps.get(1), caps.get(2)) else {
+        return Err(format!(
+            "invalid actions lockfile `{}`: pin key `{key}` must use lowercase `owner/repo@ref` without whitespace",
+            path.display()
+        ));
+    };
+    Ok((matched_nwo.as_str(), matched_ref.as_str()))
 }
 
 fn is_valid_lockfile_commit(commit: &str) -> bool {
-    let Some(hex) = commit.strip_prefix("sha1-") else {
-        return false;
-    };
-    hex.len() == 40 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    LOCKFILE_COMMIT_RE.is_match(commit)
 }
 
 fn verify_lockfile_parity(
@@ -443,70 +502,12 @@ fn verify_lockfile_parity(
     Ok(())
 }
 
-fn is_valid_semver_numeric_id(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg.bytes().all(|b| b.is_ascii_digit())
-        && (seg.len() == 1 || !seg.starts_with('0'))
-}
-
-fn is_valid_semver_dotted_ids(part: &str, reject_numeric_leading_zeros: bool) -> bool {
-    !part.is_empty()
-        && part.split('.').all(|seg| {
-            !seg.is_empty()
-                && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && seg.bytes().any(|b| b.is_ascii_alphanumeric())
-                && (!reject_numeric_leading_zeros
-                    || !seg.bytes().all(|b| b.is_ascii_digit())
-                    || seg.len() == 1
-                    || !seg.starts_with('0'))
-        })
-}
-
-/// Validates a `v<version>` tag (`vX`, `vX.Y`, or `vX.Y.Z[-pre][+build]`).
-///
-/// Rejects leading zeros in core and numeric prerelease identifiers per
-/// `SemVer` 2.0.0.
-fn is_semver_v_tag(tag: &str) -> bool {
-    let Some(after_v) = tag.strip_prefix('v') else {
-        return false;
-    };
-    let (without_build, build) = match after_v.split_once('+') {
-        Some((head, tail)) => (head, Some(tail)),
-        None => (after_v, None),
-    };
-    let (core, prerelease) = match without_build.split_once('-') {
-        Some((head, tail)) => (head, Some(tail)),
-        None => (without_build, None),
-    };
-    let core_parts: Vec<&str> = core.split('.').collect();
-    let has_suffix = prerelease.is_some() || build.is_some();
-    let core_len_valid =
-        if has_suffix { core_parts.len() == 3 } else { (1..=3).contains(&core_parts.len()) };
-    let core_valid =
-        core_len_valid && core_parts.iter().all(|part| is_valid_semver_numeric_id(part));
-    let prerelease_valid = prerelease.is_none_or(|p| is_valid_semver_dotted_ids(p, true));
-    let build_valid = build.is_none_or(|b| is_valid_semver_dotted_ids(b, false));
-    core_valid && prerelease_valid && build_valid
-}
-
 fn is_40_char_hex_sha(git_ref: &str) -> bool {
-    git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+    HEX_SHA40_RE.is_match(git_ref)
 }
 
 fn is_explicit_version_tag(git_ref: &str) -> bool {
-    let mut segments = git_ref.rsplit('/');
-    let Some(last_segment) = segments.next() else {
-        return false;
-    };
-    if !is_semver_v_tag(last_segment) {
-        return false;
-    }
-    segments.all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    })
+    EXPLICIT_VERSION_TAG_RE.is_match(git_ref)
 }
 
 fn is_floating_git_ref(git_ref: &str) -> bool {
@@ -581,21 +582,9 @@ fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<Str
 }
 
 fn find_latest_tag_violation(line_no: usize, text: &str) -> Option<String> {
-    for raw_token in text
-        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ',' | '"' | '\''))
-    {
-        let token = raw_token.trim_end_matches(':');
-        if token.is_empty() {
-            continue;
-        }
-        let lower = token.to_ascii_lowercase();
-        if lower.ends_with("-latest") || lower.ends_with(":latest") {
-            return Some(format!(
-                "line {line_no}: forbidden floating `latest` runner or image tag `{token}`"
-            ));
-        }
-    }
-    None
+    let caps = LATEST_TAG_TOKEN_RE.captures(text)?;
+    let token = caps.get(1)?.as_str();
+    Some(format!("line {line_no}: forbidden floating `latest` runner or image tag `{token}`"))
 }
 
 #[derive(Debug)]

@@ -3,10 +3,34 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::domain::{DepSection, FullGitSha};
 
 use super::workspace::discover_workspace_member_manifests;
+
+static VERIN_GIT_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(
+        r"^(?:git\+)?(?i:https://github\.com/dkubb/verin|ssh://git@github\.com/dkubb/verin|git@github\.com:dkubb/verin)(?:\.git)?/*(?:[?#].*)?$",
+    )
+    .expect("VERIN_GIT_URL_RE must compile")
+});
+
+// Intentionally unanchored exact-length 40-char lowercase Git SHA extractor;
+// caller enforces surrounding non-alphanumeric ASCII boundaries.
+static FULL_GIT_SHA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"[0-9a-f]{40}").expect("FULL_GIT_SHA_RE must compile")
+});
 
 /// Verify that every crate under `crates/` or `apps/` declaring
 /// `[package.metadata.verus] verify = true` forwards `"<dep>/verus"` in its
@@ -182,7 +206,6 @@ pub(super) fn parse_crate_verus_manifest(
 
 const VERIN_PACKAGES: &[&str] = &["verin", "verin-core", "verin-macros", "verin-macros-impl"];
 const VERIN_GIT_URL: &str = "https://github.com/dkubb/verin.git";
-const VERIN_GIT_URL_CANONICAL_BASE: &str = "https://github.com/dkubb/verin";
 const FORBIDDEN_MANIFEST_VERIN_PATH_MARKERS: &[&str] = &[".tools/verin-pin", "symbiote-2026-dec"];
 
 fn is_verin_package_name(name: &str) -> bool {
@@ -190,14 +213,7 @@ fn is_verin_package_name(name: &str) -> bool {
 }
 
 fn is_verin_git_url(url: &str) -> bool {
-    let without_git_plus = url.strip_prefix("git+").unwrap_or(url);
-    let base = without_git_plus.split(['?', '#']).next().unwrap_or(without_git_plus);
-    let trimmed = base.trim_end_matches('/');
-    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let normalized = stripped.to_ascii_lowercase();
-    normalized == VERIN_GIT_URL_CANONICAL_BASE
-        || normalized == "ssh://git@github.com/dkubb/verin"
-        || normalized == "git@github.com:dkubb/verin"
+    VERIN_GIT_URL_RE.is_match(url)
 }
 
 /// Enforce portable `verin` GitHub pin parity across root `Cargo.toml`,
@@ -494,17 +510,14 @@ fn check_member_verin_dep_tables(table: &toml::Table, path: &Path) -> Result<(),
     Ok(())
 }
 
-fn contains_hex_bounded_token(text: &str, token: &str) -> bool {
+fn contains_bounded_full_git_sha(text: &str, expected_rev: &FullGitSha) -> bool {
     let bytes = text.as_bytes();
-    for (idx, _) in text.match_indices(token) {
-        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let next_idx = idx + token.len();
-        let next_ok = next_idx == bytes.len() || !bytes[next_idx].is_ascii_alphanumeric();
-        if prev_ok && next_ok {
-            return true;
-        }
-    }
-    false
+    let expected = expected_rev.as_str();
+    FULL_GIT_SHA_RE.find_iter(text).any(|m| {
+        let prev_ok = m.start() == 0 || !bytes[m.start() - 1].is_ascii_alphanumeric();
+        let next_ok = m.end() == bytes.len() || !bytes[m.end()].is_ascii_alphanumeric();
+        prev_ok && next_ok && m.as_str() == expected
+    })
 }
 
 fn check_lockfile_verin_pin(
@@ -566,7 +579,7 @@ fn check_verification_doc_verin_pin(
     if !docs_md.contains(VERIN_GIT_URL) {
         return Err(format!("`{}` must reference `{VERIN_GIT_URL}`", docs_path.display()));
     }
-    if !contains_hex_bounded_token(docs_md, expected_rev.as_str()) {
+    if !contains_bounded_full_git_sha(docs_md, expected_rev) {
         return Err(format!(
             "`{}` does not reference exact pinned `verin` rev `{expected_rev}`",
             docs_path.display(),

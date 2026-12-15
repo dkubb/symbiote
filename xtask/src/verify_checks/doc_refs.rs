@@ -3,10 +3,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::collect_files;
 
 use super::xtask_docs::{is_closing_fence, parse_opening_fence};
+
+static LINE_SPEC_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[0-9][0-9:,-]{0,63}$").expect("LINE_SPEC_SUFFIX_RE must compile")
+});
 
 /// Known repository-root path prefixes inspected by [`check_doc_repo_path_references`].
 const REPO_ROOT_PREFIXES: &[&str] =
@@ -246,12 +257,7 @@ fn strip_optional_line_suffix(token: &str) -> &str {
 }
 
 fn is_line_spec_suffix(suffix: &str) -> bool {
-    let bytes = suffix.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    first.is_ascii_digit()
-        && bytes.iter().all(|&b| b.is_ascii_digit() || matches!(b, b'-' | b',' | b':'))
+    LINE_SPEC_SUFFIX_RE.is_match(suffix)
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex_lite::Regex;
 use syn::visit::{self, Visit};
 
 use crate::collect_files;
@@ -18,6 +20,55 @@ use super::{
     ALLOWLIST_PROVENANCE_DESCRIPTORS, AllowlistProvenanceDescriptor, VERIFY_CHECK_DESCRIPTORS,
     VerifyCheckDescriptor,
 };
+
+// Anchored prefix extractor for `**Title:**` bold preference headings.
+static PREFERENCE_BOLD_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[-* ]*\*\*(.+?)\*\*").expect("PREFERENCE_BOLD_TITLE_RE must compile")
+});
+
+static PREFERENCE_METADATA_BULLET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(
+        r"^(?:`[ \t]*([^`:]+?)[ \t]*(?::`[ \t]*|`[ \t]*:[ \t]*)|\*\*[ \t]*([^*:]+?)[ \t]*(?::\*\*[ \t]*|\*\*[ \t]*:[ \t]*)|([^*`:][^:]*?)[ \t]*:[ \t]*)(.*)$",
+    )
+    .expect("PREFERENCE_METADATA_BULLET_RE must compile")
+});
+
+// Intentionally unanchored word-bounded matcher for `active` status tokens.
+static ACTIVE_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?i)(?:^|[^A-Za-z0-9_-])active(?:$|[^A-Za-z0-9_-])")
+        .expect("ACTIVE_STATUS_RE must compile")
+});
+
+// Intentionally unanchored token finder for `planned` status markers; caller
+// checks surrounding word/hyphen boundaries so adjacent occurrences cannot hide each other.
+static PLANNED_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?i)planned").expect("PLANNED_WORD_RE must compile")
+});
+
+// Anchored prefix extractor for the `(<TASK-ID>)` clause immediately following `planned`.
+static PLANNED_TASK_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[`* \t]*\(([^)]+)\)").expect("PLANNED_TASK_PAREN_RE must compile")
+});
 
 /// Enforce structured constraint provenance across `spec/PREFERENCES.md`,
 /// `cargo xtask verify` checks, and `xtask` allowlists (`recursive-ratchet.md` §6–7):
@@ -293,27 +344,24 @@ fn validate_single_preference_entry(
 }
 
 fn extract_preference_title(first_line: &str) -> String {
-    let body = first_line.trim_start_matches(['-', '*', ' ']).trim();
-    if let Some(after_bold) = body.strip_prefix("**")
-        && let Some(end_bold) = after_bold.find("**")
+    if let Some(caps) = PREFERENCE_BOLD_TITLE_RE.captures(first_line)
+        && let Some(title) = caps.get(1)
     {
-        return after_bold[..end_bold].trim_end_matches(':').trim().to_owned();
+        return title.as_str().trim_end_matches(':').trim().to_owned();
     }
-    body.chars().take(60).collect()
+    first_line.trim_start_matches(['-', '*', ' ']).trim().chars().take(60).collect()
 }
 
 fn parse_preference_metadata_bullet(body: &str) -> Option<(ProvenanceKey, &str)> {
-    let colon_idx = body.find(':')?;
-    let raw_key = body[..colon_idx].trim();
-    let mut raw_val = &body[colon_idx + 1..];
+    let caps = PREFERENCE_METADATA_BULLET_RE.captures(body)?;
+    let normalized_key = caps
+        .get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(3))?
+        .as_str()
+        .trim_matches(['`', '*', ' ']);
+    let raw_val = caps.get(4)?.as_str();
 
-    if raw_key.starts_with('`') && !raw_key.ends_with('`') {
-        raw_val = raw_val.strip_prefix('`').unwrap_or(raw_val);
-    } else if raw_key.starts_with("**") && !raw_key.ends_with("**") {
-        raw_val = raw_val.strip_prefix("**").unwrap_or(raw_val);
-    }
-
-    let normalized_key = raw_key.trim_matches(['`', '*', ' ']);
     let key = if normalized_key == "origin_task" {
         ProvenanceKey::OriginTask
     } else if normalized_key == "enforcement_owner" {
@@ -364,33 +412,22 @@ fn validate_enforcement_owner_status(
     title: &str,
     owner_val: &str,
 ) -> Result<(), String> {
-    let lower = owner_val.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut has_active = false;
+    let has_active = ACTIVE_STATUS_RE.is_match(owner_val);
+    let bytes = owner_val.as_bytes();
     let mut has_planned = false;
 
-    for (idx, _) in lower.match_indices("active") {
-        let prev_ok = idx == 0 || !is_word_or_hyphen_char(bytes[idx - 1]);
-        let end = idx + "active".len();
-        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
-        if prev_ok && next_ok {
-            has_active = true;
-            break;
-        }
-    }
-
-    for (idx, _) in lower.match_indices("planned") {
-        let prev_ok = idx == 0 || !is_word_or_hyphen_char(bytes[idx - 1]);
-        let end = idx + "planned".len();
+    for m in PLANNED_WORD_RE.find_iter(owner_val) {
+        let start = m.start();
+        let end = m.end();
+        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
         let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
         if !prev_ok || !next_ok {
             continue;
         }
-        let after = lower[end..].trim_start_matches(['`', '*', ' ', '\t']);
-        let valid_task_paren = after
-            .strip_prefix('(')
-            .and_then(|rest| rest.find(')').map(|close| &rest[..close]))
-            .is_some_and(|inside| !inside.trim().trim_matches('`').trim().is_empty());
+        let valid_task_paren = PLANNED_TASK_PAREN_RE
+            .captures(&owner_val[end..])
+            .and_then(|caps| caps.get(1))
+            .is_some_and(|m| !m.as_str().trim().trim_matches('`').trim().is_empty());
         if !valid_task_paren {
             return Err(format!(
                 "preference `{title}` at `{}:{start_line}` uses `planned` without a non-empty `(<TASK-ID>)` in `enforcement_owner`: `{owner_val}`",

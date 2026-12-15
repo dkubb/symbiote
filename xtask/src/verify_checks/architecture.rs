@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::domain::{
     CrateEdge, CrateTier, PackageName, PublicTraitKind, StaticCrateEdge, TierDependencyKind,
@@ -12,6 +15,15 @@ use super::glossary::extract_backtick_tokens;
 use super::port_parity::{PUBLIC_TRAIT_MANIFEST, PublicTraitManifestEntry};
 use super::verin_pin::resolve_dep_package_from_spec;
 use super::workspace::discover_workspace_member_manifests;
+use super::xtask_docs::is_markdown_separator_cell;
+
+static SYMBIOTE_CRATE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^symbiote-[a-z0-9-]{0,64}$").expect("SYMBIOTE_CRATE_TOKEN_RE must compile")
+});
 
 /// Verify that `docs/architecture.md` stays synchronized with root `Cargo.toml`
 /// workspace members and `PUBLIC_TRAIT_MANIFEST` (every workspace package is
@@ -69,9 +81,7 @@ pub(super) fn check_architecture_doc_parity_with(
     }
 
     for tok in &backtick_tokens {
-        let is_crate_token = tok.starts_with("symbiote-")
-            && tok.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if is_crate_token && !workspace_packages.contains(tok) {
+        if SYMBIOTE_CRATE_TOKEN_RE.is_match(tok) && !workspace_packages.contains(tok) {
             return Err(format!(
                 "stale crate reference `{tok}` in `{}` does not match any workspace package",
                 arch_path.display(),
@@ -150,9 +160,7 @@ fn parse_architecture_trait_inventory(
             }
             continue;
         }
-        if cells.first().is_some_and(|c| {
-            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
-        }) {
+        if cells.first().is_some_and(|c| is_markdown_separator_cell(c)) {
             continue;
         }
         if cells.len() < 3 {

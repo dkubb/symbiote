@@ -3,8 +3,53 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::collect_files;
+
+// Intentionally unanchored token extractor for `cargo xtask <subcommand>` invocations.
+static CARGO_XTASK_SUBCOMMAND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?:^|[ \t\n\r\x0c;&|(,])cargo[ \t]+xtask[ \t]+([^ \t\n\r\x0c]+)")
+        .expect("CARGO_XTASK_SUBCOMMAND_RE must compile")
+});
+
+// Anchored prefix matcher on a left-trimmed line for unordered (`- `, `* `, `+ `)
+// or ordered (`1. `) Markdown list items.
+static MARKDOWN_LIST_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^(?:[-*+]|[0-9]{1,9}\.) ").expect("MARKDOWN_LIST_ITEM_RE must compile")
+});
+
+// Intentionally unanchored extractor for case-insensitive `planned (<TASK-ID>)` clauses.
+static PLANNED_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"(?i)planned \(([^)]+)\)").expect("PLANNED_PAREN_RE must compile")
+});
+
+static MARKDOWN_SEPARATOR_CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[-: \t]+$").expect("MARKDOWN_SEPARATOR_CELL_RE must compile")
+});
+
+/// Return `true` when `cell` is a non-empty Markdown table alignment/separator cell.
+pub(crate) fn is_markdown_separator_cell(cell: &str) -> bool {
+    MARKDOWN_SEPARATOR_CELL_RE.is_match(cell)
+}
 
 /// Enforce that every documented `cargo xtask <cmd>` in `AGENTS.md`, `docs/`,
 /// `spec/`, and `skills/` parses as a real `TaskCommand` unless explicitly
@@ -147,49 +192,12 @@ fn extract_inline_backtick_spans(line: &str) -> Vec<(usize, usize, &str)> {
 }
 
 fn extract_cargo_xtask_subcommands(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
     let mut cmds = Vec::new();
-    let mut idx = 0;
-
-    while idx < len {
-        let Some(rel) = text[idx..].find("cargo") else {
-            break;
+    for caps in CARGO_XTASK_SUBCOMMAND_RE.captures_iter(text) {
+        let Some(token_match) = caps.get(1) else {
+            continue;
         };
-        let cargo_start = idx + rel;
-        let cargo_end = cargo_start + "cargo".len();
-        let prev_ok = cargo_start == 0
-            || bytes[cargo_start - 1].is_ascii_whitespace()
-            || matches!(bytes[cargo_start - 1], b';' | b'&' | b'|' | b'(' | b',');
-        idx = cargo_end;
-        if !prev_ok || cargo_end >= len || !bytes[cargo_end].is_ascii_whitespace() {
-            continue;
-        }
-
-        let mut cur = cargo_end;
-        while cur < len && matches!(bytes[cur], b' ' | b'\t') {
-            cur += 1;
-        }
-        if !text[cur..].starts_with("xtask") {
-            continue;
-        }
-        let xtask_end = cur + "xtask".len();
-        if xtask_end < len && !bytes[xtask_end].is_ascii_whitespace() {
-            continue;
-        }
-
-        let mut sub_start = xtask_end;
-        while sub_start < len && matches!(bytes[sub_start], b' ' | b'\t') {
-            sub_start += 1;
-        }
-        if sub_start >= len {
-            continue;
-        }
-        let mut sub_end = sub_start;
-        while sub_end < len && !bytes[sub_end].is_ascii_whitespace() {
-            sub_end += 1;
-        }
-        let raw_token = text[sub_start..sub_end].trim_end_matches([';', ',', ')', ']', '.']);
+        let raw_token = token_match.as_str().trim_end_matches([';', ',', ')', ']', '.']);
         if raw_token.is_empty()
             || raw_token.starts_with('-')
             || (raw_token.starts_with('<') && raw_token.ends_with('>'))
@@ -197,9 +205,7 @@ fn extract_cargo_xtask_subcommands(text: &str) -> Vec<&str> {
             continue;
         }
         cmds.push(raw_token);
-        idx = sub_end;
     }
-
     cmds
 }
 
@@ -220,14 +226,7 @@ fn is_markdown_block_break(line: &str) -> bool {
 }
 
 pub(super) fn starts_markdown_list_item(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        return true;
-    }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0
-        && trimmed.as_bytes().get(digits) == Some(&b'.')
-        && trimmed.as_bytes().get(digits + 1) == Some(&b' ')
+    MARKDOWN_LIST_ITEM_RE.is_match(line.trim_start())
 }
 
 fn has_planned_annotation_in_sentence(
@@ -323,17 +322,7 @@ fn has_planned_annotation_in_sentence(
 }
 
 fn contains_nonempty_planned_paren(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    while let Some(pos) = rest.find("planned (") {
-        let after_open = &rest[pos + "planned (".len()..];
-        if let Some(close) = after_open.find(')') {
-            let inside = after_open[..close].trim().trim_matches('`').trim();
-            if !inside.is_empty() {
-                return true;
-            }
-        }
-        rest = after_open;
-    }
-    false
+    PLANNED_PAREN_RE.captures_iter(text).any(|caps| {
+        caps.get(1).is_some_and(|m| !m.as_str().trim().trim_matches('`').trim().is_empty())
+    })
 }

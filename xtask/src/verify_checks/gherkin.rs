@@ -3,16 +3,46 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use regex_lite::Regex;
 use syn::spanned::Spanned as _;
 use syn::visit::{self, Visit};
 
 use crate::collect_files;
 use crate::domain::{GherkinStepKeyword, ScenarioTag};
 
-use super::rust_lexer::is_ident_start;
 use super::syn_helpers::unraw_ident;
+
+// Intentionally unanchored token extractor bounded to `ScenarioTagPrefix` (1..=32)
+// and `ScenarioTagDigits` (1..=16); caller validates surrounding ASCII boundaries.
+static SCENARIO_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"@[A-Z]{1,32}-[0-9]{1,16}").expect("SCENARIO_TAG_RE must compile")
+});
+
+// Intentionally unanchored ASCII identifier extractor for Gherkin step lines.
+static ASCII_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("ASCII_IDENT_RE must compile")
+});
+
+// Anchored prefix matcher for forbidden test-double identifier prefixes.
+static FORBIDDEN_TEST_DOUBLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^(Fake|InMemory|Scripted|Deterministic)")
+        .expect("FORBIDDEN_TEST_DOUBLE_PREFIX_RE must compile")
+});
 
 /// Enforce strict bidirectional `@TAG` parity between `spec/features/*.feature`
 /// and executable Rust tests (`#[test]` or `proptest!`) under `crates/` and `apps/`:
@@ -274,47 +304,21 @@ fn collect_executable_test_line_ranges(source: &str) -> Result<Vec<(usize, usize
 /// ignoring email-like or identifier-embedded occurrences.
 fn extract_scenario_tags_typed(line: &str) -> Vec<ScenarioTag> {
     let bytes = line.as_bytes();
-    let len = bytes.len();
     let mut tags = Vec::new();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] != b'@' {
-            i += 1;
-            continue;
-        }
-        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if !prev_ok {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let prefix_start = j;
-        while j < len && bytes[j].is_ascii_uppercase() {
-            j += 1;
-        }
-        if j == prefix_start || j >= len || bytes[j] != b'-' {
-            i += 1;
-            continue;
-        }
-        j += 1;
-        let digits_start = j;
-        while j < len && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        let next_ok =
-            j == len || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-');
-        if j > digits_start
+    for m in SCENARIO_TAG_RE.find_iter(line) {
+        let start = m.start();
+        let end = m.end();
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-');
+        if prev_ok
             && next_ok
-            && let Ok(tag) = ScenarioTag::parse_tag(&line[i..j])
+            && let Ok(tag) = ScenarioTag::parse_tag(m.as_str())
         {
             tags.push(tag);
-            i = j;
-        } else {
-            i += 1;
         }
     }
-
     tags
 }
 
@@ -323,10 +327,6 @@ fn extract_scenario_tags_typed(line: &str) -> Vec<ScenarioTag> {
 pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
     extract_scenario_tags_typed(line).into_iter().map(|tag| tag.to_string()).collect()
 }
-
-/// Forbidden test-double identifier prefixes in Gherkin step lines.
-const FORBIDDEN_GHERKIN_TEST_DOUBLE_PREFIXES: &[&str] =
-    &["Fake", "InMemory", "Scripted", "Deterministic"];
 
 /// Enforce contract-level Gherkin steps across `spec/features/*.feature` by
 /// rejecting Rust `Type::path` separators (`::`) and test-double prefixes
@@ -383,26 +383,15 @@ pub(super) fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Op
         return Some("Rust path separator `::`".to_owned());
     }
 
-    let bytes = step_text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if !is_ident_start(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let token = &step_text[start..i];
-        for prefix in FORBIDDEN_GHERKIN_TEST_DOUBLE_PREFIXES {
-            if token.starts_with(prefix) {
-                return Some(format!(
-                    "test-double identifier `{token}` with forbidden prefix `{prefix}`"
-                ));
-            }
+    for m in ASCII_IDENT_RE.find_iter(step_text) {
+        let token = m.as_str();
+        if let Some(caps) = FORBIDDEN_TEST_DOUBLE_PREFIX_RE.captures(token)
+            && let Some(prefix) = caps.get(1)
+        {
+            return Some(format!(
+                "test-double identifier `{token}` with forbidden prefix `{}`",
+                prefix.as_str()
+            ));
         }
     }
 

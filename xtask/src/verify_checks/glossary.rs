@@ -3,9 +3,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use crate::collect_files;
 pub(super) use crate::domain::GlossaryScope;
+
+use super::xtask_docs::is_markdown_separator_cell;
+
+// Intentionally unanchored inline extractor for single-backtick spans in glossary cells.
+static BACKTICK_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"`([^`]*)`").expect("BACKTICK_TOKEN_RE must compile")
+});
+
+static RUST_DOC_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^(?:///([^/].*|)|//!(.*))$").expect("RUST_DOC_COMMENT_RE must compile")
+});
 
 /// Polysemous English verbs or canonical core nouns that appear in `spec/GLOSSARY.md`
 /// `Forbidden Synonyms` but still legitimately occur within their own glossary scope
@@ -175,9 +197,7 @@ pub(super) fn parse_glossary_forbidden_synonyms(
             header_seen = true;
             continue;
         }
-        if cells.first().is_some_and(|c| {
-            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch.is_ascii_whitespace())
-        }) {
+        if cells.first().is_some_and(|c| is_markdown_separator_cell(c)) {
             continue;
         }
         if !header_seen {
@@ -224,20 +244,11 @@ pub(super) fn parse_glossary_forbidden_synonyms(
 }
 
 pub(super) fn extract_backtick_tokens(cell: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let mut rest = cell;
-    while let Some(start) = rest.find('`') {
-        let after_start = &rest[start + 1..];
-        let Some(end) = after_start.find('`') else {
-            break;
-        };
-        let token = after_start[..end].trim();
-        if !token.is_empty() {
-            tokens.push(token);
-        }
-        rest = &after_start[end + 1..];
-    }
-    tokens
+    BACKTICK_TOKEN_RE
+        .captures_iter(cell)
+        .filter_map(|caps| caps.get(1).map(|m| m.as_str().trim()))
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
 fn is_context_sensitive_synonym(word: &str) -> bool {
@@ -245,14 +256,8 @@ fn is_context_sensitive_synonym(word: &str) -> bool {
 }
 
 pub(super) fn extract_rust_doc_comment_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("///") {
-        if rest.starts_with('/') {
-            return None;
-        }
-        return Some(rest);
-    }
-    trimmed.strip_prefix("//!")
+    let caps = RUST_DOC_COMMENT_RE.captures(line.trim_start())?;
+    caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str())
 }
 
 pub(super) fn find_glossary_synonym_in_line(
