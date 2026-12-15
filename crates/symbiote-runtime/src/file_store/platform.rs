@@ -1,0 +1,295 @@
+//! Platform-specific file/directory identity verification and fsync shims.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+use crate::event_store::StoreError;
+
+use super::locking::{LockedFile, io_backend_error, rollback_published_log_error};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathIdentityCheck {
+    Matches,
+    #[cfg(unix)]
+    Missing,
+    #[cfg(unix)]
+    Mismatch,
+}
+
+#[cfg(unix)]
+pub(super) fn locked_file_identity_check(
+    fd_meta: io::Result<fs::Metadata>,
+    path_meta: io::Result<fs::Metadata>,
+    path: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fd_meta = fd_meta.map_err(|err| io_backend_error("verify locked file", path, &err))?;
+    match path_meta {
+        Ok(path_meta) => {
+            if (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino()) {
+                Ok(PathIdentityCheck::Matches)
+            } else {
+                Ok(PathIdentityCheck::Mismatch)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
+        Err(err) => Err(io_backend_error("verify locked file path", path, &err)),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn locked_file_path_identity(
+    file: &File,
+    path: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    locked_file_identity_check(file.metadata(), fs::symlink_metadata(path), path)
+}
+
+#[cfg(not(unix))]
+pub(super) const fn locked_file_path_identity(
+    _file: &File,
+    _path: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    Ok(PathIdentityCheck::Matches)
+}
+
+pub(super) fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError> {
+    Ok(locked_file_path_identity(file, path)? == PathIdentityCheck::Matches)
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
+)]
+pub(super) fn finalize_published_locked_file_with<R, S>(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    locked: LockedFile,
+    dir_check: Result<(), StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+    op: &str,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<LockedFile, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+{
+    if let Err(err) = dir_check {
+        return Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        ));
+    }
+    match file_check {
+        Ok(PathIdentityCheck::Matches) => Ok(locked),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            Err(StoreError::Backend(format!(
+                "failed to {op} `{}`: published destination identity does not match locked descriptor",
+                path.display()
+            )))
+        }
+        Err(err) => Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Unix helper signature for cross-platform callers"
+)]
+pub(super) fn finalize_published_locked_file_with<R, S>(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    locked: LockedFile,
+    dir_check: Result<(), StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+    _op: &str,
+    remove_fn: &mut R,
+    sync_dir_fn: &mut S,
+) -> Result<LockedFile, StoreError>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+{
+    if let Err(err) = dir_check {
+        return Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        ));
+    }
+    match file_check {
+        Ok(PathIdentityCheck::Matches) => Ok(locked),
+        Err(err) => Err(rollback_published_log_error(
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            path,
+            err,
+            remove_fn,
+            sync_dir_fn,
+        )),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_locked_file_still_at_path_for_check(
+    check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+) -> Result<(), StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(()),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
+            format!("session log `{}` was unlinked or replaced", path.display()),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_locked_file_still_at_path(file: &File, path: &Path) -> Result<(), StoreError> {
+    ensure_locked_file_still_at_path_for_check(locked_file_path_identity(file, path), path)
+}
+
+#[cfg(not(unix))]
+pub(super) const fn ensure_locked_file_still_at_path(
+    _file: &File,
+    _path: &Path,
+) -> Result<(), StoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_dir_identity_matches(
+    check: Result<PathIdentityCheck, StoreError>,
+    dir: &Path,
+) -> Result<(), StoreError> {
+    match check {
+        Ok(PathIdentityCheck::Matches) => Ok(()),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
+            format!("session directory `{}` was removed or replaced", dir.display()),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn dir_identity_check(
+    expected: (u64, u64),
+    path_meta: io::Result<fs::Metadata>,
+    dir: &Path,
+) -> Result<PathIdentityCheck, StoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match path_meta {
+        Ok(meta) if (meta.dev(), meta.ino()) == expected => Ok(PathIdentityCheck::Matches),
+        Ok(_) => Ok(PathIdentityCheck::Mismatch),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
+        Err(err) => Err(io_backend_error("verify session directory", dir, &err)),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(super) struct DirAnchor {
+    handle: File,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl DirAnchor {
+    pub(super) fn open_with<'a, O, M>(
+        dir: &'a Path,
+        open_fn: O,
+        meta_fn: M,
+    ) -> Result<Self, StoreError>
+    where
+        O: FnOnce(&'a Path) -> io::Result<File>,
+        M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let handle =
+            open_fn(dir).map_err(|err| io_backend_error("open session directory", dir, &err))?;
+        let meta = meta_fn(&handle)
+            .map_err(|err| io_backend_error("inspect session directory", dir, &err))?;
+        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
+    }
+
+    pub(super) fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with(dir, File::open, File::metadata)
+    }
+
+    pub(super) fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
+        ensure_dir_identity_matches(
+            dir_identity_check((self.dev, self.ino), fs::symlink_metadata(dir), dir),
+            dir,
+        )
+    }
+
+    pub(super) fn sync_all_with<F>(&self, dir: &Path, sync_fn: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&File) -> io::Result<()>,
+    {
+        sync_fn(&self.handle).map_err(|err| io_backend_error("sync directory", dir, &err))
+    }
+
+    pub(super) fn sync_all(&self, dir: &Path) -> Result<(), StoreError> {
+        self.sync_all_with(dir, File::sync_all)
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub(super) struct DirAnchor;
+
+#[cfg(not(unix))]
+impl DirAnchor {
+    pub(super) const fn open(_dir: &Path) -> Result<Self, StoreError> {
+        Ok(Self)
+    }
+
+    pub(super) const fn ensure_matches(&self, _dir: &Path) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    pub(super) const fn sync_all(&self, _dir: &Path) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    File::open(dir)
+        .and_then(|dir_file| dir_file.sync_all())
+        .map_err(|err| io_backend_error("sync directory", dir, &err))
+}
+
+#[cfg(not(unix))]
+pub(super) const fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
