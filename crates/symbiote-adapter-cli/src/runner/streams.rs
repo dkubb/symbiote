@@ -24,6 +24,10 @@ pub(super) enum StreamChunk {
     Err(io::Error),
 }
 
+fn output_limit_exceeded_detail(max_bytes: usize) -> String {
+    format!("process output stream exceeded {max_bytes} byte limit")
+}
+
 pub(super) fn read_bounded_stream_chunks<R: io::Read>(
     mut pipe: R,
     max_bytes: usize,
@@ -42,7 +46,7 @@ pub(super) fn read_bounded_stream_chunks<R: io::Read>(
                 if total > max_bytes {
                     drop(tx.send(StreamChunk::Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("process output stream exceeded {max_bytes} byte limit"),
+                        output_limit_exceeded_detail(max_bytes),
                     ))));
                     return;
                 }
@@ -96,7 +100,10 @@ impl OutputStreamSlot {
         Self { rx: Some(rx), bytes: Vec::new(), error: None }
     }
 
-    pub(super) const fn ready_ok(bytes: Vec<u8>) -> Self {
+    pub(super) fn ready_ok(bytes: Vec<u8>) -> Self {
+        if bytes.len() > MAX_PROCESS_OUTPUT_BYTES {
+            return Self::ready_err(output_limit_exceeded_detail(MAX_PROCESS_OUTPUT_BYTES));
+        }
         Self { rx: None, bytes, error: None }
     }
 
@@ -113,7 +120,16 @@ impl OutputStreamSlot {
         };
         loop {
             match rx.try_recv() {
-                Ok(StreamChunk::Data(chunk)) => self.bytes.extend_from_slice(&chunk),
+                Ok(StreamChunk::Data(chunk)) => {
+                    if self.bytes.len().saturating_add(chunk.len()) > MAX_PROCESS_OUTPUT_BYTES {
+                        let detail = output_limit_exceeded_detail(MAX_PROCESS_OUTPUT_BYTES);
+                        self.rx = None;
+                        self.bytes.clear();
+                        self.error = Some(detail.clone());
+                        return Err(ProcessError::IoFailed(detail));
+                    }
+                    self.bytes.extend_from_slice(&chunk);
+                }
                 Ok(StreamChunk::Eof) => {
                     self.rx = None;
                     return Ok(true);
@@ -324,10 +340,12 @@ impl ChildOutputStream {
         spawn_pipe_reader(pipe).map(Self)
     }
 
-    /// Construct an already-completed [`ChildOutputStream`] containing `bytes`.
+    /// Construct an already-completed [`ChildOutputStream`] containing `bytes`,
+    /// failing closed with a stream byte-limit error if `bytes.len()` exceeds
+    /// [`MAX_PROCESS_OUTPUT_BYTES`].
     #[inline]
     #[must_use]
-    pub const fn ready(bytes: Vec<u8>) -> Self {
+    pub fn ready(bytes: Vec<u8>) -> Self {
         Self(OutputStreamSlot::ready_ok(bytes))
     }
 

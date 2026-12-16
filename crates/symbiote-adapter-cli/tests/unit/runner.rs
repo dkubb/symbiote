@@ -977,6 +977,39 @@ mod child_output_stream {
 
         let reader = ChildOutputStream::from_reader(std::io::Cursor::new(b"cursor".to_vec()));
         assert!(reader.is_ok());
+
+        // Exact MAX_PROCESS_OUTPUT_BYTES succeeds on both ready and paired streams.
+        let exact_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES]);
+        assert!(format!("{exact_ready:?}").contains("has_error: false"));
+        let mut exact_ready_slot = exact_ready.into_slot();
+        assert_eq!(exact_ready_slot.poll("stdout"), Ok(true));
+        assert_eq!(exact_ready_slot.take_bytes().len(), MAX_PROCESS_OUTPUT_BYTES);
+
+        // Oversized ready stream fails closed without retaining oversized bytes.
+        let over_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1]);
+        assert!(format!("{over_ready:?}").contains("has_error: true"));
+        assert!(format!("{over_ready:?}").contains("buffered_bytes: 0"));
+        let mut over_ready_slot = over_ready.into_slot();
+        assert!(matches!(
+            over_ready_slot.poll("stdout"),
+            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+        ));
+
+        // Paired sender exceeding MAX_PROCESS_OUTPUT_BYTES across chunks fails closed,
+        // closes the receiver, and latches the error on repeated polls.
+        let (tx, paired) = ChildOutputStream::paired();
+        assert!(tx.send_bytes(vec![b'b'; MAX_PROCESS_OUTPUT_BYTES]));
+        assert!(tx.send_bytes(vec![b'c']));
+        let mut paired_slot = paired.into_slot();
+        assert!(matches!(
+            paired_slot.poll("stderr"),
+            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+        ));
+        assert!(!tx.send_bytes(vec![b'd']));
+        assert!(matches!(
+            paired_slot.poll("stderr"),
+            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+        ));
     }
 
     #[test]
