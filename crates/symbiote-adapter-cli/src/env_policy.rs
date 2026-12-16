@@ -8,7 +8,7 @@ use core::fmt;
 use core::str::FromStr;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, SpecBitAnd, SpecBitOr, View, int, seq};
+use vstd::prelude::{Seq, SpecBitAnd, SpecBitOr, SpecNeg, View, int, old, seq};
 
 /// Maximum ASCII byte length permitted in [`EnvVarName`] (`128`).
 pub const MAX_ENV_VAR_NAME_BYTES: usize = 128;
@@ -976,6 +976,139 @@ verin::verus! {
         exists|i: int| 0 <= i < list.len() && (#[trigger] list[i]) =~= name
     }
 
+    /// Spec-level byte-sequence projection for [`OperationalEnvVarName`] lists.
+    pub open spec fn spec_operational_var_views(
+        list: Seq<OperationalEnvVarName>,
+    ) -> Seq<Seq<u8>> {
+        list.map_values(|v: OperationalEnvVarName| v@)
+    }
+
+    /// Spec-level byte-sequence projection for [`SecretEnvVarName`] lists.
+    pub open spec fn spec_secret_var_views(list: Seq<SecretEnvVarName>) -> Seq<Seq<u8>> {
+        list.map_values(|v: SecretEnvVarName| v@)
+    }
+
+    /// Spec-level membership check over a sequence of [`OperationalEnvProfile`] entries.
+    pub open spec fn spec_profile_list_contains(
+        profiles: Seq<OperationalEnvProfile>,
+        target: OperationalEnvProfile,
+    ) -> bool {
+        exists|i: int| 0 <= i < profiles.len() && (#[trigger] profiles[i]) == target
+    }
+
+    /// Spec-level prefix equality over two byte sequences of length `len`.
+    pub open spec fn spec_bytes_prefix_eq(a: Seq<u8>, b: Seq<u8>, len: int) -> bool {
+        forall|k: int| 0 <= k < len ==> (#[trigger] a[k]) == b[k]
+    }
+
+    /// Spec-level witness that `a` is strictly lexicographically less than `b` at index `i`.
+    pub open spec fn spec_bytes_diff_at(a: Seq<u8>, b: Seq<u8>, i: int) -> bool {
+        0 <= i
+            && i <= a.len()
+            && i <= b.len()
+            && spec_bytes_prefix_eq(a, b, i)
+            && (
+                (i < a.len() && i < b.len() && a[i] < b[i])
+                    || (i == a.len() && i < b.len())
+            )
+    }
+
+    /// Spec-level strict lexicographical ordering over byte sequences (`a < b`).
+    pub open spec fn spec_bytes_lt(a: Seq<u8>, b: Seq<u8>) -> bool {
+        exists|i: int| #[trigger] spec_bytes_diff_at(a, b, i)
+    }
+
+    /// Spec-level strict lexicographical sortedness over a sequence of byte-slice names.
+    pub open spec fn spec_seq_strictly_sorted(list: Seq<Seq<u8>>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < j < list.len() ==> spec_bytes_lt(#[trigger] list[i], #[trigger] list[j])
+    }
+
+    /// Spec-level duplicate-free predicate over a sequence of byte-slice names.
+    pub open spec fn spec_seq_no_duplicates(list: Seq<Seq<u8>>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < j < list.len() ==> !((#[trigger] list[i]) =~= (#[trigger] list[j]))
+    }
+
+    proof fn lemma_bytes_lt_irreflexive(a: Seq<u8>)
+        ensures
+            !spec_bytes_lt(a, a),
+    {
+        if spec_bytes_lt(a, a) {
+            let i = choose|i: int| #[trigger] spec_bytes_diff_at(a, a, i);
+            assert(spec_bytes_diff_at(a, a, i));
+        }
+    }
+
+    proof fn lemma_bytes_lt_ne(a: Seq<u8>, b: Seq<u8>)
+        requires
+            spec_bytes_lt(a, b),
+        ensures
+            !(a =~= b),
+    {
+        if a =~= b {
+            assert(spec_bytes_lt(a, a));
+            lemma_bytes_lt_irreflexive(a);
+        }
+    }
+
+    proof fn lemma_bytes_lt_asymmetric(a: Seq<u8>, b: Seq<u8>)
+        requires
+            spec_bytes_lt(a, b),
+        ensures
+            !spec_bytes_lt(b, a),
+    {
+        if spec_bytes_lt(b, a) {
+            let i = choose|i: int| #[trigger] spec_bytes_diff_at(a, b, i);
+            let j = choose|j: int| #[trigger] spec_bytes_diff_at(b, a, j);
+            if i < j {
+                assert(b[i] == a[i]);
+            } else if j < i {
+                assert(a[j] == b[j]);
+            }
+        }
+    }
+
+    proof fn lemma_bytes_lt_transitive(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
+        requires
+            spec_bytes_lt(a, b),
+            spec_bytes_lt(b, c),
+        ensures
+            spec_bytes_lt(a, c),
+    {
+        let i = choose|i: int| #[trigger] spec_bytes_diff_at(a, b, i);
+        let j = choose|j: int| #[trigger] spec_bytes_diff_at(b, c, j);
+        let m = if i <= j { i } else { j };
+        assert forall|k: int| 0 <= k < m implies (#[trigger] a[k]) == c[k] by {
+            assert(a[k] == b[k]);
+            assert(b[k] == c[k]);
+        };
+        if i < j {
+            if i < a.len() {
+                assert(b[i] == c[i]);
+            }
+            assert(spec_bytes_diff_at(a, c, i));
+        } else if j < i {
+            assert(a[j] == b[j]);
+            assert(spec_bytes_diff_at(a, c, j));
+        } else {
+            assert(spec_bytes_diff_at(a, c, i));
+        }
+    }
+
+    proof fn lemma_strictly_sorted_implies_no_duplicates(list: Seq<Seq<u8>>)
+        requires
+            spec_seq_strictly_sorted(list),
+        ensures
+            spec_seq_no_duplicates(list),
+    {
+        assert forall|i: int, j: int|
+            0 <= i < j < list.len() implies !((#[trigger] list[i]) =~= (#[trigger] list[j])) by {
+            assert(spec_bytes_lt(list[i], list[j]));
+            lemma_bytes_lt_ne(list[i], list[j]);
+        };
+    }
+
     /// Spec-level membership check against the minimal baseline OS allowlist.
     pub open spec fn spec_policy_allows_base(name: Seq<u8>) -> bool {
         spec_is_base_env_name(name)
@@ -1025,7 +1158,10 @@ verin::verus! {
 
     fn cmp_bytes_lex(a: &[u8], b: &[u8]) -> (out: i8)
         ensures
-            (out == 0) <==> (a@ =~= b@),
+            out == -1i8 || out == 0i8 || out == 1i8,
+            (out == -1i8) <==> spec_bytes_lt(a@, b@),
+            (out == 0i8) <==> (a@ =~= b@),
+            (out == 1i8) <==> spec_bytes_lt(b@, a@),
     {
         let min_len = if a.len() < b.len() { a.len() } else { b.len() };
         let mut i: usize = 0;
@@ -1035,43 +1171,555 @@ verin::verus! {
                 min_len <= a@.len(),
                 min_len <= b@.len(),
                 min_len == if a@.len() < b@.len() { a@.len() } else { b@.len() },
-                forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+                spec_bytes_prefix_eq(a@, b@, i as int),
             decreases min_len - i,
         {
             if a[i] < b[i] {
+                proof {
+                    assert(spec_bytes_diff_at(a@, b@, i as int));
+                    assert(spec_bytes_lt(a@, b@));
+                    lemma_bytes_lt_asymmetric(a@, b@);
+                    lemma_bytes_lt_ne(a@, b@);
+                }
                 return -1;
             }
             if a[i] > b[i] {
+                proof {
+                    assert forall|k: int| 0 <= k < i as int implies (#[trigger] b@[k]) == a@[k] by {
+                        assert(a@[k] == b@[k]);
+                    };
+                    assert(spec_bytes_diff_at(b@, a@, i as int));
+                    assert(spec_bytes_lt(b@, a@));
+                    lemma_bytes_lt_asymmetric(b@, a@);
+                    lemma_bytes_lt_ne(b@, a@);
+                }
                 return 1;
             }
             i += 1;
         }
         if a.len() < b.len() {
+            proof {
+                assert(spec_bytes_diff_at(a@, b@, min_len as int));
+                assert(spec_bytes_lt(a@, b@));
+                lemma_bytes_lt_asymmetric(a@, b@);
+                lemma_bytes_lt_ne(a@, b@);
+            }
             return -1;
         }
         if a.len() > b.len() {
+            proof {
+                assert forall|k: int| 0 <= k < min_len as int implies (#[trigger] b@[k]) == a@[k] by {
+                    assert(a@[k] == b@[k]);
+                };
+                assert(spec_bytes_diff_at(b@, a@, min_len as int));
+                assert(spec_bytes_lt(b@, a@));
+                lemma_bytes_lt_asymmetric(b@, a@);
+                lemma_bytes_lt_ne(b@, a@);
+            }
             return 1;
+        }
+        proof {
+            assert(a@ =~= b@);
+            lemma_bytes_lt_irreflexive(a@);
         }
         0
     }
 
-    fn insert_sorted_unique_operational(
-        mut list: Vec<OperationalEnvVarName>,
-        item: OperationalEnvVarName,
-    ) -> (out: Vec<OperationalEnvVarName>)
-        requires
-            list@.len() < MAX_OPERATIONAL_ENV_VARS,
-            forall|i: int|
-                0 <= i < list@.len()
-                    ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@)
-                        && !spec_is_secret_like_bytes(list@[i]@),
+    #[inline]
+    fn bytes_eq(a: &[u8], b: &[u8]) -> (out: bool)
         ensures
-            out@.len() <= list@.len() + 1,
-            out@.len() <= MAX_OPERATIONAL_ENV_VARS,
+            out == (a@ =~= b@),
+    {
+        cmp_bytes_lex(a, b) == 0
+    }
+
+    #[expect(
+        clippy::byte_char_slices,
+        reason = "Verus models explicit byte array literals transparently without opaque byte-str axioms"
+    )]
+    fn is_base_env_bytes(bytes: &[u8]) -> (out: bool)
+        ensures
+            out == spec_is_base_env_name(bytes@),
+    {
+        let b0: [u8; 4] = [b'P', b'A', b'T', b'H'];
+        let b1: [u8; 4] = [b'H', b'O', b'M', b'E'];
+        let b2: [u8; 4] = [b'U', b'S', b'E', b'R'];
+        let b3: [u8; 7] = [b'L', b'O', b'G', b'N', b'A', b'M', b'E'];
+        let b4: [u8; 5] = [b'S', b'H', b'E', b'L', b'L'];
+        let b5: [u8; 4] = [b'T', b'E', b'R', b'M'];
+        let b6: [u8; 4] = [b'L', b'A', b'N', b'G'];
+        let b7: [u8; 6] = [b'T', b'M', b'P', b'D', b'I', b'R'];
+        let b8: [u8; 10] = [b'C', b'A', b'R', b'G', b'O', b'_', b'H', b'O', b'M', b'E'];
+        let b9: [u8; 11] = [b'R', b'U', b'S', b'T', b'U', b'P', b'_', b'H', b'O', b'M', b'E'];
+        let b10: [u8; 6] = [b'L', b'C', b'_', b'A', b'L', b'L'];
+        let b11: [u8; 8] = [b'L', b'C', b'_', b'C', b'T', b'Y', b'P', b'E'];
+        let b12: [u8; 11] = [b'L', b'C', b'_', b'M', b'E', b'S', b'S', b'A', b'G', b'E', b'S'];
+        let b13: [u8; 15] = [
+            b'X', b'D', b'G', b'_', b'C', b'O', b'N', b'F', b'I', b'G', b'_', b'H', b'O', b'M',
+            b'E',
+        ];
+        let b14: [u8; 14] = [
+            b'X', b'D', b'G', b'_', b'C', b'A', b'C', b'H', b'E', b'_', b'H', b'O', b'M', b'E',
+        ];
+        let b15: [u8; 13] = [
+            b'X', b'D', b'G', b'_', b'D', b'A', b'T', b'A', b'_', b'H', b'O', b'M', b'E',
+        ];
+        let b16: [u8; 14] = [
+            b'X', b'D', b'G', b'_', b'S', b'T', b'A', b'T', b'E', b'_', b'H', b'O', b'M', b'E',
+        ];
+        let b17: [u8; 15] = [
+            b'X', b'D', b'G', b'_', b'R', b'U', b'N', b'T', b'I', b'M', b'E', b'_', b'D', b'I',
+            b'R',
+        ];
+
+        proof {
+            assert(b0@ =~= seq![b'P', b'A', b'T', b'H']);
+            assert(b1@ =~= seq![b'H', b'O', b'M', b'E']);
+            assert(b2@ =~= seq![b'U', b'S', b'E', b'R']);
+            assert(b3@ =~= seq![b'L', b'O', b'G', b'N', b'A', b'M', b'E']);
+            assert(b4@ =~= seq![b'S', b'H', b'E', b'L', b'L']);
+            assert(b5@ =~= seq![b'T', b'E', b'R', b'M']);
+            assert(b6@ =~= seq![b'L', b'A', b'N', b'G']);
+            assert(b7@ =~= seq![b'T', b'M', b'P', b'D', b'I', b'R']);
+            assert(b8@ =~= seq![b'C', b'A', b'R', b'G', b'O', b'_', b'H', b'O', b'M', b'E']);
+            assert(b9@ =~= seq![b'R', b'U', b'S', b'T', b'U', b'P', b'_', b'H', b'O', b'M', b'E']);
+            assert(b10@ =~= seq![b'L', b'C', b'_', b'A', b'L', b'L']);
+            assert(b11@ =~= seq![b'L', b'C', b'_', b'C', b'T', b'Y', b'P', b'E']);
+            assert(b12@ =~= seq![b'L', b'C', b'_', b'M', b'E', b'S', b'S', b'A', b'G', b'E', b'S']);
+            assert(b13@ =~= seq![
+                b'X', b'D', b'G', b'_', b'C', b'O', b'N', b'F', b'I', b'G', b'_', b'H', b'O', b'M',
+                b'E',
+            ]);
+            assert(b14@ =~= seq![
+                b'X', b'D', b'G', b'_', b'C', b'A', b'C', b'H', b'E', b'_', b'H', b'O', b'M', b'E',
+            ]);
+            assert(b15@ =~= seq![
+                b'X', b'D', b'G', b'_', b'D', b'A', b'T', b'A', b'_', b'H', b'O', b'M', b'E',
+            ]);
+            assert(b16@ =~= seq![
+                b'X', b'D', b'G', b'_', b'S', b'T', b'A', b'T', b'E', b'_', b'H', b'O', b'M', b'E',
+            ]);
+            assert(b17@ =~= seq![
+                b'X', b'D', b'G', b'_', b'R', b'U', b'N', b'T', b'I', b'M', b'E', b'_', b'D', b'I',
+                b'R',
+            ]);
+        }
+
+        bytes_eq(bytes, &b0)
+            || bytes_eq(bytes, &b1)
+            || bytes_eq(bytes, &b2)
+            || bytes_eq(bytes, &b3)
+            || bytes_eq(bytes, &b4)
+            || bytes_eq(bytes, &b5)
+            || bytes_eq(bytes, &b6)
+            || bytes_eq(bytes, &b7)
+            || bytes_eq(bytes, &b8)
+            || bytes_eq(bytes, &b9)
+            || bytes_eq(bytes, &b10)
+            || bytes_eq(bytes, &b11)
+            || bytes_eq(bytes, &b12)
+            || bytes_eq(bytes, &b13)
+            || bytes_eq(bytes, &b14)
+            || bytes_eq(bytes, &b15)
+            || bytes_eq(bytes, &b16)
+            || bytes_eq(bytes, &b17)
+    }
+
+    #[expect(
+        clippy::byte_char_slices,
+        reason = "Verus models explicit byte array literals transparently without opaque byte-str axioms"
+    )]
+    fn is_profile_env_bytes(profile: OperationalEnvProfile, bytes: &[u8]) -> (out: bool)
+        ensures
+            out == spec_is_profile_env_name(profile, bytes@),
+    {
+        match profile {
+            OperationalEnvProfile::NetworkProxy => {
+                let p0: [u8; 10] = [b'H', b'T', b'T', b'P', b'_', b'P', b'R', b'O', b'X', b'Y'];
+                let p1: [u8; 10] = [b'h', b't', b't', b'p', b'_', b'p', b'r', b'o', b'x', b'y'];
+                let p2: [u8; 11] =
+                    [b'H', b'T', b'T', b'P', b'S', b'_', b'P', b'R', b'O', b'X', b'Y'];
+                let p3: [u8; 11] =
+                    [b'h', b't', b't', b'p', b's', b'_', b'p', b'r', b'o', b'x', b'y'];
+                let p4: [u8; 9] = [b'A', b'L', b'L', b'_', b'P', b'R', b'O', b'X', b'Y'];
+                let p5: [u8; 9] = [b'a', b'l', b'l', b'_', b'p', b'r', b'o', b'x', b'y'];
+                let p6: [u8; 8] = [b'N', b'O', b'_', b'P', b'R', b'O', b'X', b'Y'];
+                let p7: [u8; 8] = [b'n', b'o', b'_', b'p', b'r', b'o', b'x', b'y'];
+                proof {
+                    assert(p0@ =~= seq![b'H', b'T', b'T', b'P', b'_', b'P', b'R', b'O', b'X', b'Y']);
+                    assert(p1@ =~= seq![b'h', b't', b't', b'p', b'_', b'p', b'r', b'o', b'x', b'y']);
+                    assert(p2@ =~= seq![
+                        b'H', b'T', b'T', b'P', b'S', b'_', b'P', b'R', b'O', b'X', b'Y',
+                    ]);
+                    assert(p3@ =~= seq![
+                        b'h', b't', b't', b'p', b's', b'_', b'p', b'r', b'o', b'x', b'y',
+                    ]);
+                    assert(p4@ =~= seq![b'A', b'L', b'L', b'_', b'P', b'R', b'O', b'X', b'Y']);
+                    assert(p5@ =~= seq![b'a', b'l', b'l', b'_', b'p', b'r', b'o', b'x', b'y']);
+                    assert(p6@ =~= seq![b'N', b'O', b'_', b'P', b'R', b'O', b'X', b'Y']);
+                    assert(p7@ =~= seq![b'n', b'o', b'_', b'p', b'r', b'o', b'x', b'y']);
+                }
+                bytes_eq(bytes, &p0)
+                    || bytes_eq(bytes, &p1)
+                    || bytes_eq(bytes, &p2)
+                    || bytes_eq(bytes, &p3)
+                    || bytes_eq(bytes, &p4)
+                    || bytes_eq(bytes, &p5)
+                    || bytes_eq(bytes, &p6)
+                    || bytes_eq(bytes, &p7)
+            }
+            OperationalEnvProfile::CaBundle => {
+                let c0: [u8; 13] = [
+                    b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'F', b'I', b'L', b'E',
+                ];
+                let c1: [u8; 12] =
+                    [b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'D', b'I', b'R'];
+                let c2: [u8; 14] = [
+                    b'C', b'U', b'R', b'L', b'_', b'C', b'A', b'_', b'B', b'U', b'N', b'D', b'L',
+                    b'E',
+                ];
+                proof {
+                    assert(c0@ =~= seq![
+                        b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'F', b'I', b'L',
+                        b'E',
+                    ]);
+                    assert(c1@ =~= seq![
+                        b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'D', b'I', b'R',
+                    ]);
+                    assert(c2@ =~= seq![
+                        b'C', b'U', b'R', b'L', b'_', b'C', b'A', b'_', b'B', b'U', b'N', b'D',
+                        b'L', b'E',
+                    ]);
+                }
+                bytes_eq(bytes, &c0) || bytes_eq(bytes, &c1) || bytes_eq(bytes, &c2)
+            }
+            OperationalEnvProfile::CodexConfig => {
+                let x0: [u8; 10] = [b'C', b'O', b'D', b'E', b'X', b'_', b'H', b'O', b'M', b'E'];
+                proof {
+                    assert(x0@ =~= seq![b'C', b'O', b'D', b'E', b'X', b'_', b'H', b'O', b'M', b'E']);
+                }
+                bytes_eq(bytes, &x0)
+            }
+        }
+    }
+
+    proof fn lemma_sorted_insert_preserves_order_and_membership(
+        old_views: Seq<Seq<u8>>,
+        new_views: Seq<Seq<u8>>,
+        item: Seq<u8>,
+        idx: int,
+    )
+        requires
+            0 <= idx <= old_views.len(),
+            new_views.len() == old_views.len() + 1,
+            spec_seq_strictly_sorted(old_views),
+            forall|i: int| 0 <= i < idx ==> spec_bytes_lt(#[trigger] old_views[i], item),
+            idx < old_views.len() ==> spec_bytes_lt(item, old_views[idx]),
+            new_views[idx] == item,
+            forall|k: int| 0 <= k < idx ==> (#[trigger] new_views[k]) == old_views[k],
+            forall|k: int| idx < k < new_views.len() ==> (#[trigger] new_views[k]) == old_views[k - 1],
+        ensures
+            !spec_seq_contains_bytes(old_views, item),
+            spec_seq_strictly_sorted(new_views),
+            spec_seq_no_duplicates(new_views),
+            forall|x: Seq<u8>|
+                #[trigger] spec_seq_contains_bytes(new_views, x)
+                    <==> (spec_seq_contains_bytes(old_views, x) || x =~= item),
+    {
+        if spec_seq_contains_bytes(old_views, item) {
+            let p = choose|p: int| 0 <= p < old_views.len() && (#[trigger] old_views[p]) =~= item;
+            if p < idx {
+                assert(spec_bytes_lt(old_views[p], item));
+                lemma_bytes_lt_ne(old_views[p], item);
+            } else if p == idx {
+                assert(spec_bytes_lt(item, old_views[idx]));
+                lemma_bytes_lt_ne(item, old_views[idx]);
+            } else {
+                assert(spec_bytes_lt(old_views[idx], old_views[p]));
+                lemma_bytes_lt_transitive(item, old_views[idx], old_views[p]);
+                lemma_bytes_lt_ne(item, old_views[p]);
+            }
+        }
+
+        assert forall|i: int, j: int|
+            0 <= i < j < new_views.len()
+                implies spec_bytes_lt(#[trigger] new_views[i], #[trigger] new_views[j]) by {
+            if j < idx {
+                assert(new_views[i] == old_views[i]);
+                assert(new_views[j] == old_views[j]);
+            } else if j == idx {
+                assert(new_views[i] == old_views[i]);
+                assert(new_views[j] == item);
+            } else if i == idx {
+                assert(new_views[i] == item);
+                assert(new_views[j] == old_views[j - 1]);
+                if j - 1 > idx {
+                    assert(spec_bytes_lt(old_views[idx], old_views[j - 1]));
+                    lemma_bytes_lt_transitive(item, old_views[idx], old_views[j - 1]);
+                }
+            } else if i < idx {
+                assert(new_views[i] == old_views[i]);
+                assert(new_views[j] == old_views[j - 1]);
+                assert(spec_bytes_lt(old_views[i], old_views[j - 1]));
+            } else {
+                assert(new_views[i] == old_views[i - 1]);
+                assert(new_views[j] == old_views[j - 1]);
+                assert(spec_bytes_lt(old_views[i - 1], old_views[j - 1]));
+            }
+        };
+        lemma_strictly_sorted_implies_no_duplicates(new_views);
+
+        assert forall|x: Seq<u8>|
+            #[trigger] spec_seq_contains_bytes(new_views, x)
+                <==> (spec_seq_contains_bytes(old_views, x) || x =~= item) by {
+            if spec_seq_contains_bytes(new_views, x) {
+                let p = choose|p: int| 0 <= p < new_views.len() && (#[trigger] new_views[p]) =~= x;
+                if p < idx {
+                    assert(old_views[p] =~= x);
+                } else if p == idx {
+                    assert(x =~= item);
+                } else {
+                    assert(old_views[p - 1] =~= x);
+                }
+            }
+            if x =~= item {
+                assert(new_views[idx] =~= x);
+            } else if spec_seq_contains_bytes(old_views, x) {
+                let p = choose|p: int| 0 <= p < old_views.len() && (#[trigger] old_views[p]) =~= x;
+                if p < idx {
+                    assert(new_views[p] =~= x);
+                } else {
+                    assert(new_views[p + 1] =~= x);
+                }
+            }
+        };
+    }
+
+    proof fn lemma_sorted_absent_at_index(
+        views: Seq<Seq<u8>>,
+        item: Seq<u8>,
+        idx: int,
+    )
+        requires
+            0 <= idx <= views.len(),
+            spec_seq_strictly_sorted(views),
+            forall|i: int| 0 <= i < idx ==> spec_bytes_lt(#[trigger] views[i], item),
+            idx < views.len() ==> spec_bytes_lt(item, views[idx]),
+        ensures
+            !spec_seq_contains_bytes(views, item),
+    {
+        if spec_seq_contains_bytes(views, item) {
+            let p = choose|p: int| 0 <= p < views.len() && (#[trigger] views[p]) =~= item;
+            if p < idx {
+                assert(spec_bytes_lt(views[p], item));
+                lemma_bytes_lt_ne(views[p], item);
+            } else if p == idx {
+                assert(spec_bytes_lt(item, views[idx]));
+                lemma_bytes_lt_ne(item, views[idx]);
+            } else {
+                assert(spec_bytes_lt(views[idx], views[p]));
+                lemma_bytes_lt_transitive(item, views[idx], views[p]);
+                lemma_bytes_lt_ne(item, views[p]);
+            }
+        }
+    }
+
+    proof fn lemma_profile_bit_mask_update(
+        prev_mask: u8,
+        added: OperationalEnvProfile,
+        probe: OperationalEnvProfile,
+    )
+        requires
+            prev_mask <= PROFILE_MASK_ALL,
+        ensures
+            spec_mask_has_profile(prev_mask | spec_profile_bit(added), probe)
+                <==> (spec_mask_has_profile(prev_mask, probe) || probe == added),
+    {
+        let bit = spec_profile_bit(added);
+        let pbit = spec_profile_bit(probe);
+        assert(((prev_mask | bit) & pbit) != 0 <==> ((prev_mask & pbit) != 0 || (bit & pbit) != 0))
+            by (bit_vector);
+        match (added, probe) {
+            (OperationalEnvProfile::NetworkProxy, OperationalEnvProfile::NetworkProxy)
+            | (OperationalEnvProfile::CaBundle, OperationalEnvProfile::CaBundle)
+            | (OperationalEnvProfile::CodexConfig, OperationalEnvProfile::CodexConfig) => {
+                assert((bit & pbit) != 0) by (bit_vector)
+                    requires
+                        bit == pbit,
+                        bit == 1u8 || bit == 2u8 || bit == 4u8,
+                ;
+            }
+            _ => {
+                assert((bit & pbit) == 0) by (bit_vector)
+                    requires
+                        bit != pbit,
+                        bit == 1u8 || bit == 2u8 || bit == 4u8,
+                        pbit == 1u8 || pbit == 2u8 || pbit == 4u8,
+                ;
+            }
+        }
+    }
+
+    fn insert_at_sorted_operational(
+        list: &mut Vec<OperationalEnvVarName>,
+        idx: usize,
+        item: OperationalEnvVarName,
+    )
+        requires
+            0 <= idx <= old(list)@.len(),
+            old(list)@.len() < MAX_OPERATIONAL_ENV_VARS,
+            spec_is_valid_posix_env_name(item@),
+            !spec_is_secret_like_bytes(item@),
+            spec_seq_strictly_sorted(spec_operational_var_views(old(list)@)),
             forall|i: int|
-                0 <= i < out@.len()
-                    ==> spec_is_valid_posix_env_name((#[trigger] out@[i])@)
-                        && !spec_is_secret_like_bytes(out@[i]@),
+                0 <= i < idx
+                    ==> spec_bytes_lt((#[trigger] old(list)@[i])@, item@),
+            (idx as int) < old(list)@.len() ==> spec_bytes_lt(item@, old(list)@[idx as int]@),
+            forall|i: int|
+                0 <= i < old(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] old(list)@[i])@)
+                        && !spec_is_secret_like_bytes(old(list)@[i]@),
+        ensures
+            final(list)@.len() == old(list)@.len() + 1,
+            final(list)@.len() <= MAX_OPERATIONAL_ENV_VARS,
+            !spec_seq_contains_bytes(spec_operational_var_views(old(list)@), item@),
+            spec_seq_strictly_sorted(spec_operational_var_views(final(list)@)),
+            spec_seq_no_duplicates(spec_operational_var_views(final(list)@)),
+            forall|x: Seq<u8>|
+                #[trigger] spec_seq_contains_bytes(
+                    spec_operational_var_views(final(list)@),
+                    x,
+                ) <==> (
+                    spec_seq_contains_bytes(spec_operational_var_views(old(list)@), x)
+                        || x =~= item@
+                ),
+            forall|i: int|
+                0 <= i < final(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] final(list)@[i])@)
+                        && !spec_is_secret_like_bytes(final(list)@[i]@),
+    {
+        list.insert(idx, item);
+        proof {
+            let old_views = spec_operational_var_views(old(list)@);
+            let new_views = spec_operational_var_views(list@);
+            assert(new_views.len() == old_views.len() + 1);
+            assert(new_views[idx as int] == item@);
+            assert forall|i: int| 0 <= i < idx as int implies spec_bytes_lt(
+                #[trigger] old_views[i],
+                item@,
+            ) by {
+                assert(old_views[i] == old(list)@[i]@);
+            };
+            assert forall|k: int| 0 <= k < idx as int implies (#[trigger] new_views[k])
+                == old_views[k] by {
+                assert(list@[k] == old(list)@[k]);
+            };
+            assert forall|k: int| (idx as int) < k < new_views.len() implies (#[trigger] new_views[k])
+                == old_views[k - 1] by {
+                assert(list@[k] == old(list)@[k - 1]);
+            };
+            lemma_sorted_insert_preserves_order_and_membership(
+                old_views,
+                new_views,
+                item@,
+                idx as int,
+            );
+        }
+    }
+
+    fn insert_at_sorted_secret(
+        list: &mut Vec<SecretEnvVarName>,
+        idx: usize,
+        item: SecretEnvVarName,
+    )
+        requires
+            0 <= idx <= old(list)@.len(),
+            old(list)@.len() < MAX_SECRET_ENV_VARS,
+            spec_is_valid_posix_env_name(item@),
+            spec_seq_strictly_sorted(spec_secret_var_views(old(list)@)),
+            forall|i: int|
+                0 <= i < idx
+                    ==> spec_bytes_lt((#[trigger] old(list)@[i])@, item@),
+            (idx as int) < old(list)@.len() ==> spec_bytes_lt(item@, old(list)@[idx as int]@),
+            forall|i: int|
+                0 <= i < old(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] old(list)@[i])@),
+        ensures
+            final(list)@.len() == old(list)@.len() + 1,
+            final(list)@.len() <= MAX_SECRET_ENV_VARS,
+            !spec_seq_contains_bytes(spec_secret_var_views(old(list)@), item@),
+            spec_seq_strictly_sorted(spec_secret_var_views(final(list)@)),
+            spec_seq_no_duplicates(spec_secret_var_views(final(list)@)),
+            forall|x: Seq<u8>|
+                #[trigger] spec_seq_contains_bytes(spec_secret_var_views(final(list)@), x) <==> (
+                    spec_seq_contains_bytes(spec_secret_var_views(old(list)@), x) || x =~= item@
+                ),
+            forall|i: int|
+                0 <= i < final(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] final(list)@[i])@),
+    {
+        list.insert(idx, item);
+        proof {
+            let old_views = spec_secret_var_views(old(list)@);
+            let new_views = spec_secret_var_views(list@);
+            assert(new_views.len() == old_views.len() + 1);
+            assert(new_views[idx as int] == item@);
+            assert forall|i: int| 0 <= i < idx as int implies spec_bytes_lt(
+                #[trigger] old_views[i],
+                item@,
+            ) by {
+                assert(old_views[i] == old(list)@[i]@);
+            };
+            assert forall|k: int| 0 <= k < idx as int implies (#[trigger] new_views[k])
+                == old_views[k] by {
+                assert(list@[k] == old(list)@[k]);
+            };
+            assert forall|k: int| (idx as int) < k < new_views.len() implies (#[trigger] new_views[k])
+                == old_views[k - 1] by {
+                assert(list@[k] == old(list)@[k - 1]);
+            };
+            lemma_sorted_insert_preserves_order_and_membership(
+                old_views,
+                new_views,
+                item@,
+                idx as int,
+            );
+        }
+    }
+
+    fn insert_sorted_unique_operational(
+        list: &mut Vec<OperationalEnvVarName>,
+        item: OperationalEnvVarName,
+    )
+        requires
+            old(list)@.len() < MAX_OPERATIONAL_ENV_VARS,
+            spec_seq_strictly_sorted(spec_operational_var_views(old(list)@)),
+            forall|i: int|
+                0 <= i < old(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] old(list)@[i])@)
+                        && !spec_is_secret_like_bytes(old(list)@[i]@),
+        ensures
+            final(list)@.len() <= old(list)@.len() + 1,
+            final(list)@.len() <= MAX_OPERATIONAL_ENV_VARS,
+            spec_seq_strictly_sorted(spec_operational_var_views(final(list)@)),
+            spec_seq_no_duplicates(spec_operational_var_views(final(list)@)),
+            forall|x: Seq<u8>|
+                #[trigger] spec_seq_contains_bytes(
+                    spec_operational_var_views(final(list)@),
+                    x,
+                ) <==> (
+                    spec_seq_contains_bytes(spec_operational_var_views(old(list)@), x)
+                        || x =~= item@
+                ),
+            spec_seq_contains_bytes(spec_operational_var_views(old(list)@), item@)
+                ==> spec_operational_var_views(final(list)@)
+                    =~= spec_operational_var_views(old(list)@),
+            !spec_seq_contains_bytes(spec_operational_var_views(old(list)@), item@)
+                ==> final(list)@.len() == old(list)@.len() + 1,
+            forall|i: int|
+                0 <= i < final(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] final(list)@[i])@)
+                        && !spec_is_secret_like_bytes(final(list)@[i]@),
     {
         proof {
             vstd::prelude::use_type_invariant(&item);
@@ -1080,39 +1728,70 @@ verin::verus! {
         while idx < list.len()
             invariant
                 0 <= idx <= list@.len(),
+                list@ == old(list)@,
                 list@.len() < MAX_OPERATIONAL_ENV_VARS,
+                spec_seq_strictly_sorted(spec_operational_var_views(list@)),
+                forall|i: int| 0 <= i < idx ==> spec_bytes_lt((#[trigger] list@[i])@, item@),
                 forall|i: int|
                     0 <= i < list@.len()
                         ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@)
                             && !spec_is_secret_like_bytes(list@[i]@),
+            ensures
+                (idx as int) < list@.len() ==> spec_bytes_lt(item@, list@[idx as int]@),
             decreases list@.len() - idx,
         {
-            let ord = cmp_bytes_lex(list[idx].as_str().as_bytes(), item.as_str().as_bytes());
+            let entry_bytes = list[idx].as_str().as_bytes();
+            let item_bytes = item.as_str().as_bytes();
+            let ord = cmp_bytes_lex(entry_bytes, item_bytes);
             if ord == 0 {
-                return list;
+                proof {
+                    let views = spec_operational_var_views(list@);
+                    assert(views[idx as int] =~= item@);
+                    assert(spec_seq_contains_bytes(views, item@));
+                    lemma_strictly_sorted_implies_no_duplicates(views);
+                }
+                return;
             }
             if ord > 0 {
+                proof {
+                    assert(spec_bytes_lt(item@, list@[idx as int]@));
+                }
                 break;
+            }
+            proof {
+                assert(spec_bytes_lt(list@[idx as int]@, item@));
             }
             idx += 1;
         }
-        list.insert(idx, item);
-        list
+        insert_at_sorted_operational(list, idx, item);
     }
 
     fn insert_sorted_unique_secret(
-        mut list: Vec<SecretEnvVarName>,
+        list: &mut Vec<SecretEnvVarName>,
         item: SecretEnvVarName,
-    ) -> (out: Vec<SecretEnvVarName>)
+    )
         requires
-            list@.len() < MAX_SECRET_ENV_VARS,
+            old(list)@.len() < MAX_SECRET_ENV_VARS,
+            spec_seq_strictly_sorted(spec_secret_var_views(old(list)@)),
             forall|i: int|
-                0 <= i < list@.len() ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@),
+                0 <= i < old(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] old(list)@[i])@),
         ensures
-            out@.len() <= list@.len() + 1,
-            out@.len() <= MAX_SECRET_ENV_VARS,
+            final(list)@.len() <= old(list)@.len() + 1,
+            final(list)@.len() <= MAX_SECRET_ENV_VARS,
+            spec_seq_strictly_sorted(spec_secret_var_views(final(list)@)),
+            spec_seq_no_duplicates(spec_secret_var_views(final(list)@)),
+            forall|x: Seq<u8>|
+                #[trigger] spec_seq_contains_bytes(spec_secret_var_views(final(list)@), x) <==> (
+                    spec_seq_contains_bytes(spec_secret_var_views(old(list)@), x) || x =~= item@
+                ),
+            spec_seq_contains_bytes(spec_secret_var_views(old(list)@), item@)
+                ==> spec_secret_var_views(final(list)@) =~= spec_secret_var_views(old(list)@),
+            !spec_seq_contains_bytes(spec_secret_var_views(old(list)@), item@)
+                ==> final(list)@.len() == old(list)@.len() + 1,
             forall|i: int|
-                0 <= i < out@.len() ==> spec_is_valid_posix_env_name((#[trigger] out@[i])@),
+                0 <= i < final(list)@.len()
+                    ==> spec_is_valid_posix_env_name((#[trigger] final(list)@[i])@),
     {
         proof {
             vstd::prelude::use_type_invariant(&item);
@@ -1121,22 +1800,40 @@ verin::verus! {
         while idx < list.len()
             invariant
                 0 <= idx <= list@.len(),
+                list@ == old(list)@,
                 list@.len() < MAX_SECRET_ENV_VARS,
+                spec_seq_strictly_sorted(spec_secret_var_views(list@)),
+                forall|i: int| 0 <= i < idx ==> spec_bytes_lt((#[trigger] list@[i])@, item@),
                 forall|i: int|
                     0 <= i < list@.len() ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@),
+            ensures
+                (idx as int) < list@.len() ==> spec_bytes_lt(item@, list@[idx as int]@),
             decreases list@.len() - idx,
         {
-            let ord = cmp_bytes_lex(list[idx].as_str().as_bytes(), item.as_str().as_bytes());
+            let entry_bytes = list[idx].as_str().as_bytes();
+            let item_bytes = item.as_str().as_bytes();
+            let ord = cmp_bytes_lex(entry_bytes, item_bytes);
             if ord == 0 {
-                return list;
+                proof {
+                    let views = spec_secret_var_views(list@);
+                    assert(views[idx as int] =~= item@);
+                    assert(spec_seq_contains_bytes(views, item@));
+                    lemma_strictly_sorted_implies_no_duplicates(views);
+                }
+                return;
             }
             if ord > 0 {
+                proof {
+                    assert(spec_bytes_lt(item@, list@[idx as int]@));
+                }
                 break;
+            }
+            proof {
+                assert(spec_bytes_lt(list@[idx as int]@, item@));
             }
             idx += 1;
         }
-        list.insert(idx, item);
-        list
+        insert_at_sorted_secret(list, idx, item);
     }
 
     /// Bounded, validated child-process environment passthrough policy.
@@ -1163,8 +1860,8 @@ verin::verus! {
         closed spec fn view(&self) -> ChildEnvPolicyView {
             ChildEnvPolicyView {
                 profile_mask: self.profile_mask,
-                operational_vars: self.operational_vars@.map_values(|v: OperationalEnvVarName| v@),
-                secret_vars: self.secret_vars@.map_values(|v: SecretEnvVarName| v@),
+                operational_vars: spec_operational_var_views(self.operational_vars@),
+                secret_vars: spec_secret_var_views(self.secret_vars@),
             }
         }
     }
@@ -1201,7 +1898,7 @@ verin::verus! {
 
     /// Proves that any [`ChildEnvPolicy`] without explicit opt-in secrets never
     /// permits a secret-shaped environment variable name.
-    proof fn lemma_operational_only_forbids_secrets(
+    pub proof fn lemma_operational_only_forbids_secrets(
         tracked policy: &ChildEnvPolicy,
         name: Seq<u8>,
     )
@@ -1214,10 +1911,60 @@ verin::verus! {
         lemma_non_secret_layers_forbid_secret(policy, name);
     }
 
-    /// Proves strict per-provider secret isolation: a secret-shaped variable
-    /// explicitly declared on `provider_a` is allowed for `provider_a` and
-    /// forbidden for any sibling `provider_b` that does not declare it.
-    proof fn lemma_per_provider_secret_isolation(
+    /// Proves strict per-provider secret isolation across the full admitted
+    /// [`SecretEnvVarName`] domain (both secret-shaped and custom non-secret-shaped
+    /// valid POSIX names): any admitted secret declared on `provider_a` is
+    /// allowed for `provider_a` and forbidden for any sibling `provider_b` that
+    /// does not independently allow it through baseline, enabled profiles,
+    /// operational variables, or its own `secret_vars`.
+    pub proof fn lemma_per_provider_secret_isolation_full_domain(
+        tracked provider_a: &ChildEnvPolicy,
+        tracked provider_b: &ChildEnvPolicy,
+        secret_name: Seq<u8>,
+    )
+        requires
+            spec_is_valid_posix_env_name(secret_name),
+            spec_seq_contains_bytes(provider_a@.secret_vars, secret_name),
+            !spec_policy_allows_base(secret_name),
+            !spec_policy_allows_profiles(provider_b@.profile_mask, secret_name),
+            !spec_seq_contains_bytes(provider_b@.operational_vars, secret_name),
+            !spec_seq_contains_bytes(provider_b@.secret_vars, secret_name),
+        ensures
+            spec_policy_allows_name(provider_a@, secret_name),
+            !spec_policy_allows_name(provider_b@, secret_name),
+    {
+    }
+
+    /// Proves strict per-provider secret isolation directly over the typed
+    /// [`SecretEnvVarName`] domain: declaring `secret` on `provider_a` allows it
+    /// on `provider_a` and never admits it on a sibling `provider_b` unless
+    /// `provider_b` independently allows `secret` in its own baseline, profiles,
+    /// operational variables, or `secret_vars`.
+    pub proof fn lemma_admitted_secret_non_interference(
+        tracked provider_a: &ChildEnvPolicy,
+        tracked provider_b: &ChildEnvPolicy,
+        tracked secret: &SecretEnvVarName,
+    )
+        requires
+            spec_seq_contains_bytes(provider_a@.secret_vars, secret@),
+            !spec_policy_allows_base(secret@),
+            !spec_policy_allows_profiles(provider_b@.profile_mask, secret@),
+            !spec_seq_contains_bytes(provider_b@.operational_vars, secret@),
+            !spec_seq_contains_bytes(provider_b@.secret_vars, secret@),
+        ensures
+            spec_policy_allows_name(provider_a@, secret@),
+            !spec_policy_allows_name(provider_b@, secret@),
+    {
+        vstd::prelude::use_type_invariant(secret);
+        lemma_per_provider_secret_isolation_full_domain(provider_a, provider_b, secret@);
+    }
+
+    /// Proves unconditional per-provider secret isolation for secret-shaped
+    /// variables: because baseline, profiles, and operational variables can
+    /// never match a secret-shaped name, declaring `secret_name` on `provider_a`
+    /// allows it for `provider_a` and forbids it on any sibling `provider_b`
+    /// whose `secret_vars` omits `secret_name`.
+    pub proof fn lemma_per_provider_secret_isolation(
         tracked provider_a: &ChildEnvPolicy,
         tracked provider_b: &ChildEnvPolicy,
         secret_name: Seq<u8>,
@@ -1230,7 +1977,14 @@ verin::verus! {
             spec_policy_allows_name(provider_a@, secret_name),
             !spec_policy_allows_name(provider_b@, secret_name),
     {
+        vstd::prelude::use_type_invariant(provider_a);
+        let idx = choose|i: int|
+            0 <= i < provider_a@.secret_vars.len()
+                && (#[trigger] provider_a@.secret_vars[i]) =~= secret_name;
+        assert(provider_a@.secret_vars[idx] == provider_a.secret_vars@[idx]@);
+        assert(spec_is_valid_posix_env_name(secret_name));
         lemma_non_secret_layers_forbid_secret(provider_b, secret_name);
+        lemma_per_provider_secret_isolation_full_domain(provider_a, provider_b, secret_name);
     }
 
     impl ChildEnvPolicy {
@@ -1239,6 +1993,12 @@ verin::verus! {
             &&& self.profile_mask <= PROFILE_MASK_ALL
             &&& self.operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS
             &&& self.secret_vars@.len() <= MAX_SECRET_ENV_VARS
+            &&& spec_seq_strictly_sorted(
+                self.operational_vars@.map_values(|v: OperationalEnvVarName| v@),
+            )
+            &&& spec_seq_strictly_sorted(
+                self.secret_vars@.map_values(|v: SecretEnvVarName| v@),
+            )
             &&& forall|i: int|
                 0 <= i < self.operational_vars@.len()
                     ==> spec_is_valid_posix_env_name((#[trigger] self.operational_vars@[i])@)
@@ -1304,6 +2064,9 @@ verin::verus! {
                 out@.profile_mask == (self@.profile_mask | spec_profile_bit(profile)),
                 out@.operational_vars == self@.operational_vars,
                 out@.secret_vars == self@.secret_vars,
+                forall|p: OperationalEnvProfile|
+                    #[trigger] spec_mask_has_profile(out@.profile_mask, p)
+                        <==> (spec_mask_has_profile(self@.profile_mask, p) || p == profile),
         {
             proof {
                 vstd::prelude::use_type_invariant(&self);
@@ -1317,6 +2080,11 @@ verin::verus! {
                         prev <= PROFILE_MASK_ALL,
                         bit <= PROFILE_MASK_ALL,
                 ;
+                assert forall|p: OperationalEnvProfile|
+                    #[trigger] spec_mask_has_profile(mask, p)
+                        <==> (spec_mask_has_profile(prev, p) || p == profile) by {
+                    lemma_profile_bit_mask_update(prev, profile, p);
+                };
             }
             Self {
                 profile_mask: mask,
@@ -1360,9 +2128,13 @@ verin::verus! {
             ensures
                 out@.len() == self@.operational_vars.len(),
                 out@.len() <= MAX_OPERATIONAL_ENV_VARS,
+                out@.map_values(|v: OperationalEnvVarName| v@) =~= self@.operational_vars,
+                spec_seq_strictly_sorted(out@.map_values(|v: OperationalEnvVarName| v@)),
+                spec_seq_no_duplicates(out@.map_values(|v: OperationalEnvVarName| v@)),
         {
             proof {
                 vstd::prelude::use_type_invariant(self);
+                lemma_strictly_sorted_implies_no_duplicates(self@.operational_vars);
             }
             self.operational_vars.as_slice()
         }
@@ -1375,9 +2147,13 @@ verin::verus! {
             ensures
                 out@.len() == self@.secret_vars.len(),
                 out@.len() <= MAX_SECRET_ENV_VARS,
+                out@.map_values(|v: SecretEnvVarName| v@) =~= self@.secret_vars,
+                spec_seq_strictly_sorted(out@.map_values(|v: SecretEnvVarName| v@)),
+                spec_seq_no_duplicates(out@.map_values(|v: SecretEnvVarName| v@)),
         {
             proof {
                 vstd::prelude::use_type_invariant(self);
+                lemma_strictly_sorted_implies_no_duplicates(self@.secret_vars);
             }
             self.secret_vars.as_slice()
         }
@@ -1393,18 +2169,52 @@ verin::verus! {
                 secret_vars@.len() <= MAX_SECRET_ENV_VARS,
             ensures
                 out@.profile_mask <= PROFILE_MASK_ALL,
+                out@.operational_vars.len() <= operational_vars@.len(),
                 out@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS,
+                out@.secret_vars.len() <= secret_vars@.len(),
                 out@.secret_vars.len() <= MAX_SECRET_ENV_VARS,
+                spec_seq_strictly_sorted(out@.operational_vars),
+                spec_seq_no_duplicates(out@.operational_vars),
+                spec_seq_strictly_sorted(out@.secret_vars),
+                spec_seq_no_duplicates(out@.secret_vars),
+                forall|p: OperationalEnvProfile|
+                    #[trigger] spec_mask_has_profile(out@.profile_mask, p)
+                        <==> spec_profile_list_contains(profiles@, p),
+                forall|x: Seq<u8>|
+                    #[trigger] spec_seq_contains_bytes(out@.operational_vars, x)
+                        <==> spec_seq_contains_bytes(
+                            spec_operational_var_views(operational_vars@),
+                            x,
+                        ),
+                forall|x: Seq<u8>|
+                    #[trigger] spec_seq_contains_bytes(out@.secret_vars, x)
+                        <==> spec_seq_contains_bytes(spec_secret_var_views(secret_vars@), x),
         {
             let mut mask: u8 = 0;
             let mut p_idx: usize = 0;
+            proof {
+                assert((0u8 & 1u8) == 0u8 && (0u8 & 2u8) == 0u8 && (0u8 & 4u8) == 0u8)
+                    by (bit_vector);
+                assert forall|p: OperationalEnvProfile|
+                    !#[trigger] spec_mask_has_profile(0u8, p) by {
+                    match p {
+                        OperationalEnvProfile::NetworkProxy => {}
+                        OperationalEnvProfile::CaBundle => {}
+                        OperationalEnvProfile::CodexConfig => {}
+                    }
+                };
+            }
             while p_idx < profiles.len()
                 invariant
                     0 <= p_idx <= profiles@.len(),
                     mask <= PROFILE_MASK_ALL,
+                    forall|p: OperationalEnvProfile|
+                        #[trigger] spec_mask_has_profile(mask, p)
+                            <==> exists|i: int| 0 <= i < p_idx && (#[trigger] profiles@[i]) == p,
                 decreases profiles@.len() - p_idx,
             {
-                let bit = profile_bit(profiles[p_idx]);
+                let added = profiles[p_idx];
+                let bit = profile_bit(added);
                 let next_mask = mask | bit;
                 proof {
                     assert((mask | bit) <= PROFILE_MASK_ALL) by (bit_vector)
@@ -1412,6 +2222,30 @@ verin::verus! {
                             mask <= PROFILE_MASK_ALL,
                             bit <= PROFILE_MASK_ALL,
                     ;
+                    assert forall|p: OperationalEnvProfile|
+                        #[trigger] spec_mask_has_profile(next_mask, p)
+                            <==> exists|i: int|
+                                0 <= i < (p_idx + 1) && (#[trigger] profiles@[i]) == p by {
+                        lemma_profile_bit_mask_update(mask, added, p);
+                        if spec_mask_has_profile(next_mask, p) {
+                            if p == added {
+                                assert(profiles@[p_idx as int] == p);
+                            } else {
+                                let i = choose|i: int|
+                                    0 <= i < p_idx && (#[trigger] profiles@[i]) == p;
+                                assert(0 <= i < (p_idx + 1) && profiles@[i] == p);
+                            }
+                        }
+                        if exists|i: int| 0 <= i < (p_idx + 1) && (#[trigger] profiles@[i]) == p {
+                            let i = choose|i: int|
+                                0 <= i < (p_idx + 1) && (#[trigger] profiles@[i]) == p;
+                            if i == p_idx as int {
+                                assert(p == added);
+                            } else {
+                                assert(0 <= i < p_idx && profiles@[i] == p);
+                            }
+                        }
+                    };
                 }
                 mask = next_mask;
                 p_idx += 1;
@@ -1425,16 +2259,67 @@ verin::verus! {
             )]
             loop
                 invariant
-                    op_out@.len() + op_in@.len() <= MAX_OPERATIONAL_ENV_VARS,
+                    op_in@.len() <= operational_vars@.len(),
+                    op_in@ =~= operational_vars@.subrange(0, op_in@.len() as int),
+                    op_out@.len() + op_in@.len() <= operational_vars@.len(),
+                    operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS,
+                    spec_seq_strictly_sorted(spec_operational_var_views(op_out@)),
+                    forall|x: Seq<u8>|
+                        #[trigger] spec_seq_contains_bytes(
+                            spec_operational_var_views(op_out@),
+                            x,
+                        ) <==> spec_seq_contains_bytes(
+                            spec_operational_var_views(
+                                operational_vars@
+                                    .subrange(op_in@.len() as int, operational_vars@.len() as int),
+                            ),
+                            x,
+                        ),
                     forall|i: int|
                         0 <= i < op_out@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] op_out@[i])@)
                                 && !spec_is_secret_like_bytes(op_out@[i]@),
+                ensures
+                    op_in@.len() == 0,
                 decreases op_in@.len(),
             {
                 match op_in.pop() {
                     Some(var) => {
-                        op_out = insert_sorted_unique_operational(op_out, var);
+                        insert_sorted_unique_operational(&mut op_out, var);
+                        proof {
+                            let rest_len = op_in@.len() as int;
+                            let total_len = operational_vars@.len() as int;
+                            let prev_suffix = operational_vars@
+                                .subrange(rest_len + 1, total_len)
+                                .map_values(|v: OperationalEnvVarName| v@);
+                            let next_suffix = operational_vars@
+                                .subrange(rest_len, total_len)
+                                .map_values(|v: OperationalEnvVarName| v@);
+                            assert(op_in@ =~= operational_vars@.subrange(0, rest_len));
+                            assert(operational_vars@[rest_len] == var);
+                            assert forall|x: Seq<u8>|
+                                #[trigger] spec_seq_contains_bytes(next_suffix, x)
+                                    <==> (spec_seq_contains_bytes(prev_suffix, x) || x =~= var@) by {
+                                if spec_seq_contains_bytes(next_suffix, x) {
+                                    let idx = choose|i: int|
+                                        0 <= i < next_suffix.len()
+                                            && (#[trigger] next_suffix[i]) =~= x;
+                                    if idx == 0 {
+                                        assert(x =~= var@);
+                                    } else {
+                                        assert(prev_suffix[idx - 1] =~= x);
+                                    }
+                                }
+                                if x =~= var@ {
+                                    assert(next_suffix[0] =~= x);
+                                } else if spec_seq_contains_bytes(prev_suffix, x) {
+                                    let idx = choose|i: int|
+                                        0 <= i < prev_suffix.len()
+                                            && (#[trigger] prev_suffix[i]) =~= x;
+                                    assert(next_suffix[idx + 1] =~= x);
+                                }
+                            };
+                        }
                     }
                     None => break,
                 }
@@ -1448,18 +2333,104 @@ verin::verus! {
             )]
             loop
                 invariant
-                    sec_out@.len() + sec_in@.len() <= MAX_SECRET_ENV_VARS,
+                    sec_in@.len() <= secret_vars@.len(),
+                    sec_in@ =~= secret_vars@.subrange(0, sec_in@.len() as int),
+                    sec_out@.len() + sec_in@.len() <= secret_vars@.len(),
+                    secret_vars@.len() <= MAX_SECRET_ENV_VARS,
+                    spec_seq_strictly_sorted(spec_secret_var_views(sec_out@)),
+                    forall|x: Seq<u8>|
+                        #[trigger] spec_seq_contains_bytes(
+                            spec_secret_var_views(sec_out@),
+                            x,
+                        ) <==> spec_seq_contains_bytes(
+                            spec_secret_var_views(
+                                secret_vars@
+                                    .subrange(sec_in@.len() as int, secret_vars@.len() as int),
+                            ),
+                            x,
+                        ),
                     forall|i: int|
                         0 <= i < sec_out@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] sec_out@[i])@),
+                ensures
+                    sec_in@.len() == 0,
                 decreases sec_in@.len(),
             {
                 match sec_in.pop() {
                     Some(var) => {
-                        sec_out = insert_sorted_unique_secret(sec_out, var);
+                        insert_sorted_unique_secret(&mut sec_out, var);
+                        proof {
+                            let rest_len = sec_in@.len() as int;
+                            let total_len = secret_vars@.len() as int;
+                            let prev_suffix = secret_vars@
+                                .subrange(rest_len + 1, total_len)
+                                .map_values(|v: SecretEnvVarName| v@);
+                            let next_suffix = secret_vars@
+                                .subrange(rest_len, total_len)
+                                .map_values(|v: SecretEnvVarName| v@);
+                            assert(sec_in@ =~= secret_vars@.subrange(0, rest_len));
+                            assert(secret_vars@[rest_len] == var);
+                            assert forall|x: Seq<u8>|
+                                #[trigger] spec_seq_contains_bytes(next_suffix, x)
+                                    <==> (spec_seq_contains_bytes(prev_suffix, x) || x =~= var@) by {
+                                if spec_seq_contains_bytes(next_suffix, x) {
+                                    let idx = choose|i: int|
+                                        0 <= i < next_suffix.len()
+                                            && (#[trigger] next_suffix[i]) =~= x;
+                                    if idx == 0 {
+                                        assert(x =~= var@);
+                                    } else {
+                                        assert(prev_suffix[idx - 1] =~= x);
+                                    }
+                                }
+                                if x =~= var@ {
+                                    assert(next_suffix[0] =~= x);
+                                } else if spec_seq_contains_bytes(prev_suffix, x) {
+                                    let idx = choose|i: int|
+                                        0 <= i < prev_suffix.len()
+                                            && (#[trigger] prev_suffix[i]) =~= x;
+                                    assert(next_suffix[idx + 1] =~= x);
+                                }
+                            };
+                        }
                     }
                     None => break,
                 }
+            }
+
+            proof {
+                assert(
+                    operational_vars@.subrange(0, operational_vars@.len() as int)
+                        =~= operational_vars@
+                );
+                assert(
+                    secret_vars@.subrange(0, secret_vars@.len() as int) =~= secret_vars@
+                );
+                let op_views = spec_operational_var_views(op_out@);
+                let sec_views = spec_secret_var_views(sec_out@);
+                assert forall|x: Seq<u8>|
+                    #[trigger] spec_seq_contains_bytes(op_views, x)
+                        <==> spec_seq_contains_bytes(
+                            spec_operational_var_views(operational_vars@),
+                            x,
+                        ) by {
+                    assert(
+                        spec_operational_var_views(
+                            operational_vars@.subrange(0, operational_vars@.len() as int),
+                        ) =~= spec_operational_var_views(operational_vars@)
+                    );
+                };
+                assert forall|x: Seq<u8>|
+                    #[trigger] spec_seq_contains_bytes(sec_views, x)
+                        <==> spec_seq_contains_bytes(spec_secret_var_views(secret_vars@), x) by {
+                    assert(
+                        spec_secret_var_views(
+                            secret_vars@.subrange(0, secret_vars@.len() as int),
+                        ) =~= spec_secret_var_views(secret_vars@)
+                    );
+                };
+                lemma_strictly_sorted_implies_no_duplicates(op_views);
+                lemma_strictly_sorted_implies_no_duplicates(sec_views);
             }
 
             Self {
@@ -1477,18 +2448,47 @@ verin::verus! {
             ensures
                 match out {
                     Ok(policy) => {
+                        &&& profiles@.len() <= MAX_OPERATIONAL_ENV_PROFILES
+                        &&& operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS
+                        &&& secret_vars@.len() <= MAX_SECRET_ENV_VARS
                         &&& policy@.profile_mask <= PROFILE_MASK_ALL
+                        &&& policy@.operational_vars.len() <= operational_vars@.len()
                         &&& policy@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS
+                        &&& policy@.secret_vars.len() <= secret_vars@.len()
                         &&& policy@.secret_vars.len() <= MAX_SECRET_ENV_VARS
+                        &&& spec_seq_strictly_sorted(policy@.operational_vars)
+                        &&& spec_seq_no_duplicates(policy@.operational_vars)
+                        &&& spec_seq_strictly_sorted(policy@.secret_vars)
+                        &&& spec_seq_no_duplicates(policy@.secret_vars)
+                        &&& forall|p: OperationalEnvProfile|
+                            #[trigger] spec_mask_has_profile(policy@.profile_mask, p)
+                                <==> spec_profile_list_contains(profiles@, p)
+                        &&& forall|x: Seq<u8>|
+                            #[trigger] spec_seq_contains_bytes(policy@.operational_vars, x)
+                                <==> spec_seq_contains_bytes(
+                                    spec_operational_var_views(operational_vars@),
+                                    x,
+                                )
+                        &&& forall|x: Seq<u8>|
+                            #[trigger] spec_seq_contains_bytes(policy@.secret_vars, x)
+                                <==> spec_seq_contains_bytes(
+                                    spec_secret_var_views(secret_vars@),
+                                    x,
+                                )
                     }
                     Err(ChildEnvPolicyError::TooManyProfiles { actual }) => {
                         actual == profiles@.len() && actual > MAX_OPERATIONAL_ENV_PROFILES
                     }
                     Err(ChildEnvPolicyError::TooManyOperationalVars { actual }) => {
-                        actual == operational_vars@.len() && actual > MAX_OPERATIONAL_ENV_VARS
+                        profiles@.len() <= MAX_OPERATIONAL_ENV_PROFILES
+                            && actual == operational_vars@.len()
+                            && actual > MAX_OPERATIONAL_ENV_VARS
                     }
                     Err(ChildEnvPolicyError::TooManySecretVars { actual }) => {
-                        actual == secret_vars@.len() && actual > MAX_SECRET_ENV_VARS
+                        profiles@.len() <= MAX_OPERATIONAL_ENV_PROFILES
+                            && operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS
+                            && actual == secret_vars@.len()
+                            && actual > MAX_SECRET_ENV_VARS
                     }
                 },
         {
@@ -1516,9 +2516,23 @@ verin::verus! {
                         &&& policy@.profile_mask == self@.profile_mask
                         &&& policy@.secret_vars == self@.secret_vars
                         &&& policy@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS
+                        &&& spec_seq_strictly_sorted(policy@.operational_vars)
+                        &&& spec_seq_no_duplicates(policy@.operational_vars)
+                        &&& forall|x: Seq<u8>|
+                            #[trigger] spec_seq_contains_bytes(policy@.operational_vars, x)
+                                <==> (
+                                    spec_seq_contains_bytes(self@.operational_vars, x)
+                                        || x =~= var@
+                                )
+                        &&& spec_seq_contains_bytes(self@.operational_vars, var@)
+                            ==> policy@.operational_vars =~= self@.operational_vars
+                        &&& !spec_seq_contains_bytes(self@.operational_vars, var@)
+                            ==> policy@.operational_vars.len() == self@.operational_vars.len() + 1
                     }
                     Err(ChildEnvPolicyError::TooManyOperationalVars { actual }) => {
                         actual == MAX_OPERATIONAL_ENV_VARS + 1
+                            && self@.operational_vars.len() == MAX_OPERATIONAL_ENV_VARS
+                            && !spec_seq_contains_bytes(self@.operational_vars, var@)
                     }
                     Err(_) => false,
                 },
@@ -1535,8 +2549,12 @@ verin::verus! {
                     profile_mask == self@.profile_mask,
                     profile_mask <= PROFILE_MASK_ALL,
                     list@.len() <= MAX_OPERATIONAL_ENV_VARS,
+                    list@.map_values(|v: OperationalEnvVarName| v@) == self@.operational_vars,
+                    spec_seq_strictly_sorted(self@.operational_vars),
+                    forall|i: int| 0 <= i < idx ==> spec_bytes_lt((#[trigger] list@[i])@, var@),
                     secret_vars@.len() <= MAX_SECRET_ENV_VARS,
                     secret_vars@.map_values(|v: SecretEnvVarName| v@) == self@.secret_vars,
+                    spec_seq_strictly_sorted(secret_vars@.map_values(|v: SecretEnvVarName| v@)),
                     forall|i: int|
                         0 <= i < list@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@)
@@ -1544,10 +2562,19 @@ verin::verus! {
                     forall|i: int|
                         0 <= i < secret_vars@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] secret_vars@[i])@),
+                ensures
+                    (idx as int) < list@.len() ==> spec_bytes_lt(var@, list@[idx as int]@),
                 decreases list@.len() - idx,
             {
-                let ord = cmp_bytes_lex(list[idx].as_str().as_bytes(), var.as_str().as_bytes());
+                let entry_bytes = list[idx].as_str().as_bytes();
+                let var_bytes = var.as_str().as_bytes();
+                let ord = cmp_bytes_lex(entry_bytes, var_bytes);
                 if ord == 0 {
+                    proof {
+                        assert(self@.operational_vars[idx as int] =~= var@);
+                        assert(spec_seq_contains_bytes(self@.operational_vars, var@));
+                        lemma_strictly_sorted_implies_no_duplicates(self@.operational_vars);
+                    }
                     return Ok(Self {
                         profile_mask,
                         operational_vars: list,
@@ -1555,16 +2582,34 @@ verin::verus! {
                     });
                 }
                 if ord > 0 {
+                    proof {
+                        assert(spec_bytes_lt(var@, list@[idx as int]@));
+                    }
                     break;
                 }
+                proof {
+                    assert(spec_bytes_lt(list@[idx as int]@, var@));
+                }
                 idx += 1;
+            }
+            proof {
+                assert forall|i: int| 0 <= i < idx as int implies spec_bytes_lt(
+                    #[trigger] self@.operational_vars[i],
+                    var@,
+                ) by {
+                    assert(self@.operational_vars[i] == list@[i]@);
+                };
+                if (idx as int) < self@.operational_vars.len() {
+                    assert(self@.operational_vars[idx as int] == list@[idx as int]@);
+                }
+                lemma_sorted_absent_at_index(self@.operational_vars, var@, idx as int);
             }
             if list.len() == MAX_OPERATIONAL_ENV_VARS {
                 return Err(ChildEnvPolicyError::TooManyOperationalVars {
                     actual: MAX_OPERATIONAL_ENV_VARS + 1,
                 });
             }
-            list.insert(idx, var);
+            insert_at_sorted_operational(&mut list, idx, var);
             Ok(Self { profile_mask, operational_vars: list, secret_vars })
         }
 
@@ -1578,9 +2623,23 @@ verin::verus! {
                         &&& policy@.profile_mask == self@.profile_mask
                         &&& policy@.operational_vars == self@.operational_vars
                         &&& policy@.secret_vars.len() <= MAX_SECRET_ENV_VARS
+                        &&& spec_seq_strictly_sorted(policy@.secret_vars)
+                        &&& spec_seq_no_duplicates(policy@.secret_vars)
+                        &&& forall|x: Seq<u8>|
+                            #[trigger] spec_seq_contains_bytes(policy@.secret_vars, x)
+                                <==> (
+                                    spec_seq_contains_bytes(self@.secret_vars, x)
+                                        || x =~= var@
+                                )
+                        &&& spec_seq_contains_bytes(self@.secret_vars, var@)
+                            ==> policy@.secret_vars =~= self@.secret_vars
+                        &&& !spec_seq_contains_bytes(self@.secret_vars, var@)
+                            ==> policy@.secret_vars.len() == self@.secret_vars.len() + 1
                     }
                     Err(ChildEnvPolicyError::TooManySecretVars { actual }) => {
                         actual == MAX_SECRET_ENV_VARS + 1
+                            && self@.secret_vars.len() == MAX_SECRET_ENV_VARS
+                            && !spec_seq_contains_bytes(self@.secret_vars, var@)
                     }
                     Err(_) => false,
                 },
@@ -1599,7 +2658,13 @@ verin::verus! {
                     operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS,
                     operational_vars@.map_values(|v: OperationalEnvVarName| v@)
                         == self@.operational_vars,
+                    spec_seq_strictly_sorted(
+                        operational_vars@.map_values(|v: OperationalEnvVarName| v@),
+                    ),
                     list@.len() <= MAX_SECRET_ENV_VARS,
+                    list@.map_values(|v: SecretEnvVarName| v@) == self@.secret_vars,
+                    spec_seq_strictly_sorted(self@.secret_vars),
+                    forall|i: int| 0 <= i < idx ==> spec_bytes_lt((#[trigger] list@[i])@, var@),
                     forall|i: int|
                         0 <= i < operational_vars@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] operational_vars@[i])@)
@@ -1607,10 +2672,19 @@ verin::verus! {
                     forall|i: int|
                         0 <= i < list@.len()
                             ==> spec_is_valid_posix_env_name((#[trigger] list@[i])@),
+                ensures
+                    (idx as int) < list@.len() ==> spec_bytes_lt(var@, list@[idx as int]@),
                 decreases list@.len() - idx,
             {
-                let ord = cmp_bytes_lex(list[idx].as_str().as_bytes(), var.as_str().as_bytes());
+                let entry_bytes = list[idx].as_str().as_bytes();
+                let var_bytes = var.as_str().as_bytes();
+                let ord = cmp_bytes_lex(entry_bytes, var_bytes);
                 if ord == 0 {
+                    proof {
+                        assert(self@.secret_vars[idx as int] =~= var@);
+                        assert(spec_seq_contains_bytes(self@.secret_vars, var@));
+                        lemma_strictly_sorted_implies_no_duplicates(self@.secret_vars);
+                    }
                     return Ok(Self {
                         profile_mask,
                         operational_vars,
@@ -1618,16 +2692,34 @@ verin::verus! {
                     });
                 }
                 if ord > 0 {
+                    proof {
+                        assert(spec_bytes_lt(var@, list@[idx as int]@));
+                    }
                     break;
                 }
+                proof {
+                    assert(spec_bytes_lt(list@[idx as int]@, var@));
+                }
                 idx += 1;
+            }
+            proof {
+                assert forall|i: int| 0 <= i < idx as int implies spec_bytes_lt(
+                    #[trigger] self@.secret_vars[i],
+                    var@,
+                ) by {
+                    assert(self@.secret_vars[i] == list@[i]@);
+                };
+                if (idx as int) < self@.secret_vars.len() {
+                    assert(self@.secret_vars[idx as int] == list@[idx as int]@);
+                }
+                lemma_sorted_absent_at_index(self@.secret_vars, var@, idx as int);
             }
             if list.len() == MAX_SECRET_ENV_VARS {
                 return Err(ChildEnvPolicyError::TooManySecretVars {
                     actual: MAX_SECRET_ENV_VARS + 1,
                 });
             }
-            list.insert(idx, var);
+            insert_at_sorted_secret(&mut list, idx, var);
             Ok(Self { profile_mask, operational_vars, secret_vars: list })
         }
 
@@ -1691,6 +2783,49 @@ verin::verus! {
                 idx += 1;
             }
             false
+        }
+
+        fn allows_bytes(&self, bytes: &[u8]) -> (out: bool)
+            ensures
+                out == spec_policy_allows_name(self@, bytes@),
+        {
+            if is_base_env_bytes(bytes) {
+                return true;
+            }
+            if self.has_profile(OperationalEnvProfile::NetworkProxy)
+                && is_profile_env_bytes(OperationalEnvProfile::NetworkProxy, bytes)
+            {
+                return true;
+            }
+            if self.has_profile(OperationalEnvProfile::CaBundle)
+                && is_profile_env_bytes(OperationalEnvProfile::CaBundle, bytes)
+            {
+                return true;
+            }
+            if self.has_profile(OperationalEnvProfile::CodexConfig)
+                && is_profile_env_bytes(OperationalEnvProfile::CodexConfig, bytes)
+            {
+                return true;
+            }
+            self.contains_operational_bytes(bytes) || self.contains_secret_bytes(bytes)
+        }
+
+        fn allows_env_var_verified(&self, name: &EnvVarName) -> (out: bool)
+            ensures
+                out == spec_policy_allows_name(self@, name@),
+        {
+            let bytes = name.as_str().as_bytes();
+            proof {
+                assert(bytes@ == name@);
+            }
+            self.allows_bytes(bytes)
+        }
+
+        fn allows_raw_name_verified(&self, name: &str) -> (out: bool)
+            ensures
+                out == spec_policy_allows_name(self@, vstd::utf8::encode_utf8(name@)),
+        {
+            self.allows_bytes(name.as_bytes())
         }
     }
 }
@@ -2009,23 +3144,14 @@ impl ChildEnvPolicy {
     /// explicit opt-in secret variables).
     #[must_use]
     pub fn allows_env_var(&self, name: &EnvVarName) -> bool {
-        self.allows_raw_name(name.as_str())
+        self.allows_env_var_verified(name)
     }
 
     /// Return `true` when raw environment variable key `name` is permitted by
     /// this policy.
     #[must_use]
     pub(crate) fn allows_raw_name(&self, name: &str) -> bool {
-        if BASE_ALLOWED_CHILD_ENV_EXACT.contains(&name) {
-            return true;
-        }
-        for &profile in OperationalEnvProfile::members() {
-            if self.has_profile(profile) && profile.env_vars().contains(&name) {
-                return true;
-            }
-        }
-        let bytes = name.as_bytes();
-        self.contains_operational_bytes(bytes) || self.contains_secret_bytes(bytes)
+        self.allows_raw_name_verified(name)
     }
 }
 
