@@ -521,6 +521,122 @@ fn validate_splice_preconditions<'a, A, G>(
     Ok((target_outputs, child_non_exit_places))
 }
 
+fn assemble_spliced_workflow<A: Clone, G: Clone>(
+    parent: &WorkflowNet<A, G>,
+    target: TransitionId,
+    target_outputs: &[PlaceId],
+    child: &WorkflowNet<A, G>,
+    fresh_places: Vec<PlaceId>,
+    place_map: PlaceMap,
+    transition_map: TransitionMap,
+) -> Result<SplicedWorkflowNet<A, G>, SpliceError> {
+    let total_transitions = parent.net().transitions().len() + child.net().transitions().len();
+    let spliced_entry = place_map[&child.entry()];
+
+    let mut new_places = parent.net().places().to_vec();
+    new_places.extend(fresh_places);
+
+    let mut new_transitions = Vec::with_capacity(total_transitions);
+    for parent_tr in parent.net().transitions() {
+        if parent_tr.id() == target {
+            new_transitions.push(Transition::from_spliced_parts(
+                parent_tr.id(),
+                parent_tr.inputs().to_vec(),
+                vec![spliced_entry],
+                parent_tr.body().clone(),
+            ));
+        } else {
+            new_transitions.push(parent_tr.clone());
+        }
+    }
+
+    for child_tr in child.net().transitions() {
+        let mapped_id = transition_map[&child_tr.id()];
+        let mapped_inputs: Vec<InputPort<G>> = child_tr
+            .inputs()
+            .iter()
+            .map(|port| {
+                let mapped_place = place_map[&port.place()];
+                InputPort::new(mapped_place, port.kind(), port.guard().cloned())
+            })
+            .collect();
+        let mapped_outputs = rewrite_child_outputs(
+            child_tr.outputs(),
+            child.exit(),
+            target_outputs,
+            &place_map,
+            child_tr.id(),
+        )?;
+        new_transitions.push(Transition::from_spliced_parts(
+            mapped_id,
+            mapped_inputs,
+            mapped_outputs,
+            child_tr.body().clone(),
+        ));
+    }
+
+    let mut new_terminals = parent.terminals().to_vec();
+    for &child_term in child.terminals() {
+        new_terminals.push(place_map[&child_term]);
+    }
+
+    let new_net = PetriNet::from_spliced_parts(new_places, new_transitions);
+    let workflow = WorkflowNet::from_spliced_parts(new_net, parent.endpoints(), new_terminals);
+
+    Ok(SplicedWorkflowNet { workflow, spliced_entry, place_map, transition_map })
+}
+
+fn assemble_isolated_splice<A: Clone, G: Clone>(
+    child: &WorkflowNet<A, G>,
+    target_outputs: &[PlaceId],
+    existing_places_len: usize,
+    fresh_places: Vec<PlaceId>,
+    place_map: PlaceMap,
+    transition_map: TransitionMap,
+) -> Result<IsolatedSplice<A, G>, SpliceError> {
+    let mut remapped_transitions = Vec::with_capacity(child.net().transitions().len());
+    for child_tr in child.net().transitions() {
+        let mapped_id = transition_map[&child_tr.id()];
+        let mapped_inputs: Vec<InputPort<G>> = child_tr
+            .inputs()
+            .iter()
+            .map(|port| {
+                let mapped_place = place_map[&port.place()];
+                InputPort::new(mapped_place, port.kind(), port.guard().cloned())
+            })
+            .collect();
+        let mapped_outputs: Vec<PlaceId> =
+            child_tr.outputs().iter().map(|out_place| place_map[out_place]).collect();
+        remapped_transitions.push(Transition::from_spliced_parts(
+            mapped_id,
+            mapped_inputs,
+            mapped_outputs,
+            child_tr.body().clone(),
+        ));
+    }
+
+    let remapped_entry = place_map[&child.entry()];
+    let remapped_exit = place_map[&child.exit()];
+    let Ok(endpoints) = WorkflowEndpoints::try_new(remapped_entry, remapped_exit) else {
+        return Err(SpliceError::PlaceLimitExceeded {
+            total: existing_places_len.saturating_add(child.net().places().len()),
+            max: MAX_PLACES,
+        });
+    };
+    let remapped_terminals: Vec<PlaceId> =
+        child.terminals().iter().map(|term| place_map[term]).collect();
+
+    let remapped_net = PetriNet::from_spliced_parts(fresh_places, remapped_transitions);
+    let workflow = WorkflowNet::from_spliced_parts(remapped_net, endpoints, remapped_terminals);
+
+    Ok(IsolatedSplice {
+        workflow,
+        target_outputs: target_outputs.to_vec(),
+        place_map,
+        transition_map,
+    })
+}
+
 impl<A, G> WorkflowNet<A, G> {
     /// Immutably splice `child` into `target`'s outgoing continuation with fresh identifiers.
     ///
@@ -566,7 +682,6 @@ impl<A, G> WorkflowNet<A, G> {
     {
         let (target_outputs, child_non_exit_places) =
             validate_splice_preconditions(self, target, child, reservation)?;
-        let total_transitions = self.net().transitions().len() + child.net().transitions().len();
 
         let existing_places_raw = collect_existing_place_raws(self, reservation);
         let fresh_places =
@@ -598,59 +713,15 @@ impl<A, G> WorkflowNet<A, G> {
             let _ = transition_map.insert(child_tr.id(), new_t);
         }
 
-        let spliced_entry = place_map[&child.entry()];
-
-        let mut new_places = self.net().places().to_vec();
-        new_places.extend(fresh_places);
-
-        let mut new_transitions = Vec::with_capacity(total_transitions);
-        for parent_tr in self.net().transitions() {
-            if parent_tr.id() == target {
-                new_transitions.push(Transition::from_spliced_parts(
-                    parent_tr.id(),
-                    parent_tr.inputs().to_vec(),
-                    vec![spliced_entry],
-                    parent_tr.body().clone(),
-                ));
-            } else {
-                new_transitions.push(parent_tr.clone());
-            }
-        }
-
-        for child_tr in child.net().transitions() {
-            let mapped_id = transition_map[&child_tr.id()];
-            let mapped_inputs: Vec<InputPort<G>> = child_tr
-                .inputs()
-                .iter()
-                .map(|port| {
-                    let mapped_place = place_map[&port.place()];
-                    InputPort::new(mapped_place, port.kind(), port.guard().cloned())
-                })
-                .collect();
-            let mapped_outputs = rewrite_child_outputs(
-                child_tr.outputs(),
-                child.exit(),
-                target_outputs,
-                &place_map,
-                child_tr.id(),
-            )?;
-            new_transitions.push(Transition::from_spliced_parts(
-                mapped_id,
-                mapped_inputs,
-                mapped_outputs,
-                child_tr.body().clone(),
-            ));
-        }
-
-        let mut new_terminals = self.terminals().to_vec();
-        for &child_term in child.terminals() {
-            new_terminals.push(place_map[&child_term]);
-        }
-
-        let new_net = PetriNet::from_spliced_parts(new_places, new_transitions);
-        let workflow = Self::from_spliced_parts(new_net, self.endpoints(), new_terminals);
-
-        Ok(SplicedWorkflowNet { workflow, spliced_entry, place_map, transition_map })
+        assemble_spliced_workflow(
+            self,
+            target,
+            target_outputs,
+            child,
+            fresh_places,
+            place_map,
+            transition_map,
+        )
     }
 
     /// Immutably prepare an isolated per-firing continuation for `target`.
@@ -751,47 +822,14 @@ impl<A, G> WorkflowNet<A, G> {
             let _ = transition_map.insert(child_tr.id(), new_t);
         }
 
-        let mut remapped_transitions = Vec::with_capacity(child.net().transitions().len());
-        for child_tr in child.net().transitions() {
-            let mapped_id = transition_map[&child_tr.id()];
-            let mapped_inputs: Vec<InputPort<G>> = child_tr
-                .inputs()
-                .iter()
-                .map(|port| {
-                    let mapped_place = place_map[&port.place()];
-                    InputPort::new(mapped_place, port.kind(), port.guard().cloned())
-                })
-                .collect();
-            let mapped_outputs: Vec<PlaceId> =
-                child_tr.outputs().iter().map(|out_place| place_map[out_place]).collect();
-            remapped_transitions.push(Transition::from_spliced_parts(
-                mapped_id,
-                mapped_inputs,
-                mapped_outputs,
-                child_tr.body().clone(),
-            ));
-        }
-
-        let remapped_entry = place_map[&child.entry()];
-        let remapped_exit = place_map[&child.exit()];
-        let Ok(endpoints) = WorkflowEndpoints::try_new(remapped_entry, remapped_exit) else {
-            return Err(SpliceError::PlaceLimitExceeded {
-                total: existing_places_raw.len().saturating_add(child_places.len()),
-                max: MAX_PLACES,
-            });
-        };
-        let remapped_terminals: Vec<PlaceId> =
-            child.terminals().iter().map(|term| place_map[term]).collect();
-
-        let remapped_net = PetriNet::from_spliced_parts(fresh_places, remapped_transitions);
-        let workflow = Self::from_spliced_parts(remapped_net, endpoints, remapped_terminals);
-
-        Ok(IsolatedSplice {
-            workflow,
-            target_outputs: target_outputs.to_vec(),
+        assemble_isolated_splice(
+            child,
+            target_outputs,
+            existing_places_raw.len(),
+            fresh_places,
             place_map,
             transition_map,
-        })
+        )
     }
 }
 
