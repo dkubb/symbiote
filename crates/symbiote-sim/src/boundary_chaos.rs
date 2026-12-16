@@ -13,23 +13,23 @@ use symbiote_kernel::{
     ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_PLACES, MAX_TRANSITIONS, PetriNet, PlaceId, Transition, TransitionId,
+    GuardTag, InputPort, MAX_PLACES, MAX_TRANSITIONS, PlaceId, Transition, TransitionId,
     WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, ExpansionProposal, RuntimeError,
-    StoreError, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, ExpansionProposal, RuntimeError, StoreError,
+    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{
-    OracleError, check_step_invariants, check_store_parity, verify_replay_confluence,
-};
+use crate::oracle::{OracleError, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_worker_or_halt, step_tick_with_store_parity, verify_coord_step_and_parity,
+    verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -179,6 +179,13 @@ impl BoundarySpliceRaceScenario {
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_max_ticks(mut self, max_ticks: usize) -> Self {
+        self.max_ticks = max_ticks;
+        self
+    }
+
     /// Build the near-`MAX_PLACES` or near-`MAX_TRANSITIONS` workflow.
     #[must_use]
     pub fn build_workflow(
@@ -260,10 +267,7 @@ impl BoundarySpliceRaceScenario {
                 }
                 TickOutcome::ReportRefused { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    let _ = coord.worker_mut().step_delivery();
+                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
                     return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
@@ -295,10 +299,7 @@ impl BoundarySpliceRaceScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SpliceRaceReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+        let snapshot = load_snapshot_for_sim(coord.store())?;
         let confluence = verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0xa54f_f53a_5f1d_36f1,
@@ -321,11 +322,7 @@ impl BoundarySpliceRaceScenario {
         let final_wf = coord.view().scope_workflow(ROOT_SCOPE_ID);
         let final_place_count = final_wf.map_or(0, |wf| wf.net().places().len());
         let final_transition_count = final_wf.map_or(0, |wf| wf.net().transitions().len());
-        if final_place_count > MAX_PLACES || final_transition_count > MAX_TRANSITIONS {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "splice_ceiling_bounds",
-            }));
-        }
+        validate_splice_ceiling_bounds(final_place_count, final_transition_count)?;
         let final_context_items = exit_tokens
             .first()
             .and_then(|tok| coord.contexts().get(*tok.data()))
@@ -413,6 +410,13 @@ impl BoundaryLoopAndRetryChaosScenario {
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_max_ticks(mut self, max_ticks: usize) -> Self {
+        self.max_ticks = max_ticks;
+        self
+    }
+
     /// Build the cyclic `WorkflowNet` with a guarded feedback arc, looped composite, deep tail chain, and cancel side-branch.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -421,10 +425,8 @@ impl BoundaryLoopAndRetryChaosScenario {
         // Places:
         // 1: entry, 2: loop_head, 3: decide, 4: side_cancel, 5: term_cancel,
         // 6..=21: deep causal chain (16 sequential steps to exit=21).
-        let mut places = Vec::with_capacity(21);
-        for raw in 1u16..=21 {
-            places.push(PlaceId::try_new(raw).ok()?);
-        }
+        let places: Vec<PlaceId> =
+            (1u16..=21).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
         let p_entry = PlaceId::const_new::<1>();
         let p_loop = PlaceId::const_new::<2>();
         let p_decide = PlaceId::const_new::<3>();
@@ -433,69 +435,60 @@ impl BoundaryLoopAndRetryChaosScenario {
         let p_chain_start = PlaceId::const_new::<6>();
         let p_exit = PlaceId::const_new::<21>();
 
-        let mut transitions = Vec::with_capacity(21);
-        transitions.push(
+        let mut transitions = vec![
             Transition::try_atomic(
                 TransitionId::const_new::<1>(),
                 vec![InputPort::dependency(p_entry, None)],
                 vec![p_loop, p_side_cancel],
                 CAP_BND_LOOP_INIT,
             )
-            .ok()?,
-        );
-        transitions.push(
+            .ok(),
             Transition::try_composite(
                 TransitionId::const_new::<2>(),
                 vec![InputPort::dependency(p_loop, None)],
                 vec![p_decide],
                 loop_child,
             )
-            .ok()?,
-        );
-        transitions.push(
+            .ok(),
             Transition::try_atomic(
                 TransitionId::const_new::<3>(),
                 vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_AGAIN))],
                 vec![p_loop],
                 CAP_BND_LOOP_AGAIN,
             )
-            .ok()?,
-        );
-        transitions.push(
+            .ok(),
             Transition::try_atomic(
                 TransitionId::const_new::<4>(),
                 vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_DONE))],
                 vec![p_chain_start],
                 CAP_BND_LOOP_DONE,
             )
-            .ok()?,
-        );
-        transitions.push(
+            .ok(),
             Transition::try_atomic(
                 TransitionId::const_new::<5>(),
                 vec![InputPort::dependency(p_side_cancel, None)],
                 vec![p_term_cancel],
                 CAP_BND_LOOP_CANCEL_VICTIM,
             )
-            .ok()?,
-        );
-        for step in 0u16..15 {
-            let pin = PlaceId::try_new(6 + step).ok()?;
-            let pout = PlaceId::try_new(7 + step).ok()?;
-            let tid = TransitionId::try_new(6 + step).ok()?;
-            transitions.push(
-                Transition::try_atomic(
-                    tid,
-                    vec![InputPort::dependency(pin, None)],
-                    vec![pout],
-                    CAP_BND_LOOP_CHAIN,
-                )
-                .ok()?,
-            );
-        }
+            .ok(),
+        ];
+        transitions.extend((0u16..15).map(|step| {
+            PlaceId::try_new(6 + step)
+                .ok()
+                .zip(PlaceId::try_new(7 + step).ok())
+                .zip(TransitionId::try_new(6 + step).ok())
+                .and_then(|((pin, pout), tid)| {
+                    Transition::try_atomic(
+                        tid,
+                        vec![InputPort::dependency(pin, None)],
+                        vec![pout],
+                        CAP_BND_LOOP_CHAIN,
+                    )
+                    .ok()
+                })
+        }));
 
-        let net = PetriNet::try_new(places, transitions).ok()?;
-        WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term_cancel]).ok()
+        build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_cancel])
     }
 
     /// Execute [`BoundaryLoopAndRetryChaosScenario`] under `seed` and `profile`.
@@ -573,10 +566,7 @@ impl BoundaryLoopAndRetryChaosScenario {
                 }
                 TickOutcome::ReportRefused { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    coord.worker_mut().step_delivery();
+                    step_loop_worker_or_halt(&mut coord, outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
                     return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
@@ -608,10 +598,7 @@ impl BoundaryLoopAndRetryChaosScenario {
         coord: &LoopCoordinator,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<LoopRetryChaosReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+        let snapshot = load_snapshot_for_sim(coord.store())?;
         let confluence = verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x9b05_688c_2b3e_6c1f,
@@ -619,57 +606,12 @@ impl BoundaryLoopAndRetryChaosScenario {
         )
         .map_err(SimError::Oracle)?;
 
-        let mut loop_iterations = 0usize;
-        let mut retries_executed = 0usize;
-        let mut splices_admitted = 0usize;
-        let mut max_causal_depth = 0u32;
-        let mut retry_parent: BTreeMap<JobId, JobId> = BTreeMap::new();
-        let mut timed_out_cancelled_jobs: BTreeSet<JobId> = BTreeSet::new();
-        let mut late_notified_jobs: BTreeSet<JobId> = BTreeSet::new();
-        let mut cancel_acked_jobs: BTreeSet<JobId> = BTreeSet::new();
-
-        for accepted in &snapshot.accepted {
-            let depth = accepted.depth().as_u32();
-            if depth > max_causal_depth {
-                max_causal_depth = depth;
-            }
-            match accepted.payload() {
-                Fact::CompositeEntered { .. } => loop_iterations += 1,
-                Fact::JobRetried { superseded, replacement, .. } => {
-                    retries_executed += 1;
-                    let _ = retry_parent.insert(*replacement, *superseded);
-                }
-                Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                Fact::CancelAcknowledged { job, .. } => {
-                    let _ = cancel_acked_jobs.insert(*job);
-                }
-                Fact::JobFailed { job, reason: FailureKind::TimedOut, .. }
-                    if cancel_acked_jobs.contains(job) =>
-                {
-                    let _ = timed_out_cancelled_jobs.insert(*job);
-                }
-                Fact::LateNotificationRecorded { job, .. } => {
-                    let _ = late_notified_jobs.insert(*job);
-                }
-                _ => {}
-            }
-        }
-
-        let mut max_retry_chain_len = 0usize;
-        for &job in retry_parent.keys() {
-            let mut len = 0usize;
-            let mut cursor = job;
-            while let Some(&prev) = retry_parent.get(&cursor) {
-                len += 1;
-                cursor = prev;
-            }
-            if len > max_retry_chain_len {
-                max_retry_chain_len = len;
-            }
-        }
-
-        let cancel_observed_timeout_verified =
-            timed_out_cancelled_jobs.iter().any(|job| late_notified_jobs.contains(job));
+        let facts: Vec<(u32, &Fact)> = snapshot
+            .accepted
+            .iter()
+            .map(|accepted| (accepted.depth().as_u32(), accepted.payload()))
+            .collect();
+        let summary = summarize_loop_facts(&facts);
 
         let final_context_items = exit_tokens
             .first()
@@ -677,30 +619,20 @@ impl BoundaryLoopAndRetryChaosScenario {
             .map_or_default(|ctx| ctx.items().to_vec());
 
         let scope_rollup = coord.view().scope_rollup();
-        if scope_rollup.len() != 5
-            || !scope_rollup.iter().all(|s| {
-                s.output_state == ScopeOutputState::Returned
-                    && s.drain_state == ScopeDrainState::Drained
-                    && s.open_jobs == 0
-            })
-        {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "loop_retry_rollup",
-            }));
-        }
+        validate_loop_retry_rollup(&scope_rollup)?;
 
         Ok(LoopRetryChaosReport {
             seed,
             ticks: counters.ticks,
             crashes_recovered: counters.crashes,
             store_faults_recovered: counters.store_faults,
-            loop_iterations,
-            retries_executed,
-            max_retry_chain_len,
+            loop_iterations: summary.loop_iterations,
+            retries_executed: summary.retries_executed,
+            max_retry_chain_len: summary.max_retry_chain_len,
             invalid_cancels_refused,
-            cancel_observed_timeout_verified,
-            max_causal_depth,
-            splices_admitted,
+            cancel_observed_timeout_verified: summary.cancel_observed_timeout_verified,
+            max_causal_depth: summary.max_causal_depth,
+            splices_admitted: summary.splices_admitted,
             confluence_trials_passed: confluence.trials_passed,
             final_context_items,
             scope_rollup,
@@ -759,6 +691,13 @@ impl BoundaryContextJoinScenario {
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_max_ticks(mut self, max_ticks: usize) -> Self {
+        self.max_ticks = max_ticks;
+        self
+    }
+
     /// Build the exact-256 `Composite` + atomic fan-in join `WorkflowNet`.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -766,23 +705,28 @@ impl BoundaryContextJoinScenario {
         let c_p2 = PlaceId::const_new::<2>();
         let c_p3 = PlaceId::const_new::<3>();
         let c_p4 = PlaceId::const_new::<4>();
-        let c_main = Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(c_p1, None)],
-            vec![c_p2, c_p3],
-            CAP_BND_CTX_COMP_MAIN,
-        )
-        .ok()?;
-        let c_overflow = Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(c_p3, None)],
+        let child_wf = build_workflow_net(
+            vec![c_p1, c_p2, c_p3, c_p4],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(c_p1, None)],
+                    vec![c_p2, c_p3],
+                    CAP_BND_CTX_COMP_MAIN,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(c_p3, None)],
+                    vec![c_p4],
+                    CAP_BND_CTX_COMP_OVERFLOW_SIDE,
+                )
+                .ok(),
+            ],
+            c_p1,
+            c_p2,
             vec![c_p4],
-            CAP_BND_CTX_COMP_OVERFLOW_SIDE,
-        )
-        .ok()?;
-        let child_net =
-            PetriNet::try_new(vec![c_p1, c_p2, c_p3, c_p4], vec![c_main, c_overflow]).ok()?;
-        let child_wf = WorkflowNet::try_new(child_net, c_p1, c_p2, vec![c_p4]).ok()?;
+        )?;
 
         let p1 = PlaceId::const_new::<1>();
         let p2 = PlaceId::const_new::<2>();
@@ -796,62 +740,63 @@ impl BoundaryContextJoinScenario {
         let p10 = PlaceId::const_new::<10>();
         let p11 = PlaceId::const_new::<11>();
 
-        let t_split = Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p1, None)],
-            vec![p2, p3, p6, p7],
-            CAP_BND_CTX_SPLIT,
-        )
-        .ok()?;
-        let t_fill_a = Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p2, None)],
-            vec![p4],
-            CAP_BND_CTX_FILL_A,
-        )
-        .ok()?;
-        let t_fill_b = Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p3, None)],
-            vec![p5],
-            CAP_BND_CTX_FILL_B,
-        )
-        .ok()?;
-        let t_comp_join = Transition::try_composite(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
-            vec![p10],
-            child_wf,
-        )
-        .ok()?;
-        let t_fill_c = Transition::try_atomic(
-            TransitionId::const_new::<5>(),
-            vec![InputPort::dependency(p6, None)],
-            vec![p8],
-            CAP_BND_CTX_FILL_C,
-        )
-        .ok()?;
-        let t_fill_d = Transition::try_atomic(
-            TransitionId::const_new::<6>(),
-            vec![InputPort::dependency(p7, None)],
-            vec![p9],
-            CAP_BND_CTX_FILL_D,
-        )
-        .ok()?;
-        let t_atom_join = Transition::try_atomic(
-            TransitionId::const_new::<7>(),
-            vec![InputPort::dependency(p8, None), InputPort::dependency(p9, None)],
-            vec![p11],
-            CAP_BND_CTX_ATOM_JOIN,
-        )
-        .ok()?;
-
-        let net = PetriNet::try_new(
+        build_workflow_net(
             vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11],
-            vec![t_split, t_fill_a, t_fill_b, t_comp_join, t_fill_c, t_fill_d, t_atom_join],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p6, p7],
+                    CAP_BND_CTX_SPLIT,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CAP_BND_CTX_FILL_A,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CAP_BND_CTX_FILL_B,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p10],
+                    child_wf,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p6, None)],
+                    vec![p8],
+                    CAP_BND_CTX_FILL_C,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<6>(),
+                    vec![InputPort::dependency(p7, None)],
+                    vec![p9],
+                    CAP_BND_CTX_FILL_D,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<7>(),
+                    vec![InputPort::dependency(p8, None), InputPort::dependency(p9, None)],
+                    vec![p11],
+                    CAP_BND_CTX_ATOM_JOIN,
+                )
+                .ok(),
+            ],
+            p1,
+            p10,
+            vec![p11],
         )
-        .ok()?;
-        WorkflowNet::try_new(net, p1, p10, vec![p11]).ok()
     }
 
     /// Execute [`BoundaryContextJoinScenario`] under `seed` and `profile`.
@@ -932,10 +877,7 @@ impl BoundaryContextJoinScenario {
                 }
                 TickOutcome::ReportRefused { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    let _ = coord.worker_mut().step_delivery();
+                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
                     return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
@@ -968,10 +910,7 @@ impl BoundaryContextJoinScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<ContextJoinBoundaryReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+        let snapshot = load_snapshot_for_sim(coord.store())?;
         let confluence = verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x5be0_cd19_137e_2179,
@@ -992,11 +931,7 @@ impl BoundaryContextJoinScenario {
             .first()
             .and_then(|tok| coord.contexts().get(*tok.data()))
             .map_or(0, Context::len);
-        if final_context_len != MAX_CONTEXT_ITEMS {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "exact_max_context_items",
-            }));
-        }
+        validate_exact_max_context_items(final_context_len)?;
         Ok(ContextJoinBoundaryReport {
             seed,
             ticks,
@@ -1068,11 +1003,18 @@ impl BoundaryCompositeOverflowScenario {
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_max_ticks(mut self, max_ticks: usize) -> Self {
+        self.max_ticks = max_ticks;
+        self
+    }
+
     /// Build the 2-level workflow with overflowing composite joins at both root and child depths.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let l1_wf = build_overflow_l1_workflow()?;
-        let rejected_child = sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok()?;
+        let (l1_wf, rejected_child) =
+            build_overflow_l1_workflow().zip(sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok())?;
 
         let p1 = PlaceId::const_new::<1>();
         let p2 = PlaceId::const_new::<2>();
@@ -1084,53 +1026,56 @@ impl BoundaryCompositeOverflowScenario {
         let p8 = PlaceId::const_new::<8>();
         let p9 = PlaceId::const_new::<9>();
 
-        let transitions = vec![
-            Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p1, None)],
-                vec![p2, p3, p6],
-                CAP_BND_CTX_SPLIT,
-            )
-            .ok()?,
-            Transition::try_atomic(
-                TransitionId::const_new::<2>(),
-                vec![InputPort::dependency(p2, None)],
-                vec![p4],
-                CAP_BND_CTX_FILL_A,
-            )
-            .ok()?,
-            Transition::try_atomic(
-                TransitionId::const_new::<3>(),
-                vec![InputPort::dependency(p3, None)],
-                vec![p5],
-                CAP_BND_CTX_FILL_B,
-            )
-            .ok()?,
-            Transition::try_composite(
-                TransitionId::const_new::<4>(),
-                vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
-                vec![p9],
-                rejected_child,
-            )
-            .ok()?,
-            Transition::try_composite(
-                TransitionId::const_new::<5>(),
-                vec![InputPort::dependency(p6, None)],
-                vec![p7],
-                l1_wf,
-            )
-            .ok()?,
-            Transition::try_atomic(
-                TransitionId::const_new::<6>(),
-                vec![InputPort::dependency(p7, None)],
-                vec![p8],
-                CAP_BND_OVF_ROOT_FINISH,
-            )
-            .ok()?,
-        ];
-
-        let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9], transitions).ok()?;
-        WorkflowNet::try_new(net, p1, p8, vec![p9]).ok()
+        build_workflow_net(
+            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p6],
+                    CAP_BND_CTX_SPLIT,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CAP_BND_CTX_FILL_A,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CAP_BND_CTX_FILL_B,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p9],
+                    rejected_child,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p6, None)],
+                    vec![p7],
+                    l1_wf,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<6>(),
+                    vec![InputPort::dependency(p7, None)],
+                    vec![p8],
+                    CAP_BND_OVF_ROOT_FINISH,
+                )
+                .ok(),
+            ],
+            p1,
+            p8,
+            vec![p9],
+        )
     }
 
     /// Execute [`BoundaryCompositeOverflowScenario`] under `seed` and `profile`.
@@ -1211,10 +1156,7 @@ impl BoundaryCompositeOverflowScenario {
                 }
                 TickOutcome::ReportRefused { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    let _ = coord.worker_mut().step_delivery();
+                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
                     return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
@@ -1247,10 +1189,7 @@ impl BoundaryCompositeOverflowScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<CompositeOverflowReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+        let snapshot = load_snapshot_for_sim(coord.store())?;
         let confluence = verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x1319_8a2e_0370_7344,
@@ -1288,18 +1227,7 @@ impl BoundaryCompositeOverflowScenario {
         }
 
         let scope_rollup = coord.view().scope_rollup();
-        if scope_rollup.len() != 2
-            || scope_rollup[0].scope_id != ROOT_SCOPE_ID
-            || !scope_rollup.iter().all(|s| {
-                s.output_state == ScopeOutputState::Returned
-                    && s.drain_state == ScopeDrainState::Drained
-                    && s.open_jobs == 0
-            })
-        {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "composite_overflow_rollup",
-            }));
-        }
+        validate_composite_overflow_rollup(&scope_rollup)?;
 
         let final_context_items = exit_tokens
             .first()
@@ -1388,15 +1316,12 @@ type LoopCoordinator = GenericBoundaryCoord<AdversarialLoopWorker>;
 enum CancelProbeKind {
     Created,
     InDoubt,
-    CancelObserved,
-    Duplicate,
 }
 
 #[derive(Default)]
 struct LoopCancelProbes {
     invalid_cancels_refused: usize,
     probed: BTreeSet<CancelProbeKind>,
-    cancel_victim_requested: BTreeSet<JobId>,
     direct_evidence_probed: bool,
 }
 
@@ -1427,29 +1352,20 @@ impl LoopCancelProbes {
                     store_faults_recovered,
                 )?;
                 // Owned InDoubt jobs must refuse direct retry evidence with WorkerStillOwnsJob.
-                if coord.worker().job_ownership(*job).is_owned() {
-                    let probe = coord.record_retry_evidence(
-                        *job,
-                        RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7001>()),
-                    );
-                    if probe != Err(RuntimeError::WorkerStillOwnsJob(*job)) {
-                        return Err(SimError::Oracle(OracleError::StateMismatch {
-                            field: "owned_in_doubt_forbids_retry_evidence",
-                        }));
-                    }
-                }
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                let is_owned = coord.worker().job_ownership(*job).is_owned();
+                let probe = coord.record_retry_evidence(
+                    *job,
+                    RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7001>()),
+                );
+                validate_owned_in_doubt_retry_probe(is_owned, *job, &probe)?;
+                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
             }
-            Fact::RetryEvidenceRecorded { job, .. }
-                if !self.direct_evidence_probed
-                    && !coord.worker().job_ownership(*job).is_owned()
-                    && coord.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt) =>
-            {
+            Fact::RetryEvidenceRecorded { job, .. } if !self.direct_evidence_probed => {
                 self.direct_evidence_probed = true;
                 // Exercise Coordinator::record_retry_evidence directly under store faults once unowned.
-                drop(retry_store_write(
+                drop(retry_coord_write(
                     coord,
+                    capacity,
                     |c| {
                         c.record_retry_evidence(
                             *job,
@@ -1458,46 +1374,31 @@ impl LoopCancelProbes {
                             ),
                         )
                     },
-                    |c| {
-                        check_step_invariants(&c.view(), capacity)?;
-                        check_store_parity(&c.view(), c.store())
-                    },
                     store_faults_recovered,
                 )?);
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             }
             Fact::JobRunning { job, .. } => {
                 let is_victim = coord
                     .view()
                     .job(*job)
                     .is_some_and(|rec| rec.capability == CAP_BND_LOOP_CANCEL_VICTIM);
-                if is_victim && self.cancel_victim_requested.insert(*job) {
-                    drop(retry_store_write(
+                if is_victim {
+                    drop(retry_coord_write(
                         coord,
+                        capacity,
                         |c| c.request_cancel(*job),
-                        |c| {
-                            check_step_invariants(&c.view(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
                         store_faults_recovered,
                     )?);
-                    check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                    if self.probed.insert(CancelProbeKind::Duplicate) {
-                        assert_cancel_refused(
-                            coord,
-                            *job,
-                            capacity,
-                            &mut self.invalid_cancels_refused,
-                            store_faults_recovered,
-                        )?;
-                    }
+                    assert_cancel_refused(
+                        coord,
+                        *job,
+                        capacity,
+                        &mut self.invalid_cancels_refused,
+                        store_faults_recovered,
+                    )?;
                 }
             }
-            Fact::CancelAcknowledged { job, .. }
-                if self.probed.insert(CancelProbeKind::CancelObserved) =>
-            {
+            Fact::CancelAcknowledged { job, .. } => {
                 assert_cancel_refused(
                     coord,
                     *job,
@@ -1519,24 +1420,179 @@ struct RunCounters {
     store_faults: usize,
 }
 
+struct LoopFactSummary {
+    loop_iterations: usize,
+    retries_executed: usize,
+    max_retry_chain_len: usize,
+    cancel_observed_timeout_verified: bool,
+    max_causal_depth: u32,
+    splices_admitted: usize,
+}
+
+fn summarize_loop_facts(facts: &[(u32, &Fact)]) -> LoopFactSummary {
+    let mut loop_iterations = 0usize;
+    let mut retries_executed = 0usize;
+    let mut splices_admitted = 0usize;
+    let mut max_causal_depth = 0u32;
+    let mut retry_parent: BTreeMap<JobId, JobId> = BTreeMap::new();
+    let mut timed_out_cancelled_jobs: BTreeSet<JobId> = BTreeSet::new();
+    let mut late_notified_jobs: BTreeSet<JobId> = BTreeSet::new();
+    let mut cancel_acked_jobs: BTreeSet<JobId> = BTreeSet::new();
+
+    for &(depth, fact) in facts {
+        if depth > max_causal_depth {
+            max_causal_depth = depth;
+        }
+        match fact {
+            Fact::CompositeEntered { .. } => loop_iterations += 1,
+            Fact::JobRetried { superseded, replacement, .. } => {
+                retries_executed += 1;
+                let _ = retry_parent.insert(*replacement, *superseded);
+            }
+            Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+            Fact::CancelAcknowledged { job, .. } => {
+                let _ = cancel_acked_jobs.insert(*job);
+            }
+            Fact::JobFailed { job, reason: FailureKind::TimedOut, .. }
+                if cancel_acked_jobs.contains(job) =>
+            {
+                let _ = timed_out_cancelled_jobs.insert(*job);
+            }
+            Fact::LateNotificationRecorded { job, .. } => {
+                let _ = late_notified_jobs.insert(*job);
+            }
+            _ => {}
+        }
+    }
+
+    let mut max_retry_chain_len = 0usize;
+    for &job in retry_parent.keys() {
+        let mut len = 0usize;
+        let mut cursor = job;
+        while let Some(&prev) = retry_parent.get(&cursor) {
+            len += 1;
+            cursor = prev;
+        }
+        if len > max_retry_chain_len {
+            max_retry_chain_len = len;
+        }
+    }
+
+    let cancel_observed_timeout_verified =
+        timed_out_cancelled_jobs.iter().any(|job| late_notified_jobs.contains(job));
+
+    LoopFactSummary {
+        loop_iterations,
+        retries_executed,
+        max_retry_chain_len,
+        cancel_observed_timeout_verified,
+        max_causal_depth,
+        splices_admitted,
+    }
+}
+
+fn validate_splice_ceiling_bounds(
+    final_place_count: usize,
+    final_transition_count: usize,
+) -> Result<(), SimError> {
+    if final_place_count > MAX_PLACES || final_transition_count > MAX_TRANSITIONS {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "splice_ceiling_bounds",
+        }));
+    }
+    Ok(())
+}
+
+fn all_scopes_returned_and_drained(scope_rollup: &[ScopeRollup]) -> bool {
+    scope_rollup.iter().all(|s| {
+        s.output_state == ScopeOutputState::Returned
+            && s.drain_state == ScopeDrainState::Drained
+            && s.open_jobs == 0
+    })
+}
+
+fn validate_loop_retry_rollup(scope_rollup: &[ScopeRollup]) -> Result<(), SimError> {
+    if scope_rollup.len() != 5 || !all_scopes_returned_and_drained(scope_rollup) {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "loop_retry_rollup" }));
+    }
+    Ok(())
+}
+
+fn validate_exact_max_context_items(final_context_len: usize) -> Result<(), SimError> {
+    if final_context_len != MAX_CONTEXT_ITEMS {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "exact_max_context_items",
+        }));
+    }
+    Ok(())
+}
+
+fn validate_composite_overflow_rollup(scope_rollup: &[ScopeRollup]) -> Result<(), SimError> {
+    if scope_rollup.len() != 2
+        || scope_rollup[0].scope_id != ROOT_SCOPE_ID
+        || !all_scopes_returned_and_drained(scope_rollup)
+    {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "composite_overflow_rollup",
+        }));
+    }
+    Ok(())
+}
+
+fn validate_owned_in_doubt_retry_probe(
+    is_owned: bool,
+    job: JobId,
+    probe: &Result<symbiote_event_log::Accepted<Fact>, RuntimeError>,
+) -> Result<(), SimError> {
+    if !is_owned || *probe != Err(RuntimeError::WorkerStillOwnsJob(job)) {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "owned_in_doubt_forbids_retry_evidence",
+        }));
+    }
+    Ok(())
+}
+
+fn validate_cancel_refusal(
+    refusal: &symbiote_event_log::Refusal<KernelError>,
+) -> Result<(), SimError> {
+    if !matches!(
+        refusal,
+        symbiote_event_log::Refusal::DomainRejected(
+            KernelError::InvalidPhaseTransition { .. } | KernelError::CancelAlreadyRequested(_)
+        )
+    ) {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "unexpected_cancel_refusal",
+        }));
+    }
+    Ok(())
+}
+
+fn step_loop_worker_or_halt(
+    coord: &mut LoopCoordinator,
+    outcome_kind: TickKind,
+) -> Result<(), SimError> {
+    if !coord.worker().has_pending_work() {
+        return Err(SimError::SessionDidNotComplete(outcome_kind));
+    }
+    coord.worker_mut().step_delivery();
+    Ok(())
+}
+
 fn drain_pending_loop_retries(
     coord: &mut LoopCoordinator,
     capacity: Capacity,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
     while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-        drop(retry_store_write(
+        drop(retry_coord_write(
             coord,
+            capacity,
             |c| c.retry_job(superseded, evidence_event),
-            |c| {
-                check_step_invariants(&c.view(), capacity)?;
-                check_store_parity(&c.view(), c.store())
-            },
             store_faults_recovered,
         )?);
         coord.worker_mut().notify_job_retried(superseded);
-        check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+        verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
     }
     Ok(())
 }
@@ -1547,18 +1603,14 @@ fn drain_pending_sim_retries(
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
     while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-        drop(retry_store_write(
+        drop(retry_coord_write(
             coord,
+            capacity,
             |c| c.retry_job(superseded, evidence_event),
-            |c| {
-                check_step_invariants(&c.view(), capacity)?;
-                check_store_parity(&c.view(), c.store())
-            },
             store_faults_recovered,
         )?);
         coord.worker_mut().notify_job_retried(superseded);
-        check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+        verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
     }
     Ok(())
 }
@@ -1575,31 +1627,26 @@ fn crash_and_recover_coord<W: WorkerPort<String> + Clone>(
     let surviving_worker = coord.worker().clone();
     drop(coord);
     if check_confluence {
-        let snapshot = durable_store
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+        let snapshot = load_snapshot_for_sim(&durable_store)?;
         drop(verify_replay_confluence(&snapshot, confluence_seed, 2).map_err(SimError::Oracle)?);
     }
-    let recovered = Coordinator::recover(
-        durable_store,
-        catalog,
-        surviving_worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        durable_contexts,
+    verify_recovered_coord(
+        Coordinator::recover(
+            durable_store,
+            catalog,
+            surviving_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            durable_contexts,
+        ),
+        capacity,
     )
-    .map_err(SimError::Runtime)?;
-    check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
-    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-    Ok(recovered)
 }
 
 fn build_overflow_l1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let rejected_child = sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok()?;
-    let mut places = Vec::with_capacity(14);
-    for raw in 1u16..=14 {
-        places.push(PlaceId::try_new(raw).ok()?);
-    }
+    let places: Vec<PlaceId> =
+        (1u16..=14).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
     let p3 = PlaceId::const_new::<3>();
@@ -1619,77 +1666,80 @@ fn build_overflow_l1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     // - overflowing multi-input Composite join (p3/p4 -> p5/p6 -> T4 -> p7 Terminal),
     // - same-scope dynamic Splice branch (p8 -> T5 -> p9 Terminal),
     // - overflowing multi-input Atomic join (p10/p11 -> p12/p13 -> T8 -> p14 Terminal).
-    let transitions = vec![
-        Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p1, None)],
-            vec![p2, p3, p4, p8, p10, p11],
-            CAP_BND_OVF_L1_FORK,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p3, None)],
-            vec![p5],
-            CAP_BND_CTX_FILL_A,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p4, None)],
-            vec![p6],
-            CAP_BND_CTX_FILL_B,
-        )
-        .ok()?,
-        Transition::try_composite(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
-            vec![p7],
-            rejected_child,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<5>(),
-            vec![InputPort::dependency(p8, None)],
-            vec![p9],
-            CAP_BND_OVF_L1_SPLICER,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<6>(),
-            vec![InputPort::dependency(p10, None)],
-            vec![p12],
-            CAP_BND_CTX_FILL_C,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<7>(),
-            vec![InputPort::dependency(p11, None)],
-            vec![p13],
-            CAP_BND_CTX_FILL_D,
-        )
-        .ok()?,
-        Transition::try_atomic(
-            TransitionId::const_new::<8>(),
-            vec![InputPort::dependency(p12, None), InputPort::dependency(p13, None)],
-            vec![p14],
-            CAP_BND_CTX_ATOM_JOIN,
-        )
-        .ok()?,
-    ];
-
-    let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, p1, p2, vec![p7, p9, p14]).ok()
+    build_workflow_net(
+        places,
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3, p4, p8, p10, p11],
+                CAP_BND_OVF_L1_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p5],
+                CAP_BND_CTX_FILL_A,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p6],
+                CAP_BND_CTX_FILL_B,
+            )
+            .ok(),
+            Transition::try_composite(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
+                vec![p7],
+                rejected_child,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<5>(),
+                vec![InputPort::dependency(p8, None)],
+                vec![p9],
+                CAP_BND_OVF_L1_SPLICER,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<6>(),
+                vec![InputPort::dependency(p10, None)],
+                vec![p12],
+                CAP_BND_CTX_FILL_C,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<7>(),
+                vec![InputPort::dependency(p11, None)],
+                vec![p13],
+                CAP_BND_CTX_FILL_D,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<8>(),
+                vec![InputPort::dependency(p12, None), InputPort::dependency(p13, None)],
+                vec![p14],
+                CAP_BND_CTX_ATOM_JOIN,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
+        vec![p7, p9, p14],
+    )
 }
 
 fn build_composite_overflow_worker(
     seed: SimSeed,
     profile: FaultProfile,
 ) -> Result<SimWorker, SimError> {
-    let root_splice = sequence(vec![CAP_BND_OVF_ROOT_SPLICE])
-        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let l1_splice = sequence(vec![CAP_BND_OVF_L1_SPLICE_CHECK])
-        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let (root_splice, l1_splice) = sequence(vec![CAP_BND_OVF_ROOT_SPLICE])
+        .ok()
+        .zip(sequence(vec![CAP_BND_OVF_L1_SPLICE_CHECK]).ok())
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
 
     let items_a: Vec<String> = (0..130).map(|i| format!("oa{i}")).collect();
     let items_b: Vec<String> = (0..130).map(|i| format!("ob{i}")).collect();
@@ -1786,25 +1836,12 @@ fn assert_cancel_refused(
         match coord.request_cancel(job) {
             Err(RuntimeError::Store(StoreError::Backend(_))) => {
                 *store_faults_recovered += 1;
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
             }
             Err(RuntimeError::Refused { refusal, .. }) => {
-                if !matches!(
-                    refusal,
-                    symbiote_event_log::Refusal::DomainRejected(
-                        KernelError::InvalidPhaseTransition { .. }
-                            | KernelError::CancelAlreadyRequested(_)
-                    )
-                ) {
-                    return Err(SimError::Oracle(OracleError::StateMismatch {
-                        field: "unexpected_cancel_refusal",
-                    }));
-                }
+                validate_cancel_refusal(&refusal)?;
                 *counter += 1;
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                return Ok(());
+                return verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle);
             }
             Ok(_) => {
                 return Err(SimError::Oracle(OracleError::StateMismatch {
@@ -1829,7 +1866,7 @@ fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     None
 }
 
-fn build_live_splice_transitions() -> Option<Vec<Transition<CapabilityId, GuardTag>>> {
+fn build_live_splice_transitions() -> Vec<Option<Transition<CapabilityId, GuardTag>>> {
     let p_entry = PlaceId::const_new::<1>();
     let p_a = PlaceId::const_new::<2>();
     let p_b = PlaceId::const_new::<3>();
@@ -1839,50 +1876,50 @@ fn build_live_splice_transitions() -> Option<Vec<Transition<CapabilityId, GuardT
     let p_exit = PlaceId::const_new::<7>();
     let p_term_a = PlaceId::const_new::<8>();
     let p_term_b = PlaceId::const_new::<9>();
-    Some(vec![
+    vec![
         Transition::try_atomic(
             TransitionId::const_new::<1>(),
             vec![InputPort::dependency(p_entry, None)],
             vec![p_a, p_b, p_c0],
             CAP_BND_SPLICE_START,
         )
-        .ok()?,
+        .ok(),
         Transition::try_atomic(
             TransitionId::const_new::<2>(),
             vec![InputPort::dependency(p_a, Some(GuardTag::const_new::<1>()))],
             vec![p_term_a],
             CAP_BND_SPLICE_RACE_A,
         )
-        .ok()?,
+        .ok(),
         Transition::try_atomic(
             TransitionId::const_new::<3>(),
             vec![InputPort::dependency(p_b, None)],
             vec![p_term_b],
             CAP_BND_SPLICE_RACE_B,
         )
-        .ok()?,
+        .ok(),
         Transition::try_atomic(
             TransitionId::const_new::<4>(),
             vec![InputPort::dependency(p_c0, None)],
             vec![p_c1],
             CAP_BND_SPLICE_WAIT_1,
         )
-        .ok()?,
+        .ok(),
         Transition::try_atomic(
             TransitionId::const_new::<5>(),
             vec![InputPort::dependency(p_c1, None)],
             vec![p_c2],
             CAP_BND_SPLICE_WAIT_2,
         )
-        .ok()?,
+        .ok(),
         Transition::try_atomic(
             TransitionId::const_new::<6>(),
             vec![InputPort::dependency(p_c2, None)],
             vec![p_exit],
             CAP_BND_SPLICE_SMALL_C,
         )
-        .ok()?,
-    ])
+        .ok(),
+    ]
 }
 
 const PLACE_CEILING_HEADROOM: usize = 36;
@@ -1915,27 +1952,21 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
     let p_term_b = PlaceId::const_new::<9>();
 
     let total_places_usize = MAX_PLACES - PLACE_CEILING_HEADROOM;
-    let total_places = u16::try_from(total_places_usize).ok()?;
     let pad_places = total_places_usize - LIVE_SPLICE_PLACES;
     let hub_count = pad_places.div_ceil(PLACE_PAD_FANOUT + 1);
     let term_pad_count = pad_places - hub_count;
 
-    let mut places = Vec::with_capacity(total_places_usize);
-    for raw in 1u16..=total_places {
-        places.push(PlaceId::try_new(raw).ok()?);
-    }
+    let ((total_places, hub_start), hub_count_u16) = u16::try_from(total_places_usize)
+        .ok()
+        .zip(u16::try_from(LIVE_SPLICE_PLACES + 1).ok())
+        .zip(u16::try_from(hub_count).ok())?;
+    let places: Vec<PlaceId> =
+        (1u16..=total_places).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
+    let hub_places: Vec<PlaceId> = (0u16..hub_count_u16)
+        .map(|offset| PlaceId::try_new(hub_start + offset).ok())
+        .collect::<Option<_>>()?;
 
-    let mut transitions = build_live_splice_transitions()?;
-    let mut terminals = Vec::with_capacity(2 + term_pad_count);
-    terminals.push(p_term_a);
-    terminals.push(p_term_b);
-
-    let hub_start = u16::try_from(LIVE_SPLICE_PLACES + 1).ok()?;
-    let mut hub_places = Vec::with_capacity(hub_count);
-    for offset in 0..hub_count {
-        let raw = hub_start + u16::try_from(offset).ok()?;
-        hub_places.push(PlaceId::try_new(raw).ok()?);
-    }
+    let mut transitions = build_live_splice_transitions();
     transitions.push(
         Transition::try_atomic(
             TransitionId::const_new::<7>(),
@@ -1943,35 +1974,40 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
             hub_places.clone(),
             CAP_BND_SPLICE_PAD,
         )
-        .ok()?,
+        .ok(),
     );
 
-    let mut next_term_raw = hub_start + u16::try_from(hub_count).ok()?;
+    let mut terminals = Vec::with_capacity(2 + term_pad_count);
+    terminals.push(p_term_a);
+    terminals.push(p_term_b);
+
+    let mut next_term_raw = hub_start + hub_count_u16;
     let base_per_hub = term_pad_count / hub_count;
     let extra_hubs = term_pad_count % hub_count;
     for (idx, &hub) in hub_places.iter().enumerate() {
         let count = base_per_hub + usize::from(idx < extra_hubs);
-        let mut outs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let term = PlaceId::try_new(next_term_raw).ok()?;
-            next_term_raw += 1;
-            outs.push(term);
-            terminals.push(term);
-        }
-        let tid = TransitionId::try_new(8 + u16::try_from(idx).ok()?).ok()?;
-        transitions.push(
-            Transition::try_atomic(
-                tid,
-                vec![InputPort::dependency(hub, None)],
-                outs,
-                CAP_BND_SPLICE_PAD,
-            )
-            .ok()?,
-        );
+        let term_range_end = next_term_raw + u16::try_from(count).ok()?;
+        let outs: Vec<PlaceId> = (next_term_raw..term_range_end)
+            .map(|raw| PlaceId::try_new(raw).ok())
+            .collect::<Option<_>>()?;
+        next_term_raw = term_range_end;
+        terminals.extend_from_slice(&outs);
+        let transition = u16::try_from(idx)
+            .ok()
+            .and_then(|offset| TransitionId::try_new(8 + offset).ok())
+            .and_then(|tid| {
+                Transition::try_atomic(
+                    tid,
+                    vec![InputPort::dependency(hub, None)],
+                    outs,
+                    CAP_BND_SPLICE_PAD,
+                )
+                .ok()
+            });
+        transitions.push(transition);
     }
 
-    let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, terminals).ok()
+    build_workflow_net(places, transitions, p_entry, p_exit, terminals)
 }
 
 fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -1990,78 +2026,22 @@ fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, Guard
     let padding_count = u16::try_from(total_transitions - LIVE_SPLICE_TRANSITIONS).ok()?;
 
     let places = vec![p_entry, p_a, p_b, p_c0, p_c1, p_c2, p_exit, p_term_a, p_term_b];
-    let mut transitions = Vec::with_capacity(total_transitions);
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p_entry, None)],
-            vec![p_a, p_b, p_c0],
-            CAP_BND_SPLICE_START,
+    let mut transitions = build_live_splice_transitions();
+    transitions.extend((0u16..padding_count).map(|idx| {
+        TransitionId::try_new(7 + idx).ok().zip(GuardTag::try_new(2 + idx).ok()).and_then(
+            |(tid, guard)| {
+                Transition::try_atomic(
+                    tid,
+                    vec![InputPort::dependency(p_a, Some(guard))],
+                    vec![p_exit],
+                    CAP_BND_SPLICE_PAD,
+                )
+                .ok()
+            },
         )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p_a, Some(GuardTag::const_new::<1>()))],
-            vec![p_term_a],
-            CAP_BND_SPLICE_RACE_A,
-        )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p_b, None)],
-            vec![p_term_b],
-            CAP_BND_SPLICE_RACE_B,
-        )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p_c0, None)],
-            vec![p_c1],
-            CAP_BND_SPLICE_WAIT_1,
-        )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<5>(),
-            vec![InputPort::dependency(p_c1, None)],
-            vec![p_c2],
-            CAP_BND_SPLICE_WAIT_2,
-        )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<6>(),
-            vec![InputPort::dependency(p_c2, None)],
-            vec![p_exit],
-            CAP_BND_SPLICE_SMALL_C,
-        )
-        .ok()?,
-    );
+    }));
 
-    for idx in 0u16..padding_count {
-        let tid = TransitionId::try_new(7 + idx).ok()?;
-        let guard = GuardTag::try_new(2 + idx).ok()?;
-        transitions.push(
-            Transition::try_atomic(
-                tid,
-                vec![InputPort::dependency(p_a, Some(guard))],
-                vec![p_exit],
-                CAP_BND_SPLICE_PAD,
-            )
-            .ok()?,
-        );
-    }
-
-    let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term_a, p_term_b]).ok()
+    build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_a, p_term_b])
 }
 
 fn build_splice_race_worker(
@@ -2076,12 +2056,11 @@ fn build_splice_race_worker(
         // Base `MAX_TRANSITIONS - 14`: +12 = MAX_TRANSITIONS - 2 <= MAX_TRANSITIONS; +12 would be MAX_TRANSITIONS + 10 (TransitionLimitExceeded); +2 == MAX_TRANSITIONS.
         SpliceCeilingKind::MaxTransitions => (12usize, 12usize, 2usize),
     };
-    let wf_a = sequence(vec![CAP_BND_SPLICE_BIG_STEP; a_len])
-        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let wf_b = sequence(vec![CAP_BND_SPLICE_BIG_STEP; b_len])
-        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let wf_c = sequence(vec![CAP_BND_SPLICE_SMALL_STEP; c_len])
-        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let ((wf_a, wf_b), wf_c) = sequence(vec![CAP_BND_SPLICE_BIG_STEP; a_len])
+        .ok()
+        .zip(sequence(vec![CAP_BND_SPLICE_BIG_STEP; b_len]).ok())
+        .zip(sequence(vec![CAP_BND_SPLICE_SMALL_STEP; c_len]).ok())
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
 
     let mut worker = SimWorker::new(seed, profile);
     let _ = worker
@@ -2110,22 +2089,28 @@ fn build_loop_child_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p2 = PlaceId::const_new::<2>();
     let p3 = PlaceId::const_new::<3>();
     let p4 = PlaceId::const_new::<4>();
-    let t_main = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p3],
-        CAP_BND_LOOP_CHILD_MAIN,
-    )
-    .ok()?;
-    let t_side = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p3, None)],
+    build_workflow_net(
+        vec![p1, p2, p3, p4],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CAP_BND_LOOP_CHILD_MAIN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CAP_BND_LOOP_CHILD_SIDE,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
         vec![p4],
-        CAP_BND_LOOP_CHILD_SIDE,
     )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![t_main, t_side]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, vec![p4]).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -23,23 +23,17 @@ use symbiote_kernel::{
     CapabilityId, ExecutionView, Fact, JobId, JobPhase, ROOT_SCOPE_ID, ScopeDrainState,
     ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
-use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-};
-use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
-    TickOutcome,
-};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
+use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind, TickOutcome};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{
-    OracleError, check_step_invariants, check_store_parity, verify_replay_confluence,
-};
+use crate::oracle::{OracleError, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -191,47 +185,51 @@ impl NestedTerminalChaosScenario {
     /// Build the 3-level nested composite `WorkflowNet` with `Terminal` side-branches at every depth.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let level1 = build_level1_workflow()?;
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let p3 = PlaceId::const_new::<3>();
-        let p4 = PlaceId::const_new::<4>();
-        let p5 = PlaceId::const_new::<5>();
-        let p6 = PlaceId::const_new::<6>();
+        build_level1_workflow().and_then(|level1| {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
 
-        let t_start = Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p1, None)],
-            vec![p2, p5],
-            CAP_NT_ROOT_START,
-        )
-        .ok()?;
-        let t_l1 = Transition::try_composite(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p2, None)],
-            vec![p3],
-            level1,
-        )
-        .ok()?;
-        let t_finish = Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p3, None)],
-            vec![p4],
-            CAP_NT_ROOT_FINISH,
-        )
-        .ok()?;
-        let t_side = Transition::try_atomic(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p5, None)],
-            vec![p6],
-            CAP_NT_ROOT_SIDE,
-        )
-        .ok()?;
-
-        let net =
-            PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t_start, t_l1, t_finish, t_side])
-                .ok()?;
-        WorkflowNet::try_new(net, p1, p4, vec![p6]).ok()
+            build_workflow_net(
+                vec![p1, p2, p3, p4, p5, p6],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p5],
+                        CAP_NT_ROOT_START,
+                    )
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p3],
+                        level1,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p4],
+                        CAP_NT_ROOT_FINISH,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p5, None)],
+                        vec![p6],
+                        CAP_NT_ROOT_SIDE,
+                    )
+                    .ok(),
+                ],
+                p1,
+                p4,
+                vec![p6],
+            )
+        })
     }
 
     /// Build the `InMemoryPatternCatalog` holding the Level 2 post-exit `Splice` `Pattern`.
@@ -255,52 +253,42 @@ impl NestedTerminalChaosScenario {
     pub fn build_worker(seed: SimSeed, profile: FaultProfile) -> SimWorker {
         let mut worker = SimWorker::new(seed, profile);
 
-        let l2_side_behavior =
-            PatternId::try_new(PATTERN_NT_L2_SIDE_SPLICE.to_owned()).ok().map_or_else(
-                || CapabilityBehavior::ok("l2-side-step"),
-                |id| {
-                    CapabilityBehavior::ok("l2-side-step").with_expansion(
-                        ExpansionProposal::PatternRef {
-                            id,
-                            version: Some(PatternVersion::const_new::<1>()),
-                        },
-                        true,
-                    )
-                },
-            );
+        let l2_side_behavior = CapabilityBehavior {
+            expansion: PatternId::try_new(PATTERN_NT_L2_SIDE_SPLICE.to_owned()).ok().map(|id| {
+                ExpansionProposal::PatternRef {
+                    id,
+                    version: Some(PatternVersion::const_new::<1>()),
+                }
+            }),
+            expand_once: true,
+            ..CapabilityBehavior::ok("l2-side-step")
+        };
 
-        let l2_term_behavior = sequence(vec![CAP_NT_L2_TERM_SPLICE_CHECK]).ok().map_or_else(
-            || CapabilityBehavior::ok("l2-side-term"),
-            |wf| {
-                CapabilityBehavior::ok("l2-side-term")
-                    .with_expansion(ExpansionProposal::Inline(wf), true)
-            },
-        );
+        let l2_term_behavior = CapabilityBehavior {
+            expansion: sequence(vec![CAP_NT_L2_TERM_SPLICE_CHECK])
+                .ok()
+                .map(ExpansionProposal::Inline),
+            expand_once: true,
+            ..CapabilityBehavior::ok("l2-side-term")
+        };
 
-        let l2_bad_splice_behavior = build_two_in_degree_exit_workflow().map_or_else(
-            || CapabilityBehavior::ok("l2-bad-splice").isolated(),
-            |wf| {
-                CapabilityBehavior::ok("l2-bad-splice")
-                    .with_expansion(ExpansionProposal::Inline(wf), true)
-                    .isolated()
-            },
-        );
+        let l2_bad_splice_behavior = CapabilityBehavior {
+            expansion: build_two_in_degree_exit_workflow().map(ExpansionProposal::Inline),
+            expand_once: true,
+            ..CapabilityBehavior::ok("l2-bad-splice").isolated()
+        };
 
-        let term_comp_side_behavior = sequence(vec![CAP_NT_TERM_COMP_SPLICE]).ok().map_or_else(
-            || CapabilityBehavior::ok("term-comp-side"),
-            |wf| {
-                CapabilityBehavior::ok("term-comp-side")
-                    .with_expansion(ExpansionProposal::Inline(wf), true)
-            },
-        );
+        let term_comp_side_behavior = CapabilityBehavior {
+            expansion: sequence(vec![CAP_NT_TERM_COMP_SPLICE]).ok().map(ExpansionProposal::Inline),
+            expand_once: true,
+            ..CapabilityBehavior::ok("term-comp-side")
+        };
 
-        let term_inner_side_behavior = sequence(vec![CAP_NT_TERM_INNER_SPLICE]).ok().map_or_else(
-            || CapabilityBehavior::ok("term-inner-side"),
-            |wf| {
-                CapabilityBehavior::ok("term-inner-side")
-                    .with_expansion(ExpansionProposal::Inline(wf), true)
-            },
-        );
+        let term_inner_side_behavior = CapabilityBehavior {
+            expansion: sequence(vec![CAP_NT_TERM_INNER_SPLICE]).ok().map(ExpansionProposal::Inline),
+            expand_once: true,
+            ..CapabilityBehavior::ok("term-inner-side")
+        };
 
         let _ = worker
             .register_capability(CAP_NT_ROOT_START, CapabilityBehavior::ok("root-start"))
@@ -356,93 +344,91 @@ impl NestedTerminalChaosScenario {
         seed: SimSeed,
         profile: FaultProfile,
     ) -> Result<NestedTerminalReport, SimError> {
-        let workflow =
-            Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        let catalog = Self::build_catalog();
-        let worker = Self::build_worker(seed, profile);
-        let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+        Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+            |workflow| {
+                let catalog = Self::build_catalog();
+                let worker = Self::build_worker(seed, profile);
+                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
 
-        let mut coord = Coordinator::new(
-            FaultyEventLogStore::new(
-                SimSeed(seed.as_u64() ^ 0x91e1_0da5_c79e_7b1d),
-                profile.store_fault_pct,
-            ),
-            catalog.clone(),
-            worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            ContextStore::new(),
-        );
-        let mut state = NtRunState::default();
-        start_session_with_retries(
-            &mut coord,
-            SessionId::const_new::<1>(),
-            workflow,
-            initial_context,
-            GuardTag::const_new::<1>(),
-            self.capacity,
-            &mut state.store_faults_recovered,
-        )?;
-        check_drain_consistency(coord.view())?;
+                let mut coord = Coordinator::new(
+                    FaultyEventLogStore::new(
+                        SimSeed(seed.as_u64() ^ 0x91e1_0da5_c79e_7b1d),
+                        profile.store_fault_pct,
+                    ),
+                    catalog.clone(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(self.capacity, CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                let mut state = NtRunState::default();
+                start_session_with_retries(
+                    &mut coord,
+                    SessionId::const_new::<1>(),
+                    workflow,
+                    initial_context,
+                    GuardTag::const_new::<1>(),
+                    self.capacity,
+                    &mut state.store_faults_recovered,
+                )
+                .and_then(|()| check_drain_consistency(coord.view()))?;
 
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x6a09_e667_f3bc_c908);
+                let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x6a09_e667_f3bc_c908);
 
-        while state.ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                self.capacity,
-                &mut state.ticks,
-                &mut state.store_faults_recovered,
-            )?
-            else {
-                check_drain_consistency(coord.view())?;
-                continue;
-            };
-            check_drain_consistency(coord.view())?;
-
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_report(seed, &state, &coord, &exit_tokens);
-                }
-                TickOutcome::Progressed(accepted) => {
-                    let fact = accepted.payload().clone();
-                    self.handle_progressed(
+                while state.ticks < self.max_ticks {
+                    let Some(outcome) = step_tick_with_store_parity(
                         &mut coord,
-                        &fact,
-                        profile,
-                        &mut driver_rng,
-                        &mut state,
-                    )?;
-                    // Interleave worker report waves with structural ticks so completions race
-                    // directly with ExitComposite, EnterComposite, AdmitSplice, and RejectSplice.
-                    if coord.worker().has_pending_work()
-                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
+                        self.capacity,
+                        &mut state.ticks,
+                        &mut state.store_faults_recovered,
+                    )
+                    .and_then(|opt| check_drain_consistency(coord.view()).map(|()| opt))?
+                    else {
+                        continue;
+                    };
+
+                    match outcome {
+                        TickOutcome::Completed(exit_tokens) => {
+                            return self.finalize_report(seed, &state, &coord, &exit_tokens);
+                        }
+                        TickOutcome::Progressed(accepted) => {
+                            let fact = accepted.payload().clone();
+                            self.handle_progressed(
+                                &mut coord,
+                                &fact,
+                                profile,
+                                &mut driver_rng,
+                                &mut state,
+                            )?;
+                            // Interleave worker report waves with structural ticks so completions race
+                            // directly with ExitComposite, EnterComposite, AdmitSplice, and RejectSplice.
+                            if coord.worker().has_pending_work()
+                                && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
+                            {
+                                let _ = coord.worker_mut().step_delivery();
+                            }
+                        }
+                        TickOutcome::ReportRefused { .. } => {}
+                        TickOutcome::Blocked(_) | TickOutcome::Idle => {
+                            step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
+                        }
+                        TickOutcome::Stuck(_) => {
+                            return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
+                        }
+                    }
+
+                    if state.crashes_recovered < MAX_CRASHES_PER_RUN
+                        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
                     {
-                        let _ = coord.worker_mut().step_delivery();
+                        let mid_seed = driver_rng.next_u64();
+                        coord = self.crash_and_recover(coord, catalog.clone(), mid_seed)?;
+                        state.crashes_recovered += 1;
                     }
                 }
-                TickOutcome::ReportRefused { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    let _ = coord.worker_mut().step_delivery();
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
-                }
-            }
 
-            if state.crashes_recovered < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                let mid_seed = driver_rng.next_u64();
-                coord = self.crash_and_recover(coord, catalog.clone(), mid_seed)?;
-                state.crashes_recovered += 1;
-            }
-        }
-
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+            },
+        )
     }
 
     fn handle_progressed(
@@ -456,60 +442,46 @@ impl NestedTerminalChaosScenario {
         let capacity = self.capacity;
         match fact {
             Fact::JobSubmitted { job, .. }
-                if !state.cancel_attempted.contains(job)
-                    && driver_rng.chance_percent(profile.cancel_race_pct.as_u8() / 3) =>
+                if driver_rng.chance_percent(profile.cancel_race_pct.as_u8() / 3) =>
             {
                 let _ = state.cancel_attempted.insert(*job);
-                drop(retry_store_write(
+                retry_coord_write(
                     coord,
+                    capacity,
                     |c| c.request_cancel(*job),
-                    |c| {
-                        check_step_invariants(&c.view(), capacity)?;
-                        check_store_parity(&c.view(), c.store())
-                    },
                     &mut state.store_faults_recovered,
-                )?);
+                )
+                .and_then(|_| check_drain_consistency(coord.view()))?;
                 state.submitted_cancels_tested += 1;
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                check_drain_consistency(coord.view())?;
             }
             Fact::JobRunning { job, .. }
                 if !state.cancel_attempted.contains(job)
                     && driver_rng.chance_percent(profile.cancel_race_pct.as_u8()) =>
             {
                 let _ = state.cancel_attempted.insert(*job);
-                drop(retry_store_write(
+                retry_coord_write(
                     coord,
+                    capacity,
                     |c| c.request_cancel(*job),
-                    |c| {
-                        check_step_invariants(&c.view(), capacity)?;
-                        check_store_parity(&c.view(), c.store())
-                    },
                     &mut state.store_faults_recovered,
-                )?);
+                )
+                .and_then(|_| check_drain_consistency(coord.view()))?;
                 state.running_cancels_tested += 1;
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                check_drain_consistency(coord.view())?;
             }
             _ => {}
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-            drop(retry_store_write(
+            retry_coord_write(
                 coord,
+                capacity,
                 |c| c.retry_job(superseded, evidence_event),
-                |c| {
-                    check_step_invariants(&c.view(), capacity)?;
-                    check_store_parity(&c.view(), c.store())
-                },
                 &mut state.store_faults_recovered,
-            )?);
-            coord.worker_mut().notify_job_retried(superseded);
-            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-            check_drain_consistency(coord.view())?;
+            )
+            .and_then(|_| {
+                coord.worker_mut().notify_job_retried(superseded);
+                check_drain_consistency(coord.view())
+            })?;
         }
         Ok(())
     }
@@ -528,28 +500,25 @@ impl NestedTerminalChaosScenario {
         // Verify mid-flight 15-field replay confluence while jobs, ready transitions,
         // pending expansions, and child scopes are actively in flight.
         if self.confluence_trials > 0 {
-            let snapshot = durable_store
-                .load_snapshot()
-                .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-            drop(
+            load_snapshot_for_sim(&durable_store).and_then(|snapshot| {
                 verify_replay_confluence(&snapshot, confluence_seed, 2)
-                    .map_err(SimError::Oracle)?,
-            );
+                    .map_err(SimError::Oracle)
+                    .map(|_| ())
+            })?;
         }
 
-        let recovered = Coordinator::recover(
-            durable_store,
-            catalog,
-            surviving_worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            durable_contexts,
+        verify_recovered_coord(
+            Coordinator::recover(
+                durable_store,
+                catalog,
+                surviving_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(self.capacity, CausalFifoRanker),
+                durable_contexts,
+            ),
+            self.capacity,
         )
-        .map_err(SimError::Runtime)?;
-        check_step_invariants(&recovered.view(), self.capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-        check_drain_consistency(recovered.view())?;
-        Ok(recovered)
+        .and_then(|recovered| check_drain_consistency(recovered.view()).map(|()| recovered))
     }
 
     fn finalize_report(
@@ -559,92 +528,78 @@ impl NestedTerminalChaosScenario {
         coord: &NtCoordinator,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<NestedTerminalReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-        let confluence = verify_replay_confluence(
-            &snapshot,
-            seed.as_u64() ^ 0xbb67_ae85_84ca_a73b,
-            self.confluence_trials,
-        )
-        .map_err(SimError::Oracle)?;
+        load_snapshot_for_sim(coord.store()).and_then(|snapshot| {
+            verify_replay_confluence(
+                &snapshot,
+                seed.as_u64() ^ 0xbb67_ae85_84ca_a73b,
+                self.confluence_trials,
+            )
+            .map_err(SimError::Oracle)
+            .and_then(|confluence| {
+                let mut exited_scopes: BTreeSet<ScopeInstanceId> = BTreeSet::new();
+                let mut splices_admitted = 0usize;
+                let mut post_exit_splices_admitted = 0usize;
+                let mut post_exit_composite_entries = 0usize;
+                let mut splices_rejected = 0usize;
+                let mut terminal_in_degree_rejections = 0usize;
+                let mut retries_executed = 0usize;
+                let mut cancel_races_tested = 0usize;
 
-        let mut exited_scopes: BTreeSet<ScopeInstanceId> = BTreeSet::new();
-        let mut splices_admitted = 0usize;
-        let mut post_exit_splices_admitted = 0usize;
-        let mut post_exit_composite_entries = 0usize;
-        let mut splices_rejected = 0usize;
-        let mut terminal_in_degree_rejections = 0usize;
-        let mut retries_executed = 0usize;
-        let mut cancel_races_tested = 0usize;
-
-        for accepted in &snapshot.accepted {
-            match accepted.payload() {
-                Fact::CompositeExited { child_scope, .. } => {
-                    let _ = exited_scopes.insert(*child_scope);
-                }
-                Fact::CompositeEntered { parent_scope, .. } => {
-                    if exited_scopes.contains(parent_scope) {
-                        post_exit_composite_entries += 1;
+                for accepted in &snapshot.accepted {
+                    match accepted.payload() {
+                        Fact::CompositeExited { child_scope, .. } => {
+                            let _ = exited_scopes.insert(*child_scope);
+                        }
+                        Fact::CompositeEntered { parent_scope, .. } => {
+                            if exited_scopes.contains(parent_scope) {
+                                post_exit_composite_entries += 1;
+                            }
+                        }
+                        Fact::SpliceAdmitted { scope, .. } => {
+                            splices_admitted += 1;
+                            if exited_scopes.contains(scope) {
+                                post_exit_splices_admitted += 1;
+                            }
+                        }
+                        Fact::SpliceRejected { reason, .. } => {
+                            splices_rejected += 1;
+                            if *reason == SpliceRejectionReason::TerminalInDegreeExceeded {
+                                terminal_in_degree_rejections += 1;
+                            }
+                        }
+                        Fact::JobRetried { .. } => retries_executed += 1,
+                        Fact::CancelRequested { .. } => cancel_races_tested += 1,
+                        _ => {}
                     }
                 }
-                Fact::SpliceAdmitted { scope, .. } => {
-                    splices_admitted += 1;
-                    if exited_scopes.contains(scope) {
-                        post_exit_splices_admitted += 1;
-                    }
-                }
-                Fact::SpliceRejected { reason, .. } => {
-                    splices_rejected += 1;
-                    if *reason == SpliceRejectionReason::TerminalInDegreeExceeded {
-                        terminal_in_degree_rejections += 1;
-                    }
-                }
-                Fact::JobRetried { .. } => retries_executed += 1,
-                Fact::CancelRequested { .. } => cancel_races_tested += 1,
-                _ => {}
-            }
-        }
 
-        let final_context_items = exit_tokens
-            .first()
-            .and_then(|tok| coord.contexts().get(*tok.data()))
-            .map_or_default(|ctx| ctx.items().to_vec());
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
 
-        let scope_rollup = coord.view().scope_rollup();
-        if scope_rollup.len() != 6
-            || scope_rollup[0].scope_id != ROOT_SCOPE_ID
-            || !scope_rollup.iter().all(|s| {
-                s.output_state == ScopeOutputState::Returned
-                    && s.drain_state == ScopeDrainState::Drained
-                    && s.open_jobs == 0
+                let scope_rollup = coord.view().scope_rollup();
+                validate_nested_terminal_rollup(&scope_rollup).map(|()| NestedTerminalReport {
+                    seed,
+                    ticks: state.ticks,
+                    accepted_events: snapshot.accepted.len(),
+                    rejected_events: snapshot.rejected.len(),
+                    crashes_recovered: state.crashes_recovered,
+                    store_faults_recovered: state.store_faults_recovered,
+                    splices_admitted,
+                    post_exit_splices_admitted,
+                    post_exit_composite_entries,
+                    splices_rejected,
+                    terminal_in_degree_rejections,
+                    retries_executed,
+                    cancel_races_tested,
+                    submitted_cancels_tested: state.submitted_cancels_tested,
+                    running_cancels_tested: state.running_cancels_tested,
+                    confluence_trials_passed: confluence.trials_passed,
+                    final_context_items,
+                    scope_rollup,
+                })
             })
-        {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "nested_terminal_rollup",
-            }));
-        }
-
-        Ok(NestedTerminalReport {
-            seed,
-            ticks: state.ticks,
-            accepted_events: snapshot.accepted.len(),
-            rejected_events: snapshot.rejected.len(),
-            crashes_recovered: state.crashes_recovered,
-            store_faults_recovered: state.store_faults_recovered,
-            splices_admitted,
-            post_exit_splices_admitted,
-            post_exit_composite_entries,
-            splices_rejected,
-            terminal_in_degree_rejections,
-            retries_executed,
-            cancel_races_tested,
-            submitted_cancels_tested: state.submitted_cancels_tested,
-            running_cancels_tested: state.running_cancels_tested,
-            confluence_trials_passed: confluence.trials_passed,
-            final_context_items,
-            scope_rollup,
         })
     }
 }
@@ -693,9 +648,24 @@ fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     None
 }
 
-fn check_drain_consistency(view: ExecutionView<'_>) -> Result<(), SimError> {
-    let rollups = view.scope_rollup();
-    for scope in &rollups {
+fn validate_nested_terminal_rollup(scope_rollup: &[ScopeRollup]) -> Result<(), SimError> {
+    if scope_rollup.len() != 6
+        || scope_rollup[0].scope_id != ROOT_SCOPE_ID
+        || !scope_rollup.iter().all(|s| {
+            s.output_state == ScopeOutputState::Returned
+                && s.drain_state == ScopeDrainState::Drained
+                && s.open_jobs == 0
+        })
+    {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "nested_terminal_rollup",
+        }));
+    }
+    Ok(())
+}
+
+fn check_drain_consistency_rollups(rollups: &[ScopeRollup]) -> Result<(), SimError> {
+    for scope in rollups {
         if scope.open_jobs > 0 && scope.drain_state != ScopeDrainState::Active {
             return Err(SimError::Oracle(OracleError::StateMismatch {
                 field: "scope_drain_open_jobs",
@@ -715,61 +685,65 @@ fn check_drain_consistency(view: ExecutionView<'_>) -> Result<(), SimError> {
     Ok(())
 }
 
+fn check_drain_consistency(view: ExecutionView<'_>) -> Result<(), SimError> {
+    check_drain_consistency_rollups(&view.scope_rollup())
+}
+
 fn build_level1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    let level2 = build_level2_workflow()?;
-    let term_comp = build_term_comp_workflow()?;
+    build_level2_workflow().zip(build_term_comp_workflow()).and_then(|(level2, term_comp)| {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let p4 = PlaceId::const_new::<4>();
+        let p5 = PlaceId::const_new::<5>();
+        let p6 = PlaceId::const_new::<6>();
+        let p7 = PlaceId::const_new::<7>();
+        let p8 = PlaceId::const_new::<8>();
 
-    let p1 = PlaceId::const_new::<1>();
-    let p2 = PlaceId::const_new::<2>();
-    let p3 = PlaceId::const_new::<3>();
-    let p4 = PlaceId::const_new::<4>();
-    let p5 = PlaceId::const_new::<5>();
-    let p6 = PlaceId::const_new::<6>();
-    let p7 = PlaceId::const_new::<7>();
-    let p8 = PlaceId::const_new::<8>();
-
-    let t_start = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p5, p7],
-        CAP_NT_L1_START,
-    )
-    .ok()?;
-    let t_l2 = Transition::try_composite(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
-        vec![p3],
-        level2,
-    )
-    .ok()?;
-    let t_finish = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p3, None)],
-        vec![p4],
-        CAP_NT_L1_FINISH,
-    )
-    .ok()?;
-    let t_term_comp = Transition::try_composite(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(p5, None)],
-        vec![p6],
-        term_comp,
-    )
-    .ok()?;
-    let t_isolated = Transition::try_atomic(
-        TransitionId::const_new::<5>(),
-        vec![InputPort::dependency(p7, None)],
-        vec![p8],
-        CAP_NT_L1_ISOLATED_SIDE,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
-        vec![p1, p2, p3, p4, p5, p6, p7, p8],
-        vec![t_start, t_l2, t_finish, t_term_comp, t_isolated],
-    )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p4, vec![p6, p8]).ok()
+        build_workflow_net(
+            vec![p1, p2, p3, p4, p5, p6, p7, p8],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p5, p7],
+                    CAP_NT_L1_START,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p3],
+                    level2,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p4],
+                    CAP_NT_L1_FINISH,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p5, None)],
+                    vec![p6],
+                    term_comp,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p7, None)],
+                    vec![p8],
+                    CAP_NT_L1_ISOLATED_SIDE,
+                )
+                .ok(),
+            ],
+            p1,
+            p4,
+            vec![p6, p8],
+        )
+    })
 }
 
 fn build_level2_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -781,75 +755,82 @@ fn build_level2_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p6 = PlaceId::const_new::<6>();
     let p7 = PlaceId::const_new::<7>();
 
-    let t_fork = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p3, p6],
-        CAP_NT_L2_FORK,
-    )
-    .ok()?;
-    let t_side_step = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p3, None)],
-        vec![p4],
-        CAP_NT_L2_SIDE_STEP,
-    )
-    .ok()?;
-    let t_side_term = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p4, None)],
-        vec![p5],
-        CAP_NT_L2_SIDE_TERM,
-    )
-    .ok()?;
-    let t_bad_splice = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(p6, None)],
-        vec![p7],
-        CAP_NT_L2_BAD_SPLICE,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![p1, p2, p3, p4, p5, p6, p7],
-        vec![t_fork, t_side_step, t_side_term, t_bad_splice],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3, p6],
+                CAP_NT_L2_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CAP_NT_L2_SIDE_STEP,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p5],
+                CAP_NT_L2_SIDE_TERM,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p6, None)],
+                vec![p7],
+                CAP_NT_L2_BAD_SPLICE,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
+        vec![p5, p7],
     )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p2, vec![p5, p7]).ok()
 }
 
 fn build_term_comp_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    let inner = build_term_inner_workflow()?;
-    let p1 = PlaceId::const_new::<1>();
-    let p2 = PlaceId::const_new::<2>();
-    let p3 = PlaceId::const_new::<3>();
-    let p4 = PlaceId::const_new::<4>();
-    let p5 = PlaceId::const_new::<5>();
+    build_term_inner_workflow().and_then(|inner| {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let p4 = PlaceId::const_new::<4>();
+        let p5 = PlaceId::const_new::<5>();
 
-    let t_start = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p4],
-        CAP_NT_TERM_COMP_START,
-    )
-    .ok()?;
-    let t_inner = Transition::try_composite(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
-        vec![p3],
-        inner,
-    )
-    .ok()?;
-    let t_side = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p4, None)],
-        vec![p5],
-        CAP_NT_TERM_COMP_SIDE,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5], vec![t_start, t_inner, t_side]).ok()?;
-    WorkflowNet::try_new(net, p1, p3, vec![p5]).ok()
+        build_workflow_net(
+            vec![p1, p2, p3, p4, p5],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p4],
+                    CAP_NT_TERM_COMP_START,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p3],
+                    inner,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p4, None)],
+                    vec![p5],
+                    CAP_NT_TERM_COMP_SIDE,
+                )
+                .ok(),
+            ],
+            p1,
+            p3,
+            vec![p5],
+        )
+    })
 }
 
 fn build_term_inner_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -858,80 +839,103 @@ fn build_term_inner_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p3 = PlaceId::const_new::<3>();
     let p4 = PlaceId::const_new::<4>();
 
-    let t_fork = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p3],
-        CAP_NT_TERM_INNER_FORK,
-    )
-    .ok()?;
-    let t_side = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p3, None)],
+    build_workflow_net(
+        vec![p1, p2, p3, p4],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CAP_NT_TERM_INNER_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CAP_NT_TERM_INNER_SIDE,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
         vec![p4],
-        CAP_NT_TERM_INNER_SIDE,
     )
-    .ok()?;
-
-    let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![t_fork, t_side]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, vec![p4]).ok()
 }
 
 fn build_spliced_composite_pattern() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    // Child workflow inside the spliced Composite transition: forks to exit + Terminal side-branch.
     let c_p1 = PlaceId::const_new::<1>();
     let c_p2 = PlaceId::const_new::<2>();
     let c_p3 = PlaceId::const_new::<3>();
     let c_p4 = PlaceId::const_new::<4>();
-    let c_main = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(c_p1, None)],
-        vec![c_p2, c_p3],
-        CAP_NT_L2_SIDE_SPLICE_CHECK,
-    )
-    .ok()?;
-    let c_term = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(c_p3, None)],
+    build_workflow_net(
+        vec![c_p1, c_p2, c_p3, c_p4],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(c_p1, None)],
+                vec![c_p2, c_p3],
+                CAP_NT_L2_SIDE_SPLICE_CHECK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(c_p3, None)],
+                vec![c_p4],
+                CAP_NT_L2_SPLICED_CHILD_TERM,
+            )
+            .ok(),
+        ],
+        c_p1,
+        c_p2,
         vec![c_p4],
-        CAP_NT_L2_SPLICED_CHILD_TERM,
     )
-    .ok()?;
-    let child_net = PetriNet::try_new(vec![c_p1, c_p2, c_p3, c_p4], vec![c_main, c_term]).ok()?;
-    let child_wf = WorkflowNet::try_new(child_net, c_p1, c_p2, vec![c_p4]).ok()?;
-
-    let p1 = PlaceId::const_new::<1>();
-    let p2 = PlaceId::const_new::<2>();
-    let t_comp = Transition::try_composite(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2],
-        child_wf,
-    )
-    .ok()?;
-    let outer_net = PetriNet::try_new(vec![p1, p2], vec![t_comp]).ok()?;
-    WorkflowNet::try_new(outer_net, p1, p2, Vec::new()).ok()
+    .and_then(|child_wf| {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        build_workflow_net(
+            vec![p1, p2],
+            vec![
+                Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    child_wf,
+                )
+                .ok(),
+            ],
+            p1,
+            p2,
+            Vec::new(),
+        )
+    })
 }
 
 fn build_two_in_degree_exit_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
-    let t_a = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, Some(GuardTag::const_new::<2>()))],
-        vec![p2],
-        CAP_NT_BAD_BRANCH_A,
+    build_workflow_net(
+        vec![p1, p2],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, Some(GuardTag::const_new::<2>()))],
+                vec![p2],
+                CAP_NT_BAD_BRANCH_A,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p1, Some(GuardTag::const_new::<3>()))],
+                vec![p2],
+                CAP_NT_BAD_BRANCH_B,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
+        Vec::new(),
     )
-    .ok()?;
-    let t_b = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p1, Some(GuardTag::const_new::<3>()))],
-        vec![p2],
-        CAP_NT_BAD_BRANCH_B,
-    )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2], vec![t_a, t_b]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
 }
 
 #[cfg(test)]

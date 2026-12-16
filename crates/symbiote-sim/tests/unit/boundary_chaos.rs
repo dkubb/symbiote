@@ -1,16 +1,32 @@
-use symbiote_context::MAX_CONTEXT_ITEMS;
-use symbiote_kernel::SpliceRejectionReason;
-use symbiote_petri::{MAX_PLACES, MAX_TRANSITIONS};
+use symbiote_context::{Context, ContextStore, EffectiveInput, MAX_CONTEXT_ITEMS};
+use symbiote_event_log::Refusal;
+use symbiote_kernel::{
+    Fact, FailureKind, INITIAL_REVISION_ID, JobId, KernelError, ROOT_SCOPE_ID, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, ScopeRollup, SpliceRejectionReason,
+};
+use symbiote_petri::{MAX_PLACES, MAX_TRANSITIONS, TransitionId};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, DispatchedJob, RuntimeError, TickKind, WorkerJobOwnership,
+    WorkerPort, WorkerReport, WorkerRetentionState,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use super::{
-    BoundaryCompositeOverflowScenario, BoundaryContextJoinScenario,
-    BoundaryLoopAndRetryChaosScenario, BoundarySpliceRaceScenario,
-    EXPECTED_COMPOSITE_OVERFLOW_CONTEXT, SpliceCeilingKind,
-    run_boundary_composite_overflow_scenario, run_boundary_context_join_scenario,
-    run_boundary_loop_retry_scenario, run_boundary_splice_race_scenario,
+    AdversarialLoopWorker, BoundaryCompositeOverflowScenario, BoundaryContextJoinScenario,
+    BoundaryLoopAndRetryChaosScenario, BoundarySpliceRaceScenario, CAP_BND_LOOP_CHILD_SIDE,
+    CAP_BND_LOOP_INIT, EXPECTED_COMPOSITE_OVERFLOW_CONTEXT, LoopInFlight, LoopJobPhase,
+    SpliceCeilingKind, assert_cancel_refused, run_boundary_composite_overflow_scenario,
+    run_boundary_context_join_scenario, run_boundary_loop_retry_scenario,
+    run_boundary_splice_race_scenario, step_loop_worker_or_halt, summarize_loop_facts,
+    validate_cancel_refusal, validate_composite_overflow_rollup, validate_exact_max_context_items,
+    validate_loop_retry_rollup, validate_owned_in_doubt_retry_probe,
+    validate_splice_ceiling_bounds,
 };
-use crate::fault::FaultProfile;
+use crate::fault::{FaultProfile, Percent};
+use crate::oracle::OracleError;
 use crate::rng::SimSeed;
+use crate::scenario::SimError;
+use crate::store::FaultyEventLogStore;
 
 mod boundary_splice_race_scenario {
     use super::*;
@@ -84,10 +100,54 @@ mod boundary_splice_race_scenario {
         assert!(total_crashes > 0);
         assert!(total_store_faults > 0);
     }
+
+    #[test]
+    fn default_zero_confluence_tick_budget_and_ceiling_bounds_validator() {
+        let scenario = BoundarySpliceRaceScenario::default();
+        assert_eq!(scenario, BoundarySpliceRaceScenario::new());
+
+        let zero_conf = scenario.with_confluence_trials(0).run(
+            SpliceCeilingKind::MaxPlaces,
+            SimSeed(1),
+            FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() },
+        );
+        assert_eq!(zero_conf.map(|rep| rep.confluence_trials_passed), Ok(0));
+
+        let budgeted = scenario.with_max_ticks(1).run(
+            SpliceCeilingKind::MaxPlaces,
+            SimSeed(1),
+            FaultProfile::clean(),
+        );
+        assert_eq!(budgeted, Err(SimError::TickBudgetExceeded { limit: 1 }));
+
+        assert_eq!(validate_splice_ceiling_bounds(MAX_PLACES, MAX_TRANSITIONS), Ok(()));
+        assert_eq!(
+            validate_splice_ceiling_bounds(MAX_PLACES + 1, MAX_TRANSITIONS),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "splice_ceiling_bounds" }))
+        );
+        assert_eq!(
+            validate_splice_ceiling_bounds(MAX_PLACES, MAX_TRANSITIONS + 1),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "splice_ceiling_bounds" }))
+        );
+    }
 }
 
 mod boundary_loop_and_retry_chaos_scenario {
     use super::*;
+
+    fn dispatched_job(
+        job_id: u64,
+        scope: ScopeInstanceId,
+        capability: symbiote_kernel::CapabilityId,
+    ) -> DispatchedJob<String> {
+        DispatchedJob {
+            job_id: JobId::try_new(job_id).unwrap_or(JobId::const_new::<1>()),
+            scope,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(capability, Context::default()),
+            deadline_epoch_ms: None,
+        }
+    }
 
     #[test]
     fn cyclic_workflow_runs_four_iterations_length_4_retry_chain_and_all_phase_cancels() {
@@ -112,6 +172,204 @@ mod boundary_loop_and_retry_chaos_scenario {
         }
         assert!(total_crashes > 0);
         assert!(total_store_faults > 0);
+    }
+
+    #[test]
+    fn default_zero_confluence_tick_budget_and_loop_validators() {
+        let scenario = BoundaryLoopAndRetryChaosScenario::default();
+        assert_eq!(scenario, BoundaryLoopAndRetryChaosScenario::new());
+
+        let zero_conf = scenario.with_confluence_trials(0).run(
+            SimSeed(1),
+            FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() },
+        );
+        assert_eq!(zero_conf.map(|rep| rep.confluence_trials_passed), Ok(0));
+
+        let budgeted = scenario.with_max_ticks(1).run(SimSeed(1), FaultProfile::clean());
+        assert_eq!(budgeted, Err(SimError::TickBudgetExceeded { limit: 1 }));
+
+        let good_rollup = ScopeRollup {
+            scope_id: ROOT_SCOPE_ID,
+            parent: None,
+            revision: INITIAL_REVISION_ID,
+            open_jobs: 0,
+            completed_jobs: 0,
+            output_state: ScopeOutputState::Returned,
+            drain_state: ScopeDrainState::Drained,
+        };
+        assert_eq!(validate_loop_retry_rollup(&[good_rollup; 5]), Ok(()));
+        assert_eq!(
+            validate_loop_retry_rollup(&[good_rollup; 4]),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "loop_retry_rollup" }))
+        );
+        let mut bad_output = [good_rollup; 5];
+        bad_output[0].output_state = ScopeOutputState::Pending;
+        assert_eq!(
+            validate_loop_retry_rollup(&bad_output),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "loop_retry_rollup" }))
+        );
+        let mut bad_drain = [good_rollup; 5];
+        bad_drain[0].drain_state = ScopeDrainState::Active;
+        assert_eq!(
+            validate_loop_retry_rollup(&bad_drain),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "loop_retry_rollup" }))
+        );
+        let mut bad_open = [good_rollup; 5];
+        bad_open[0].open_jobs = 1;
+        assert_eq!(
+            validate_loop_retry_rollup(&bad_open),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "loop_retry_rollup" }))
+        );
+
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(
+            validate_owned_in_doubt_retry_probe(
+                true,
+                j1,
+                &Err(RuntimeError::WorkerStillOwnsJob(j1))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_owned_in_doubt_retry_probe(
+                false,
+                j1,
+                &Err(RuntimeError::WorkerStillOwnsJob(j1)),
+            ),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "owned_in_doubt_forbids_retry_evidence",
+            }))
+        );
+        assert_eq!(
+            validate_owned_in_doubt_retry_probe(
+                true,
+                j1,
+                &Err(RuntimeError::EventLogCapacityExceeded)
+            ),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "owned_in_doubt_forbids_retry_evidence",
+            }))
+        );
+
+        assert_eq!(
+            validate_cancel_refusal(&Refusal::DomainRejected(KernelError::CancelAlreadyRequested(
+                j1
+            ))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_cancel_refusal(&Refusal::DomainRejected(KernelError::UnknownJob(j1))),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "unexpected_cancel_refusal",
+            }))
+        );
+
+        let unacked_timeout =
+            Fact::JobFailed { job: j1, reason: FailureKind::TimedOut, causes: Vec::new() };
+        let summary = summarize_loop_facts(&[(1, &unacked_timeout)]);
+        assert!(!summary.cancel_observed_timeout_verified);
+    }
+
+    #[test]
+    fn adversarial_loop_worker_covers_cancel_polling_ownership_and_retention_paths() {
+        let mut worker = AdversarialLoopWorker::new(SimSeed(7), FaultProfile::clean());
+        assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+        assert_eq!(worker.poll_report(), None);
+
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        let j4 = JobId::const_new::<4>();
+
+        // Test cancel requested prior to Dispatched -> CancelTimedOut, and InDoubt { will_retry: true } -> InDoubt { will_retry: false }.
+        assert_eq!(
+            worker.dispatch(dispatched_job(1, ROOT_SCOPE_ID, CAP_BND_LOOP_CHILD_SIDE)),
+            Ok(())
+        );
+        worker.send_cancel(j1);
+        worker.step_delivery();
+        let polled = worker.poll_durable_report();
+        assert!(matches!(polled, Some(WorkerReport::Started { job }) if job == j1));
+        assert_eq!(worker.poll_durable_report(), polled);
+        assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+        worker.acknowledge_report(j2);
+        assert_eq!(worker.poll_report(), polled);
+
+        // Cover InDoubt { will_retry: false } and { will_retry: true } when cancel was requested.
+        worker.in_flight.push(LoopInFlight {
+            job: dispatched_job(2, ROOT_SCOPE_ID, CAP_BND_LOOP_INIT),
+            phase: LoopJobPhase::InDoubt { will_retry: false },
+        });
+        worker.in_flight.push(LoopInFlight {
+            job: dispatched_job(3, ROOT_SCOPE_ID, CAP_BND_LOOP_INIT),
+            phase: LoopJobPhase::InDoubt { will_retry: true },
+        });
+        worker.in_flight.push(LoopInFlight {
+            job: dispatched_job(4, ROOT_SCOPE_ID, CAP_BND_LOOP_INIT),
+            phase: LoopJobPhase::InDoubt { will_retry: true },
+        });
+        worker.send_cancel(j2);
+        let _ = worker.cancel_requested_jobs.insert(j3);
+        worker.send_cancel(j4);
+        assert_eq!(
+            worker.in_flight.last().map(|e| &e.phase),
+            Some(&LoopJobPhase::InDoubt { will_retry: false })
+        );
+        worker.step_delivery();
+        assert_eq!(worker.job_ownership(j2), WorkerJobOwnership::Owned);
+
+        // Second build_success for same scope on CAP_BND_LOOP_CHILD_SIDE omits expansion.
+        let side = dispatched_job(5, ScopeInstanceId::const_new::<2>(), CAP_BND_LOOP_CHILD_SIDE);
+        let first = worker.build_success(&side);
+        let second = worker.build_success(&side);
+        assert!(matches!(first, WorkerReport::Succeeded { expansion: Some(_), .. }));
+        assert!(matches!(second, WorkerReport::Succeeded { expansion: None, .. }));
+
+        // Cover each individual retention_state field branch cleanly.
+        let mut by_retry = AdversarialLoopWorker::new(SimSeed(8), FaultProfile::clean());
+        let _ = by_retry.retry_counts.insert((ROOT_SCOPE_ID, TransitionId::const_new::<1>()), 1);
+        assert_eq!(by_retry.retention_state(), WorkerRetentionState::RetainingWork);
+
+        let mut by_forced = AdversarialLoopWorker::new(SimSeed(8), FaultProfile::clean());
+        by_forced.forced_chain_done = true;
+        assert_eq!(by_forced.retention_state(), WorkerRetentionState::RetainingWork);
+
+        let mut by_splices = AdversarialLoopWorker::new(SimSeed(8), FaultProfile::clean());
+        let _ = by_splices.child_splices_done.insert(ROOT_SCOPE_ID);
+        assert_eq!(by_splices.retention_state(), WorkerRetentionState::RetainingWork);
+
+        let mut by_cancels = AdversarialLoopWorker::new(SimSeed(8), FaultProfile::clean());
+        let _ = by_cancels.cancel_requested_jobs.insert(j1);
+        assert_eq!(by_cancels.retention_state(), WorkerRetentionState::RetainingWork);
+
+        // Cover step_loop_worker_or_halt error path and assert_cancel_refused non-refusal error path.
+        let mut empty_coord = Coordinator::new(
+            FaultyEventLogStore::new(SimSeed(1), Percent::ZERO),
+            symbiote_atlas::InMemoryPatternCatalog::new(),
+            AdversarialLoopWorker::new(SimSeed(1), FaultProfile::clean()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        assert_eq!(
+            step_loop_worker_or_halt(&mut empty_coord, TickKind::Idle),
+            Err(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+        let mut refused_count = 0usize;
+        let mut store_faults = 0usize;
+        assert!(matches!(
+            assert_cancel_refused(
+                &mut empty_coord,
+                j1,
+                Capacity::const_new::<2>(),
+                &mut refused_count,
+                &mut store_faults,
+            ),
+            Err(SimError::Runtime(_)
+                | SimError::Oracle(OracleError::StateMismatch {
+                    field: "unexpected_cancel_refusal",
+                }),)
+        ));
     }
 }
 
@@ -139,6 +397,31 @@ mod boundary_context_join_scenario {
         assert!(total_store_faults > 0);
         assert!(total_overflow_rejections > 0);
     }
+
+    #[test]
+    fn default_zero_confluence_tick_budget_and_context_length_validator() {
+        let scenario = BoundaryContextJoinScenario::default();
+        assert_eq!(scenario, BoundaryContextJoinScenario::new());
+
+        let zero_conf = scenario.with_confluence_trials(0).run(
+            SimSeed(1),
+            FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() },
+        );
+        assert_eq!(zero_conf.map(|rep| rep.confluence_trials_passed), Ok(0));
+
+        let budgeted = scenario.with_max_ticks(1).run(SimSeed(1), FaultProfile::clean());
+        assert_eq!(budgeted, Err(SimError::TickBudgetExceeded { limit: 1 }));
+
+        assert_eq!(validate_exact_max_context_items(MAX_CONTEXT_ITEMS), Ok(()));
+        assert_eq!(
+            validate_exact_max_context_items(MAX_CONTEXT_ITEMS - 1),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "exact_max_context_items" }))
+        );
+    }
+}
+
+mod boundary_composite_overflow_scenario {
+    use super::*;
 
     #[test]
     fn composite_join_overflow_isolates_root_and_nested_terminal_branches_under_chaos() {
@@ -181,6 +464,61 @@ mod boundary_context_join_scenario {
         assert!(total_crashes > 0);
         assert!(total_store_faults > 0);
         assert!(total_post_exit_rejections > 0);
+    }
+
+    #[test]
+    fn default_zero_confluence_tick_budget_and_overflow_rollup_validator() {
+        let scenario = BoundaryCompositeOverflowScenario::default();
+        assert_eq!(scenario, BoundaryCompositeOverflowScenario::new());
+
+        let zero_conf = scenario.with_confluence_trials(0).run(
+            SimSeed(1),
+            FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() },
+        );
+        assert_eq!(zero_conf.map(|rep| rep.confluence_trials_passed), Ok(0));
+
+        let budgeted = scenario.with_max_ticks(1).run(SimSeed(1), FaultProfile::clean());
+        assert_eq!(budgeted, Err(SimError::TickBudgetExceeded { limit: 1 }));
+
+        let root_rollup = ScopeRollup {
+            scope_id: ROOT_SCOPE_ID,
+            parent: None,
+            revision: INITIAL_REVISION_ID,
+            open_jobs: 0,
+            completed_jobs: 0,
+            output_state: ScopeOutputState::Returned,
+            drain_state: ScopeDrainState::Drained,
+        };
+        let child_rollup = ScopeRollup {
+            scope_id: ScopeInstanceId::const_new::<2>(),
+            parent: Some(ROOT_SCOPE_ID),
+            revision: INITIAL_REVISION_ID,
+            open_jobs: 0,
+            completed_jobs: 0,
+            output_state: ScopeOutputState::Returned,
+            drain_state: ScopeDrainState::Drained,
+        };
+        assert_eq!(validate_composite_overflow_rollup(&[root_rollup, child_rollup]), Ok(()));
+        assert_eq!(
+            validate_composite_overflow_rollup(&[root_rollup]),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "composite_overflow_rollup",
+            }))
+        );
+        assert_eq!(
+            validate_composite_overflow_rollup(&[child_rollup, root_rollup]),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "composite_overflow_rollup",
+            }))
+        );
+        let mut bad_child = child_rollup;
+        bad_child.open_jobs = 1;
+        assert_eq!(
+            validate_composite_overflow_rollup(&[root_rollup, bad_child]),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "composite_overflow_rollup",
+            }))
+        );
     }
 }
 

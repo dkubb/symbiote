@@ -83,6 +83,110 @@ mod nested_terminal_chaos_scenario {
     }
 
     #[test]
+    fn enforces_tick_budget_zero_confluence_crash_recovery_and_rollup_invariants() {
+        use symbiote_kernel::{
+            INITIAL_REVISION_ID, ROOT_SCOPE_ID, ScopeDrainState, ScopeInstanceId, ScopeOutputState,
+            ScopeRollup,
+        };
+
+        use super::super::{check_drain_consistency_rollups, validate_nested_terminal_rollup};
+        use crate::fault::Percent;
+        use crate::oracle::OracleError;
+        use crate::scenario::SimError;
+
+        // Tick budget limit halts deterministically.
+        assert_eq!(
+            NestedTerminalChaosScenario::new()
+                .with_max_ticks(2)
+                .run(SimSeed(1), FaultProfile::clean()),
+            Err(SimError::TickBudgetExceeded { limit: 2 })
+        );
+
+        // Crash recovery with confluence_trials == 0 skips mid-flight confluence cleanly.
+        let crash_only =
+            FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+        let res = NestedTerminalChaosScenario::new()
+            .with_confluence_trials(0)
+            .run(SimSeed(1), crash_only);
+        assert!(matches!(res, Ok(ref rep) if rep.crashes_recovered > 0));
+
+        // Rollup negative controls.
+        let make_scope = |id, parent, output_state, drain_state, open_jobs| ScopeRollup {
+            scope_id: id,
+            parent,
+            revision: INITIAL_REVISION_ID,
+            open_jobs,
+            completed_jobs: 0,
+            output_state,
+            drain_state,
+        };
+        let valid_root = make_scope(
+            ROOT_SCOPE_ID,
+            None,
+            ScopeOutputState::Returned,
+            ScopeDrainState::Drained,
+            0,
+        );
+        assert_eq!(
+            validate_nested_terminal_rollup(&[valid_root]),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "nested_terminal_rollup" }))
+        );
+        let mut wrong_root = vec![valid_root; 6];
+        wrong_root[0].scope_id = ScopeInstanceId::const_new::<2>();
+        assert_eq!(
+            validate_nested_terminal_rollup(&wrong_root),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "nested_terminal_rollup" }))
+        );
+        let mut pending_out = vec![valid_root; 6];
+        pending_out[1].output_state = ScopeOutputState::Pending;
+        assert_eq!(
+            validate_nested_terminal_rollup(&pending_out),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "nested_terminal_rollup" }))
+        );
+        let mut active_drain = vec![valid_root; 6];
+        active_drain[1].drain_state = ScopeDrainState::Active;
+        assert_eq!(
+            validate_nested_terminal_rollup(&active_drain),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "nested_terminal_rollup" }))
+        );
+        let mut open_job = vec![valid_root; 6];
+        open_job[1].open_jobs = 1;
+        assert_eq!(
+            validate_nested_terminal_rollup(&open_job),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "nested_terminal_rollup" }))
+        );
+
+        // Drain consistency negative controls.
+        let drained_with_open = make_scope(
+            ROOT_SCOPE_ID,
+            None,
+            ScopeOutputState::Returned,
+            ScopeDrainState::Drained,
+            1,
+        );
+        assert_eq!(
+            check_drain_consistency_rollups(&[drained_with_open]),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "scope_drain_open_jobs" }))
+        );
+        let active_child_drained_parent = vec![
+            valid_root,
+            make_scope(
+                ScopeInstanceId::const_new::<2>(),
+                Some(ROOT_SCOPE_ID),
+                ScopeOutputState::Pending,
+                ScopeDrainState::Active,
+                0,
+            ),
+        ];
+        assert_eq!(
+            check_drain_consistency_rollups(&active_child_drained_parent),
+            Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "scope_drain_parent_propagation",
+            }))
+        );
+    }
+
+    #[test]
     #[ignore = "500-seed Wave 2 release chaos sweep; invoke with --ignored"]
     fn stress_500_seeds_nested_terminal_chaos() {
         let scenario = NestedTerminalChaosScenario::new().with_confluence_trials(6);
