@@ -42,6 +42,8 @@ pub(super) fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Resu
 pub(super) enum ChildReapState {
     Unreaped,
     GroupKillSentUnreaped,
+    LeaderReapedUnkilled(ProcessExit),
+    LeaderReapedAfterGroupKill(ProcessExit),
     LeaderReapedAwaitingGroup(ProcessExit),
     FullyReaped(ProcessExit),
 }
@@ -92,6 +94,48 @@ fn finalize_and_confirm_absent<C: ManagedChildPort>(child: &mut C) -> ProcessSto
     match child.finalize_containment() {
         Ok(()) => ProcessStopStatus::ConfirmedStopped(mint_reaped_group_absent_witness(child)),
         Err(_) => ProcessStopStatus::Inconclusive,
+    }
+}
+
+fn probe_reaped_leader_stop<C: ManagedChildPort>(
+    child: &mut C,
+    exit: ProcessExit,
+    can_reap_restricted: bool,
+    newly_reaped: &mut Option<ChildReapState>,
+) -> ProcessStopStatus {
+    match child.probe_group_stopped() {
+        Ok(GroupProbeStatus::NoLiveMembers) => {
+            *newly_reaped = Some(ChildReapState::FullyReaped(exit));
+            finalize_and_confirm_group(child)
+        }
+        Ok(GroupProbeStatus::LiveMembersRemain) => {
+            *newly_reaped = Some(if can_reap_restricted {
+                ChildReapState::LeaderReapedAfterGroupKill(exit)
+            } else {
+                ChildReapState::LeaderReapedUnkilled(exit)
+            });
+            ProcessStopStatus::StillRunning
+        }
+        Ok(GroupProbeStatus::RestrictedVisibility) if can_reap_restricted => {
+            *newly_reaped = Some(ChildReapState::LeaderReapedAwaitingGroup(exit));
+            match child.probe_reaped_group_absent() {
+                Ok(true) => finalize_and_confirm_absent(child),
+                Ok(false) => ProcessStopStatus::StillRunning,
+                Err(_) => ProcessStopStatus::Inconclusive,
+            }
+        }
+        Ok(GroupProbeStatus::RestrictedVisibility) => {
+            *newly_reaped = Some(ChildReapState::LeaderReapedUnkilled(exit));
+            ProcessStopStatus::Inconclusive
+        }
+        Err(_) => {
+            *newly_reaped = Some(if can_reap_restricted {
+                ChildReapState::LeaderReapedAfterGroupKill(exit)
+            } else {
+                ChildReapState::LeaderReapedUnkilled(exit)
+            });
+            ProcessStopStatus::Inconclusive
+        }
     }
 }
 
@@ -154,7 +198,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 ChildReapState::GroupKillSentUnreaped => {
                     ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child))
                 }
-                ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {
+                ChildReapState::LeaderReapedUnkilled(_)
+                | ChildReapState::LeaderReapedAfterGroupKill(_)
+                | ChildReapState::LeaderReapedAwaitingGroup(_)
+                | ChildReapState::FullyReaped(_) => {
                     ManagedLifecycle::Active(ActiveChild::Draining {
                         child,
                         exited_at: self.clock.now(),
@@ -163,7 +210,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 }
             },
             ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child)) => match updated {
-                ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {
+                ChildReapState::LeaderReapedUnkilled(_)
+                | ChildReapState::LeaderReapedAfterGroupKill(_)
+                | ChildReapState::LeaderReapedAwaitingGroup(_)
+                | ChildReapState::FullyReaped(_) => {
                     ManagedLifecycle::Active(ActiveChild::Draining {
                         child,
                         exited_at: self.clock.now(),
@@ -271,13 +321,20 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 let exited_at = self.clock.now();
                 let prev = core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
                 self.lifecycle = match prev {
-                    ManagedLifecycle::Active(
-                        ActiveChild::Running(child) | ActiveChild::RunningAfterGroupKill(child),
-                    ) => ManagedLifecycle::Active(ActiveChild::Draining {
-                        child,
-                        exited_at,
-                        reap_state: ChildReapState::FullyReaped(exit),
-                    }),
+                    ManagedLifecycle::Active(ActiveChild::Running(child)) => {
+                        ManagedLifecycle::Active(ActiveChild::Draining {
+                            child,
+                            exited_at,
+                            reap_state: ChildReapState::LeaderReapedUnkilled(exit),
+                        })
+                    }
+                    ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child)) => {
+                        ManagedLifecycle::Active(ActiveChild::Draining {
+                            child,
+                            exited_at,
+                            reap_state: ChildReapState::LeaderReapedAfterGroupKill(exit),
+                        })
+                    }
                     other => other,
                 };
             }
@@ -355,6 +412,8 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             }
             ChildReapState::Unreaped
             | ChildReapState::GroupKillSentUnreaped
+            | ChildReapState::LeaderReapedUnkilled(_)
+            | ChildReapState::LeaderReapedAfterGroupKill(_)
             | ChildReapState::LeaderReapedAwaitingGroup(_) => {
                 reap_after_group_kill(child, reap_state, &self.clock)?
             }
@@ -398,6 +457,16 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 reap_state: ChildReapState::FullyReaped(_),
                 ..
             }) => finalize_and_confirm_group(child),
+            ManagedLifecycle::Active(ActiveChild::Draining {
+                child,
+                reap_state: ChildReapState::LeaderReapedUnkilled(exit),
+                ..
+            }) => probe_reaped_leader_stop(child, *exit, false, &mut newly_reaped),
+            ManagedLifecycle::Active(ActiveChild::Draining {
+                child,
+                reap_state: ChildReapState::LeaderReapedAfterGroupKill(exit),
+                ..
+            }) => probe_reaped_leader_stop(child, *exit, true, &mut newly_reaped),
             ManagedLifecycle::Active(ActiveChild::Draining {
                 child,
                 reap_state: ChildReapState::LeaderReapedAwaitingGroup(_),
@@ -449,10 +518,12 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                         }
                         Err(_) => ProcessStopStatus::Inconclusive,
                     },
-                    Ok(LeaderPollStatus::Reaped(exit)) => {
-                        newly_reaped = Some(ChildReapState::FullyReaped(exit));
-                        finalize_and_confirm_group(child)
-                    }
+                    Ok(LeaderPollStatus::Reaped(exit)) => probe_reaped_leader_stop(
+                        child,
+                        exit,
+                        can_reap_restricted,
+                        &mut newly_reaped,
+                    ),
                     Err(_) => ProcessStopStatus::Inconclusive,
                 }
             }
@@ -484,35 +555,67 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
     reap_state: &mut ChildReapState,
     clock: &Clk,
 ) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
-    let needs_group_kill = !matches!(*reap_state, ChildReapState::LeaderReapedAwaitingGroup(_));
-    if needs_group_kill {
-        execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-        *reap_state = ChildReapState::GroupKillSentUnreaped;
+    match *reap_state {
+        ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped => {
+            execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            *reap_state = ChildReapState::GroupKillSentUnreaped;
+        }
+        ChildReapState::LeaderReapedUnkilled(exit)
+        | ChildReapState::LeaderReapedAfterGroupKill(exit) => {
+            execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            *reap_state = ChildReapState::LeaderReapedAfterGroupKill(exit);
+        }
+        ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {}
     }
     let mut group_confirmed = false;
     for attempt in 0..BOUNDED_REAP_ATTEMPTS {
-        let leader_unreaped = !matches!(*reap_state, ChildReapState::LeaderReapedAwaitingGroup(_));
-        if !group_confirmed && leader_unreaped {
-            match child.probe_group_stopped() {
+        match *reap_state {
+            ChildReapState::LeaderReapedAfterGroupKill(exit) => match child.probe_group_stopped() {
                 Ok(GroupProbeStatus::NoLiveMembers) => {
-                    group_confirmed = true;
+                    *reap_state = ChildReapState::FullyReaped(exit);
+                    child
+                        .finalize_containment()
+                        .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+                    return Ok((exit, mint_reaped_group_witness(child)));
                 }
                 Ok(GroupProbeStatus::LiveMembersRemain) => {
                     pause_reap_attempt(attempt, clock);
                     continue;
                 }
-                Ok(GroupProbeStatus::RestrictedVisibility) => match child.try_wait_exit() {
-                    Ok(Some(exit)) => {
-                        *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                Ok(GroupProbeStatus::RestrictedVisibility) => {
+                    *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                }
+                Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+            },
+            ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped
+                if !group_confirmed =>
+            {
+                match child.probe_group_stopped() {
+                    Ok(GroupProbeStatus::NoLiveMembers) => {
+                        group_confirmed = true;
                     }
-                    Ok(None) => {
+                    Ok(GroupProbeStatus::LiveMembersRemain) => {
                         pause_reap_attempt(attempt, clock);
                         continue;
                     }
+                    Ok(GroupProbeStatus::RestrictedVisibility) => match child.try_wait_exit() {
+                        Ok(Some(exit)) => {
+                            *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                        }
+                        Ok(None) => {
+                            pause_reap_attempt(attempt, clock);
+                            continue;
+                        }
+                        Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+                    },
                     Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
-                },
-                Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+                }
             }
+            ChildReapState::Unreaped
+            | ChildReapState::GroupKillSentUnreaped
+            | ChildReapState::LeaderReapedUnkilled(_)
+            | ChildReapState::LeaderReapedAwaitingGroup(_)
+            | ChildReapState::FullyReaped(_) => {}
         }
         if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
             match child.probe_reaped_group_absent() {

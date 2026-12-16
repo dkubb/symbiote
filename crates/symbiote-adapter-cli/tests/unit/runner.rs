@@ -4699,6 +4699,181 @@ mod std_process_runner {
         }
 
         #[test]
+        fn leader_poll_reaped_requires_explicit_group_termination_confirmation() {
+            use std::collections::VecDeque;
+            use std::io;
+            use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+            use super::super::super::{
+                ActiveChild, ChildReapState, ManagedLifecycle, ManagedProcess, OutputStreamSlot,
+                POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+            };
+
+            struct GroupCheckedReapedChild {
+                polls: VecDeque<io::Result<LeaderPollStatus>>,
+                probes: VecDeque<io::Result<GroupProbeStatus>>,
+                absent: VecDeque<io::Result<bool>>,
+                group_kills: Arc<AtomicUsize>,
+            }
+
+            impl ManagedChildPort for GroupCheckedReapedChild {
+                fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                    self.polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
+                }
+                fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                    Err(io::Error::other("leader was already reaped"))
+                }
+                fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                    let _ = self.group_kills.fetch_add(1, AtomicOrdering::AcqRel);
+                    Ok(GroupKillOutcome::Signaled)
+                }
+                fn kill_direct_child(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                    self.probes.pop_front().unwrap_or(Ok(GroupProbeStatus::LiveMembersRemain))
+                }
+                fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+                    self.absent.pop_front().unwrap_or(Ok(false))
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+
+            // 1. poll_stop_status must NOT confirm LeaderPollStatus::Reaped while live members remain,
+            //    or under RestrictedVisibility without prior group kill, or on probe error.
+            let kills_1 = Arc::new(AtomicUsize::new(0));
+            let child_1 = GroupCheckedReapedChild {
+                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                probes: VecDeque::from([
+                    Ok(GroupProbeStatus::LiveMembersRemain),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                    Err(io::Error::other("probe glitch")),
+                    Ok(GroupProbeStatus::NoLiveMembers),
+                ]),
+                absent: VecDeque::new(),
+                group_kills: Arc::clone(&kills_1),
+            };
+            let mut managed_1 = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child_1)),
+                streams: StreamSlots::empty(),
+                clock: ManualClock::new(),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            let confirmed_1 = managed_1.poll_stop_status();
+            assert_eq!(
+                confirmed_1.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderAndGroupReaped)
+            );
+            assert_eq!(kills_1.load(AtomicOrdering::Acquire), 0);
+
+            // 2. RunningAfterGroupKill + LeaderPollStatus::Reaped honors RestrictedVisibility -> probe_reaped_group_absent.
+            let kills_2 = Arc::new(AtomicUsize::new(0));
+            let child_2 = GroupCheckedReapedChild {
+                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))]),
+                probes: VecDeque::from([
+                    Ok(GroupProbeStatus::LiveMembersRemain),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                ]),
+                absent: VecDeque::from([
+                    Ok(false),
+                    Err(io::Error::other("absent glitch")),
+                    Ok(true),
+                ]),
+                group_kills: Arc::clone(&kills_2),
+            };
+            let mut managed_2 = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child_2)),
+                streams: StreamSlots::empty(),
+                clock: ManualClock::new(),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            let confirmed_2 = managed_2.poll_stop_status();
+            assert_eq!(
+                confirmed_2.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderReapedGroupAbsent)
+            );
+
+            // 3. try_wait on LeaderPollStatus::Reaped sends group kill and refuses completion while members remain.
+            let kills_3 = Arc::new(AtomicUsize::new(0));
+            let child_3 = GroupCheckedReapedChild {
+                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                probes: VecDeque::from([
+                    Ok(GroupProbeStatus::LiveMembersRemain),
+                    Ok(GroupProbeStatus::RestrictedVisibility),
+                ]),
+                absent: VecDeque::from([Ok(false), Ok(true)]),
+                group_kills: Arc::clone(&kills_3),
+            };
+            let mut managed_3 = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child_3)),
+                streams: StreamSlots {
+                    stdin: None,
+                    stdout: Some(OutputStreamSlot::ready_ok(b"done".to_vec())),
+                    stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
+                },
+                clock: ManualClock::new(),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            assert_eq!(
+                managed_3.try_wait(),
+                Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "done", "")))
+            );
+            assert_eq!(kills_3.load(AtomicOrdering::Acquire), 1);
+
+            // 4. Live members across entire reap window fail try_wait instead of claiming confirmed.
+            let kills_4 = Arc::new(AtomicUsize::new(0));
+            let child_4 = GroupCheckedReapedChild {
+                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                probes: VecDeque::new(),
+                absent: VecDeque::new(),
+                group_kills: Arc::clone(&kills_4),
+            };
+            let mut managed_4 = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child_4)),
+                streams: StreamSlots {
+                    stdin: None,
+                    stdout: Some(OutputStreamSlot::ready_ok(Vec::new())),
+                    stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
+                },
+                clock: ManualClock::new(),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            assert!(matches!(managed_4.try_wait(), Err(ProcessError::IoFailed(_))));
+            assert_eq!(kills_4.load(AtomicOrdering::Acquire), 1);
+            assert!(matches!(
+                managed_4.lifecycle,
+                ManagedLifecycle::Active(ActiveChild::Draining {
+                    reap_state: ChildReapState::LeaderReapedAfterGroupKill(ProcessExit::SUCCESS),
+                    ..
+                })
+            ));
+        }
+
+        #[test]
         fn non_adopting_child_drop_transitions_to_orphan_adopted_without_spawning_thread() {
             use std::io;
 
