@@ -1,5 +1,6 @@
-//! `plan.yaml` completed-task provenance ratchet (`HEAD` branch-ancestry OID
-//! verification and non-empty string evidence enforcement).
+//! `plan.yaml` and optional `docs/plan-archive.yaml` completed-task provenance
+//! ratchet (`HEAD` branch-ancestry OID verification, non-empty string evidence
+//! enforcement, cross-file uniqueness, and active-dependent archival guards).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -10,6 +11,15 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::domain::{GitOid, TaskId};
 
+/// Repository-relative path to the optional archived completed-task manifest.
+pub(crate) const PLAN_ARCHIVE_REL_PATH: &str = "docs/plan-archive.yaml";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestKind {
+    ActivePlan,
+    Archive,
+}
+
 enum ParsedPlanOid {
     Valid(GitOid),
     InvalidSyntax(String),
@@ -17,14 +27,24 @@ enum ParsedPlanOid {
 
 struct CompletedPlanTask {
     id: TaskId,
+    source: String,
     git_head_revision: Option<ParsedPlanOid>,
     has_evidence_or_waiver: bool,
     is_decision_record: bool,
 }
 
-/// Enforce that every `completed` task in `plan.yaml` has a `git_head_revision`
-/// commit OID that is an ancestor of `HEAD` and a non-empty YAML string
-/// `evidence:` or `evidence_waived:` field (or complete `decision:` record).
+struct ActivePlanDependent {
+    id: TaskId,
+    status: String,
+    depends_on: Vec<TaskId>,
+}
+
+/// Enforce that every `completed` task in `plan.yaml` and optional
+/// `docs/plan-archive.yaml` has a `git_head_revision` commit OID that is an
+/// ancestor of `HEAD` and a non-empty YAML string `evidence:` or
+/// `evidence_waived:` field (or complete `decision:` record), that task IDs are
+/// globally unique across both files, and that archived tasks are `completed`
+/// with no non-completed dependents remaining in `plan.yaml`.
 pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String> {
     let plan_path = repo_root.join("plan.yaml");
     if !plan_path.is_file() {
@@ -32,14 +52,56 @@ pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String>
     }
     let content = fs::read_to_string(&plan_path)
         .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
-    let completed = parse_completed_plan_tasks(&plan_path, &content)?;
+
+    let mut seen_ids = BTreeSet::new();
+    let mut completed = Vec::new();
+    let mut active_dependents = Vec::new();
+    let mut archived_ids = BTreeSet::new();
+
+    parse_manifest_tasks(
+        &plan_path,
+        &content,
+        ManifestKind::ActivePlan,
+        &mut seen_ids,
+        &mut completed,
+        &mut active_dependents,
+        &mut archived_ids,
+    )?;
+
+    let archive_path = repo_root.join(PLAN_ARCHIVE_REL_PATH);
+    if archive_path.is_file() {
+        let archive_content = fs::read_to_string(&archive_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", archive_path.display()))?;
+        parse_manifest_tasks(
+            &archive_path,
+            &archive_content,
+            ManifestKind::Archive,
+            &mut seen_ids,
+            &mut completed,
+            &mut active_dependents,
+            &mut archived_ids,
+        )?;
+    }
+
+    for dependent in &active_dependents {
+        for dep_id in &dependent.depends_on {
+            if archived_ids.contains(dep_id) {
+                return Err(format!(
+                    "archived task `{dep_id}` in `{}` is still referenced by active dependent `{}` (status `{}`) in `{}`",
+                    archive_path.display(),
+                    dependent.id,
+                    dependent.status,
+                    plan_path.display(),
+                ));
+            }
+        }
+    }
 
     for task in &completed {
         if !task.has_evidence_or_waiver {
             return Err(format!(
                 "completed task `{}` in `{}` lacks non-empty string `evidence:` or `evidence_waived:`",
-                task.id,
-                plan_path.display(),
+                task.id, task.source,
             ));
         }
     }
@@ -72,8 +134,7 @@ pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String>
         if let Some(reason) = oid_problem {
             return Err(format!(
                 "completed task `{}` in `{}` has invalid `git_head_revision`: {reason}",
-                task.id,
-                plan_path.display(),
+                task.id, task.source,
             ));
         }
     }
@@ -85,56 +146,72 @@ fn yaml_value_is_non_empty_string(val: &Yaml) -> bool {
     matches!(val, Yaml::String(s) if !s.trim().is_empty())
 }
 
-fn parse_completed_plan_tasks(
-    plan_path: &Path,
+fn parse_manifest_tasks(
+    manifest_path: &Path,
     content: &str,
-) -> Result<Vec<CompletedPlanTask>, String> {
+    kind: ManifestKind,
+    seen_ids: &mut BTreeSet<TaskId>,
+    completed: &mut Vec<CompletedPlanTask>,
+    active_dependents: &mut Vec<ActivePlanDependent>,
+    archived_ids: &mut BTreeSet<TaskId>,
+) -> Result<(), String> {
     let docs = YamlLoader::load_from_str(content)
-        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", plan_path.display()))?;
+        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", manifest_path.display()))?;
     let Some(root) = docs.first().and_then(Yaml::as_hash) else {
-        return Err(format!("expected top-level YAML mapping in `{}`", plan_path.display()));
+        return Err(format!("expected top-level YAML mapping in `{}`", manifest_path.display()));
     };
     let tasks_key = Yaml::String("tasks".to_owned());
     let Some(tasks) = root.get(&tasks_key).and_then(Yaml::as_vec) else {
-        return Err(format!("missing `tasks:` sequence in `{}`", plan_path.display()));
+        return Err(format!("missing `tasks:` sequence in `{}`", manifest_path.display()));
     };
 
     let id_key = Yaml::String("id".to_owned());
     let status_key = Yaml::String("status".to_owned());
+    let depends_on_key = Yaml::String("depends_on".to_owned());
     let rev_key = Yaml::String("git_head_revision".to_owned());
     let ev_key = Yaml::String("evidence".to_owned());
     let waived_key = Yaml::String("evidence_waived".to_owned());
     let decision_key = Yaml::String("decision".to_owned());
     let answer_key = Yaml::String("answer".to_owned());
     let decision_maker_key = Yaml::String("decision_maker".to_owned());
+    let source = manifest_path.display().to_string();
 
-    let mut seen_ids = BTreeSet::new();
-    let mut completed = Vec::new();
     for (idx, item) in tasks.iter().enumerate() {
         let Some(map) = item.as_hash() else {
-            return Err(format!(
-                "task entry #{idx} in `{}` is not a YAML mapping",
-                plan_path.display(),
-            ));
+            return Err(format!("task entry #{idx} in `{source}` is not a YAML mapping"));
         };
         let Some(raw_id) = map.get(&id_key).and_then(Yaml::as_str) else {
-            return Err(format!(
-                "task entry #{idx} in `{}` is missing string `id`",
-                plan_path.display(),
-            ));
+            return Err(format!("task entry #{idx} in `{source}` is missing string `id`"));
         };
         let id = TaskId::try_new(raw_id.to_owned()).map_err(|err| {
-            format!(
-                "task entry #{idx} in `{}` has invalid or empty `id` `{raw_id}`: {err}",
-                plan_path.display()
-            )
+            format!("task entry #{idx} in `{source}` has invalid or empty `id` `{raw_id}`: {err}")
         })?;
         if !seen_ids.insert(id.clone()) {
-            return Err(format!("duplicate task `id` `{id}` in `{}`", plan_path.display()));
+            return Err(format!("duplicate task `id` `{id}` in `{source}`"));
         }
         let status = map.get(&status_key).and_then(Yaml::as_str).map_or("", str::trim);
         if status != "completed" {
+            if kind == ManifestKind::Archive {
+                return Err(format!(
+                    "archived task `{id}` in `{source}` has non-completed status `{status}`; only `completed` tasks may be archived"
+                ));
+            }
+            let depends_on = map
+                .get(&depends_on_key)
+                .and_then(Yaml::as_vec)
+                .into_iter()
+                .flatten()
+                .filter_map(|dep| dep.as_str().and_then(|raw| TaskId::try_new(raw.to_owned()).ok()))
+                .collect();
+            active_dependents.push(ActivePlanDependent {
+                id,
+                status: status.to_owned(),
+                depends_on,
+            });
             continue;
+        }
+        if kind == ManifestKind::Archive {
+            archived_ids.insert(id.clone());
         }
         let git_head_revision =
             map.get(&rev_key).and_then(Yaml::as_str).map(str::trim).filter(|s| !s.is_empty()).map(
@@ -152,13 +229,14 @@ fn parse_completed_plan_tasks(
         });
         completed.push(CompletedPlanTask {
             id,
+            source: source.clone(),
             git_head_revision,
             has_evidence_or_waiver: has_evidence || has_waiver || is_decision_record,
             is_decision_record,
         });
     }
 
-    Ok(completed)
+    Ok(())
 }
 
 fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {

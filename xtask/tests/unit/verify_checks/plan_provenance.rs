@@ -251,3 +251,119 @@ fn plan_yaml_provenance_enforces_head_branch_ancestry_with_zero_allowlists() -> 
 
     Ok(())
 }
+
+#[test]
+fn plan_yaml_provenance_validates_optional_archive_and_rejects_invalid_archival()
+-> Result<(), String> {
+    let dir = TempDir::new("plan-provenance-archive")?;
+    let head_oid = init_temp_git_repo(&dir.path)?;
+    let broken_oid = "0ff7b1d452f00000000000000000000000000000";
+
+    // Positive: empty archive (`tasks: []`) passes alongside plan.yaml.
+    dir.write(
+        "plan.yaml",
+        &format!(
+            concat!(
+                "tasks:\n",
+                "- id: T-ACTIVE\n",
+                "  status: pending\n",
+                "- id: T-DONE-PLAN\n",
+                "  status: completed\n",
+                "  depends_on:\n",
+                "  - T-ARCHIVED\n",
+                "  git_head_revision: {head_oid}\n",
+                "  evidence: 'done'\n",
+            ),
+            head_oid = head_oid,
+        ),
+    )?;
+    dir.write("docs/plan-archive.yaml", "tasks: []\n")?;
+    assert_eq!(super::check_plan_yaml_provenance(&dir.path), Ok(()));
+
+    // Positive: archived completed task with valid HEAD ancestor + evidence passes
+    // even when a completed task in plan.yaml depends on it.
+    dir.write(
+        "docs/plan-archive.yaml",
+        &format!(
+            concat!(
+                "tasks:\n",
+                "- id: T-ARCHIVED\n",
+                "  status: completed\n",
+                "  git_head_revision: {head_oid}\n",
+                "  evidence: 'archived ok'\n",
+            ),
+            head_oid = head_oid,
+        ),
+    )?;
+    assert_eq!(super::check_plan_yaml_provenance(&dir.path), Ok(()));
+
+    // Negative: archiving a task still referenced by a non-completed dependent in plan.yaml fails.
+    dir.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-PENDING-DEP\n",
+            "  status: pending\n",
+            "  depends_on:\n",
+            "  - T-ARCHIVED\n",
+        ),
+    )?;
+    let active_dependent_err = super::check_plan_yaml_provenance(&dir.path);
+    assert!(
+        active_dependent_err.as_ref().is_err_and(|m| m.contains("T-ARCHIVED")
+            && m.contains("T-PENDING-DEP")
+            && m.contains("active dependent")),
+        "got: {active_dependent_err:?}"
+    );
+
+    // Negative: duplicate task ID across plan.yaml and docs/plan-archive.yaml fails.
+    dir.write("plan.yaml", "tasks:\n- id: T-ARCHIVED\n  status: pending\n")?;
+    let duplicate_id_err = super::check_plan_yaml_provenance(&dir.path);
+    assert!(
+        duplicate_id_err.as_ref().is_err_and(|m| m.contains("duplicate task `id` `T-ARCHIVED`")),
+        "got: {duplicate_id_err:?}"
+    );
+
+    // Negative: non-completed task in docs/plan-archive.yaml fails.
+    dir.write("plan.yaml", "tasks:\n- id: T-ACTIVE\n  status: pending\n")?;
+    dir.write("docs/plan-archive.yaml", "tasks:\n- id: T-NOT-DONE\n  status: pending\n")?;
+    let status_err = super::check_plan_yaml_provenance(&dir.path);
+    assert!(
+        status_err
+            .as_ref()
+            .is_err_and(|m| m.contains("T-NOT-DONE") && m.contains("non-completed status")),
+        "got: {status_err:?}"
+    );
+
+    // Negative: archived completed task missing evidence fails.
+    dir.write(
+        "docs/plan-archive.yaml",
+        &format!(
+            "tasks:\n- id: T-ARCH-NO-EV\n  status: completed\n  git_head_revision: {head_oid}\n"
+        ),
+    )?;
+    let no_ev_err = super::check_plan_yaml_provenance(&dir.path);
+    assert!(
+        no_ev_err
+            .as_ref()
+            .is_err_and(|m| m.contains("T-ARCH-NO-EV") && m.contains("plan-archive.yaml")),
+        "got: {no_ev_err:?}"
+    );
+
+    // Negative: archived completed task with non-ancestor OID fails.
+    dir.write(
+        "docs/plan-archive.yaml",
+        &format!(
+            "tasks:\n- id: T-ARCH-BAD-OID\n  status: completed\n  git_head_revision: {broken_oid}\n  evidence: 'ok'\n"
+        ),
+    )?;
+    let oid_err = super::check_plan_yaml_provenance(&dir.path);
+    assert!(
+        oid_err
+            .as_ref()
+            .is_err_and(|m| m.contains("T-ARCH-BAD-OID") && m.contains("not an ancestor of `HEAD`")),
+        "got: {oid_err:?}"
+    );
+
+    Ok(())
+}

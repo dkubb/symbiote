@@ -86,45 +86,54 @@ pub(crate) fn run_with_baseline(
     Ok(commits.len())
 }
 
-fn load_plan_task_ids(repo_root: &Path) -> Result<BTreeSet<TaskId>, String> {
-    let plan_path = repo_root.join("plan.yaml");
-    if !plan_path.is_file() {
-        return Err(format!("missing plan manifest `{}`", plan_path.display()));
-    }
-    let content = fs::read_to_string(&plan_path)
-        .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
+/// Repository-relative path to the optional archived completed-task manifest.
+const PLAN_ARCHIVE_REL_PATH: &str = "docs/plan-archive.yaml";
+
+fn load_task_ids_from_manifest(path: &Path, ids: &mut BTreeSet<TaskId>) -> Result<(), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
     let docs = YamlLoader::load_from_str(&content)
-        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", plan_path.display()))?;
+        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", path.display()))?;
     let Some(root) = docs.first().and_then(Yaml::as_hash) else {
-        return Err(format!("expected top-level YAML mapping in `{}`", plan_path.display()));
+        return Err(format!("expected top-level YAML mapping in `{}`", path.display()));
     };
     let tasks_key = Yaml::String("tasks".to_owned());
     let Some(tasks) = root.get(&tasks_key).and_then(Yaml::as_vec) else {
-        return Err(format!("missing `tasks:` sequence in `{}`", plan_path.display()));
+        return Err(format!("missing `tasks:` sequence in `{}`", path.display()));
     };
 
     let id_key = Yaml::String("id".to_owned());
-    let mut ids = BTreeSet::new();
     for (idx, item) in tasks.iter().enumerate() {
         let Some(map) = item.as_hash() else {
-            return Err(format!(
-                "task entry #{idx} in `{}` is not a YAML mapping",
-                plan_path.display(),
-            ));
+            return Err(format!("task entry #{idx} in `{}` is not a YAML mapping", path.display()));
         };
         let Some(raw_id) = map.get(&id_key).and_then(Yaml::as_str) else {
             return Err(format!(
                 "task entry #{idx} in `{}` is missing string `id`",
-                plan_path.display(),
+                path.display()
             ));
         };
         let id = TaskId::try_new(raw_id.to_owned()).map_err(|err| {
             format!(
                 "task entry #{idx} in `{}` has invalid or empty `id` `{raw_id}`: {err}",
-                plan_path.display()
+                path.display()
             )
         })?;
         ids.insert(id);
+    }
+    Ok(())
+}
+
+fn load_plan_task_ids(repo_root: &Path) -> Result<BTreeSet<TaskId>, String> {
+    let plan_path = repo_root.join("plan.yaml");
+    if !plan_path.is_file() {
+        return Err(format!("missing plan manifest `{}`", plan_path.display()));
+    }
+    let mut ids = BTreeSet::new();
+    load_task_ids_from_manifest(&plan_path, &mut ids)?;
+    let archive_path = repo_root.join(PLAN_ARCHIVE_REL_PATH);
+    if archive_path.is_file() {
+        load_task_ids_from_manifest(&archive_path, &mut ids)?;
     }
     Ok(ids)
 }
@@ -262,7 +271,7 @@ fn validate_commit_message(
             })?;
             if !valid_task_ids.contains(&task_id) {
                 return Err(format!(
-                    "commit `{short_sha}` references unknown `Task: {task_id}` not present in `plan.yaml`"
+                    "commit `{short_sha}` references unknown `Task: {task_id}` not present in `plan.yaml` or `docs/plan-archive.yaml`"
                 ));
             }
             valid_task_count += 1;

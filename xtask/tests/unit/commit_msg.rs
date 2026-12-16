@@ -286,3 +286,38 @@ fn validates_commit_ranges_after_baseline_ignores_merges_and_fails_on_bad_commit
 
     Ok(())
 }
+
+#[test]
+fn resolves_task_trailers_across_plan_yaml_and_optional_archive() -> Result<(), String> {
+    let dir = CommitTempDir::new("git-archive-range")?;
+    run_git_ok(&dir.path, &["init", "--quiet"])?;
+    run_git_ok(&dir.path, &["config", "user.email", "test@example.com"])?;
+    run_git_ok(&dir.path, &["config", "user.name", "Test User"])?;
+
+    dir.write("plan.yaml", "tasks:\n- id: T-LIVE\n  status: pending\n")?;
+    run_git_ok(&dir.path, &["add", "plan.yaml"])?;
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Baseline commit"])?;
+    let baseline = run_git(&dir.path, &["rev-parse", "HEAD"])?;
+
+    dir.write("work.txt", "done\n")?;
+    run_git_ok(&dir.path, &["add", "work.txt"])?;
+    run_git_ok(
+        &dir.path,
+        &["commit", "--quiet", "-m", "Add historical change", "-m", "Task: T-ARCHIVED-ONE"],
+    )?;
+
+    // Without docs/plan-archive.yaml, T-ARCHIVED-ONE is unknown.
+    let unknown = run_with_baseline(&dir.path, &[], &baseline);
+    assert!(unknown.as_ref().is_err_and(|m| m.contains("unknown `Task: T-ARCHIVED-ONE`")));
+
+    // With docs/plan-archive.yaml listing T-ARCHIVED-ONE, commit-msg resolves it cleanly.
+    dir.write("docs/plan-archive.yaml", "tasks:\n- id: T-ARCHIVED-ONE\n  status: completed\n")?;
+    assert_eq!(run_with_baseline(&dir.path, &[], &baseline), Ok(1));
+
+    // Malformed docs/plan-archive.yaml fails closed.
+    dir.write("docs/plan-archive.yaml", "other: []\n")?;
+    let bad_archive = run_with_baseline(&dir.path, &[], &baseline);
+    assert!(bad_archive.as_ref().is_err_and(|m| m.contains("missing `tasks:` sequence")));
+
+    Ok(())
+}
