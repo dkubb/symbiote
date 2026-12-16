@@ -51,7 +51,7 @@ pub use self::wrappers::{FakeProcessRunner, SharedProcessRunner};
 
 use self::lifecycle::{
     ActiveChild, ManagedLifecycle, ManagedProcess, cleanup_managed_on_init_error,
-    drive_managed_to_completion,
+    drive_managed_to_completion, drive_managed_to_completion_uncancellable,
 };
 #[cfg(test)]
 use self::lifecycle::{
@@ -667,11 +667,12 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessRunner
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<ProcessOutput, ProcessError> {
-        self.run_with_stop_handle(spec, Some(timeout), Some(budget_ms), None)
-            .map_err(adopt_failure_stop_handle)?
-            .ok_or_else(|| {
-                ProcessError::IoFailed("process completed without captured output".to_owned())
-            })
+        let policy = self.env_policy.clone();
+        let mut handle = self
+            .spawn_and_clamp_budget(spec, &policy, Some(timeout), Some(budget_ms))
+            .map_err(adopt_failure_stop_handle)?;
+        drive_managed_to_completion_uncancellable(&mut handle.inner)
+            .map_err(|err| adopt_failure_stop_handle(Self::finish_drive_error(handle, err)))
     }
 
     fn run_cancellable(
@@ -725,6 +726,22 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessRunner
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
+        let mut handle = self.spawn_and_clamp_budget(spec, env_policy, timeout, budget_ms)?;
+        match drive_managed_to_completion(&mut handle.inner, cancelled) {
+            Ok(output) => Ok(output),
+            Err(err) => Err(Self::finish_drive_error(handle, err)),
+        }
+    }
+}
+
+impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRunner<C, P> {
+    fn spawn_and_clamp_budget(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<StdSpawnedProcess<C, P::Child>, ProcessFailure> {
         let effective = timeout.map_or(self.timeout, |limit| limit.min(self.timeout));
         let clamped_ms = match budget_ms {
             Some(0) => {
@@ -735,20 +752,17 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessRunner
             Some(ms) => effective.as_millis().min(ms),
             None => effective.as_millis(),
         };
-        let mut handle =
-            self.spawn_with_effective_budget(spec, env_policy, effective, clamped_ms)?;
-        match drive_managed_to_completion(&mut handle.inner, cancelled) {
-            Ok(output) => Ok(output),
-            Err(err) => {
-                if handle.inner.is_active() {
-                    Err(ProcessFailure::with_unconfirmed_stop(
-                        err,
-                        BoxedSpawnedProcess::new(Box::new(handle)),
-                    ))
-                } else {
-                    Err(ProcessFailure::from_error(err))
-                }
-            }
+        self.spawn_with_effective_budget(spec, env_policy, effective, clamped_ms)
+    }
+
+    fn finish_drive_error(
+        handle: StdSpawnedProcess<C, P::Child>,
+        err: ProcessError,
+    ) -> ProcessFailure {
+        if handle.inner.is_active() {
+            ProcessFailure::with_unconfirmed_stop(err, BoxedSpawnedProcess::new(Box::new(handle)))
+        } else {
+            ProcessFailure::from_error(err)
         }
     }
 }

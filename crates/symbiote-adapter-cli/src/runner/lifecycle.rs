@@ -712,6 +712,47 @@ pub(super) fn confirm_managed_abort<C: ManagedChildPort, Clk: ClockPort>(
     }
 }
 
+fn drive_managed_step<C: ManagedChildPort, Clk: ClockPort>(
+    managed: &mut ManagedProcess<C, Clk>,
+    yields: &mut u8,
+) -> Result<Option<ProcessOutput>, ProcessError> {
+    match managed.try_wait() {
+        Ok(Some(output)) => Ok(Some(output)),
+        Ok(None) => {
+            if *yields < 8 {
+                *yields += 1;
+                thread::yield_now();
+            } else {
+                managed.clock.sleep(Duration::from_millis(1));
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if !managed.is_active() {
+                return Err(err);
+            }
+            let hit_deadline = managed.clock.now().has_reached(managed.deadline);
+            confirm_managed_abort(managed, Some(&err))
+                .map_err(ProcessError::UnconfirmedTermination)?;
+            if hit_deadline {
+                return Err(ProcessError::TimedOut { timeout: managed.timeout });
+            }
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn drive_managed_to_completion_uncancellable<C: ManagedChildPort, Clk: ClockPort>(
+    managed: &mut ManagedProcess<C, Clk>,
+) -> Result<ProcessOutput, ProcessError> {
+    let mut yields = 0u8;
+    loop {
+        if let Some(output) = drive_managed_step(managed, &mut yields)? {
+            return Ok(output);
+        }
+    }
+}
+
 pub(super) fn drive_managed_to_completion<C: ManagedChildPort, Clk: ClockPort>(
     managed: &mut ManagedProcess<C, Clk>,
     cancelled: Option<&AtomicBool>,
@@ -722,28 +763,8 @@ pub(super) fn drive_managed_to_completion<C: ManagedChildPort, Clk: ClockPort>(
             confirm_managed_abort(managed, None).map_err(ProcessError::UnconfirmedTermination)?;
             return Ok(None);
         }
-        match managed.try_wait() {
-            Ok(Some(output)) => return Ok(Some(output)),
-            Ok(None) => {
-                if yields < 8 {
-                    yields += 1;
-                    thread::yield_now();
-                } else {
-                    managed.clock.sleep(Duration::from_millis(1));
-                }
-            }
-            Err(err) => {
-                if !managed.is_active() {
-                    return Err(err);
-                }
-                let hit_deadline = managed.clock.now().has_reached(managed.deadline);
-                confirm_managed_abort(managed, Some(&err))
-                    .map_err(ProcessError::UnconfirmedTermination)?;
-                if hit_deadline {
-                    return Err(ProcessError::TimedOut { timeout: managed.timeout });
-                }
-                return Err(err);
-            }
+        if let Some(output) = drive_managed_step(managed, &mut yields)? {
+            return Ok(Some(output));
         }
     }
 }
