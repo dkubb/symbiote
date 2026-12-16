@@ -12,8 +12,8 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
 use crate::domain::{
-    JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot, check_report_seq,
+    JobReportCursor, JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership,
+    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, check_report_seq,
 };
 use crate::producer::ProducerProvenance;
 
@@ -358,13 +358,14 @@ pub trait WorkerPort<Item> {
         Ok(())
     }
 
-    /// Restore the next expected per-job [`JobReportSeq`] cursor during recovery
+    /// Restore the durable per-job [`JobReportCursor`] during recovery
     /// for a previously dispatched `Job`.
     ///
     /// Defaults to a no-op for unsequenced workers; [`OrderedWorkerPort`] overrides
-    /// this so fresh wrappers reconstructed on recovery track dispatched jobs and
-    /// advance past already-persisted worker reports.
-    fn restore_job_report_cursor(&mut self, _job: JobId, _next_expected: JobReportSeq) {}
+    /// this so fresh wrappers reconstructed on recovery track dispatched jobs,
+    /// advance past already-persisted worker reports, and preserve post-`MAX`
+    /// sequence exhaustion.
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
 }
 
 /// Maximum out-of-order future [`SequencedWorkerReport`]s buffered per `Job` while
@@ -521,37 +522,79 @@ impl<Item> PerJobReportOrderer<Item> {
     /// releases any out-of-order buffered reports now contiguous with
     /// `next_expected` into the durable ready queue in ascending sequence order.
     pub fn restore_job(&mut self, job: JobId, next_expected: JobReportSeq) {
+        self.restore_job_cursor(job, JobReportCursor::Next(next_expected));
+    }
+
+    /// Restore a previously dispatched `JobId` and monotonically advance its durable
+    /// [`JobReportCursor`] (including [`JobReportCursor::Exhausted`] after consuming
+    /// [`JobReportSeq::MAX`]).
+    ///
+    /// Avoids scanning the durable ready queue when `job` has already acknowledged
+    /// every sequence covered by `cursor` and its expected cursor is already at or
+    /// past `cursor`, keeping ordinary acknowledgement paths `O(1)`.
+    pub fn restore_job_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        let already_covered = self.per_job.get(&job).is_some_and(|state| {
+            let ack_covers = match state.last_acknowledged {
+                Some(last) => JobReportCursor::after_consumed(last) >= cursor,
+                None => cursor == JobReportCursor::INITIAL,
+            };
+            let next_covers = match state.next_expected {
+                Some(next) => JobReportCursor::Next(next) >= cursor,
+                None => true,
+            };
+            ack_covers && next_covers
+        });
+        if already_covered
+            && !self
+                .unacknowledged
+                .as_ref()
+                .is_some_and(|entry| entry.report.job_id() == job && cursor.is_consumed(entry.seq))
+        {
+            return;
+        }
+
         if self
             .unacknowledged
             .as_ref()
-            .is_some_and(|entry| entry.report.job_id() == job && entry.seq < next_expected)
+            .is_some_and(|entry| entry.report.job_id() == job && cursor.is_consumed(entry.seq))
         {
             self.unacknowledged = None;
         }
-        self.ready.retain(|entry| entry.report.job_id() != job || entry.seq >= next_expected);
+        self.ready.retain(|entry| entry.report.job_id() != job || !cursor.is_consumed(entry.seq));
         let state = self.per_job.entry(job).or_default();
-        if let Ok(prev) = JobReportSeq::try_new(next_expected.as_u64().saturating_sub(1)) {
-            state.last_acknowledged =
-                Some(state.last_acknowledged.map_or(prev, |cur| cur.max(prev)));
-        }
-        let Some(current) = state.next_expected else {
-            return;
-        };
-        if next_expected <= current {
-            return;
-        }
-        state.buffered.retain(|&seq, _| seq >= next_expected);
-        let mut cursor = Some(next_expected);
-        while let Some(next_seq) = cursor {
-            if let Some(buffered_report) = state.buffered.remove(&next_seq) {
-                self.ready
-                    .push_back(SequencedWorkerReport { seq: next_seq, report: buffered_report });
-                cursor = next_seq.next();
-            } else {
-                break;
+        match cursor {
+            JobReportCursor::Next(next_expected) => {
+                if let Ok(prev) = JobReportSeq::try_new(next_expected.as_u64().saturating_sub(1)) {
+                    state.last_acknowledged =
+                        Some(state.last_acknowledged.map_or(prev, |cur| cur.max(prev)));
+                }
+                let Some(current) = state.next_expected else {
+                    return;
+                };
+                if next_expected <= current {
+                    return;
+                }
+                state.buffered.retain(|&seq, _| seq >= next_expected);
+                let mut next_cursor = Some(next_expected);
+                while let Some(next_seq) = next_cursor {
+                    if let Some(buffered_report) = state.buffered.remove(&next_seq) {
+                        self.ready.push_back(SequencedWorkerReport {
+                            seq: next_seq,
+                            report: buffered_report,
+                        });
+                        next_cursor = next_seq.next();
+                    } else {
+                        break;
+                    }
+                }
+                state.next_expected = next_cursor;
+            }
+            JobReportCursor::Exhausted => {
+                state.last_acknowledged = Some(JobReportSeq::MAX);
+                state.buffered.clear();
+                state.next_expected = None;
             }
         }
-        state.next_expected = cursor;
     }
 
     /// Return `true` when `job` has been registered via dispatch or recovery restoration.
@@ -760,6 +803,12 @@ impl<W, Item> OrderedWorkerPort<W, Item> {
         self.orderer.restore_job(job, next_expected);
     }
 
+    /// Restore a previously dispatched `JobId` and monotonically advance its durable
+    /// [`JobReportCursor`] (including [`JobReportCursor::Exhausted`]).
+    pub fn restore_job_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        self.orderer.restore_job_cursor(job, cursor);
+    }
+
     fn is_orderer_dirty(&self) -> bool {
         self.orderer.has_any_pending() || self.orderer.has_tracked_jobs()
     }
@@ -873,8 +922,8 @@ where
         self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
     }
 
-    fn restore_job_report_cursor(&mut self, job: JobId, next_expected: JobReportSeq) {
-        self.orderer.restore_job(job, next_expected);
+    fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        self.orderer.restore_job_cursor(job, cursor);
     }
 }
 

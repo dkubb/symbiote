@@ -20,8 +20,8 @@ use symbiote_scheduler::{
 
 use crate::artifact_store::{ArtifactStore, ArtifactStoreError, InMemoryArtifactStore};
 use crate::domain::{
-    JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
-    WorkerReportDigest, WorkerSessionError,
+    JobReportCursor, JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind,
+    TickMode, WorkerReportDigest, WorkerSessionError,
 };
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{
@@ -1625,7 +1625,7 @@ where
             Some(_) => {}
         }
         if let Some((job, next_expected)) = next_cursor_for(&completed.report, completed.seq) {
-            self.worker.restore_job_report_cursor(job, next_expected);
+            self.worker.restore_job_report_cursor(job, JobReportCursor::Next(next_expected));
         }
     }
 
@@ -2000,7 +2000,7 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
             .or_insert(next_expected);
     }
     for (job, next_expected) in cursors {
-        worker.restore_job_report_cursor(job, next_expected);
+        worker.restore_job_report_cursor(job, JobReportCursor::Next(next_expected));
     }
 }
 

@@ -160,6 +160,48 @@ mod worker_port {
             prop_assert_eq!(worker.poll_durable_report(), None);
         }
     }
+
+    mod unacknowledged_report_seq {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_defaults_to_none(raw_job in 1u64..=10_000) {
+                let Ok(job) = JobId::try_new(raw_job) else {
+                    return Err(TestCaseError::fail("valid job"));
+                };
+                let mut worker = PropMinimalWorker::default();
+                worker.reports.push_back(WorkerReport::Started { job });
+                prop_assert_eq!(worker.unacknowledged_report_seq(), None);
+                drop(worker.poll_durable_report());
+                prop_assert_eq!(worker.unacknowledged_report_seq(), None);
+            }
+        }
+    }
+
+    mod restore_job_report_cursor {
+        use super::*;
+        use crate::domain::{JobReportCursor, JobReportSeq};
+
+        proptest! {
+            #[test]
+            fn defaults_to_no_op_for_any_cursor(
+                raw_job in 1u64..=10_000,
+                raw_seq in prop::option::of(1u64..=64),
+            ) {
+                let Ok(job) = JobId::try_new(raw_job) else {
+                    return Err(TestCaseError::fail("valid job"));
+                };
+                let cursor = raw_seq
+                    .and_then(|s| JobReportSeq::try_new(s).ok())
+                    .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+                let mut worker = PropMinimalWorker::default();
+                worker.restore_job_report_cursor(job, cursor);
+                prop_assert_eq!(worker.unacknowledged_report_seq(), None);
+                prop_assert_eq!(worker.poll_durable_report(), None);
+            }
+        }
+    }
 }
 
 mod per_job_report_orderer {
@@ -325,6 +367,56 @@ mod per_job_report_orderer {
                         prop_assert_eq!(orderer.next_expected_seq(job_b), None);
                     }
                 }
+            }
+        }
+    }
+
+    mod restore_job_cursor {
+        use super::*;
+        use crate::ReportOrderError;
+        use crate::domain::JobReportCursor;
+
+        proptest! {
+            #[test]
+            fn exhausted_cursor_always_retires_pending_and_blocks_all_sequences(
+                raw_job in 1u64..=1_000,
+                seq_raw in 1u64..=8,
+                poll_first in any::<bool>(),
+            ) {
+                let (Ok(job), Ok(seq)) = (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
+                else {
+                    return Err(TestCaseError::fail("valid job/seq"));
+                };
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                orderer.register_job(job);
+                prop_assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::INITIAL,
+                        report: WorkerReport::Started { job },
+                    }),
+                    Ok(())
+                );
+                if poll_first {
+                    drop(orderer.poll_durable());
+                }
+                orderer.restore_job_cursor(job, JobReportCursor::Exhausted);
+                prop_assert_eq!(orderer.next_expected_seq(job), None);
+                prop_assert_eq!(orderer.last_acknowledged_seq(job), Some(JobReportSeq::MAX));
+                prop_assert!(!orderer.has_pending_for_job(job));
+                prop_assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq,
+                        report: WorkerReport::InDoubt { job },
+                    }),
+                    Err(ReportOrderError::SequenceExhausted { job })
+                );
+                prop_assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::MAX,
+                        report: WorkerReport::InDoubt { job },
+                    }),
+                    Err(ReportOrderError::SequenceExhausted { job })
+                );
             }
         }
     }
@@ -763,6 +855,32 @@ mod ordered_worker_port {
         }
     }
 
+    mod restore_job_cursor {
+        use super::*;
+        use crate::domain::JobReportCursor;
+
+        proptest! {
+            #[test]
+            fn restores_next_or_exhausted_cursor_monotonically(
+                raw_job in 1u64..=1_000,
+                raw_seq in prop::option::of(1u64..=32),
+            ) {
+                let Ok(job) = JobId::try_new(raw_job) else {
+                    return Err(TestCaseError::fail("valid job"));
+                };
+                let cursor = raw_seq
+                    .and_then(|s| JobReportSeq::try_new(s).ok())
+                    .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+                let mut port = OrderedWorkerPort::<_, u8>::new(PropInnerWorker::default());
+                port.restore_job_cursor(job, cursor);
+                prop_assert_eq!(port.orderer().next_expected_seq(job), cursor.next_seq());
+                if cursor.is_exhausted() {
+                    prop_assert_eq!(port.orderer().last_acknowledged_seq(job), Some(JobReportSeq::MAX));
+                }
+            }
+        }
+    }
+
     struct PropDeadlineWorker {
         deadline: Option<symbiote_kernel::EpochMillis>,
         now_epoch: Option<symbiote_kernel::EpochMillis>,
@@ -969,6 +1087,7 @@ mod ordered_worker_port {
 
         mod restore_job_report_cursor {
             use super::*;
+            use crate::domain::JobReportCursor;
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(32))]
@@ -976,21 +1095,24 @@ mod ordered_worker_port {
                 #[test]
                 fn advances_orderer_cursor_via_trait_method(
                     raw_job in 1u64..=1_000,
-                    seq_raw in 1u64..=32,
+                    seq_raw in prop::option::of(1u64..=32),
                 ) {
-                    if let (Ok(job), Ok(seq)) =
-                        (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
-                    {
-                        let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
-                        port.restore_job_report_cursor(job, seq);
-                        prop_assert_eq!(port.orderer().next_expected_seq(job), Some(seq));
-                    }
+                    let Ok(job) = JobId::try_new(raw_job) else {
+                        return Err(TestCaseError::fail("valid job"));
+                    };
+                    let cursor = seq_raw
+                        .and_then(|s| JobReportSeq::try_new(s).ok())
+                        .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+                    let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                    port.restore_job_report_cursor(job, cursor);
+                    prop_assert_eq!(port.orderer().next_expected_seq(job), cursor.next_seq());
                 }
             }
         }
 
         mod unacknowledged_report_seq {
             use super::*;
+            use crate::domain::JobReportCursor;
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(32))]
@@ -1000,24 +1122,25 @@ mod ordered_worker_port {
                     raw_job in 1u64..=1_000,
                     seq_raw in 1u64..=32,
                 ) {
-                    if let (Ok(job), Ok(seq)) =
+                    let (Ok(job), Ok(seq)) =
                         (JobId::try_new(raw_job), JobReportSeq::try_new(seq_raw))
-                    {
-                        let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
-                        port.restore_job_report_cursor(job, seq);
-                        prop_assert_eq!(port.unacknowledged_report_seq(), None);
-                        prop_assert_eq!(
-                            port.enqueue_sequenced_report(SequencedWorkerReport {
-                                seq,
-                                report: WorkerReport::Started { job },
-                            }),
-                            Ok(())
-                        );
-                        drop(port.poll_durable_report());
-                        prop_assert_eq!(port.unacknowledged_report_seq(), Some(seq));
-                        port.acknowledge_report(job);
-                        prop_assert_eq!(port.unacknowledged_report_seq(), None);
-                    }
+                    else {
+                        return Err(TestCaseError::fail("valid job/seq"));
+                    };
+                    let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                    port.restore_job_report_cursor(job, JobReportCursor::Next(seq));
+                    prop_assert_eq!(port.unacknowledged_report_seq(), None);
+                    prop_assert_eq!(
+                        port.enqueue_sequenced_report(SequencedWorkerReport {
+                            seq,
+                            report: WorkerReport::Started { job },
+                        }),
+                        Ok(())
+                    );
+                    drop(port.poll_durable_report());
+                    prop_assert_eq!(port.unacknowledged_report_seq(), Some(seq));
+                    port.acknowledge_report(job);
+                    prop_assert_eq!(port.unacknowledged_report_seq(), None);
                 }
             }
         }

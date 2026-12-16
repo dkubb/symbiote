@@ -260,6 +260,30 @@ mod worker_port {
         let worker = UnackedWorker(JobId::const_new::<9>());
         assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
     }
+
+    mod unacknowledged_report_seq {
+        use super::*;
+
+        #[test]
+        fn defaults_to_none_on_unsequenced_workers() {
+            let worker = MinimalWorker::default();
+            assert_eq!(worker.unacknowledged_report_seq(), None);
+        }
+    }
+
+    mod restore_job_report_cursor {
+        use super::*;
+
+        #[test]
+        fn defaults_to_no_op_on_unsequenced_workers() {
+            let mut worker = MinimalWorker::default();
+            worker.restore_job_report_cursor(
+                JobId::const_new::<1>(),
+                crate::domain::JobReportCursor::Exhausted,
+            );
+            assert_eq!(worker.unacknowledged_report_seq(), None);
+        }
+    }
 }
 
 mod per_job_report_orderer {
@@ -614,6 +638,74 @@ mod per_job_report_orderer {
             assert_eq!(orderer.next_expected_seq(job_max_buf), None);
             assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: job_max_buf }));
             orderer.acknowledge(job_max_buf);
+        }
+    }
+
+    mod restore_job_cursor {
+        use super::*;
+        use crate::ReportOrderError;
+        use crate::domain::JobReportCursor;
+
+        #[test]
+        fn retires_all_queues_and_exhausts_job_on_exhausted_cursor_and_fast_paths_acked() {
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            orderer.register_job(j1);
+            orderer.register_job(j2);
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::InDoubt { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<4>(),
+                    report: WorkerReport::Reconciled { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::INITIAL,
+                    report: WorkerReport::Started { job: j2 },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j1 }));
+
+            // Fast path after acknowledge: restoring already-acknowledged cursor preserves ready queue.
+            orderer.acknowledge(j1);
+            orderer.restore_job_cursor(j1, JobReportCursor::Next(JobReportSeq::const_new::<2>()));
+            assert_eq!(orderer.last_acknowledged_seq(j1), Some(JobReportSeq::INITIAL));
+            assert_eq!(orderer.next_expected_seq(j1), Some(JobReportSeq::const_new::<3>()));
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::InDoubt { job: j1 }));
+
+            // Exhausted cursor retires unacknowledged, ready, and buffered reports for j1 only.
+            orderer.restore_job_cursor(j1, JobReportCursor::Exhausted);
+            assert_eq!(orderer.unacknowledged_report(), None);
+            assert_eq!(orderer.next_expected_seq(j1), None);
+            assert_eq!(orderer.last_acknowledged_seq(j1), Some(JobReportSeq::MAX));
+            assert_eq!(orderer.buffered_out_of_order_len(j1), 0);
+            assert!(!orderer.has_pending_for_job(j1));
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Err(ReportOrderError::SequenceExhausted { job: j1 })
+            );
+            // Sibling job j2 remains untouched.
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j2 }));
         }
     }
 
@@ -1048,21 +1140,29 @@ mod ordered_worker_port {
 
         mod restore_job_report_cursor {
             use super::*;
+            use crate::domain::JobReportCursor;
 
             #[test]
-            fn delegates_to_orderer_restore_job() {
+            fn delegates_to_orderer_restore_job_cursor() {
                 let job = JobId::const_new::<5>();
                 let mut port = OrderedWorkerPort::new(StubWorker::default());
-                port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                port.restore_job_report_cursor(
+                    job,
+                    JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                );
                 assert_eq!(
                     port.orderer().next_expected_seq(job),
                     Some(JobReportSeq::const_new::<3>())
                 );
+                port.restore_job_report_cursor(job, JobReportCursor::Exhausted);
+                assert_eq!(port.orderer().next_expected_seq(job), None);
+                assert_eq!(port.orderer().last_acknowledged_seq(job), Some(JobReportSeq::MAX));
             }
         }
 
         mod unacknowledged_report_seq {
             use super::*;
+            use crate::domain::JobReportCursor;
 
             #[test]
             fn returns_none_for_unsequenced_and_exact_seq_for_ordered_port() {
@@ -1071,7 +1171,10 @@ mod ordered_worker_port {
 
                 let job = JobId::const_new::<5>();
                 let mut port = OrderedWorkerPort::new(stub);
-                port.restore_job_report_cursor(job, JobReportSeq::const_new::<3>());
+                port.restore_job_report_cursor(
+                    job,
+                    JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                );
                 assert_eq!(port.unacknowledged_report_seq(), None);
                 assert_eq!(
                     port.enqueue_sequenced_report(SequencedWorkerReport {
@@ -1320,6 +1423,29 @@ mod ordered_worker_port {
                 Ok(())
             );
             assert_eq!(saved_unacked.poll_durable_report(), Some(WorkerReport::Reconciled { job }));
+        }
+    }
+
+    mod restore_job_cursor {
+        use super::*;
+        use crate::ReportOrderError;
+        use crate::domain::JobReportCursor;
+
+        #[test]
+        fn preserves_exhausted_cursor_state_on_wrapper() {
+            let job = JobId::const_new::<7>();
+            let mut port = OrderedWorkerPort::<_, u8>::new(StubWorker::default());
+            port.restore_job_cursor(job, JobReportCursor::Exhausted);
+            assert!(port.orderer().is_job_tracked(job));
+            assert_eq!(port.orderer().next_expected_seq(job), None);
+            assert_eq!(port.orderer().last_acknowledged_seq(job), Some(JobReportSeq::MAX));
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job },
+                }),
+                Err(ReportOrderError::SequenceExhausted { job })
+            );
         }
     }
 }
