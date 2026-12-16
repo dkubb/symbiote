@@ -182,7 +182,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     },
     VerifyCheckDescriptor {
         name: "check_gherkin_scenario_tag_parity",
-        origin_task: "T-BACKFILL-GHERKIN-PARITY (commit 8a453d8f; executable-test binding enforced in T-VERIFY-GATE-AND-DOC-HONESTY)",
+        origin_task: "T-BACKFILL-GHERKIN-PARITY (commit 8a453d8f; executable-test binding enforced in T-VERIFY-GATE-AND-DOC-HONESTY; @DST oracle linkage enforced in T-VERIFY-DST-FEATURE-TAGS)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/gherkin.rs::check_gherkin_scenario_tag_parity) (active)",
         revisit_when: "behavioral contracts move to a compiler-checked executable specification runner",
     },

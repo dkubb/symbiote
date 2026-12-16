@@ -197,3 +197,92 @@ fn gherkin_implementation_leakage_check_extracts_steps_and_rejects_symbols_and_t
 
     Ok(())
 }
+
+#[test]
+fn gherkin_dst_tag_linkage_requires_valid_scenario_tag_and_sim_binding() -> Result<(), String> {
+    let dir = TempDir::new("gherkin-dst-linkage")?;
+
+    // 1. Tagless `@DST` scenario (same line, invalid tag, or trailing EOF) must fail.
+    for (label, feature) in [
+        ("tagless @DST", "Feature: Demo\n  @DST\n  Scenario: Missing ID\n"),
+        ("invalid tag alongside @DST", "Feature: Demo\n  @DST @bad-tag\n  Scenario: Bad ID\n"),
+        ("trailing @DST at EOF", "Feature: Demo\n  @DST\n"),
+    ] {
+        dir.write("spec/features/demo.feature", feature)?;
+        let err = check_gherkin_scenario_tag_parity(&dir.path)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail @DST validation"))?;
+        assert!(
+            err.contains("`@DST`-tagged scenario") && err.contains("lacks a valid `@TAG`"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    // 2. `@DST` scenario bound ONLY in a non-sim crate must fail.
+    dir.write(
+        "spec/features/demo.feature",
+        "Feature: Demo\n  @DEMO-01 @DST\n  Scenario: Needs symbiote-sim oracle\n",
+    )?;
+    dir.write(
+        "crates/symbiote-demo/tests/demo_scenarios.rs",
+        "/// Bound to `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
+    )?;
+    let missing_sim_err = check_gherkin_scenario_tag_parity(&dir.path)
+        .err()
+        .ok_or_else(|| "expected @DST bound only outside symbiote-sim to fail".to_owned())?;
+    assert!(
+        missing_sim_err.contains("unbound `@DST` scenario tag `@DEMO-01`")
+            && missing_sim_err.contains("crates/symbiote-sim/"),
+        "unexpected error: {missing_sim_err}"
+    );
+
+    // 3. Non-executable comment in `crates/symbiote-sim/` must NOT satisfy `@DST` binding.
+    dir.write(
+        "crates/symbiote-sim/tests/integration/sim_scenarios.rs",
+        "// Mentions `@DEMO-01` outside any test.\nfn helper() {}\n",
+    )?;
+    let non_exec_sim_err = check_gherkin_scenario_tag_parity(&dir.path)
+        .err()
+        .ok_or_else(|| "expected non-executable symbiote-sim mention to fail @DST".to_owned())?;
+    assert!(
+        non_exec_sim_err.contains("outside executable")
+            && non_exec_sim_err.contains("crates/symbiote-sim/"),
+        "unexpected error: {non_exec_sim_err}"
+    );
+
+    // 4. Executable `#[test]` or `proptest!` in `crates/symbiote-sim/` satisfies `@DST`
+    //    for both same-line (`@DEMO-01 @DST`) and stacked multi-line (`@DST\n@DEMO-01`).
+    dir.write(
+        "spec/features/demo.feature",
+        concat!(
+            "Feature: Demo\n",
+            "  @DEMO-01 @DST\n",
+            "  Scenario: Same-line DST tag\n",
+            "  @DST\n",
+            "  @DEMO-02\n",
+            "  Scenario: Stacked multi-line DST tag\n",
+            "  @DST-01\n",
+            "  Scenario: Distinct tag prefix starting with DST is not @DST\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-demo/tests/demo_scenarios.rs",
+        "/// Bound to `@DST-01`.\n#[test]\nfn dst_prefix_only() {}\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/tests/integration/sim_scenarios.rs",
+        concat!(
+            "/// Bound to `@DEMO-01`.\n",
+            "#[test]\n",
+            "fn sim_demo_01() {}\n",
+            "proptest! {\n",
+            "    /// Bound to `@DEMO-02`.\n",
+            "    #[test]\n",
+            "    fn sim_demo_02(x in 0u8..2) { assert!(x < 2); }\n",
+            "}\n",
+        ),
+    )?;
+    assert_eq!(check_gherkin_scenario_tag_parity(&dir.path), Ok(()));
+
+    Ok(())
+}

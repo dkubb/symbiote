@@ -44,8 +44,91 @@ static FORBIDDEN_TEST_DOUBLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("FORBIDDEN_TEST_DOUBLE_PREFIX_RE must compile")
 });
 
+type ScenarioTagLocations = BTreeMap<ScenarioTag, String>;
+
+fn line_has_dst_tag(line: &str) -> bool {
+    line.trim().split_ascii_whitespace().any(|tok| tok == "@DST")
+}
+
+fn flush_dst_tag_block(
+    file: &Path,
+    dst_line: &mut Option<usize>,
+    block_tags: &mut Vec<ScenarioTag>,
+    dst_declared: &mut ScenarioTagLocations,
+) -> Result<(), String> {
+    if let Some(line_no) = dst_line.take() {
+        if block_tags.is_empty() {
+            return Err(format!(
+                "`@DST`-tagged scenario at `{}:{line_no}` lacks a valid `@TAG` scenario ID",
+                file.display()
+            ));
+        }
+        let loc = format!("{}:{line_no}", file.display());
+        for tag in block_tags.drain(..) {
+            dst_declared.entry(tag).or_insert_with(|| loc.clone());
+        }
+    } else {
+        block_tags.clear();
+    }
+    Ok(())
+}
+
+fn collect_declared_feature_tags(
+    repo_root: &Path,
+) -> Result<(ScenarioTagLocations, ScenarioTagLocations), String> {
+    let features_dir = repo_root.join("spec/features");
+    let mut feature_files = Vec::new();
+    collect_files(&features_dir, &mut feature_files)?;
+    feature_files.sort();
+
+    let mut declared: BTreeMap<ScenarioTag, String> = BTreeMap::new();
+    let mut dst_declared: BTreeMap<ScenarioTag, String> = BTreeMap::new();
+    for file in feature_files {
+        if file.extension().and_then(|e| e.to_str()) != Some("feature") {
+            continue;
+        }
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let mut pending_dst_line: Option<usize> = None;
+        let mut pending_block_tags: Vec<ScenarioTag> = Vec::new();
+        for (line_idx, line) in content.lines().enumerate() {
+            if !line.trim_start().starts_with('@') {
+                flush_dst_tag_block(
+                    &file,
+                    &mut pending_dst_line,
+                    &mut pending_block_tags,
+                    &mut dst_declared,
+                )?;
+                continue;
+            }
+            let line_no = line_idx + 1;
+            if line_has_dst_tag(line) {
+                pending_dst_line.get_or_insert(line_no);
+            }
+            for tag in extract_scenario_tags_typed(line) {
+                let loc = format!("{}:{line_no}", file.display());
+                if let Some(prev_loc) = declared.insert(tag.clone(), loc.clone()) {
+                    return Err(format!(
+                        "duplicate Gherkin scenario tag `{tag}` declared at `{loc}` (previously at `{prev_loc}`)"
+                    ));
+                }
+                pending_block_tags.push(tag);
+            }
+        }
+        flush_dst_tag_block(
+            &file,
+            &mut pending_dst_line,
+            &mut pending_block_tags,
+            &mut dst_declared,
+        )?;
+    }
+
+    Ok((declared, dst_declared))
+}
+
 /// Enforce strict bidirectional `@TAG` parity between `spec/features/*.feature`
-/// and executable Rust tests (`#[test]` or `proptest!`) under `crates/` and `apps/`:
+/// and executable Rust tests (`#[test]` or `proptest!`) under `crates/` and `apps/`,
+/// plus mechanical `@DST` oracle linkage to `crates/symbiote-sim/`:
 ///
 /// - No duplicate `@TAG` declarations across `spec/features/*.feature`.
 /// - Every declared `@TAG` must be bound on/above or inside an executable
@@ -53,36 +136,17 @@ static FORBIDDEN_TEST_DOUBLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 ///   (stray file-header comments or non-test helpers do not satisfy binding).
 /// - Every `@TAG` referenced anywhere in `crates/` or `apps/` must exist in
 ///   `spec/features/*.feature`.
+/// - Every `@DST`-tagged scenario must carry a valid `@TAG` scenario ID and be
+///   bound to an executable `#[test]` or `proptest!` oracle inside
+///   `crates/symbiote-sim/`.
 pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), String> {
-    let features_dir = repo_root.join("spec/features");
-    let mut feature_files = Vec::new();
-    collect_files(&features_dir, &mut feature_files)?;
-    feature_files.sort();
+    let (declared, dst_declared) = collect_declared_feature_tags(repo_root)?;
 
-    let mut declared: BTreeMap<ScenarioTag, String> = BTreeMap::new();
-    for file in feature_files {
-        if file.extension().and_then(|e| e.to_str()) != Some("feature") {
-            continue;
-        }
-        let content = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        for (line_idx, line) in content.lines().enumerate() {
-            if !line.trim_start().starts_with('@') {
-                continue;
-            }
-            for tag in extract_scenario_tags_typed(line) {
-                let loc = format!("{}:{}", file.display(), line_idx + 1);
-                if let Some(prev_loc) = declared.insert(tag.clone(), loc.clone()) {
-                    return Err(format!(
-                        "duplicate Gherkin scenario tag `{tag}` declared at `{loc}` (previously at `{prev_loc}`)"
-                    ));
-                }
-            }
-        }
-    }
-
+    let sim_dir = repo_root.join("crates/symbiote-sim");
     let mut referenced_anywhere: BTreeMap<ScenarioTag, String> = BTreeMap::new();
     let mut bound_executable: BTreeMap<ScenarioTag, String> = BTreeMap::new();
+    let mut sim_referenced_anywhere: BTreeMap<ScenarioTag, String> = BTreeMap::new();
+    let mut sim_bound_executable: BTreeMap<ScenarioTag, String> = BTreeMap::new();
     for root in ["crates", "apps"] {
         let mut rs_files = Vec::new();
         collect_files(&repo_root.join(root), &mut rs_files)?;
@@ -91,6 +155,7 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
+            let in_sim = file.starts_with(&sim_dir);
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
             let mut file_tags: Vec<(usize, ScenarioTag)> = Vec::new();
@@ -98,7 +163,10 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
                 for tag in extract_scenario_tags_typed(line) {
                     let line_no = line_idx + 1;
                     let loc = format!("{}:{line_no}", file.display());
-                    referenced_anywhere.entry(tag.clone()).or_insert(loc);
+                    referenced_anywhere.entry(tag.clone()).or_insert_with(|| loc.clone());
+                    if in_sim {
+                        sim_referenced_anywhere.entry(tag.clone()).or_insert(loc);
+                    }
                     file_tags.push((line_no, tag));
                 }
             }
@@ -111,7 +179,10 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             for (line_no, tag) in file_tags {
                 if exec_ranges.iter().any(|&(start, end)| line_no >= start && line_no <= end) {
                     let loc = format!("{}:{line_no}", file.display());
-                    bound_executable.entry(tag).or_insert(loc);
+                    bound_executable.entry(tag.clone()).or_insert_with(|| loc.clone());
+                    if in_sim {
+                        sim_bound_executable.entry(tag).or_insert(loc);
+                    }
                 }
             }
         }
@@ -134,6 +205,19 @@ pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), 
             }
             return Err(format!(
                 "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no executable `#[test]` or `proptest!` binding in `crates/` or `apps/`"
+            ));
+        }
+    }
+
+    for (tag, decl_loc) in &dst_declared {
+        if !sim_bound_executable.contains_key(tag) {
+            if let Some(non_exec_loc) = sim_referenced_anywhere.get(tag) {
+                return Err(format!(
+                    "unbound `@DST` scenario tag `{tag}` declared at `{decl_loc}` only appears outside executable `#[test]` / `proptest!` items in `crates/symbiote-sim/` (e.g. `{non_exec_loc}`)"
+                ));
+            }
+            return Err(format!(
+                "unbound `@DST` scenario tag `{tag}` declared at `{decl_loc}` has no executable `#[test]` or `proptest!` oracle binding in `crates/symbiote-sim/`"
             ));
         }
     }
