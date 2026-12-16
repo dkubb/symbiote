@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn tests_before_proptests_accepts_valid_layouts_and_ignores_literals() {
+fn tests_before_proptests_accepts_valid_layouts_and_ignores_literals() -> Result<(), String> {
     let valid_top_level = "\
 fn f<'a>(s: &'a str) -> char {
     let _ = \"mod proptests {} mod tests {}\";
@@ -15,7 +15,7 @@ mod tests {}
 #[cfg(test)]
 mod proptests {}
 ";
-    assert_eq!(check_tests_before_proptests_in_source(valid_top_level), Ok(()));
+    assert_eq!(check_tests_before_proptests_in_source(valid_top_level)?, None);
 
     let sibling_modules = "\
 mod alpha {
@@ -27,20 +27,21 @@ mod beta {
     mod proptests {}
 }
 ";
-    assert_eq!(check_tests_before_proptests_in_source(sibling_modules), Ok(()));
+    assert_eq!(check_tests_before_proptests_in_source(sibling_modules)?, None);
 
     let nested_different_levels = "\
 mod proptests {
     mod tests {}
 }
 ";
-    assert_eq!(check_tests_before_proptests_in_source(nested_different_levels), Ok(()));
-    assert_eq!(check_tests_before_proptests_in_source("mod tests; mod proptests;"), Ok(()));
-    assert_eq!(check_tests_before_proptests_in_source("mod proptests {}"), Ok(()));
+    assert_eq!(check_tests_before_proptests_in_source(nested_different_levels)?, None);
+    assert_eq!(check_tests_before_proptests_in_source("mod tests; mod proptests;")?, None);
+    assert_eq!(check_tests_before_proptests_in_source("mod proptests {}")?, None);
+    Ok(())
 }
 
 #[test]
-fn tests_before_proptests_rejects_reversed_order_at_same_lexical_level() {
+fn tests_before_proptests_rejects_reversed_order_at_same_lexical_level() -> Result<(), String> {
     let reversed_top = "\
 #[cfg(test)]
 mod proptests {}
@@ -48,7 +49,7 @@ mod proptests {}
 #[cfg(test)]
 mod tests {}
 ";
-    assert_eq!(check_tests_before_proptests_in_source(reversed_top), Err((2, 5)));
+    assert_eq!(check_tests_before_proptests_in_source(reversed_top)?, Some((2, 5)));
 
     let reversed_nested = "\
 mod inner {
@@ -56,13 +57,19 @@ mod inner {
     mod tests {}
 }
 ";
-    assert_eq!(check_tests_before_proptests_in_source(reversed_nested), Err((2, 3)));
+    assert_eq!(check_tests_before_proptests_in_source(reversed_nested)?, Some((2, 3)));
 
     let reversed_same_line = "mod proptests {} mod tests {}";
-    assert_eq!(check_tests_before_proptests_in_source(reversed_same_line), Err((1, 1)));
+    assert_eq!(check_tests_before_proptests_in_source(reversed_same_line)?, Some((1, 1)));
 
     let reversed_external = "mod proptests;\nmod tests;\n";
-    assert_eq!(check_tests_before_proptests_in_source(reversed_external), Err((1, 2)));
+    assert_eq!(check_tests_before_proptests_in_source(reversed_external)?, Some((1, 2)));
+
+    let reversed_in_fn = "fn f() {\n    mod proptests {}\n    mod tests {}\n}\n";
+    assert_eq!(check_tests_before_proptests_in_source(reversed_in_fn)?, Some((2, 3)));
+
+    assert!(check_tests_before_proptests_in_source("mod broken {").is_err());
+    Ok(())
 }
 
 #[test]

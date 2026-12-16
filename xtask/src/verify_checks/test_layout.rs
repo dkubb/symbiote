@@ -8,7 +8,6 @@ use syn::visit::{self, Visit};
 
 use crate::collect_files;
 
-use super::rust_lexer::{is_ident_start, try_skip_comment, try_skip_literal_or_raw_ident};
 use super::syn_helpers::{extract_mod_path_attr, unraw_ident};
 
 /// Enforce `gates.md` §4: whenever a Rust file or module defines both `mod tests`
@@ -25,9 +24,10 @@ pub(crate) fn check_tests_before_proptests(repo_root: &Path) -> Result<(), Strin
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            if let Err((proptests_line, tests_line)) =
-                check_tests_before_proptests_in_source(&content)
-            {
+            let violation = check_tests_before_proptests_in_source(&content).map_err(|err| {
+                format!("failed to parse `{}` for RTI module ordering check: {err}", file.display())
+            })?;
+            if let Some((proptests_line, tests_line)) = violation {
                 return Err(format!(
                     "RTI module ordering violation in `{}`: `mod proptests` (line {proptests_line}) appears before `mod tests` (line {tests_line})",
                     file.display(),
@@ -38,132 +38,87 @@ pub(crate) fn check_tests_before_proptests(repo_root: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum TestModKind {
-    Tests,
-    Proptests,
-}
-
-#[derive(Default)]
-struct BraceScope {
-    proptests_line: Option<usize>,
-}
-
-pub(super) fn check_tests_before_proptests_in_source(source: &str) -> Result<(), (usize, usize)> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut line = 1usize;
-    let mut scopes = vec![BraceScope::default()];
-    let mut expect_mod_name = false;
-    let mut pending_mod: Option<(TestModKind, usize)> = None;
-
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            if b == b'\n' {
-                line += 1;
-            }
-            i += 1;
-            continue;
-        }
-
-        if let Some((next_i, added_lines)) = try_skip_comment(bytes, i) {
-            i = next_i;
-            line += added_lines;
-            continue;
-        }
-
-        if let Some((next_i, added_lines)) = try_skip_literal_or_raw_ident(source, i) {
-            i = next_i;
-            line += added_lines;
-            expect_mod_name = false;
-            pending_mod = None;
-            continue;
-        }
-
-        if b == b'{' {
-            if let Some((kind, mod_line)) = pending_mod.take() {
-                record_test_mod(scopes.last_mut(), kind, mod_line)?;
-            }
-            scopes.push(BraceScope::default());
-            expect_mod_name = false;
-            i += 1;
-            continue;
-        }
-
-        if b == b';' {
-            if let Some((kind, mod_line)) = pending_mod.take() {
-                record_test_mod(scopes.last_mut(), kind, mod_line)?;
-            }
-            expect_mod_name = false;
-            i += 1;
-            continue;
-        }
-
-        if b == b'}' {
-            if scopes.len() > 1 {
-                scopes.pop();
-            }
-            expect_mod_name = false;
-            pending_mod = None;
-            i += 1;
-            continue;
-        }
-
-        if is_ident_start(b) {
-            let start = i;
-            let ident_line = line;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &source[start..i];
-            if expect_mod_name {
-                pending_mod = match ident {
-                    "tests" => Some((TestModKind::Tests, ident_line)),
-                    "proptests" => Some((TestModKind::Proptests, ident_line)),
-                    _ => None,
-                };
-                expect_mod_name = false;
-            } else if ident == "mod" {
-                expect_mod_name = true;
-                pending_mod = None;
-            } else {
-                pending_mod = None;
-            }
-            continue;
-        }
-
-        expect_mod_name = false;
-        pending_mod = None;
-        i += 1;
+pub(super) fn check_tests_before_proptests_in_source(
+    source: &str,
+) -> Result<Option<(usize, usize)>, String> {
+    struct ModOrderVisitor {
+        violation: Option<(usize, usize)>,
     }
 
-    Ok(())
-}
-
-fn record_test_mod(
-    scope: Option<&mut BraceScope>,
-    kind: TestModKind,
-    mod_line: usize,
-) -> Result<(), (usize, usize)> {
-    let Some(scope) = scope else {
-        return Ok(());
-    };
-    match kind {
-        TestModKind::Tests => {
-            if let Some(proptests_line) = scope.proptests_line {
-                return Err((proptests_line, mod_line));
-            }
-        }
-        TestModKind::Proptests => {
-            if scope.proptests_line.is_none() {
-                scope.proptests_line = Some(mod_line);
+    impl ModOrderVisitor {
+        fn check_mod_order<'a>(&mut self, items: impl IntoIterator<Item = &'a syn::Item>) {
+            let mut proptests_line: Option<usize> = None;
+            for item in items {
+                if self.violation.is_some() {
+                    return;
+                }
+                if let syn::Item::Mod(item_mod) = item {
+                    let name = unraw_ident(&item_mod.ident);
+                    let line = item_mod.ident.span().start().line;
+                    match name.as_str() {
+                        "proptests" => {
+                            if proptests_line.is_none() {
+                                proptests_line = Some(line);
+                            }
+                        }
+                        "tests" => {
+                            if let Some(prop_line) = proptests_line {
+                                self.violation = Some((prop_line, line));
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.visit_item(item);
             }
         }
     }
-    Ok(())
+
+    impl<'ast> Visit<'ast> for ModOrderVisitor {
+        fn visit_file(&mut self, node: &'ast syn::File) {
+            self.check_mod_order(&node.items);
+        }
+
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if let Some((_, items)) = &node.content {
+                self.check_mod_order(items);
+            }
+        }
+
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            let mut proptests_line: Option<usize> = None;
+            for stmt in &node.stmts {
+                if self.violation.is_some() {
+                    return;
+                }
+                if let syn::Stmt::Item(syn::Item::Mod(item_mod)) = stmt {
+                    let name = unraw_ident(&item_mod.ident);
+                    let line = item_mod.ident.span().start().line;
+                    match name.as_str() {
+                        "proptests" => {
+                            if proptests_line.is_none() {
+                                proptests_line = Some(line);
+                            }
+                        }
+                        "tests" => {
+                            if let Some(prop_line) = proptests_line {
+                                self.violation = Some((prop_line, line));
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.visit_stmt(stmt);
+            }
+        }
+    }
+
+    let parsed = syn::parse_file(source).map_err(|err| format!("invalid Rust syntax: {err}"))?;
+    let mut visitor = ModOrderVisitor { violation: None };
+    visitor.visit_file(&parsed);
+    Ok(visitor.violation)
 }
 
 /// Enforce the workspace-wide external test layout (`gates.md` §4):

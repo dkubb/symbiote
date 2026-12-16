@@ -4,9 +4,11 @@
 use std::fs;
 use std::path::Path;
 
+use syn::visit::{self, Visit};
+
 use crate::collect_files;
 
-use super::rust_lexer::{SimpleToken, tokenize_rust_code};
+use super::syn_helpers::unraw_ident;
 
 /// Forbidden personal filesystem prefixes constructed via `concat!` so this
 /// detector file itself stays free of literal personal-path substrings.
@@ -41,8 +43,9 @@ pub(super) fn find_personal_path_in_line(line: &str) -> Option<&'static str> {
     FORBIDDEN_PERSONAL_PATH_PREFIXES.iter().copied().find(|prefix| line.contains(prefix))
 }
 
-/// Ban `.load_snapshot().unwrap_or_default()` across `crates/` and `apps/` so
-/// storage read errors are never silently replaced with an empty snapshot.
+/// Ban `.load_snapshot().unwrap_or_default()` (and `.ok().unwrap_or*` /
+/// `.unwrap_or*` variants) across `crates/` and `apps/` so storage read errors
+/// are never silently replaced with an empty snapshot.
 pub(crate) fn check_no_load_snapshot_unwrap_or_default(repo_root: &Path) -> Result<(), String> {
     for root in ["crates", "apps"] {
         let mut files = Vec::new();
@@ -54,7 +57,10 @@ pub(crate) fn check_no_load_snapshot_unwrap_or_default(repo_root: &Path) -> Resu
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            if let Some(line_num) = find_load_snapshot_unwrap_or_default(&content) {
+            let found = find_load_snapshot_unwrap_or_default(&content).map_err(|err| {
+                format!("failed to parse `{}` for load_snapshot check: {err}", file.display())
+            })?;
+            if let Some(line_num) = found {
                 return Err(format!(
                     "forbidden `.load_snapshot().unwrap_or_default()` found in `{}:{line_num}`",
                     file.display(),
@@ -65,27 +71,52 @@ pub(crate) fn check_no_load_snapshot_unwrap_or_default(repo_root: &Path) -> Resu
     Ok(())
 }
 
-pub(super) fn find_load_snapshot_unwrap_or_default(source: &str) -> Option<usize> {
-    let tokens = tokenize_rust_code(source);
-    for window in tokens.windows(8) {
-        let matched = matches!(
-            (&window[0].0, &window[1].0, &window[2].0, &window[3].0, &window[4].0, &window[5].0, &window[6].0, &window[7].0),
-            (
-                SimpleToken::Dot,
-                SimpleToken::Ident(m1),
-                SimpleToken::LParen,
-                SimpleToken::RParen,
-                SimpleToken::Dot,
-                SimpleToken::Ident(m2),
-                SimpleToken::LParen,
-                SimpleToken::RParen,
-            ) if m1 == "load_snapshot" && m2 == "unwrap_or_default"
-        );
-        if matched {
-            return Some(window[1].1);
+fn peel_parens_and_groups(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        match expr {
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            syn::Expr::Group(group) => expr = &group.expr,
+            _ => return expr,
         }
     }
-    None
+}
+
+pub(super) fn find_load_snapshot_unwrap_or_default(source: &str) -> Result<Option<usize>, String> {
+    struct LoadSnapshotFallbackVisitor {
+        violation_line: Option<usize>,
+    }
+
+    impl<'ast> Visit<'ast> for LoadSnapshotFallbackVisitor {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if self.violation_line.is_some() {
+                return;
+            }
+            let outer_method = unraw_ident(&node.method);
+            if matches!(outer_method.as_str(), "unwrap_or_default" | "unwrap_or" | "unwrap_or_else")
+            {
+                let mut receiver = peel_parens_and_groups(&node.receiver);
+                if let syn::Expr::MethodCall(ok_call) = receiver
+                    && unraw_ident(&ok_call.method) == "ok"
+                    && ok_call.args.is_empty()
+                {
+                    receiver = peel_parens_and_groups(&ok_call.receiver);
+                }
+                if let syn::Expr::MethodCall(load_call) = receiver
+                    && unraw_ident(&load_call.method) == "load_snapshot"
+                    && load_call.args.is_empty()
+                {
+                    self.violation_line = Some(load_call.method.span().start().line);
+                    return;
+                }
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+    }
+
+    let parsed = syn::parse_file(source).map_err(|err| format!("invalid Rust syntax: {err}"))?;
+    let mut visitor = LoadSnapshotFallbackVisitor { violation_line: None };
+    visitor.visit_file(&parsed);
+    Ok(visitor.violation_line)
 }
 
 /// Ban `.sort*()` and `.sort_unstable*()` inside `StateFingerprint::from_view`
@@ -99,6 +130,19 @@ pub(crate) fn check_no_oracle_fingerprint_sort(repo_root: &Path) -> Result<(), S
         .map_err(|err| format!("{err} in `{}`", oracle_path.display()))
 }
 
+fn is_state_fingerprint_self_ty(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| unraw_ident(&seg.ident) == "StateFingerprint"),
+        syn::Type::Group(group) => is_state_fingerprint_self_ty(&group.elem),
+        syn::Type::Paren(paren) => is_state_fingerprint_self_ty(&paren.elem),
+        _ => false,
+    }
+}
+
 pub(super) fn check_no_oracle_fingerprint_sort_in_source(source: &str) -> Result<(), String> {
     const FORBIDDEN_SORT_METHODS: &[&str] = &[
         "sort",
@@ -110,105 +154,63 @@ pub(super) fn check_no_oracle_fingerprint_sort_in_source(source: &str) -> Result
         "sort_unstable_by_key",
     ];
 
-    let tokens = tokenize_rust_code(source);
-    let body_range = find_method_body_tokens(&tokens, "StateFingerprint", "from_view")
-        .ok_or_else(|| "could not locate `impl StateFingerprint { fn from_view }`".to_owned())?;
+    struct SortCallVisitor {
+        violation: Option<(String, usize)>,
+    }
 
-    let body = &tokens[body_range];
-    for idx in 0..body.len() {
-        if body[idx].0 == SimpleToken::Dot
-            && let Some((SimpleToken::Ident(method), line)) = body.get(idx + 1)
-            && FORBIDDEN_SORT_METHODS.contains(&method.as_str())
-            && matches!(
-                body.get(idx + 2).map(|(tok, _)| tok),
-                Some(SimpleToken::LParen | SimpleToken::Other)
-            )
-        {
-            return Err(format!(
-                "forbidden `.{method}()` inside `StateFingerprint::from_view` at line {line}"
-            ));
+    impl<'ast> Visit<'ast> for SortCallVisitor {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if self.violation.is_some() {
+                return;
+            }
+            let method = unraw_ident(&node.method);
+            if FORBIDDEN_SORT_METHODS.contains(&method.as_str()) {
+                self.violation = Some((method, node.method.span().start().line));
+                return;
+            }
+            visit::visit_expr_method_call(self, node);
         }
+    }
+
+    struct StateFingerprintVisitor {
+        found_from_view: bool,
+        violation: Option<(String, usize)>,
+    }
+
+    impl<'ast> Visit<'ast> for StateFingerprintVisitor {
+        fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+            if self.violation.is_some() {
+                return;
+            }
+            if node.trait_.is_none() && is_state_fingerprint_self_ty(&node.self_ty) {
+                for item in &node.items {
+                    if let syn::ImplItem::Fn(method) = item
+                        && unraw_ident(&method.sig.ident) == "from_view"
+                    {
+                        self.found_from_view = true;
+                        let mut sort_visitor = SortCallVisitor { violation: None };
+                        sort_visitor.visit_block(&method.block);
+                        if let Some(violation) = sort_visitor.violation {
+                            self.violation = Some(violation);
+                            return;
+                        }
+                    }
+                }
+            }
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    let parsed = syn::parse_file(source).map_err(|err| format!("invalid Rust syntax: {err}"))?;
+    let mut visitor = StateFingerprintVisitor { found_from_view: false, violation: None };
+    visitor.visit_file(&parsed);
+    if let Some((method, line)) = visitor.violation {
+        return Err(format!(
+            "forbidden `.{method}()` inside `StateFingerprint::from_view` at line {line}"
+        ));
+    }
+    if !visitor.found_from_view {
+        return Err("could not locate `impl StateFingerprint { fn from_view }`".to_owned());
     }
     Ok(())
-}
-
-fn find_method_body_tokens(
-    tokens: &[(SimpleToken, usize)],
-    impl_type: &str,
-    fn_name: &str,
-) -> Option<std::ops::Range<usize>> {
-    let mut i = 0;
-    while i < tokens.len() {
-        if matches!(&tokens[i].0, SimpleToken::Ident(kw) if kw == "impl")
-            && matches!(tokens.get(i + 1).map(|(t, _)| t), Some(SimpleToken::Ident(ty)) if ty == impl_type)
-        {
-            let mut j = i + 2;
-            while j < tokens.len() && tokens[j].0 != SimpleToken::LBrace {
-                j += 1;
-            }
-            if let Some(impl_end) = find_matching_brace(tokens, j) {
-                if let Some(range) = find_fn_body_in_block(tokens, j + 1, impl_end, fn_name) {
-                    return Some(range);
-                }
-                i = impl_end + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_fn_body_in_block(
-    tokens: &[(SimpleToken, usize)],
-    start: usize,
-    end: usize,
-    fn_name: &str,
-) -> Option<std::ops::Range<usize>> {
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < end {
-        match &tokens[i].0 {
-            SimpleToken::LBrace => depth += 1,
-            SimpleToken::RBrace => depth = depth.saturating_sub(1),
-            SimpleToken::Ident(kw)
-                if depth == 0
-                    && kw == "fn"
-                    && matches!(tokens.get(i + 1).map(|(t, _)| t), Some(SimpleToken::Ident(name)) if name == fn_name) =>
-            {
-                let mut j = i + 2;
-                while j < end && tokens[j].0 != SimpleToken::LBrace {
-                    j += 1;
-                }
-                if j < end
-                    && let Some(body_end) = find_matching_brace(tokens, j)
-                {
-                    return Some((j + 1)..body_end);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_matching_brace(tokens: &[(SimpleToken, usize)], open_idx: usize) -> Option<usize> {
-    if tokens.get(open_idx).map(|(t, _)| t) != Some(&SimpleToken::LBrace) {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (idx, (tok, _)) in tokens.iter().enumerate().skip(open_idx) {
-        match tok {
-            SimpleToken::LBrace => depth += 1,
-            SimpleToken::RBrace => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

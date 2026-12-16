@@ -11,7 +11,6 @@ mod json_schema;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
-mod rust_lexer;
 mod skills;
 mod source_hygiene;
 mod syn_helpers;

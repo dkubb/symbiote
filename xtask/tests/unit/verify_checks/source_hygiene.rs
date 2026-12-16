@@ -42,21 +42,35 @@ fn personal_path_check_rejects_leaks_across_all_checked_roots() -> Result<(), St
 }
 
 #[test]
-fn load_snapshot_default_detector_catches_single_and_multiline_calls() {
+fn load_snapshot_default_detector_catches_single_and_multiline_calls() -> Result<(), String> {
     assert_eq!(
-        find_load_snapshot_unwrap_or_default("let s = store.load_snapshot().unwrap_or_default();"),
+        find_load_snapshot_unwrap_or_default(
+            "fn f() { let s = store.load_snapshot().unwrap_or_default(); }"
+        )?,
         Some(1)
     );
-    let multiline =
-        "let s = coord\n    .store()\n    .load_snapshot()\n    .unwrap_or_default();\n";
-    assert_eq!(find_load_snapshot_unwrap_or_default(multiline), Some(3));
+    let multiline = "fn f() {\n    let s = coord\n        .store()\n        .load_snapshot()\n        .unwrap_or_default();\n}\n";
+    assert_eq!(find_load_snapshot_unwrap_or_default(multiline)?, Some(4));
+
+    let via_ok = "fn f() {\n    let s = store.load_snapshot().ok().unwrap_or_default();\n}\n";
+    assert_eq!(find_load_snapshot_unwrap_or_default(via_ok)?, Some(2));
+
+    let via_unwrap_or =
+        "fn f() {\n    let s = (store.load_snapshot()).ok().unwrap_or_else(Default::default);\n}\n";
+    assert_eq!(find_load_snapshot_unwrap_or_default(via_unwrap_or)?, Some(2));
 
     let safe = concat!(
-        "// coord.store().load_snapshot().unwrap_or_default();\n",
-        "let note = \".load_snapshot().unwrap_or_default()\";\n",
-        "let snap = coord.store().load_snapshot()?;\n",
+        "fn f() -> Result<(), ()> {\n",
+        "    // coord.store().load_snapshot().unwrap_or_default();\n",
+        "    let note = \".load_snapshot().unwrap_or_default()\";\n",
+        "    let snap = coord.store().load_snapshot()?;\n",
+        "    let _ = (note, snap);\n",
+        "    Ok(())\n",
+        "}\n",
     );
-    assert_eq!(find_load_snapshot_unwrap_or_default(safe), None);
+    assert_eq!(find_load_snapshot_unwrap_or_default(safe)?, None);
+    assert!(find_load_snapshot_unwrap_or_default("fn broken(").is_err());
+    Ok(())
 }
 
 #[test]
@@ -106,7 +120,15 @@ impl StateFingerprint {
         );
     }
 
+    let generic_impl_bad =
+        "impl<T> StateFingerprint<T> {\n    pub fn from_view() {\n        xs.sort();\n    }\n}\n";
+    assert!(
+        check_no_oracle_fingerprint_sort_in_source(generic_impl_bad).is_err(),
+        "expected generic impl StateFingerprint<T> sort to fail"
+    );
+
     assert!(check_no_oracle_fingerprint_sort_in_source("struct Other;").is_err());
+    assert!(check_no_oracle_fingerprint_sort_in_source("impl StateFingerprint {").is_err());
 
     let dir = TempDir::new("oracle-sort")?;
     dir.write("crates/symbiote-sim/src/oracle.rs", clean)?;
