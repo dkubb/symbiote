@@ -727,6 +727,208 @@ mod open_responses_worker_port {
         });
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn sync_open_responses_worker_retains_capacity_until_unconfirmed_stop_confirms() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct UnconfirmedSyncTransport {
+            clock: Arc<ManualClock>,
+            advance_ms: u64,
+            state: Arc<AtomicU8>,
+        }
+
+        impl HttpTransport for UnconfirmedSyncTransport {
+            fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
+            }
+
+            fn post_json_with_stop_handle(
+                &mut self,
+                _req: &HttpRequest,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
+                if self.advance_ms > 0 {
+                    let _ = self.clock.advance_millis(self.advance_ms);
+                }
+                Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+                    TransportError::UnconfirmedTermination("EPERM".to_owned()),
+                    crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                    )),
+                ))
+            }
+        }
+
+        let checked = sample_config(false).map(|cfg| {
+            let timeout = TimeoutSecs::const_new::<2>();
+            let clock = Arc::new(ManualClock::new());
+            let state = Arc::new(AtomicU8::new(0));
+            let mut port = OpenResponsesWorkerPort::with_clock(
+                cfg.clone().with_timeout_secs(timeout),
+                UnconfirmedSyncTransport {
+                    clock: Arc::clone(&clock),
+                    advance_ms: 5_000,
+                    state: Arc::clone(&state),
+                },
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            port.send_cancel(job);
+            assert_eq!(port.poll_report(), None);
+            state.store(1, Ordering::Release);
+            assert_eq!(port.poll_report(), None);
+
+            state.store(2, Ordering::Release);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+            // Non-expired UnconfirmedTermination reports CapabilityError after stop confirms.
+            let clock_init = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                symbiote_kernel::EpochMillis::from_millis(1_000),
+            ));
+            let state_init = Arc::new(AtomicU8::new(0));
+            let mut init_port = OpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(timeout),
+                UnconfirmedSyncTransport {
+                    clock: Arc::clone(&clock_init),
+                    advance_ms: 0,
+                    state: Arc::clone(&state_init),
+                },
+                Arc::clone(&clock_init),
+                Vec::new(),
+            );
+            let job2 = JobId::const_new::<2>();
+            let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
+            dispatched2.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(3_000));
+            assert_eq!(init_port.dispatch(dispatched2), Ok(()));
+            assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
+            assert_eq!(init_port.poll_report(), None);
+            state_init.store(2, Ordering::Release);
+            assert_eq!(
+                init_port.poll_report(),
+                Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn sync_open_responses_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        struct IoPipeHttpRunner {
+            state: Arc<AtomicU8>,
+            terminal_unconfirmed: bool,
+        }
+
+        impl HttpTransport for IoPipeHttpRunner {
+            fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::IoFailed("pipe".to_owned()))
+            }
+
+            fn post_json_with_stop_handle(
+                &mut self,
+                _req: &HttpRequest,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
+                if self.terminal_unconfirmed {
+                    Err(crate::transport::TransportFailure::Terminal(
+                        TransportError::UnconfirmedTermination("direct terminal".to_owned()),
+                    ))
+                } else {
+                    Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+                        TransportError::IoFailed("pipe".to_owned()),
+                        crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                            GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                        )),
+                    ))
+                }
+            }
+        }
+
+        let checked = sample_config(false).map(|cfg| {
+            let state = Arc::new(AtomicU8::new(0));
+            let mut port = OpenResponsesWorkerPort::new(
+                cfg.clone(),
+                IoPipeHttpRunner { state: Arc::clone(&state), terminal_unconfirmed: false },
+                Vec::new(),
+            );
+            let job = JobId::const_new::<10>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            state.store(2, Ordering::Release);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+            let mut conservative = OpenResponsesWorkerPort::new(
+                cfg,
+                IoPipeHttpRunner { state: Arc::new(AtomicU8::new(0)), terminal_unconfirmed: true },
+                Vec::new(),
+            );
+            let direct_job = JobId::const_new::<11>();
+            assert_eq!(
+                conservative.dispatch(make_job(direct_job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(conservative.poll_report(), Some(WorkerReport::Started { job: direct_job }));
+            assert_eq!(conservative.poll_report(), None);
+            assert_eq!(conservative.job_ownership(direct_job), WorkerJobOwnership::Owned);
+            assert_eq!(conservative.retention_state(), WorkerRetentionState::RetainingWork);
+        });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+struct GatedUnconfirmedHttpHandle(Arc<std::sync::atomic::AtomicU8>);
+
+impl SpawnedHttpRequest for GatedUnconfirmedHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        Ok(None)
+    }
+
+    fn cancel(&mut self) -> Result<(), TransportError> {
+        Err(TransportError::IoFailed("EPERM".to_owned()))
+    }
+
+    fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            0 => crate::transport::HttpStopStatus::StillRunning,
+            1 => crate::transport::HttpStopStatus::Inconclusive,
+            _ => crate::transport::HttpStopStatus::ConfirmedStopped,
+        }
+    }
 }
 
 mod concurrent_open_responses_worker_port {
@@ -2411,129 +2613,6 @@ mod concurrent_open_responses_worker_port {
         assert_eq!(checked, Some(()));
     }
 
-    struct GatedUnconfirmedHttpHandle(Arc<std::sync::atomic::AtomicU8>);
-
-    impl SpawnedHttpRequest for GatedUnconfirmedHttpHandle {
-        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-            Ok(None)
-        }
-
-        fn cancel(&mut self) -> Result<(), TransportError> {
-            Err(TransportError::IoFailed("EPERM".to_owned()))
-        }
-
-        fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
-            match self.0.load(std::sync::atomic::Ordering::Acquire) {
-                0 => crate::transport::HttpStopStatus::StillRunning,
-                1 => crate::transport::HttpStopStatus::Inconclusive,
-                _ => crate::transport::HttpStopStatus::ConfirmedStopped,
-            }
-        }
-    }
-
-    #[test]
-    fn sync_open_responses_worker_retains_capacity_until_unconfirmed_stop_confirms() {
-        use std::sync::atomic::{AtomicU8, Ordering};
-
-        use symbiote_runtime::WorkerRetentionState;
-
-        struct UnconfirmedSyncTransport {
-            clock: Arc<ManualClock>,
-            advance_ms: u64,
-            state: Arc<AtomicU8>,
-        }
-
-        impl HttpTransport for UnconfirmedSyncTransport {
-            fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-                Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
-            }
-
-            fn post_json_with_stop_handle(
-                &mut self,
-                _req: &HttpRequest,
-                _budget_ms: Option<u64>,
-                _cancelled: Option<&std::sync::atomic::AtomicBool>,
-            ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
-                if self.advance_ms > 0 {
-                    let _ = self.clock.advance_millis(self.advance_ms);
-                }
-                Err(crate::transport::TransportFailure::with_unconfirmed_stop(
-                    TransportError::UnconfirmedTermination("EPERM".to_owned()),
-                    crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
-                        GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
-                    )),
-                ))
-            }
-        }
-
-        let checked = sample_config(false).map(|cfg| {
-            let timeout = TimeoutSecs::const_new::<2>();
-            let clock = Arc::new(ManualClock::new());
-            let state = Arc::new(AtomicU8::new(0));
-            let mut port = OpenResponsesWorkerPort::with_clock(
-                cfg.clone().with_timeout_secs(timeout),
-                UnconfirmedSyncTransport {
-                    clock: Arc::clone(&clock),
-                    advance_ms: 5_000,
-                    state: Arc::clone(&state),
-                },
-                Arc::clone(&clock),
-                Vec::new(),
-            );
-            let job = JobId::const_new::<1>();
-            assert_eq!(
-                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
-            assert_eq!(port.poll_report(), None);
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
-            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-            port.send_cancel(job);
-            assert_eq!(port.poll_report(), None);
-            state.store(1, Ordering::Release);
-            assert_eq!(port.poll_report(), None);
-
-            state.store(2, Ordering::Release);
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
-            );
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-
-            // Non-expired UnconfirmedTermination reports CapabilityError after stop confirms.
-            let clock_init = Arc::new(ManualClock::at_epoch(
-                MonotonicInstant::ZERO,
-                symbiote_kernel::EpochMillis::from_millis(1_000),
-            ));
-            let state_init = Arc::new(AtomicU8::new(0));
-            let mut init_port = OpenResponsesWorkerPort::with_clock(
-                cfg.with_timeout_secs(timeout),
-                UnconfirmedSyncTransport {
-                    clock: Arc::clone(&clock_init),
-                    advance_ms: 0,
-                    state: Arc::clone(&state_init),
-                },
-                Arc::clone(&clock_init),
-                Vec::new(),
-            );
-            let job2 = JobId::const_new::<2>();
-            let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
-            dispatched2.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(3_000));
-            assert_eq!(init_port.dispatch(dispatched2), Ok(()));
-            assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
-            assert_eq!(init_port.poll_report(), None);
-            state_init.store(2, Ordering::Release);
-            assert_eq!(
-                init_port.poll_report(),
-                Some(WorkerReport::Failed { job: job2, reason: FailureKind::CapabilityError })
-            );
-            assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
-        });
-        assert_eq!(checked, Some(()));
-    }
-
     #[test]
     fn concurrent_open_responses_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
         use std::sync::atomic::{AtomicU8, Ordering};
@@ -2594,85 +2673,6 @@ mod concurrent_open_responses_worker_port {
             );
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-        });
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn sync_open_responses_worker_retains_live_stop_handle_for_non_unconfirmed_error() {
-        use std::sync::atomic::{AtomicU8, Ordering};
-
-        use symbiote_runtime::WorkerRetentionState;
-
-        struct IoPipeHttpRunner {
-            state: Arc<AtomicU8>,
-            terminal_unconfirmed: bool,
-        }
-
-        impl HttpTransport for IoPipeHttpRunner {
-            fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-                Err(TransportError::IoFailed("pipe".to_owned()))
-            }
-
-            fn post_json_with_stop_handle(
-                &mut self,
-                _req: &HttpRequest,
-                _budget_ms: Option<u64>,
-                _cancelled: Option<&std::sync::atomic::AtomicBool>,
-            ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
-                if self.terminal_unconfirmed {
-                    Err(crate::transport::TransportFailure::Terminal(
-                        TransportError::UnconfirmedTermination("direct terminal".to_owned()),
-                    ))
-                } else {
-                    Err(crate::transport::TransportFailure::with_unconfirmed_stop(
-                        TransportError::IoFailed("pipe".to_owned()),
-                        crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
-                            GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
-                        )),
-                    ))
-                }
-            }
-        }
-
-        let checked = sample_config(false).map(|cfg| {
-            let state = Arc::new(AtomicU8::new(0));
-            let mut port = OpenResponsesWorkerPort::new(
-                cfg.clone(),
-                IoPipeHttpRunner { state: Arc::clone(&state), terminal_unconfirmed: false },
-                Vec::new(),
-            );
-            let job = JobId::const_new::<10>();
-            assert_eq!(
-                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
-            assert_eq!(port.poll_report(), None);
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
-            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-            state.store(2, Ordering::Release);
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
-            );
-            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
-            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-
-            let mut conservative = OpenResponsesWorkerPort::new(
-                cfg,
-                IoPipeHttpRunner { state: Arc::new(AtomicU8::new(0)), terminal_unconfirmed: true },
-                Vec::new(),
-            );
-            let direct_job = JobId::const_new::<11>();
-            assert_eq!(
-                conservative.dispatch(make_job(direct_job, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            assert_eq!(conservative.poll_report(), Some(WorkerReport::Started { job: direct_job }));
-            assert_eq!(conservative.poll_report(), None);
-            assert_eq!(conservative.job_ownership(direct_job), WorkerJobOwnership::Owned);
-            assert_eq!(conservative.retention_state(), WorkerRetentionState::RetainingWork);
         });
         assert_eq!(checked, Some(()));
     }

@@ -267,6 +267,139 @@ mod open_responses_worker_port {
                 }
             }
         }
+
+        #[test]
+        fn sync_http_port_always_retains_live_stop_handles(err_kind in 0u8..10) {
+            if let (Ok(url), Ok(model)) = (
+                EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
+                ModelName::try_new("gpt-5.4".to_owned()),
+            ) {
+                let cfg = OpenResponsesConfig::new(url, model);
+                let (err, expected_reason) = prop_transport_error(err_kind);
+                let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+                let job_id = symbiote_kernel::JobId::const_new::<77>();
+                let job = symbiote_runtime::DispatchedJob {
+                    job_id,
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    transition: symbiote_petri::TransitionId::const_new::<1>(),
+                    input: symbiote_context::EffectiveInput::new(
+                        symbiote_kernel::CapabilityId::const_new::<1>(),
+                        symbiote_context::Context::default(),
+                    ),
+                    deadline_epoch_ms: None,
+                };
+                let mut port = OpenResponsesWorkerPort::new(
+                    cfg,
+                    PropStopHandleTransport { err, state: std::sync::Arc::clone(&state) },
+                    Vec::new(),
+                );
+                prop_assert_eq!(port.dispatch(job), Ok(()));
+                prop_assert_eq!(
+                    port.poll_report(),
+                    Some(symbiote_runtime::WorkerReport::Started { job: job_id })
+                );
+                prop_assert_eq!(port.poll_report(), None);
+                prop_assert_eq!(
+                    port.job_ownership(job_id),
+                    symbiote_runtime::WorkerJobOwnership::Owned
+                );
+                prop_assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                );
+                state.store(1, std::sync::atomic::Ordering::Release);
+                prop_assert_eq!(port.poll_report(), None);
+                state.store(2, std::sync::atomic::Ordering::Release);
+                prop_assert_eq!(
+                    port.poll_report(),
+                    Some(symbiote_runtime::WorkerReport::Failed {
+                        job: job_id,
+                        reason: expected_reason,
+                    })
+                );
+                prop_assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::Clean
+                );
+            }
+        }
+    }
+}
+
+struct PropGatedHttpHandle(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl crate::transport::SpawnedHttpRequest for PropGatedHttpHandle {
+    fn try_poll(
+        &mut self,
+    ) -> Result<Option<crate::transport::HttpResponse>, crate::transport::TransportError> {
+        Ok(None)
+    }
+
+    fn cancel(&mut self) -> Result<(), crate::transport::TransportError> {
+        Err(crate::transport::TransportError::IoFailed("EPERM".to_owned()))
+    }
+
+    fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            0 => crate::transport::HttpStopStatus::StillRunning,
+            1 => crate::transport::HttpStopStatus::Inconclusive,
+            _ => crate::transport::HttpStopStatus::ConfirmedStopped,
+        }
+    }
+}
+
+fn prop_transport_error(
+    kind: u8,
+) -> (crate::transport::TransportError, symbiote_kernel::FailureKind) {
+    match kind % 5 {
+        0 => (
+            crate::transport::TransportError::IoFailed("pipe".to_owned()),
+            symbiote_kernel::FailureKind::CapabilityError,
+        ),
+        1 => (
+            crate::transport::TransportError::TimedOut("slow".to_owned()),
+            symbiote_kernel::FailureKind::TimedOut,
+        ),
+        2 => (
+            crate::transport::TransportError::RequestBodyTooLarge { actual: 10, max: 5 },
+            symbiote_kernel::FailureKind::ValidationRejected,
+        ),
+        3 => (
+            crate::transport::TransportError::NoScriptedResponse,
+            symbiote_kernel::FailureKind::CapabilityError,
+        ),
+        _ => (
+            crate::transport::TransportError::UnconfirmedTermination("eperm".to_owned()),
+            symbiote_kernel::FailureKind::CapabilityError,
+        ),
+    }
+}
+
+struct PropStopHandleTransport {
+    err: crate::transport::TransportError,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl crate::transport::HttpTransport for PropStopHandleTransport {
+    fn post_json(
+        &mut self,
+        _req: &crate::transport::HttpRequest,
+    ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+        Err(self.err.clone())
+    }
+
+    fn post_json_with_stop_handle(
+        &mut self,
+        _req: &crate::transport::HttpRequest,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<crate::transport::HttpResponse>, crate::transport::TransportFailure> {
+        Err(crate::transport::TransportFailure::with_unconfirmed_stop(
+            self.err.clone(),
+            crate::transport::BoxedSpawnedHttpRequest::new(Box::new(PropGatedHttpHandle(
+                std::sync::Arc::clone(&self.state),
+            ))),
+        ))
     }
 }
 
@@ -275,7 +408,7 @@ mod concurrent_open_responses_worker_port {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::TransitionId;
     use symbiote_runtime::{
         DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
@@ -283,70 +416,9 @@ mod concurrent_open_responses_worker_port {
 
     use super::*;
     use crate::transport::{
-        BoxedSpawnedHttpRequest, HttpRequest, HttpResponse, HttpStopStatus, HttpTransport,
-        HttpTransportSpawner, SpawnedHttpRequest, TransportError, TransportFailure,
+        BoxedSpawnedHttpRequest, HttpRequest, HttpTransportSpawner, TransportError,
+        TransportFailure,
     };
-
-    struct PropGatedHttpHandle(Arc<AtomicU8>);
-
-    impl SpawnedHttpRequest for PropGatedHttpHandle {
-        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-            Ok(None)
-        }
-
-        fn cancel(&mut self) -> Result<(), TransportError> {
-            Err(TransportError::IoFailed("EPERM".to_owned()))
-        }
-
-        fn poll_stop_status(&mut self) -> HttpStopStatus {
-            match self.0.load(Ordering::Acquire) {
-                0 => HttpStopStatus::StillRunning,
-                1 => HttpStopStatus::Inconclusive,
-                _ => HttpStopStatus::ConfirmedStopped,
-            }
-        }
-    }
-
-    fn prop_transport_error(kind: u8) -> (TransportError, FailureKind) {
-        match kind % 5 {
-            0 => (TransportError::IoFailed("pipe".to_owned()), FailureKind::CapabilityError),
-            1 => (TransportError::TimedOut("slow".to_owned()), FailureKind::TimedOut),
-            2 => (
-                TransportError::RequestBodyTooLarge { actual: 10, max: 5 },
-                FailureKind::ValidationRejected,
-            ),
-            3 => (TransportError::NoScriptedResponse, FailureKind::CapabilityError),
-            _ => (
-                TransportError::UnconfirmedTermination("eperm".to_owned()),
-                FailureKind::CapabilityError,
-            ),
-        }
-    }
-
-    struct PropStopHandleTransport {
-        err: TransportError,
-        state: Arc<AtomicU8>,
-    }
-
-    impl HttpTransport for PropStopHandleTransport {
-        fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-            Err(self.err.clone())
-        }
-
-        fn post_json_with_stop_handle(
-            &mut self,
-            _req: &HttpRequest,
-            _budget_ms: Option<u64>,
-            _cancelled: Option<&std::sync::atomic::AtomicBool>,
-        ) -> Result<Option<HttpResponse>, TransportFailure> {
-            Err(TransportFailure::with_unconfirmed_stop(
-                self.err.clone(),
-                BoxedSpawnedHttpRequest::new(Box::new(PropGatedHttpHandle(Arc::clone(
-                    &self.state,
-                )))),
-            ))
-        }
-    }
 
     struct PropStopHandleHttpSpawner {
         err: TransportError,
@@ -376,10 +448,7 @@ mod concurrent_open_responses_worker_port {
 
     proptest! {
         #[test]
-        fn sync_and_concurrent_http_ports_always_retain_live_stop_handles(
-            err_kind in 0u8..10,
-            use_concurrent in any::<bool>(),
-        ) {
+        fn concurrent_http_port_always_retains_live_stop_handles(err_kind in 0u8..10) {
             if let (Ok(url), Ok(model)) = (
                 EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                 ModelName::try_new("gpt-5.4".to_owned()),
@@ -395,45 +464,24 @@ mod concurrent_open_responses_worker_port {
                     input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::default()),
                     deadline_epoch_ms: None,
                 };
-                if use_concurrent {
-                    let mut port = ConcurrentOpenResponsesWorkerPort::new(
-                        cfg,
-                        PropStopHandleHttpSpawner { err, state: Arc::clone(&state) },
-                        Vec::new(),
-                    );
-                    prop_assert_eq!(port.dispatch(job), Ok(()));
-                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                    prop_assert_eq!(port.poll_report(), None);
-                    prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
-                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-                    state.store(1, Ordering::Release);
-                    prop_assert_eq!(port.poll_report(), None);
-                    state.store(2, Ordering::Release);
-                    prop_assert_eq!(
-                        port.poll_report(),
-                        Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
-                    );
-                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-                } else {
-                    let mut port = OpenResponsesWorkerPort::new(
-                        cfg,
-                        PropStopHandleTransport { err, state: Arc::clone(&state) },
-                        Vec::new(),
-                    );
-                    prop_assert_eq!(port.dispatch(job), Ok(()));
-                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                    prop_assert_eq!(port.poll_report(), None);
-                    prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
-                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-                    state.store(1, Ordering::Release);
-                    prop_assert_eq!(port.poll_report(), None);
-                    state.store(2, Ordering::Release);
-                    prop_assert_eq!(
-                        port.poll_report(),
-                        Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
-                    );
-                    prop_assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-                }
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    PropStopHandleHttpSpawner { err, state: Arc::clone(&state) },
+                    Vec::new(),
+                );
+                prop_assert_eq!(port.dispatch(job), Ok(()));
+                prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                prop_assert_eq!(port.poll_report(), None);
+                prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                prop_assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                state.store(1, Ordering::Release);
+                prop_assert_eq!(port.poll_report(), None);
+                state.store(2, Ordering::Release);
+                prop_assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
+                );
+                prop_assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
             }
         }
     }

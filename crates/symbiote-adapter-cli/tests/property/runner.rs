@@ -3240,24 +3240,16 @@ mod shared_process_runner {
     mod clone {
         use super::*;
 
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI mirrors trait and method path Clone::clone"
-        )]
-        mod clone {
-            use super::*;
-
-            proptest! {
-                #[test]
-                fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=MAX_CLI_TIMEOUT_SECS)) {
-                    let ceiling = raw.and_then(NonZeroU16::new).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
-                    let shared = SharedProcessRunner::new(PropCappedRunner {
-                        ceiling,
-                        inner: FakeProcessRunner::new(),
-                    });
-                    let cloned = shared.clone();
-                    prop_assert_eq!(cloned.max_timeout(), ceiling);
-                }
+        proptest! {
+            #[test]
+            fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=MAX_CLI_TIMEOUT_SECS)) {
+                let ceiling = raw.and_then(NonZeroU16::new).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                let shared = SharedProcessRunner::new(PropCappedRunner {
+                    ceiling,
+                    inner: FakeProcessRunner::new(),
+                });
+                let cloned = shared.clone();
+                prop_assert_eq!(cloned.max_timeout(), ceiling);
             }
         }
     }

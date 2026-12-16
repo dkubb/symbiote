@@ -9838,30 +9838,20 @@ mod shared_process_runner {
     mod clone {
         use super::*;
 
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI mirrors trait and method path Clone::clone"
-        )]
-        mod clone {
-            use super::*;
-
-            #[test]
-            fn clones_share_inner_state_and_immutable_ceiling() {
-                let ceiling = CliTimeoutSecs::const_new::<3>();
-                let mut fake = FakeProcessRunner::new();
-                fake.push_stdout("shared-out");
-                let shared = SharedProcessRunner::new(CappedFakeRunner {
-                    ceiling: Some(ceiling),
-                    inner: fake,
-                });
-                let mut cloned = shared.clone();
-                assert_eq!(cloned.max_timeout(), Some(ceiling));
-                let checked = sample_spec("shared-clone", &[], "").map(|spec| {
-                    assert!(cloned.run(&spec).is_ok());
-                });
-                assert_eq!(checked, Some(()));
-                assert_eq!(shared.inspect(|r| r.inner.recorded().len()), Ok(1));
-            }
+        #[test]
+        fn clones_share_inner_state_and_immutable_ceiling() {
+            let ceiling = CliTimeoutSecs::const_new::<3>();
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("shared-out");
+            let shared =
+                SharedProcessRunner::new(CappedFakeRunner { ceiling: Some(ceiling), inner: fake });
+            let mut cloned = shared.clone();
+            assert_eq!(cloned.max_timeout(), Some(ceiling));
+            let checked = sample_spec("shared-clone", &[], "").map(|spec| {
+                assert!(cloned.run(&spec).is_ok());
+            });
+            assert_eq!(checked, Some(()));
+            assert_eq!(shared.inspect(|r| r.inner.recorded().len()), Ok(1));
         }
     }
 

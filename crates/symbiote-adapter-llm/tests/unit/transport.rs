@@ -3624,30 +3624,22 @@ mod shared_http_transport {
     mod clone {
         use super::*;
 
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI mirrors trait and method path Clone::clone"
-        )]
-        mod clone {
-            use super::*;
-
-            #[test]
-            fn clones_share_inner_state_and_immutable_ceiling() {
-                let ceiling = TimeoutSecs::const_new::<3>();
-                let mut fake = FakeHttpTransport::new();
-                push_ok_body(&mut fake, r#"{"shared":true}"#);
-                let shared = SharedHttpTransport::new(CappedFakeTransport {
-                    ceiling: Some(ceiling),
-                    inner: fake,
-                });
-                let mut cloned = shared.clone();
-                assert_eq!(cloned.max_timeout_secs(), Some(ceiling));
-                let checked = sample_request(Vec::new(), r#"{"clone":true}"#).map(|req| {
-                    assert!(cloned.post_json(&req).is_ok());
-                });
-                assert_eq!(checked, Some(()));
-                assert_eq!(shared.inspect(|t| t.inner.recorded().len()), Ok(1));
-            }
+        #[test]
+        fn clones_share_inner_state_and_immutable_ceiling() {
+            let ceiling = TimeoutSecs::const_new::<3>();
+            let mut fake = FakeHttpTransport::new();
+            push_ok_body(&mut fake, r#"{"shared":true}"#);
+            let shared = SharedHttpTransport::new(CappedFakeTransport {
+                ceiling: Some(ceiling),
+                inner: fake,
+            });
+            let mut cloned = shared.clone();
+            assert_eq!(cloned.max_timeout_secs(), Some(ceiling));
+            let checked = sample_request(Vec::new(), r#"{"clone":true}"#).map(|req| {
+                assert!(cloned.post_json(&req).is_ok());
+            });
+            assert_eq!(checked, Some(()));
+            assert_eq!(shared.inspect(|t| t.inner.recorded().len()), Ok(1));
         }
     }
 

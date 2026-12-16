@@ -482,24 +482,16 @@ mod shared_http_transport {
     mod clone {
         use super::*;
 
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI mirrors trait and method path Clone::clone"
-        )]
-        mod clone {
-            use super::*;
-
-            proptest! {
-                #[test]
-                fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=600)) {
-                    let ceiling = raw.and_then(|v| NonZeroU16::new(v).and_then(|nz| TimeoutSecs::try_new(nz).ok()));
-                    let shared = SharedHttpTransport::new(PropCappedTransport {
-                        ceiling,
-                        inner: FakeHttpTransport::new(),
-                    });
-                    let cloned = shared.clone();
-                    prop_assert_eq!(cloned.max_timeout_secs(), ceiling);
-                }
+        proptest! {
+            #[test]
+            fn preserves_immutable_ceiling_across_clones(raw in prop::option::of(1u16..=600)) {
+                let ceiling = raw.and_then(|v| NonZeroU16::new(v).and_then(|nz| TimeoutSecs::try_new(nz).ok()));
+                let shared = SharedHttpTransport::new(PropCappedTransport {
+                    ceiling,
+                    inner: FakeHttpTransport::new(),
+                });
+                let cloned = shared.clone();
+                prop_assert_eq!(cloned.max_timeout_secs(), ceiling);
             }
         }
     }
