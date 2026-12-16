@@ -20,23 +20,21 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
 /// Checked-in 4-axis workspace coverage regression floor calibrated to the
-/// authoritative Linux CI baseline (`b782db4a` run `49731639612`: 758 regions,
-/// 30 functions, 318 lines, 76 branches missed on Ubuntu 24.04 where 26
-/// `target_os = "linux"` containment sites compile) and tightly ratcheted on
-/// non-Linux hosts (`b782db4a` macOS: 718 regions, 27 functions, 292 lines,
-/// 60 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// authoritative Linux CI baseline (`93eae0b6` projected from `b782db4a` Linux
+/// delta after Wave 8b `-23R/-1F/-14L/-2B` burn-down; tracked in
+/// `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
 #[cfg(target_os = "linux")]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(760, 32, 320, 78);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(745, 31, 310, 75);
 
 /// Checked-in 4-axis workspace coverage regression floor on non-Linux hosts
-/// (`b782db4a` macOS measurement: 718 regions, 27 functions, 292 lines,
-/// 60 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// (`93eae0b6` macOS measurement: 689–695 regions, 26 functions, 276–278 lines,
+/// 54–58 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
 #[cfg(not(target_os = "linux"))]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(720, 29, 295, 62);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(700, 28, 285, 59);
 
 /// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
 /// the Wave 8a baseline (3,292 regions, 297 functions, 2,394 lines, 1,209
@@ -49,11 +47,10 @@ pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
 ///
-/// Current platform slack (regions/functions/lines/branches):
-/// - macOS: floor `720/29/295/62` vs baseline `718/27/292/60` (slack `2/2/3/2`)
-/// - Linux: floor `760/32/320/78` vs baseline `758/30/318/76` (slack `2/2/2/2`)
+/// Sized above run-to-run proptest and process-timing variance (~6 regions,
+/// ~4 branches) while ensuring meaningful improvements ratchet the floor down.
 pub const WORKSPACE_COVERAGE_SLACK_CAP: CoverageSlackCap =
-    CoverageSlackCap::from_limits(15, 5, 15, 5);
+    CoverageSlackCap::from_limits(20, 6, 20, 8);
 
 /// Maximum allowed slack below [`XTASK_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
