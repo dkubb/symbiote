@@ -2,6 +2,16 @@ use super::*;
 
 fn write_valid_constraint_provenance_fixture(dir: &TempDir) -> Result<(), String> {
     dir.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "  - id: T-EXAMPLE-1\n",
+            "    status: completed\n",
+            "  - id: T-EXAMPLE-2\n",
+            "    status: pending\n",
+        ),
+    )?;
+    dir.write(
         "spec/PREFERENCES.md",
         concat!(
             "# Preferences\n\n",
@@ -9,7 +19,7 @@ fn write_valid_constraint_provenance_fixture(dir: &TempDir) -> Result<(), String
             "## 1. Rules\n\n",
             "- **Active rule:** Keep invariants tight.\n",
             "    - `origin_task`: `T-EXAMPLE-1`.\n",
-            "    - `enforcement_owner`: `xtask verify` (`active`).\n",
+            "    - `enforcement_owner`: `xtask verify` (`check_alpha`, `check_top`) (`active`).\n",
             "    - `Revisit when:` compiler types subsume the check.\n",
             "- **Planned rule — planned (`T-EXAMPLE-2`):** Enforce later.\n",
             "    - `origin_task`: `T-EXAMPLE-2`.\n",
@@ -146,6 +156,26 @@ fn constraint_provenance_accepts_valid_fixture_and_rejects_preferences_omissions
             "duplicate origin_task",
             "## 1. Rules\n\n- **Rule:** Body.\n    - `origin_task`: `T-1`.\n    - `origin_task`: `T-2`.\n    - `enforcement_owner`: `xtask verify` (`active`).\n    - `Revisit when:` later.\n",
             "duplicate `origin_task`",
+        ),
+        (
+            "planned task already completed in plan.yaml",
+            "## 1. Rules\n\n- **Rule:** Body.\n    - `origin_task`: `T-EXAMPLE-1`.\n    - `enforcement_owner`: `xtask verify` (`planned (T-EXAMPLE-1)`).\n    - `Revisit when:` later.\n",
+            "has `status: completed` in `plan.yaml`",
+        ),
+        (
+            "planned task missing from plan.yaml",
+            "## 1. Rules\n\n- **Rule:** Body.\n    - `origin_task`: `T-MISSING`.\n    - `enforcement_owner`: `xtask verify` (`planned (T-MISSING)`).\n    - `Revisit when:` later.\n",
+            "does not exist in `plan.yaml`",
+        ),
+        (
+            "planned task completed in rule heading/prose",
+            "## 1. Rules\n\n- **Rule — planned (`T-EXAMPLE-1`):** Body.\n    - `origin_task`: `T-EXAMPLE-1`.\n    - `enforcement_owner`: `xtask verify` (`active`).\n    - `Revisit when:` later.\n",
+            "has `status: completed` in `plan.yaml`",
+        ),
+        (
+            "unknown check_* cited in enforcement_owner",
+            "## 1. Rules\n\n- **Rule:** Body.\n    - `origin_task`: `T-EXAMPLE-1`.\n    - `enforcement_owner`: `xtask verify` (`check_does_not_exist`) (`active`).\n    - `Revisit when:` later.\n",
+            "unknown verify check `check_does_not_exist`",
         ),
     ] {
         dir.write("spec/PREFERENCES.md", bad_prefs)?;
@@ -347,6 +377,7 @@ fn constraint_provenance_rejects_missing_stale_and_empty_allowlist_descriptors()
 #[test]
 fn constraint_provenance_scans_split_verify_checks_directory_tree() -> Result<(), String> {
     let dir = TempDir::new("constraint-provenance-split-dir")?;
+    dir.write("plan.yaml", "tasks:\n  - id: T-EXAMPLE-1\n    status: completed\n")?;
     dir.write(
         "spec/PREFERENCES.md",
         concat!(

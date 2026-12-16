@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use syn::visit::{self, Visit};
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::collect_files;
 use crate::domain::{NonEmptyProvenanceField, ProvenanceKey};
@@ -67,7 +68,17 @@ static PLANNED_TASK_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^[`* \t]*\(([^)]+)\)").expect("PLANNED_TASK_PAREN_RE must compile")
+    Regex::new(r"^[`* \t]{0,16}\(([^)]{1,128})\)").expect("PLANNED_TASK_PAREN_RE must compile")
+});
+
+// Intentionally unanchored token finder for `check_*` function identifiers cited
+// in `enforcement_owner`; caller enforces surrounding word/hyphen boundaries.
+static CHECK_FN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"check_[a-z0-9_]{1,96}").expect("CHECK_FN_NAME_RE must compile")
 });
 
 /// Enforce structured constraint provenance across `spec/PREFERENCES.md`,
@@ -98,10 +109,23 @@ pub(super) fn check_constraint_provenance_with(
     allowlist_descriptors: &[AllowlistProvenanceDescriptor],
     primitive_audit_descriptors: &[AllowlistProvenanceDescriptor],
 ) -> Result<(), String> {
+    let plan_task_statuses = load_plan_task_statuses(repo_root)?;
+    let known_verify_checks: BTreeSet<&str> = verify_descriptors
+        .iter()
+        .chain(top_level_descriptors.iter())
+        .map(|desc| desc.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+
     let preferences_path = repo_root.join("spec/PREFERENCES.md");
     let preferences_md = fs::read_to_string(&preferences_path)
         .map_err(|err| format!("failed to read `{}`: {err}", preferences_path.display()))?;
-    validate_preferences_provenance(&preferences_path, &preferences_md)?;
+    validate_preferences_provenance(
+        &preferences_path,
+        &preferences_md,
+        &plan_task_statuses,
+        &known_verify_checks,
+    )?;
 
     let verify_checks_mod_path = repo_root.join("xtask/src/verify_checks/mod.rs");
     let verify_checks_file_path = repo_root.join("xtask/src/verify_checks.rs");
@@ -175,7 +199,50 @@ pub(super) fn check_constraint_provenance_with(
     )
 }
 
-fn validate_preferences_provenance(path: &Path, content: &str) -> Result<(), String> {
+fn load_plan_task_statuses(repo_root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let plan_path = repo_root.join("plan.yaml");
+    if !plan_path.is_file() {
+        return Err(format!("missing plan manifest `{}`", plan_path.display()));
+    }
+    let content = fs::read_to_string(&plan_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse YAML in `{}`: {err}", plan_path.display()))?;
+    let Some(root) = docs.first().and_then(Yaml::as_hash) else {
+        return Err(format!("expected top-level YAML mapping in `{}`", plan_path.display()));
+    };
+    let Some(tasks) = root.get(&Yaml::String("tasks".to_owned())).and_then(Yaml::as_vec) else {
+        return Err(format!("missing `tasks:` sequence in `{}`", plan_path.display()));
+    };
+
+    let id_key = Yaml::String("id".to_owned());
+    let status_key = Yaml::String("status".to_owned());
+    let mut statuses = BTreeMap::new();
+    for (idx, item) in tasks.iter().enumerate() {
+        let Some(map) = item.as_hash() else {
+            return Err(format!(
+                "task entry #{idx} in `{}` is not a YAML mapping",
+                plan_path.display()
+            ));
+        };
+        let Some(id) = map.get(&id_key).and_then(Yaml::as_str).map(str::trim) else {
+            return Err(format!(
+                "task entry #{idx} in `{}` is missing string `id`",
+                plan_path.display()
+            ));
+        };
+        let status = map.get(&status_key).and_then(Yaml::as_str).map_or("", str::trim);
+        statuses.insert(id.to_owned(), status.to_owned());
+    }
+    Ok(statuses)
+}
+
+fn validate_preferences_provenance(
+    path: &Path,
+    content: &str,
+    plan_task_statuses: &BTreeMap<String, String>,
+    known_verify_checks: &BTreeSet<&str>,
+) -> Result<(), String> {
     let mut entries: Vec<(usize, Vec<&str>)> = Vec::new();
     let mut active_fence: Option<(u8, usize)> = None;
     let mut in_section = false;
@@ -233,22 +300,40 @@ fn validate_preferences_provenance(path: &Path, content: &str) -> Result<(), Str
     }
 
     for (start_line, entry_lines) in entries {
-        validate_single_preference_entry(path, start_line, &entry_lines)?;
+        validate_single_preference_entry(
+            path,
+            start_line,
+            &entry_lines,
+            plan_task_statuses,
+            known_verify_checks,
+        )?;
     }
     Ok(())
 }
 
-fn validate_single_preference_entry(
+struct ParsedPreferenceEntry {
+    title: String,
+    origin_task: Option<String>,
+    enforcement_owner: Option<String>,
+    revisit_when: Option<String>,
+    unfenced_prose: String,
+}
+
+fn parse_preference_entry(
     path: &Path,
     start_line: usize,
     entry_lines: &[&str],
-) -> Result<(), String> {
+) -> Result<ParsedPreferenceEntry, String> {
     let title = extract_preference_title(entry_lines.first().copied().unwrap_or_default());
     let mut origin_task: Option<String> = None;
     let mut enforcement_owner: Option<String> = None;
     let mut revisit_when: Option<String> = None;
     let mut active_key: Option<(ProvenanceKey, usize)> = None;
     let mut active_fence: Option<(u8, usize)> = None;
+    let mut unfenced_prose: Vec<&str> = Vec::new();
+    if let Some(&first_line) = entry_lines.first() {
+        unfenced_prose.push(first_line.trim());
+    }
 
     for &line in entry_lines.iter().skip(1) {
         if let Some((fence_byte, fence_len)) = active_fence {
@@ -289,12 +374,14 @@ fn validate_single_preference_entry(
                 active_key = Some((key, indent));
             } else {
                 active_key = None;
+                unfenced_prose.push(trimmed);
             }
             continue;
         }
 
         if starts_markdown_list_item(line) {
             active_key = None;
+            unfenced_prose.push(trimmed);
             continue;
         }
 
@@ -314,30 +401,63 @@ fn validate_single_preference_entry(
             }
         } else {
             active_key = None;
+            unfenced_prose.push(trimmed);
         }
     }
+
+    Ok(ParsedPreferenceEntry {
+        title,
+        origin_task,
+        enforcement_owner,
+        revisit_when,
+        unfenced_prose: unfenced_prose.join(" "),
+    })
+}
+
+fn validate_single_preference_entry(
+    path: &Path,
+    start_line: usize,
+    entry_lines: &[&str],
+    plan_task_statuses: &BTreeMap<String, String>,
+    known_verify_checks: &BTreeSet<&str>,
+) -> Result<(), String> {
+    let parsed = parse_preference_entry(path, start_line, entry_lines)?;
 
     drop(validate_non_placeholder_metadata(
         path,
         start_line,
-        &title,
+        &parsed.title,
         ProvenanceKey::OriginTask,
-        origin_task.as_deref(),
+        parsed.origin_task.as_deref(),
     )?);
     let owner_val = validate_non_placeholder_metadata(
         path,
         start_line,
-        &title,
+        &parsed.title,
         ProvenanceKey::EnforcementOwner,
-        enforcement_owner.as_deref(),
+        parsed.enforcement_owner.as_deref(),
     )?;
-    validate_enforcement_owner_status(path, start_line, &title, owner_val.as_str())?;
+    validate_enforcement_owner_status(
+        path,
+        start_line,
+        &parsed.title,
+        owner_val.as_str(),
+        plan_task_statuses,
+        known_verify_checks,
+    )?;
+    validate_planned_task_ids_in_text(
+        path,
+        start_line,
+        &parsed.title,
+        &parsed.unfenced_prose,
+        plan_task_statuses,
+    )?;
     drop(validate_non_placeholder_metadata(
         path,
         start_line,
-        &title,
+        &parsed.title,
         ProvenanceKey::RevisitWhen,
-        revisit_when.as_deref(),
+        parsed.revisit_when.as_deref(),
     )?);
 
     Ok(())
@@ -406,11 +526,61 @@ fn validate_non_placeholder_metadata(
     Ok(field)
 }
 
+fn validate_planned_task_id_pending(
+    path: &Path,
+    start_line: usize,
+    title: &str,
+    task_id: &str,
+    plan_task_statuses: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    match plan_task_statuses.get(task_id).map(String::as_str) {
+        Some("pending") => Ok(()),
+        Some(actual_status) => Err(format!(
+            "preference `{title}` at `{}:{start_line}` cites `planned ({task_id})`, but `{task_id}` has `status: {actual_status}` in `plan.yaml` (expected `pending`; promote or update `spec/PREFERENCES.md`)",
+            path.display(),
+        )),
+        None => Err(format!(
+            "preference `{title}` at `{}:{start_line}` cites `planned ({task_id})`, which does not exist in `plan.yaml`",
+            path.display(),
+        )),
+    }
+}
+
+fn validate_planned_task_ids_in_text(
+    path: &Path,
+    start_line: usize,
+    title: &str,
+    text: &str,
+    plan_task_statuses: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let bytes = text.as_bytes();
+    for m in PLANNED_WORD_RE.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
+        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        if let Some(task_id) = PLANNED_TASK_PAREN_RE
+            .captures(&text[end..])
+            .and_then(|caps| caps.get(1))
+            .map(|cap| cap.as_str().trim().trim_matches('`').trim())
+            .filter(|id| !id.is_empty())
+        {
+            validate_planned_task_id_pending(path, start_line, title, task_id, plan_task_statuses)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_enforcement_owner_status(
     path: &Path,
     start_line: usize,
     title: &str,
     owner_val: &str,
+    plan_task_statuses: &BTreeMap<String, String>,
+    known_verify_checks: &BTreeSet<&str>,
 ) -> Result<(), String> {
     let has_active = ACTIVE_STATUS_RE.is_match(owner_val);
     let bytes = owner_val.as_bytes();
@@ -424,16 +594,18 @@ fn validate_enforcement_owner_status(
         if !prev_ok || !next_ok {
             continue;
         }
-        let valid_task_paren = PLANNED_TASK_PAREN_RE
+        let Some(task_id) = PLANNED_TASK_PAREN_RE
             .captures(&owner_val[end..])
             .and_then(|caps| caps.get(1))
-            .is_some_and(|m| !m.as_str().trim().trim_matches('`').trim().is_empty());
-        if !valid_task_paren {
+            .map(|cap| cap.as_str().trim().trim_matches('`').trim())
+            .filter(|id| !id.is_empty())
+        else {
             return Err(format!(
                 "preference `{title}` at `{}:{start_line}` uses `planned` without a non-empty `(<TASK-ID>)` in `enforcement_owner`: `{owner_val}`",
                 path.display(),
             ));
-        }
+        };
+        validate_planned_task_id_pending(path, start_line, title, task_id, plan_task_statuses)?;
         has_planned = true;
     }
 
@@ -442,6 +614,23 @@ fn validate_enforcement_owner_status(
             "preference `{title}` at `{}:{start_line}` must tag `enforcement_owner` with explicit `active` or `planned (<TASK-ID>)` status: `{owner_val}`",
             path.display(),
         ));
+    }
+
+    for m in CHECK_FN_NAME_RE.find_iter(owner_val) {
+        let start = m.start();
+        let end = m.end();
+        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
+        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let check_name = m.as_str();
+        if !known_verify_checks.contains(check_name) {
+            return Err(format!(
+                "preference `{title}` at `{}:{start_line}` cites unknown verify check `{check_name}` in `enforcement_owner` (not registered in `VERIFY_CHECK_DESCRIPTORS` or `TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS`)",
+                path.display(),
+            ));
+        }
     }
 
     Ok(())
