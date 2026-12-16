@@ -3317,6 +3317,208 @@ tasks:
     }
 
     #[test]
+    fn covers_plan_bindings_encode_read_and_anchor_error_paths() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated read fail"))
+            }
+        }
+
+        fn failing_serialize(
+            _: &super::super::PersistedPlanBindings,
+        ) -> serde_json::Result<Vec<u8>> {
+            Err(serde::ser::Error::custom("simulated encode fail"))
+        }
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("bindings-io-error-paths").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+            // 1. try_encode_with propagates serializer failure as InvalidConfig.
+            assert!(matches!(
+                super::super::SerializedPlanBindings::try_encode_with(
+                    &bindings,
+                    failing_serialize,
+                ),
+                Err(AppError::InvalidConfig { field: "plan_bindings", ref detail })
+                    if detail.contains("simulated encode fail")
+            ));
+
+            // 2. read_bounded_plan_bindings propagates io::Read failure.
+            let mut reader = FailingReader;
+            assert!(matches!(
+                super::super::bindings::read_bounded_plan_bindings(
+                    &mut reader,
+                    &tmp.path.join("plan_bindings.json"),
+                ),
+                Err(AppError::Io { operation: "read plan bindings file", ref detail })
+                    if detail.contains("simulated read fail")
+            ));
+
+            // 3. save_plan_bindings_bytes_with_anchor_and_ops fails closed on mismatched anchor
+            //    and on non-directory state_dir where temp-file creation fails with ENOTDIR.
+            #[cfg(unix)]
+            {
+                let dir_a = tmp.path.join("dir-a");
+                let dir_b = tmp.path.join("dir-b");
+                fs::create_dir(&dir_a).ok()?;
+                fs::create_dir(&dir_b).ok()?;
+                let anchor_a = super::super::PlanDirAnchor::open(&dir_a).ok()?;
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                        &dir_b,
+                        &anchor_a,
+                        &encoded,
+                        |_| {},
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
+                            remove: super::super::remove_plan_path,
+                        },
+                    ),
+                    Err(AppError::Io { operation: "verify plan state directory", .. })
+                ));
+
+                let not_a_dir = tmp.path.join("not-a-dir");
+                fs::write(&not_a_dir, b"file").ok()?;
+                let file_anchor = super::super::PlanDirAnchor::open(&not_a_dir).ok()?;
+                assert!(matches!(
+                    super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                        &not_a_dir,
+                        &file_anchor,
+                        &encoded,
+                        |_| {},
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
+                            remove: super::super::remove_plan_path,
+                        },
+                    ),
+                    Err(AppError::Io { operation: "create temporary plan bindings file", .. })
+                ));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_plan_bindings_save_wrapper_error_paths() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("bindings-wrapper-errors").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let mut bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+            let missing_dir = tmp.path.join("does-not-exist");
+            let ops_dir = tmp.path.join("ops-dir");
+            fs::create_dir(&ops_dir).ok()?;
+            assert_eq!(
+                super::super::save_plan_bindings_bytes_with_ops(
+                    &ops_dir,
+                    &encoded,
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
+                        remove: super::super::remove_plan_path,
+                    },
+                ),
+                Ok(())
+            );
+            assert!(matches!(
+                super::super::save_plan_bindings_bytes_with_ops(
+                    &missing_dir,
+                    &encoded,
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
+                        remove: super::super::remove_plan_path,
+                    },
+                ),
+                Err(AppError::Io { operation: "open plan state directory", .. })
+            ));
+
+            let sync_dir = tmp.path.join("sync-dir");
+            fs::create_dir(&sync_dir).ok()?;
+            assert_eq!(
+                super::super::bindings::save_plan_bindings_bytes_with_dir_sync(
+                    &sync_dir,
+                    &encoded,
+                    super::super::PlanDirAnchor::sync_all,
+                ),
+                Ok(())
+            );
+            assert!(matches!(
+                super::super::bindings::save_plan_bindings_bytes_with_dir_sync(
+                    &missing_dir,
+                    &encoded,
+                    super::super::PlanDirAnchor::sync_all,
+                ),
+                Err(AppError::Io { operation: "open plan state directory", .. })
+            ));
+
+            let wrap_dir = tmp.path.join("wrap-dir");
+            fs::create_dir(&wrap_dir).ok()?;
+            assert_eq!(
+                super::super::save_plan_bindings_with_dir_sync(
+                    &wrap_dir,
+                    &bindings,
+                    super::super::PlanDirAnchor::sync_all,
+                ),
+                Ok(())
+            );
+            bindings.filter = "x".repeat(super::super::MAX_PLAN_BINDINGS_BYTES + 1);
+            assert!(matches!(
+                super::super::save_plan_bindings_with_dir_sync(
+                    &wrap_dir,
+                    &bindings,
+                    super::super::PlanDirAnchor::sync_all,
+                ),
+                Err(AppError::InvalidConfig { field: "plan_bindings", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn save_plan_bindings_surfaces_target_rollback_and_post_link_cleanup_errors() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("bindings-rollback-cleanup").ok()?;
