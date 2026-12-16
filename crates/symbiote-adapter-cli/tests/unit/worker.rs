@@ -1569,6 +1569,30 @@ mod cli_worker_port {
         }
 
         #[test]
+        fn prepare_cli_job_maps_codex_schema_creation_error_to_poll_failed_diagnostic() {
+            use std::io;
+
+            use super::super::super::{ResolvedCliRoute, prepare_cli_job_with_route_and_schema};
+
+            let config = CliProviderConfig::codex();
+            let job = DispatchedJob {
+                job_id: JobId::const_new::<7>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            let result = prepare_cli_job_with_route_and_schema(
+                &config,
+                &[],
+                &ResolvedCliRoute::Cli(None),
+                &job,
+                &mut || Err(io::Error::other("disk-full")),
+            );
+            assert_eq!(result.err().map(|diag| diag.class()), Some(CliFailureClass::PollFailed));
+        }
+
+        #[test]
         fn covers_schema_sweep_unix_symlink_and_entry_budget_edges() {
             use std::collections::BTreeMap;
             use std::fs;

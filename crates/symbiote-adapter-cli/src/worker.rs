@@ -930,6 +930,22 @@ fn prepare_cli_job_with_route(
     route: &ResolvedCliRoute,
     job: &DispatchedJob<String>,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
+    prepare_cli_job_with_route_and_schema(
+        config,
+        catalog_ids,
+        route,
+        job,
+        &mut CodexSchemaTempFile::create,
+    )
+}
+
+fn prepare_cli_job_with_route_and_schema(
+    config: &CliProviderConfig,
+    catalog_ids: &[PatternId],
+    route: &ResolvedCliRoute,
+    job: &DispatchedJob<String>,
+    create_schema: &mut dyn FnMut() -> io::Result<CodexSchemaTempFile>,
+) -> Result<PreparedCliJob, CliFailureDiagnostic> {
     let (instructions, working_dir_override) = match route {
         ResolvedCliRoute::Synthetic(outcome) => {
             return Ok(PreparedCliJob::Synthetic(outcome.clone()));
@@ -953,7 +969,7 @@ fn prepare_cli_job_with_route(
     };
 
     let schema_file = match config.provider {
-        CliProviderKind::Codex => Some(CodexSchemaTempFile::create().map_err(|err| {
+        CliProviderKind::Codex => Some(create_schema().map_err(|err| {
             diagnostic_from_process_error(&ProcessError::IoFailed(err.to_string()))
         })?),
         CliProviderKind::Agy => None,
