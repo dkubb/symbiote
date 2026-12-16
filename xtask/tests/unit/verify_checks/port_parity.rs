@@ -674,3 +674,45 @@ fn cargo_lib_and_bin_targets_maintain_isolated_export_graphs() -> Result<(), Str
 
     Ok(())
 }
+
+#[test]
+fn verus_item_macros_reject_hidden_pub_trait_mod_or_include() -> Result<(), String> {
+    let dir = TempDir::new("verus-item-macro-guard")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\nverin::verus! { fn helper() -> u8 { 1 } }\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    for (label, body) in [
+        ("pub trait inside verus!", "pub trait Hidden {}"),
+        ("mod inside verus!", "mod hidden {}"),
+        ("include! inside verus!", "include!(\"hidden.inc\");"),
+    ] {
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            &format!("pub trait ClockPort {{}}\nverin::verus! {{ {body} }}\n"),
+        )?;
+        let err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail closed"))?;
+        assert!(
+            err.contains("unsupported `verus!` block"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}

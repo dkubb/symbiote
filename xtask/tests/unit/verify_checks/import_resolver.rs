@@ -887,3 +887,46 @@ fn candidate_overflow_propagates_end_to_end_through_parity_and_isolation() -> Re
 
     Ok(())
 }
+
+#[test]
+fn export_graph_merges_duplicate_cfg_branches_and_handles_opaque_reexports() -> Result<(), String> {
+    let dir = TempDir::new("export-graph-cfg-merge")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Duplicate private aliases, globs, non-path type alias, and multi-branch reexports
+    // converging on the same module prefix exercise cfg-merge and opaque paths.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub type Pair = (u8, u8);\n",
+            "pub mod sub { pub trait ClockPort {} }\n",
+            "#[cfg(feature = \"a\")]\n",
+            "use sub as priv_sub;\n",
+            "#[cfg(feature = \"b\")]\n",
+            "use sub as priv_sub;\n",
+            "#[cfg(feature = \"a\")]\n",
+            "pub use priv_sub as api;\n",
+            "#[cfg(feature = \"b\")]\n",
+            "pub use priv_sub as api;\n",
+            "#[cfg(feature = \"a\")]\n",
+            "pub use api::*;\n",
+            "#[cfg(feature = \"b\")]\n",
+            "pub use api::*;\n",
+            "pub mod ext { pub use ::core::fmt::Debug as Opaque; }\n",
+            "pub use ext::Opaque as ReOpaque;\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\n#[cfg(feature = \"b\")]\nimpl demo_rt::api::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}

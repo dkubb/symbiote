@@ -1437,3 +1437,102 @@ fn return_type_aliases_anchor_to_defining_file_actual_module_path() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn concrete_port_catalog_covers_include_mods_consts_and_std_trait_methods() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("catalog-include-consts-std")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write("crates/demo-rt/src/lib.rs", "include!(\"clock_decl.inc\");\n")?;
+    comp.write(
+        "crates/demo-rt/src/clock_decl.inc",
+        "pub mod clock;\npub use clock::SystemClock;\n",
+    )?;
+    comp.write(
+        "crates/demo-rt/src/clock.rs",
+        concat!(
+            "pub trait ClockPort { fn now(&self) -> u64; }\n",
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
+            "pub struct SystemClock;\n",
+            "pub mod aliases {\n",
+            "    pub type Clock = ::demo_rt::clock::SystemClock;\n",
+            "}\n",
+            "use aliases::Clock as ImportedClock;\n",
+            "use aliases::*;\n",
+            "impl (SystemClock) {\n",
+            "    pub const INST: Self = SystemClock;\n",
+            "    pub const VERSION: u64 = 1;\n",
+            "    pub fn new() -> Self { SystemClock }\n",
+            "    pub fn via_use() -> ImportedClock { SystemClock }\n",
+            "    pub fn via_glob() -> Clock { SystemClock }\n",
+            "    pub fn via_abs() -> ::demo_rt::clock::aliases::Clock { SystemClock }\n",
+            "}\n",
+            "mod extra_impls {\n",
+            "    impl super::SystemClock {\n",
+            "        pub fn from_submod() -> super::SystemClock { super::SystemClock }\n",
+            "    }\n",
+            "}\n",
+            "impl ClockPort for SystemClock { fn now(&self) -> u64 { 0 } }\n",
+        ),
+    )?;
+
+    let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+    assert_eq!(info.classify_assoc("INST"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("VERSION"), super::AssocCallKind::KnownNonConstructor);
+    assert_eq!(info.classify_assoc("via_use"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("via_glob"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("via_abs"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("from_submod"), super::AssocCallKind::KnownConstructor);
+
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use core::cmp::{Ord as StdOrd, PartialOrd as StdPOrd};\n",
+            "use core::hash::{Hash as StdHash, Hasher};\n",
+            "use core::ops::Drop as StdDrop;\n",
+            "use demo_rt::SystemClock;\n",
+            "pub fn ok(a: &SystemClock, b: &SystemClock, h: &mut impl Hasher) {\n",
+            "    let _ = SystemClock::VERSION;\n",
+            "    let _ = <SystemClock as PartialOrd>::lt(a, b);\n",
+            "    let _ = <SystemClock as Ord>::cmp(a, b);\n",
+            "    let _ = <SystemClock as StdPOrd>::ge(a, b);\n",
+            "    let _ = <SystemClock as StdOrd>::max(*a, *b);\n",
+            "    let _ = <SystemClock as StdHash>::hash(a, h);\n",
+            "    let _ = <SystemClock as Drop>::drop;\n",
+            "    let _ = <SystemClock as StdDrop>::drop;\n",
+            "}\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::INST; }\n",
+    )?;
+    let const_err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected Self-typed const access to fail isolation".to_owned())?;
+    assert!(const_err.contains("demo-rt::SystemClock"), "unexpected error: {const_err}");
+
+    Ok(())
+}
