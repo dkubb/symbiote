@@ -85,10 +85,11 @@ tasks:
 - id: T-BUG-PERSISTED-SESSION-RUN-CONFIG
   title: Replace stringly PersistedPlanBindings run fields with typed SessionRunConfig
   description: 'Maturity: publishable. Unfinished contract from completed task T-BUG-BUDGET-STATUS-AND-FLOOD (plan.yaml): that task required replacing stringly Option<String> fields (provider, model, base_dir) in PersistedPlanBindings (apps/symbiote/src/plan_runner.rs:79-94) with one persisted typed SessionRunConfig (closed provider enum, ModelName, Capacity, CliExecutionMode, CatalogMode, validated base dir) compared by structural equality on --resume. SessionRunConfig was never introduced (plan_runner.rs:85-90 still stores Option<String>) and is not covered by T-BUG-BUDGET-STATUS-PASS69. Fix: introduce typed SessionRunConfig inside PersistedPlanBindings, share exact effective-config resolution across run-plan --resume, sym status, and sym reconcile, preserve explicit fail-closed legacy deserialization compatibility for omitted fields, add @APP scenarios and tests covering plain --resume execution with persisted capacity/config, and pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-BUDGET-STATUS-PASS69
+  evidence: f86bf22d4
 - id: T-BUG-PLAN-DECISION-AND-PLACE-BOUNDS
   title: Accept dag-chart decision blocks in symbiote-plan and raise MAX_PLACES/MAX_TRANSITIONS to 1024
   description: 'Maturity: publishable. Live plan.yaml regression exposed by plan_08 and app_11 after recording the first dag-chart decision task and growing plan.yaml to 157+ tasks: (1) crates/symbiote-plan/src/parser.rs rejects dag-chart''s decision: mapping block with UnknownTaskField { field: "decision" }; (2) crates/symbiote-petri/src/net.rs caps MAX_PLACES = 256 and MAX_TRANSITIONS = 256, causing PlanFilter::All on live plan.yaml (>256 places) to fail with PlaceLimitExceeded even though PlaceId/TransitionId are already u16 (1..=4096) and MAX_PLAN_TASKS is already 1024. Fix: (1) teach symbiote-plan''s YAML parser to accept dag-chart''s decision: block (answer, decision_maker, evidence, etc.) as non-compiled task metadata with unit, property, and Gherkin coverage while keeping fail-closed rejection of unknown fields; (2) raise MAX_PLACES and MAX_TRANSITIONS from 256 to 1024 across symbiote-petri, symbiote-atlas, symbiote-plan (updating LAST_TASK_CAPABILITY_ID from 1256 to 2024 so 1001..=2024 matches MAX_PLAN_TASKS = 1024), Verus proofs, schemars bounds, and spec/features/atlas.feature; (3) derive near-limit counts in crates/symbiote-sim/src/boundary_chaos.rs and tests from MAX_PLACES/MAX_TRANSITIONS rather than hardcoded 256-era literals so future bound scaling (up to u16) stays clean. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -110,10 +111,11 @@ tasks:
 - id: T-BUG-SHARED-VALIDATED-RESUME-STATE
   title: Give ValidatedResumeState a typed payload and share it across plan_runner and status
   description: 'Maturity: publishable. Undelivered clause (3) from completed task T-BUG-BUDGET-STATUS-AND-FLOOD: apps/symbiote/src/plan_runner/resume.rs:107-111 still defines ValidatedResumeState as an empty struct { _private: () } and drops the replayed ExecutionState and ContextStore, while apps/symbiote/src/status.rs:505-556 duplicates read-only SessionPersistence loading, replay, and rejected-ID restoration independently. Fix: promote ValidatedResumeState to a pub(crate) read-only validation witness carrying the validated snapshot, replayed ExecutionState, context recovery status/store, and tail-health metadata; construct it in one shared read-only pre-validation function consumed by both run-plan --resume (apps/symbiote/src/plan_runner.rs + plan_runner/resume.rs) and inspect_session_status (apps/symbiote/src/status.rs) so missing/truncated/corrupt context detection cannot diverge between twin readers; preserve StatusDisposition::Corrupt and @APP-21 semantics. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-BUDGET-STATUS-PASS69
+  evidence: 868a446df
 - id: T-CHANGE-GH-ACTIONS-LOCKFILE
   title: Adopt GitHub Actions actions.lock lockfile and update workflow pinning check
   description: 'Maturity: publishable. Policy and CI modernization requested by Dan: GitHub Actions natively supports workflow dependency lockfiles (.github/workflows/actions.lock via gh actions-lock), which lock BOTH direct and transitive actions, reusable workflows, and owner/repository IDs to immutable commit SHAs while keeping workflow YAML readable with version tags (e.g., actions/cache@v6.1.0) rather than brittle inline 40-char SHA + comment pinning (which misses transitive composite-action dependencies). Scope: (1) update .github/workflows/ci.yml to use clean explicit version tags for external actions (never -latest runners or tool tags) and generate .github/workflows/actions.lock using gh actions-lock (already installed locally as github/gh-actions-lock); (2) verify gh actions-lock --verify passes and wire lockfile verification cleanly into CI; (3) update xtask/src/verify_checks/workflows.rs (and its unit tests in xtask/tests/unit/verify_checks.rs plus descriptors in xtask/src/verify_checks/mod.rs) to enforce zero -latest runner/tool tags AND require .github/workflows/actions.lock to exist, parse cleanly, and lock every external uses: reference across all .github/workflows/*.yml/.yaml files (rejecting unlocked actions, floating branch refs without lock coverage, and stale/missing lockfiles), replacing the old inline 40-char SHA+# comment rule; (4) update AGENTS.md, spec/PREFERENCES.md, and skills/symbiote-sdlc/references/gates.md in a strictly separate SDLC/SOP commit. Pass cargo xtask fmt-check, check, lint, docs, verify, xtask tests, and gh actions-lock --verify.'
@@ -538,10 +540,11 @@ tasks:
 - id: T-BUG-CGROUP-SPAWN-CONTAINMENT-RACE
   title: Fix post-spawn cgroup attachment race and honest FullContainment classification
   description: 'Maturity: publishable. Bug/safety finding: OsProcessControl::spawn_child (crates/symbiote-adapter-cli/src/runner/ports.rs:727-755) spawns the child process via command.spawn()? before calling leaf.attach_pid(pid), yet OsManagedChild::containment_tier() (crates/symbiote-adapter-cli/src/runner/ports.rs:675,718) classifies any attached child as ContainmentTier::FullContainment. A child can fork or call setsid() in the window between spawn and cgroup attachment, escaping the leaf cgroup while termination still emits FullContainment and SessionEscapeStatus::Contained. Fix: either establish cgroup membership atomically before child execution begins (without violating #![forbid(unsafe_code)]) or narrow the classification/witness so post-spawn attachment reports an honest weaker tier until lifetime-complete containment is established. Add a deterministic spawn-to-attach ordering test in symbiote-sim and adapter-cli, update spec/features/adapter-cli.feature and spec/GLOSSARY.md if tier semantics narrow, and pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-SEAM-PROCESS-CONTROL-PASS71
+  evidence: e6280a17b
 - id: T-SIM
   title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
   description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
@@ -1371,10 +1374,11 @@ tasks:
 - id: T-BUG-ADAPTER-PASS65
   title: Fix threaded unconfirmed capacity release, restricted-proc stranding, orphan reaper drop, and curl grace
   description: 'Follow-up from Codex Pass 65 on T-BUG-ADAPTER-PASS58 (1 P1, 5 P2, 4 P3): (1) P1: preserve Unconfirmed failure discriminant across threaded CLI/HTTP channels so cancellation never converts handleless Unconfirmed into ConfirmedStopped and releases capacity early; (2) P2: avoid permanently stranding an exited leader under restricted /proc after kill retry exhaustion, avoid losing orphan reaper ownership when thread Builder::spawn fails, preserve CurlHttpTransport request expiry through SharedProcessRunner queueing and anchor before max_timeout(), and fix RTI module ownership for Shared* clone and worker retention tests; (3) P3: synchronize handleless retention tests on actual join completion, use injected clock + recording spy in shared budget properties, remove unreachable None branches in PinnedWorktreeSpawner, and preserve commit line-length/atomicity hygiene.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-PASS58
+  evidence: 66c429a2e
 - id: T-BUG-LINUX-CLIPPY-RUNNER
   title: Fix Linux-only clippy lints in symbiote-adapter-cli runner
   description: 'Fix two Linux-only clippy pedantic/all errors surfaced by GitHub Actions CI run 49202732412 in crates/symbiote-adapter-cli/src/runner.rs: rename member_pgid to group_id (clippy::similar_names) and remove needless return in probe_leader_is_zombie.'
@@ -1578,8 +1582,9 @@ tasks:
 - id: T-VERIFY-DST-FEATURE-TAGS
   title: Enforce @DST Gherkin scenario tag linkage to symbiote-sim in cargo xtask verify
   description: 'Maturity: publishable. Tier: fast dev loop (cargo xtask verify). Extend check_gherkin_scenario_tag_parity in xtask/src/verify_checks/gherkin.rs to enforce mechanical @DST oracle linkage: (1) tag observable contract scenarios governed by DST oracles (exit codes, refusal semantics, status/disposition classification, caps/limits, recovery outcomes) with @DST alongside their scenario @TAG ID in spec/features/*.feature; (2) fail cargo xtask verify if any @DST-tagged scenario lacks a valid @TAG ID or if its @TAG ID is not referenced inside crates/symbiote-sim/ tests/oracles. Acceptance: unit tests in xtask prove unbound @DST tags fail verification, initial DST-governed scenarios are tagged and bound in crates/symbiote-sim/, and cargo xtask ci + cargo xtask verify pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 74cacd495
 - id: T-VERIFY-GATE-AND-DOC-HONESTY
   title: Enforce xtask command-doc parity, executable @TAG bindings, plan OID/evidence checks, and honest gate labels
   description: 'Maturity: publishable. Gate-honesty and provenance audit findings: (1) AGENTS.md:29-30 and skills/symbiote-sdlc/references/gates.md:11-15,257-260 cite unimplemented cargo xtask commands (dst, mutants, dst-mutants, fuzz); (2) check_tcb_manifest (xtask/src/main.rs:1185-1191) is a file-existence check while verify prints TCB manifest (lines 929-931), contradicting recursive-ratchet.md:242-245; (3) check_gherkin_scenario_tag_parity (xtask/src/verify_checks.rs:4389-4483) matches bare text/comment mentions of @TAG without verifying an executable #[test] or proptest! binding; (4) .github/workflows/ci.yml:108,139-141 names a --report-only coverage job Coverage Gate; (5) plan.yaml has two unresolvable zero-padded git_head_revision hashes (T-STORE-DURABLE actual 0ff7b1d2, T-BUG-PLAN-RUNNER-SCOPE-LOOKUP actual 2487a6d9), 69 of 119 completed tasks lack evidence: blocks, and plan.yaml cites untracked external references (DST Ledger, resolved.md, BUG-NNN); (6) spec/PREFERENCES.md states pending rules (@DST, wildcard_enum_match_arm, thiserror/anyhow, primitive-audit --strict) in present tense without pending task IDs, and xtask/src/verify_checks.rs:257 cites outdated gates.md section 3 (now section 4). Fix: add fast xtask verify checks ensuring every cargo xtask <cmd> in AGENTS.md, docs/, spec/, and skills/ parses as a valid TaskCommand, completed plan.yaml task revisions resolve in Git and carry evidence: or an explicit waiver (shrinking allowlist), and @TAG bindings reference executable tests rather than comments; repair the two broken OIDs in plan.yaml; align AGENTS.md, spec/PREFERENCES.md (marking planned rules with task IDs), docs/verification.md (add symbiote-plan and symbiote-adapter-cli plus a Bound to executable by column), and check_tcb_manifest output; rename CI job to Coverage Report. Keep product/xtask commits separate from SDLC/SOP commits. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
@@ -1634,10 +1639,11 @@ tasks:
 - id: T-BUG-VERIFY-PORT-PARITY-PASS66
   title: Fix raw cfg idents, conditional reexport/macro_use predicates, block self shadowing, and qualified trait bypasses
   description: 'Follow-up from Codex Pass 66 on T-BUG-VERIFY-PORT-PARITY-PASS63 (5 P1, 5 P2, 2 P3 across xtask/src/verify_checks/port_parity.rs, composition_root/, and cfg_resolver.rs): (1) P1: handle raw cfg identifiers (r#test, r#any()), retain cfg predicates on conditional pub use reexports, preserve conditional #[cfg_attr(..., macro_use)] scopes, prevent function-local type shadowing from hiding enclosing module self:: paths, and tighten qualified trait constructor classification (including custom traits defining now() and parenthesized receiver types); (2) P2: separate Cargo lib vs bin target export graphs, report incomplete resolution on fixed iteration/depth cutoffs, include ordinary globs in self:: resolution, anchor namespace-qualified return aliases to actual module path, and include private aliases in internal concrete-port catalog; (3) P3: make the three qualified-trait fixtures type-check cleanly and add end-to-end candidate overflow propagation coverage.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-VERIFY-PORT-PARITY-PASS63
+  evidence: 73304b2c3
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
@@ -1836,18 +1842,20 @@ tasks:
 - id: T-BUG-COORD-RECOVERY-PASS62
   title: Fix multi-swap report retention, stale-worker fencing, ValidationRejected/session collision safety, and bounded cursor durability
   description: 'Follow-up from Codex Pass 62 on T-BUG-COORD-RECOVERY-PASS46 (5 P1, 6 P2, 2 P3): (1) P1: preserve distinct unresolved replacement worker reports across a second worker replacement and persistence failures in sync_worker_after_mut; (2) P1: track ownership reconciliation across actual worker replacement and report capture so CancelObserved and Reconciled-then-swapped Running jobs are always registered as orphans; (3) P1: fence stale queued work for retired jobs (including terminal Succeeded facts committed from a displaced worker or racing historical CancelRequested) before polling; (4) P1: require exact original-report evidence before auto-acknowledging ValidationRejected (never trust digest alone or weak metadata-free missing_pattern fallback); (5) P1: establish exact initial-context run identity at the worker attachment boundary so hash-colliding initial contexts cannot transfer reports between sessions (@RT-22); (6) P2: use durable sequence consumption as deduplication authority for sequenced workers, fail closed (or require explicit impl) instead of silently discarding nonempty metadata/cursor writes in EventLogStore defaults, validate fact/producer/job/metadata relationships on persist and replay, capture originating worker requires_cancel_token policy on pending CancelAcknowledged, bound durable capped-drop cursor records and avoid O(N^2) ready-queue retain scans on ordinary acks, and close all 6 RTI/assertion gaps; (7) P3: persist sequence-exhausted cursor state across fresh recovery (JobReportSeq::MAX) and track standalone cursor fault counts separately from rejected-event faults in FaultyEventLogStore.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-RECOVERY-PASS46
   - T-BUG-CONTEXT-PLAN-PASS52
+  evidence: d59757acf
 - id: T-BUG-RECOVERY-MUTABLE-CATALOG-ACK
   title: Pin historically resolved PatternRef version for crash-recovery acknowledgment
   description: 'Maturity: publishable. Recovery correctness finding: during crash recovery, crates/symbiote-runtime/src/coordinator.rs:2050-2056 matches a retained worker success report against a persisted Fact::JobSucceeded by re-resolving proposal.resolve(catalog).as_ref() == Some(persisted_wf) against the current mutable PatternCatalog. Because a versionless PatternRef resolves to the latest catalog version (crates/symbiote-runtime/src/worker.rs:35-54), if pattern P advances from v1 to v2 between fact persistence and worker acknowledgment, recovery fails the workflow comparison and strands the retained report as unresolved (lines 2225-2244), risking a spurious refusal on retry (spec/features/runtime.feature:224). Fix: persist the historically resolved (PatternId, PatternVersion) alongside the requested PatternRef in accepted report metadata, verify recovery acknowledgments against the historical resolution rather than re-resolving against mutable latest catalog state, and add a regression scenario where pattern P advances from v1 to v2 between persistence and acknowledgment. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-RECOVERY-PASS62
+  evidence: f19998516
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
