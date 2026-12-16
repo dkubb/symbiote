@@ -1098,6 +1098,38 @@ mod os_process_control {
     }
 }
 
+mod posix_pid {
+    use super::*;
+
+    mod core {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            mod from_str {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn agrees_with_try_from_u32_for_decimal_strings(raw in any::<u32>()) {
+                        let parsed = raw.to_string().parse::<PosixPid>();
+                        match PosixPid::try_from_u32(raw) {
+                            Some(expected) => prop_assert_eq!(parsed.ok(), Some(expected)),
+                            None => prop_assert!(parsed.is_err()),
+                        }
+                    }
+
+                    #[test]
+                    fn rejects_non_decimal_strings(raw in "[a-zA-Z _-]{1,16}") {
+                        prop_assert!(raw.parse::<PosixPid>().is_err());
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod os_managed_child {
     use proptest::prelude::*;
 

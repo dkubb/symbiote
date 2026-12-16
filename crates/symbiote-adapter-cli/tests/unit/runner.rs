@@ -1820,6 +1820,37 @@ mod os_process_control {
     }
 }
 
+mod posix_pid {
+    use super::*;
+
+    mod core {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            mod from_str {
+                use super::*;
+
+                #[test]
+                fn parses_signed_posix_range_and_rejects_invalid_strings() {
+                    assert_eq!(PosixPid::from_str("1").ok().map(PosixPid::as_u32), Some(1));
+                    assert_eq!(PosixPid::from_str("42").ok().map(PosixPid::as_u32), Some(42));
+                    assert_eq!(
+                        PosixPid::from_str(&MAX_POSIX_PID.to_string()).ok(),
+                        Some(PosixPid::MAX)
+                    );
+                    assert!(PosixPid::from_str("").is_err());
+                    assert!(PosixPid::from_str("0").is_err());
+                    assert!(PosixPid::from_str("-1").is_err());
+                    assert!(PosixPid::from_str("abc").is_err());
+                    assert!(PosixPid::from_str(&(MAX_POSIX_PID + 1).to_string()).is_err());
+                }
+            }
+        }
+    }
+}
+
 mod os_managed_child {
     use super::*;
 
