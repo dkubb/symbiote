@@ -640,3 +640,37 @@ fn conditional_pub_use_reexports_retain_cfg_predicates() -> Result<(), String> {
 
     Ok(())
 }
+
+#[test]
+fn cargo_lib_and_bin_targets_maintain_isolated_export_graphs() -> Result<(), String> {
+    let dir = TempDir::new("lib-bin-export-isolation")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Bin target `pub use v2::ClockPort;` must NOT make `demo_rt::ClockPort` appear exported
+    // from the library target when `src/lib.rs` does not reexport it.
+    dir.write("crates/demo-rt/src/v2.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub mod v2;\n")?;
+    dir.write("crates/demo-rt/src/main.rs", "mod v2;\npub use v2::ClockPort;\nfn main() {}\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let bin_leak_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected bin target pub use not to pollute lib export graph".to_owned())?;
+    assert!(bin_leak_err.contains("demo-rt::ClockPort"), "unexpected error: {bin_leak_err}");
+
+    // Conversely, bin target shadowing `pub use std::cmp::Eq as ClockPort;` must NOT erase
+    // the library target's genuine `pub use v2::ClockPort;`.
+    dir.write("crates/demo-rt/src/lib.rs", "pub mod v2;\npub use v2::ClockPort;\n")?;
+    dir.write("crates/demo-rt/src/main.rs", "pub use std::cmp::Eq as ClockPort;\nfn main() {}\n")?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}

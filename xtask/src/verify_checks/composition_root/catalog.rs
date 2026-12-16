@@ -15,7 +15,9 @@ use crate::verify_checks::syn_helpers::{
     SynUseBinding, collect_item_use_bindings, item_attrs, module_search_dirs_for_known_root,
     unraw_ident,
 };
-use crate::verify_checks::workspace::collect_crate_entry_files;
+use crate::verify_checks::workspace::{
+    CrateTargetKind, collect_crate_entry_files, target_crate_ident,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::verify_checks) enum AssocCallKind {
@@ -333,14 +335,14 @@ pub(super) fn build_concrete_port_catalog(
             .iter()
             .map(|p| (p.defining_file.to_owned(), p.type_name.to_owned()))
             .collect();
-        let mut reexports = CrateExportGraph::default();
-        let mut found_targets = FoundConcreteTargets::new();
-        let mut active_stack = BTreeSet::new();
-        for entry_file in collect_crate_entry_files(pkg_dir)? {
+        for (target_idx, entry) in collect_crate_entry_files(pkg_dir)?.into_iter().enumerate() {
+            let mut reexports = CrateExportGraph::default();
+            let mut found_targets = FoundConcreteTargets::new();
+            let mut active_stack = BTreeSet::new();
             collect_concrete_port_exports_in_file(
                 repo_root,
                 pkg_dir,
-                &entry_file,
+                &entry.path,
                 true,
                 &[],
                 &CfgExpr::True,
@@ -349,23 +351,26 @@ pub(super) fn build_concrete_port_catalog(
                 &mut reexports,
                 &mut found_targets,
             )?;
-        }
-        for port in owned_ports {
-            let key = (crate_ident.clone(), port.type_name.to_owned());
-            let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
-            if let Some(rel_targets) = found_targets.get(&def_key) {
-                for (rel_target, target_cfg) in rel_targets {
-                    for (path, export_cfg) in
-                        reexports.public_export_paths_for(&crate_ident, rel_target)?
-                    {
-                        let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
-                        insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
-                    }
-                    for (path, internal_cfg) in
-                        reexports.export_paths_for(&crate_ident, rel_target, true)?
-                    {
-                        let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
-                        insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
+            let target_ident = target_crate_ident(pkg_name, target_idx, entry.kind);
+            for port in owned_ports {
+                let key = (crate_ident.clone(), port.type_name.to_owned());
+                let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
+                if let Some(rel_targets) = found_targets.get(&def_key) {
+                    for (rel_target, target_cfg) in rel_targets {
+                        if entry.kind == CrateTargetKind::Lib {
+                            for (path, export_cfg) in
+                                reexports.public_export_paths_for(&crate_ident, rel_target)?
+                            {
+                                let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
+                                insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
+                            }
+                        }
+                        for (path, internal_cfg) in
+                            reexports.export_paths_for(&target_ident, rel_target, true)?
+                        {
+                            let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
+                            insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
+                        }
                     }
                 }
             }

@@ -357,15 +357,39 @@ pub(super) fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, Path
     Ok(dirs)
 }
 
-pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CrateTargetKind {
+    Lib,
+    Bin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CrateEntryFile {
+    pub(super) kind: CrateTargetKind,
+    pub(super) path: PathBuf,
+}
+
+pub(super) fn target_crate_ident(
+    pkg_name: &str,
+    target_idx: usize,
+    kind: CrateTargetKind,
+) -> String {
+    let base = pkg_name.replace('-', "_");
+    match kind {
+        CrateTargetKind::Lib => base,
+        CrateTargetKind::Bin => format!("{base}#bin{target_idx}"),
+    }
+}
+
+pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<CrateEntryFile>, String> {
     let src_dir = pkg_dir.join("src");
     let mut roots = Vec::new();
     let mut seen_canonical = BTreeSet::new();
-    let mut push_root = |candidate: PathBuf| {
+    let mut push_root = |kind: CrateTargetKind, candidate: PathBuf| {
         if candidate.is_file() {
             let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-            if seen_canonical.insert(canonical) {
-                roots.push(candidate);
+            if seen_canonical.insert((kind, canonical)) {
+                roots.push(CrateEntryFile { kind, path: candidate });
             }
         }
     };
@@ -394,9 +418,9 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, 
         if let Some(lib_table) = table.get("lib").and_then(toml::Value::as_table) {
             has_explicit_lib = true;
             if let Some(lib_path) = lib_table.get("path").and_then(toml::Value::as_str) {
-                push_root(pkg_dir.join(lib_path));
+                push_root(CrateTargetKind::Lib, pkg_dir.join(lib_path));
             } else {
-                push_root(src_dir.join("lib.rs"));
+                push_root(CrateTargetKind::Lib, src_dir.join("lib.rs"));
             }
         }
         if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
@@ -405,12 +429,12 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, 
                     continue;
                 };
                 if let Some(path) = bin_table.get("path").and_then(toml::Value::as_str) {
-                    push_root(pkg_dir.join(path));
+                    push_root(CrateTargetKind::Bin, pkg_dir.join(path));
                 } else if let Some(name) = bin_table.get("name").and_then(toml::Value::as_str) {
-                    push_root(src_dir.join("bin").join(format!("{name}.rs")));
-                    push_root(src_dir.join("bin").join(name).join("main.rs"));
+                    push_root(CrateTargetKind::Bin, src_dir.join("bin").join(format!("{name}.rs")));
+                    push_root(CrateTargetKind::Bin, src_dir.join("bin").join(name).join("main.rs"));
                     if pkg_name.is_none() || pkg_name == Some(name) {
-                        push_root(src_dir.join("main.rs"));
+                        push_root(CrateTargetKind::Bin, src_dir.join("main.rs"));
                     }
                 }
             }
@@ -418,10 +442,10 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, 
     }
 
     if !has_explicit_lib && autolib {
-        push_root(src_dir.join("lib.rs"));
+        push_root(CrateTargetKind::Lib, src_dir.join("lib.rs"));
     }
     if autobins {
-        push_root(src_dir.join("main.rs"));
+        push_root(CrateTargetKind::Bin, src_dir.join("main.rs"));
         let bin_dir = src_dir.join("bin");
         if bin_dir.is_dir() {
             let mut bin_entries: Vec<PathBuf> = fs::read_dir(&bin_dir)
@@ -434,9 +458,9 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, 
             bin_entries.sort();
             for entry in bin_entries {
                 if entry.is_file() && entry.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                    push_root(entry);
+                    push_root(CrateTargetKind::Bin, entry);
                 } else if entry.is_dir() {
-                    push_root(entry.join("main.rs"));
+                    push_root(CrateTargetKind::Bin, entry.join("main.rs"));
                 }
             }
         }

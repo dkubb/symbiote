@@ -1281,3 +1281,69 @@ fn internal_concrete_port_catalog_includes_private_aliases_and_conditional_reexp
 
     Ok(())
 }
+
+#[test]
+fn cargo_lib_and_bin_targets_isolate_concrete_port_export_graphs() -> Result<(), String> {
+    let dir = setup_composition_root_fixture("lib-bin-concrete-isolation")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Bin target in `demo-rt` shadowing `SystemClock` must NOT suppress library export
+    // detection in `demo-core`, and its own `crate::SystemClock` stays isolated from `lib.rs`.
+    dir.write(
+        "crates/demo-rt/src/main.rs",
+        concat!(
+            "pub struct SystemClock;\n",
+            "impl SystemClock { fn new() -> Self { Self } }\n",
+            "fn main() { let _ = crate::SystemClock::new(); }\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    dir.write(
+        "crates/demo-core/src/lib.rs",
+        "pub fn bad() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    let lib_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected lib export to remain active despite bin shadow".to_owned())?;
+    assert!(
+        lib_err.contains("crates/demo-core/src/lib.rs") && lib_err.contains("demo-rt::SystemClock"),
+        "unexpected error: {lib_err}"
+    );
+
+    // Bin target constructing the library's exported `demo_rt::SystemClock` still fails.
+    dir.write("crates/demo-core/src/lib.rs", "pub fn ok() {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/main.rs",
+        "fn main() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    let bin_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected bin target constructing lib SystemClock to fail".to_owned())?;
+    assert!(
+        bin_err.contains("crates/demo-rt/src/main.rs") && bin_err.contains("demo-rt::SystemClock"),
+        "unexpected error: {bin_err}"
+    );
+
+    Ok(())
+}

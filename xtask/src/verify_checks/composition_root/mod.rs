@@ -16,7 +16,7 @@ use super::cfg_resolver::CfgExpr;
 use super::port_parity::{
     PUBLIC_TRAIT_MANIFEST, PublicTraitManifestEntry, build_port_trait_catalog,
 };
-use super::workspace::{collect_crate_entry_files, discover_package_dirs};
+use super::workspace::{collect_crate_entry_files, discover_package_dirs, target_crate_ident};
 
 /// Closed-manifest entry naming one concrete real-world port implementation
 /// (or real-world persistence facade) whose direct construction must remain
@@ -545,17 +545,17 @@ pub(in crate::verify_checks) fn check_composition_root_isolation_with_classifica
     let mut observed_allowances: BTreeSet<(String, String)> = BTreeSet::new();
     let mut observed_port_impls: Vec<ObservedPortImpl> = Vec::new();
     for (pkg_name, pkg_dir) in &all_packages {
-        let crate_ident = pkg_name.replace('-', "_");
         let record_port_impls = !known_port_traits.is_empty() && pkg_name != "symbiote-sim";
         let mut active_stack = BTreeSet::new();
-        for entry in collect_crate_entry_files(pkg_dir)? {
-            let rel_file = normalize_repo_rel_path(repo_root, &entry);
+        for (target_idx, entry) in collect_crate_entry_files(pkg_dir)?.into_iter().enumerate() {
+            let target_ident = target_crate_ident(pkg_name, target_idx, entry.kind);
+            let rel_file = normalize_repo_rel_path(repo_root, &entry.path);
             scan_file_for_concrete_ports(
                 repo_root,
                 pkg_dir,
                 pkg_name,
-                &crate_ident,
-                &entry,
+                &target_ident,
+                &entry.path,
                 &rel_file,
                 &[],
                 true,

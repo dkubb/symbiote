@@ -17,7 +17,9 @@ use super::syn_helpers::{
     collect_matcher_metavars, extract_macro_rules_arms, is_macro_rules_path, item_attrs,
     module_search_dirs_for_known_root, unraw_ident,
 };
-use super::workspace::{collect_crate_entry_files, discover_package_dirs};
+use super::workspace::{
+    CrateTargetKind, collect_crate_entry_files, discover_package_dirs, target_crate_ident,
+};
 
 /// Closed-manifest entry classifying one `pub trait` declared under `crates/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,29 +144,22 @@ pub(crate) fn check_port_parity(repo_root: &Path) -> Result<(), String> {
     check_port_parity_with(repo_root, PUBLIC_TRAIT_MANIFEST)
 }
 
-pub(super) fn check_port_parity_with(
-    repo_root: &Path,
-    manifest: &[PublicTraitManifestEntry],
-) -> Result<(), String> {
-    let mut manifest_map: BTreeMap<(&str, &str), PublicTraitKind> = BTreeMap::new();
-    for entry in manifest {
-        if manifest_map.insert((entry.crate_name, entry.trait_name), entry.kind).is_some() {
-            return Err(format!(
-                "duplicate `PUBLIC_TRAIT_MANIFEST` entry `{}::{}`",
-                entry.crate_name, entry.trait_name
-            ));
-        }
-    }
+type DiscoveredPubTraitMap = BTreeMap<(String, String), DiscoveredPubTrait>;
 
-    let crates_dir = repo_root.join("crates");
-    let packages = discover_package_dirs(&crates_dir)?;
+fn discover_workspace_pub_traits(
+    crates_dir: &Path,
+) -> Result<(DiscoveredPubTraitMap, BTreeMap<String, CrateExportGraph>), String> {
+    let packages = discover_package_dirs(crates_dir)?;
     let mut discovered_traits: BTreeMap<(String, String), DiscoveredPubTrait> = BTreeMap::new();
-    let mut crate_reexports: BTreeMap<String, CrateExportGraph> = BTreeMap::new();
+    let mut crate_lib_reexports: BTreeMap<String, CrateExportGraph> = BTreeMap::new();
     for (pkg_name, pkg_dir) in &packages {
         let mut crate_traits = Vec::new();
-        let mut reexports = CrateExportGraph::default();
-        collect_crate_pub_traits(pkg_dir, &mut crate_traits, &mut reexports)?;
-        crate_reexports.insert(pkg_name.clone(), reexports);
+        let target_graphs = collect_crate_pub_traits(pkg_dir, &mut crate_traits)?;
+        for (kind, _, graph) in target_graphs {
+            if kind == CrateTargetKind::Lib {
+                crate_lib_reexports.insert(pkg_name.clone(), graph);
+            }
+        }
         for trait_info in crate_traits {
             let key = (pkg_name.clone(), trait_info.trait_name.clone());
             if let Some(existing) = discovered_traits.get_mut(&key) {
@@ -173,6 +168,11 @@ pub(super) fn check_port_parity_with(
                     && existing.mod_path == trait_info.mod_path
                 {
                     existing.cfg = CfgExpr::or(existing.cfg.clone(), trait_info.cfg);
+                    if trait_info.target_kind == CrateTargetKind::Lib {
+                        existing.target_kind = CrateTargetKind::Lib;
+                        existing.lib_cfg =
+                            CfgExpr::or(existing.lib_cfg.clone(), trait_info.lib_cfg);
+                    }
                     continue;
                 }
                 let first_mod = format_mod_path(pkg_name, &existing.mod_path);
@@ -189,6 +189,25 @@ pub(super) fn check_port_parity_with(
             discovered_traits.insert(key, trait_info);
         }
     }
+    Ok((discovered_traits, crate_lib_reexports))
+}
+
+pub(super) fn check_port_parity_with(
+    repo_root: &Path,
+    manifest: &[PublicTraitManifestEntry],
+) -> Result<(), String> {
+    let mut manifest_map: BTreeMap<(&str, &str), PublicTraitKind> = BTreeMap::new();
+    for entry in manifest {
+        if manifest_map.insert((entry.crate_name, entry.trait_name), entry.kind).is_some() {
+            return Err(format!(
+                "duplicate `PUBLIC_TRAIT_MANIFEST` entry `{}::{}`",
+                entry.crate_name, entry.trait_name
+            ));
+        }
+    }
+
+    let (discovered_traits, crate_lib_reexports) =
+        discover_workspace_pub_traits(&repo_root.join("crates"))?;
 
     for ((crate_name, trait_name), trait_info) in &discovered_traits {
         if !manifest_map.contains_key(&(crate_name.as_str(), trait_name.as_str())) {
@@ -227,7 +246,7 @@ pub(super) fn check_port_parity_with(
     }
 
     let expected_port_paths =
-        build_expected_port_paths(&expected_ports, &discovered_traits, &crate_reexports)?;
+        build_expected_port_paths(&expected_ports, &discovered_traits, &crate_lib_reexports)?;
 
     let sim_dir = repo_root.join("crates/symbiote-sim");
     if !sim_dir.join("src").is_dir() {
@@ -330,43 +349,52 @@ pub(super) fn build_port_trait_catalog(
         };
         let crate_ident = pkg_name.replace('-', "_");
         let mut crate_traits = Vec::new();
-        let mut reexports = CrateExportGraph::default();
-        collect_crate_pub_traits(pkg_dir, &mut crate_traits, &mut reexports)?;
+        let target_graphs = collect_crate_pub_traits(pkg_dir, &mut crate_traits)?;
+        let graphs_by_idx: BTreeMap<usize, &CrateExportGraph> =
+            target_graphs.iter().map(|(_, idx, graph)| (*idx, graph)).collect();
         for trait_info in crate_traits {
             if !wanted_traits.contains(trait_info.trait_name.as_str()) {
                 continue;
             }
             let key = (crate_ident.clone(), trait_info.trait_name.clone());
+            let target_ident =
+                target_crate_ident(pkg_name, trait_info.target_idx, trait_info.target_kind);
             let mut defining_path = Vec::with_capacity(2 + trait_info.mod_path.len());
-            defining_path.push(crate_ident.clone());
+            defining_path.push(target_ident.clone());
             defining_path.extend(trait_info.mod_path.iter().cloned());
             defining_path.push(trait_info.trait_name.clone());
             insert_cfg_path_entry(
-                &mut public_paths,
+                &mut internal_paths,
                 defining_path.clone(),
                 key.clone(),
                 trait_info.cfg.clone(),
             );
-            insert_cfg_path_entry(
-                &mut internal_paths,
-                defining_path,
-                key.clone(),
-                trait_info.cfg.clone(),
-            );
-
-            let mut rel_target = trait_info.mod_path;
-            rel_target.push(trait_info.trait_name);
-            for (exported_path, export_cfg) in
-                reexports.public_export_paths_for(&crate_ident, &rel_target)?
-            {
-                let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
-                insert_cfg_path_entry(&mut public_paths, exported_path, key.clone(), eff);
+            if trait_info.target_kind == CrateTargetKind::Lib {
+                insert_cfg_path_entry(
+                    &mut public_paths,
+                    defining_path,
+                    key.clone(),
+                    trait_info.cfg.clone(),
+                );
             }
-            for (internal_path, internal_cfg) in
-                reexports.export_paths_for(&crate_ident, &rel_target, true)?
-            {
-                let eff = CfgExpr::and(trait_info.cfg.clone(), internal_cfg);
-                insert_cfg_path_entry(&mut internal_paths, internal_path, key.clone(), eff);
+
+            if let Some(reexports) = graphs_by_idx.get(&trait_info.target_idx) {
+                let mut rel_target = trait_info.mod_path;
+                rel_target.push(trait_info.trait_name);
+                if trait_info.target_kind == CrateTargetKind::Lib {
+                    for (exported_path, export_cfg) in
+                        reexports.public_export_paths_for(&crate_ident, &rel_target)?
+                    {
+                        let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
+                        insert_cfg_path_entry(&mut public_paths, exported_path, key.clone(), eff);
+                    }
+                }
+                for (internal_path, internal_cfg) in
+                    reexports.export_paths_for(&target_ident, &rel_target, true)?
+                {
+                    let eff = CfgExpr::and(trait_info.cfg.clone(), internal_cfg);
+                    insert_cfg_path_entry(&mut internal_paths, internal_path, key.clone(), eff);
+                }
             }
         }
     }
@@ -377,7 +405,7 @@ pub(super) fn build_port_trait_catalog(
 fn build_expected_port_paths(
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,
-    crate_reexports: &BTreeMap<String, CrateExportGraph>,
+    crate_lib_reexports: &BTreeMap<String, CrateExportGraph>,
 ) -> Result<CfgPathCatalog, String> {
     let mut expected_port_paths = CfgPathCatalog::new();
     for (key, &(crate_name, trait_name)) in expected_ports {
@@ -386,6 +414,11 @@ fn build_expected_port_paths(
         else {
             continue;
         };
+        if trait_info.target_kind != CrateTargetKind::Lib
+            || !trait_info.lib_cfg.is_possibly_satisfiable()
+        {
+            continue;
+        }
         let crate_ident = &key.0;
         let mut defining_path = Vec::with_capacity(2 + trait_info.mod_path.len());
         defining_path.push(crate_ident.clone());
@@ -395,16 +428,16 @@ fn build_expected_port_paths(
             &mut expected_port_paths,
             defining_path,
             key.clone(),
-            trait_info.cfg.clone(),
+            trait_info.lib_cfg.clone(),
         );
 
-        if let Some(reexports) = crate_reexports.get(crate_name) {
+        if let Some(reexports) = crate_lib_reexports.get(crate_name) {
             let mut rel_target = trait_info.mod_path.clone();
             rel_target.push(trait_name.to_owned());
             for (exported_path, export_cfg) in
                 reexports.public_export_paths_for(crate_ident, &rel_target)?
             {
-                let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
+                let eff = CfgExpr::and(trait_info.lib_cfg.clone(), export_cfg);
                 insert_cfg_path_entry(&mut expected_port_paths, exported_path, key.clone(), eff);
             }
         }
@@ -627,29 +660,44 @@ struct DiscoveredPubTrait {
     canonical_file: PathBuf,
     line: usize,
     cfg: CfgExpr,
+    lib_cfg: CfgExpr,
+    target_idx: usize,
+    target_kind: CrateTargetKind,
 }
 
 fn collect_crate_pub_traits(
     pkg_dir: &Path,
     out: &mut Vec<DiscoveredPubTrait>,
-    reexports: &mut CrateExportGraph,
-) -> Result<(), String> {
+) -> Result<Vec<(CrateTargetKind, usize, CrateExportGraph)>, String> {
+    let mut target_graphs = Vec::new();
     let mut active_stack = BTreeSet::new();
-    for entry in collect_crate_entry_files(pkg_dir)? {
+    for (target_idx, entry) in collect_crate_entry_files(pkg_dir)?.into_iter().enumerate() {
         let mut macro_safety = BTreeMap::new();
+        let mut reexports = CrateExportGraph::default();
+        let start_len = out.len();
         let _inner_macro_use_cfg = collect_pub_traits_in_file(
             pkg_dir,
-            &entry,
+            &entry.path,
             true,
             &[],
             &CfgExpr::True,
             &mut macro_safety,
             &mut active_stack,
-            reexports,
+            &mut reexports,
             out,
         )?;
+        for trait_info in &mut out[start_len..] {
+            trait_info.target_idx = target_idx;
+            trait_info.target_kind = entry.kind;
+            trait_info.lib_cfg = if entry.kind == CrateTargetKind::Lib {
+                trait_info.cfg.clone()
+            } else {
+                CfgExpr::False
+            };
+        }
+        target_graphs.push((entry.kind, target_idx, reexports));
     }
-    Ok(())
+    Ok(target_graphs)
 }
 
 #[expect(
@@ -739,6 +787,9 @@ fn collect_pub_traits_in_items(
                         canonical_file: canonical_file.to_path_buf(),
                         line,
                         cfg: item_cfg.clone(),
+                        lib_cfg: CfgExpr::False,
+                        target_idx: 0,
+                        target_kind: CrateTargetKind::Bin,
                     });
                 }
             }
@@ -940,10 +991,12 @@ fn collect_sim_implemented_ports(
 ) -> Result<BTreeSet<(String, String)>, String> {
     let mut implemented = BTreeSet::new();
     let mut active_stack = BTreeSet::new();
-    for entry in collect_crate_entry_files(sim_dir)? {
+    for (target_idx, entry) in collect_crate_entry_files(sim_dir)?.into_iter().enumerate() {
+        let target_ident = target_crate_ident("symbiote-sim", target_idx, entry.kind);
         collect_sim_impls_in_file(
             sim_dir,
-            &entry,
+            &target_ident,
+            &entry.path,
             &[],
             true,
             None,
@@ -962,6 +1015,7 @@ fn collect_sim_implemented_ports(
 )]
 fn collect_sim_impls_in_file(
     sim_dir: &Path,
+    target_ident: &str,
     file: &Path,
     mod_path: &[String],
     is_root_or_path_attr: bool,
@@ -987,7 +1041,7 @@ fn collect_sim_impls_in_file(
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let mut scope = ImportScope::from_items(
-            "symbiote_sim",
+            target_ident,
             mod_path,
             parent_scope,
             false,
@@ -1007,6 +1061,7 @@ fn collect_sim_impls_in_file(
         )?;
         collect_sim_impls_in_items(
             sim_dir,
+            target_ident,
             file,
             file_dir,
             &path_attr_dir,
@@ -1030,6 +1085,7 @@ fn collect_sim_impls_in_file(
 )]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
+    target_ident: &str,
     source_file: &Path,
     file_dir: &Path,
     path_attr_dir: &Path,
@@ -1065,6 +1121,7 @@ fn collect_sim_impls_in_items(
             syn::Item::Mod(item_mod) => {
                 collect_sim_impls_in_mod(
                     sim_dir,
+                    target_ident,
                     source_file,
                     file_dir,
                     path_attr_dir,
@@ -1087,6 +1144,7 @@ fn collect_sim_impls_in_items(
                 )? {
                     collect_sim_impls_in_included_file(
                         sim_dir,
+                        target_ident,
                         &inc_file,
                         mod_path,
                         &item_cfg,
@@ -1109,6 +1167,7 @@ fn collect_sim_impls_in_items(
 )]
 fn collect_sim_impls_in_mod(
     sim_dir: &Path,
+    target_ident: &str,
     source_file: &Path,
     file_dir: &Path,
     path_attr_dir: &Path,
@@ -1131,7 +1190,7 @@ fn collect_sim_impls_in_mod(
                 continue;
             }
             let mut child_scope = ImportScope::from_items(
-                "symbiote_sim",
+                target_ident,
                 &child_mod_path,
                 Some(scope),
                 false,
@@ -1151,6 +1210,7 @@ fn collect_sim_impls_in_mod(
             )?;
             collect_sim_impls_in_items(
                 sim_dir,
+                target_ident,
                 source_file,
                 file_dir,
                 &inner_dir,
@@ -1177,6 +1237,7 @@ fn collect_sim_impls_in_mod(
             }
             collect_sim_impls_in_file(
                 sim_dir,
+                target_ident,
                 &mod_file,
                 &child_mod_path,
                 is_path_attr,
@@ -1197,6 +1258,7 @@ fn collect_sim_impls_in_mod(
 )]
 fn collect_sim_impls_in_included_file(
     sim_dir: &Path,
+    target_ident: &str,
     inc_file: &Path,
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
@@ -1220,6 +1282,7 @@ fn collect_sim_impls_in_included_file(
         let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
         collect_sim_impls_in_items(
             sim_dir,
+            target_ident,
             inc_file,
             inc_dir,
             inc_dir,
