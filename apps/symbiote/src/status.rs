@@ -11,8 +11,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::TransitionId;
 use symbiote_runtime::{
-    ArtifactStatus, ArtifactStore, LogTailHealth, ProducerDescriptor, ProducerDescriptorLookup,
-    RuntimeError, SessionPersistence,
+    ArtifactLookup, ArtifactStatus, ArtifactStore, FileArtifactStore, LogTailHealth,
+    ProducerDescriptor, ProducerDescriptorLookup, RuntimeError, SessionPersistence,
 };
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
@@ -55,7 +55,7 @@ pub enum StatusDisposition {
     /// Quiescent `Session` halted without reaching root `exit` or holding unmatched guarded `Token`s.
     #[verin(wire = "idle")]
     Idle,
-    /// Durable `Session` state is corrupt or missing referenced `Context` records and cannot resume cleanly.
+    /// Durable `Session` state is corrupt or missing referenced `Context` or producer artifact records and cannot resume cleanly.
     #[verin(wire = "corrupt")]
     Corrupt,
 }
@@ -350,7 +350,9 @@ fn classify_status_disposition(
     plan: &PersistedStatusPlan,
     context_status: ContextRecoveryStatus,
 ) -> StatusDisposition {
-    if context_status == ContextRecoveryStatus::Unavailable {
+    if context_status == ContextRecoveryStatus::Unavailable
+        || jobs.iter().any(|job| matches!(job.producer, JobProducerProvenance::Unavailable { .. }))
+    {
         return StatusDisposition::Corrupt;
     }
     match classify_capacity_progress(view, plan.capacity()) {
@@ -388,7 +390,7 @@ pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
     plan: &PersistedStatusPlan,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
-    let jobs = collect_job_summaries(view.event_log().accepted(), view, None)?;
+    let jobs = collect_job_summaries::<FileArtifactStore>(view.event_log().accepted(), view, None)?;
     let disposition = classify_status_disposition(
         view,
         jobs.as_slice(),
@@ -404,18 +406,93 @@ fn checked_job_status_list(jobs: Vec<JobStatusSummary>) -> Result<JobStatusList,
         .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
 }
 
-fn resolve_job_producer(
-    load_descriptor: Option<&dyn Fn(&ArtifactDigest) -> ProducerDescriptorLookup>,
+const fn artifact_status_severity(status: ArtifactStatus) -> u8 {
+    match status {
+        ArtifactStatus::Available => 0,
+        ArtifactStatus::Redacted => 1,
+        ArtifactStatus::DurablyMissing => 2,
+        ArtifactStatus::TransientlyUnavailable => 3,
+        ArtifactStatus::Invalid => 4,
+    }
+}
+
+fn verify_leaf_artifact<A: ArtifactStore>(
+    artifacts: &A,
+    digest: &ArtifactDigest,
+) -> Option<ArtifactStatus> {
+    match artifacts.get(digest) {
+        ArtifactLookup::Available(bytes) => {
+            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() == Some(digest) {
+                None
+            } else {
+                Some(ArtifactStatus::Invalid)
+            }
+        }
+        ArtifactLookup::Unavailable(status) => Some(status),
+    }
+}
+
+fn verify_descriptor_leaves<A: ArtifactStore>(
+    artifacts: &A,
+    descriptor_id: &ArtifactDigest,
+    descriptor: &ProducerDescriptor,
+) -> Option<JobProducerProvenance> {
+    let instruction_err = descriptor.instruction_digest().and_then(|leaf| {
+        verify_leaf_artifact(artifacts, leaf).map(|status| (leaf.clone(), status))
+    });
+    let prompt_err = descriptor.prompt_digest().and_then(|leaf| {
+        verify_leaf_artifact(artifacts, leaf).map(|status| (leaf.clone(), status))
+    });
+    match (instruction_err, prompt_err) {
+        (None, None) => None,
+        (Some((leaf, status)), None) => Some(JobProducerProvenance::Unavailable {
+            descriptor_id: descriptor_id.clone(),
+            status,
+            diagnostic: bound_diagnostic(&format!(
+                "producer descriptor {descriptor_id} instruction artifact {leaf} is {status}"
+            )),
+        }),
+        (None, Some((leaf, status))) => Some(JobProducerProvenance::Unavailable {
+            descriptor_id: descriptor_id.clone(),
+            status,
+            diagnostic: bound_diagnostic(&format!(
+                "producer descriptor {descriptor_id} prompt artifact {leaf} is {status}"
+            )),
+        }),
+        (Some((instr_leaf, instr_status)), Some((prompt_leaf, prompt_status))) => {
+            let status = if artifact_status_severity(prompt_status)
+                > artifact_status_severity(instr_status)
+            {
+                prompt_status
+            } else {
+                instr_status
+            };
+            Some(JobProducerProvenance::Unavailable {
+                descriptor_id: descriptor_id.clone(),
+                status,
+                diagnostic: bound_diagnostic(&format!(
+                    "producer descriptor {descriptor_id} instruction artifact {instr_leaf} is {instr_status} and prompt artifact {prompt_leaf} is {prompt_status}"
+                )),
+            })
+        }
+    }
+}
+
+fn resolve_job_producer<A: ArtifactStore>(
+    artifacts: Option<&A>,
     descriptor_id: Option<&ArtifactDigest>,
 ) -> Result<JobProducerProvenance, AppError> {
     let Some(digest) = descriptor_id else {
         return Ok(JobProducerProvenance::Unrecorded);
     };
-    let Some(load) = load_descriptor else {
+    let Some(store) = artifacts else {
         return Ok(JobProducerProvenance::Unrecorded);
     };
-    match load(digest) {
+    match ProducerDescriptor::load_from(store, digest) {
         ProducerDescriptorLookup::Available(descriptor) => {
+            if let Some(unavailable) = verify_descriptor_leaves(store, digest, &descriptor) {
+                return Ok(unavailable);
+            }
             Ok(JobProducerProvenance::Resolved { descriptor_id: digest.clone(), descriptor })
         }
         ProducerDescriptorLookup::Unavailable(status) => Ok(JobProducerProvenance::Unavailable {
@@ -438,10 +515,10 @@ fn resolve_job_producer(
     }
 }
 
-fn collect_job_summaries(
+fn collect_job_summaries<A: ArtifactStore>(
     accepted: &[symbiote_event_log::Accepted<Fact>],
     view: ExecutionView<'_>,
-    load_descriptor: Option<&dyn Fn(&ArtifactDigest) -> ProducerDescriptorLookup>,
+    artifacts: Option<&A>,
 ) -> Result<JobStatusList, AppError> {
     let mut job_ids = BTreeSet::new();
     for event in accepted {
@@ -458,8 +535,7 @@ fn collect_job_summaries(
     let mut jobs = Vec::with_capacity(job_ids.len());
     for job_id in job_ids {
         if let Some(record) = view.job(job_id) {
-            let producer =
-                resolve_job_producer(load_descriptor, record.producer_descriptor_id.as_ref())?;
+            let producer = resolve_job_producer(artifacts, record.producer_descriptor_id.as_ref())?;
             jobs.push(JobStatusSummary {
                 job_id: record.job_id,
                 scope: record.scope,
@@ -619,16 +695,8 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
 
     let view = state.view();
     let artifact_store = persistence.open_readonly_artifact_store();
-    let load_descriptor = |digest: &ArtifactDigest| {
-        fn load_with_store<A: ArtifactStore>(
-            store: &A,
-            digest: &ArtifactDigest,
-        ) -> ProducerDescriptorLookup {
-            ProducerDescriptor::load_from(store, digest)
-        }
-        load_with_store(&artifact_store, digest)
-    };
-    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&load_descriptor))?;
+    artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
+    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&artifact_store))?;
     let plan =
         crate::plan_runner::load_persisted_status_plan(std::path::Path::new(state_dir.as_str()))?;
     let disposition =

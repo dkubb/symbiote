@@ -271,3 +271,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       And resuming with an explicit mismatched --capacity fails closed without mutating the state directory
       And sym status reports "active" for a non-cancelled InDoubt synthetic PlanFork Job that plain run-plan --resume retries automatically
       And corrupt, truncated, or versioned bindings omitting capacity fail closed across sym status, sym reconcile, and run-plan --resume
+
+  Rule: sym status validates artifacts directory health and referenced leaf instruction and prompt artifact integrity
+
+    @APP-29
+    Scenario: sym status fails closed on unhealthy artifacts directories and reports corrupt disposition when referenced instruction or prompt leaf artifacts are missing or tampered
+      Given a durable run-plan Session with a persisted ProducerDescriptor referencing instruction and prompt leaf artifacts and a pending second PlanTask
+      When the referenced instruction leaf artifact or prompt leaf artifact is deleted or overwritten with mismatched bytes
+      Then sym status reports that Job with unavailable producer status instead of resolved provenance and classifies the Session disposition as "corrupt" instead of "active"
+      And when a present-but-invalid leaf artifact blocks run-plan --resume fail-closed, sym status and run-plan --resume agree that the Session is not healthy
+      When the Session artifacts directory is replaced by a regular file or made unreadable
+      Then both sym status and run-plan --resume fail closed with a runtime store error

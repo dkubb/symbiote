@@ -250,5 +250,131 @@ mod inspect_session_status {
             };
             prop_assert_eq!(summary.context_log_tail_health, expected_tail);
         }
+
+        #[test]
+        fn missing_or_tampered_leaf_artifact_never_resolves_or_reports_active(
+            damage_prompt in any::<bool>(),
+            tamper_instead_of_delete in any::<bool>(),
+            instruction_body in "[a-z0-9 ]{1,32}",
+            prompt_body in "[a-z0-9 ]{1,32}",
+        ) {
+            use symbiote_runtime::{
+                ArtifactStatus, ProducerProvenance, ProviderName, RecordedProducer,
+            };
+
+            struct RecordingWorker {
+                recorded: RecordedProducer,
+            }
+
+            impl symbiote_runtime::WorkerPort<String> for RecordingWorker {
+                fn dispatch(
+                    &mut self,
+                    _job: symbiote_runtime::DispatchedJob<String>,
+                ) -> Result<(), symbiote_runtime::WorkerError> {
+                    Ok(())
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                    None
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn producer_provenance(
+                    &self,
+                    _job: &symbiote_runtime::DispatchedJob<String>,
+                ) -> ProducerProvenance {
+                    ProducerProvenance::Recorded(self.recorded.clone())
+                }
+            }
+
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-leaf-integrity") else {
+                return Err(TestCaseError::fail("failed to create TempStatusDir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("failed to construct StateDirPath"));
+            };
+            let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                return Err(TestCaseError::fail("failed to open SessionPersistence"));
+            };
+            let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                return Err(TestCaseError::fail("failed to open session logs"));
+            };
+            let Ok(artifacts) = persistence.open_artifact_store() else {
+                return Err(TestCaseError::fail("failed to open FileArtifactStore"));
+            };
+            let Ok(provider) = ProviderName::try_new("codex".to_owned()) else {
+                return Err(TestCaseError::fail("invalid provider"));
+            };
+            let recorded = RecordedProducer::new(
+                provider,
+                None,
+                Some(instruction_body.into_bytes()),
+                prompt_body.into_bytes(),
+            );
+            let Ok(expected_desc) = recorded.to_descriptor() else {
+                return Err(TestCaseError::fail("failed to derive descriptor"));
+            };
+            let Some(wf) = super::super::tests::one_step_workflow(None) else {
+                return Err(TestCaseError::fail("failed to build workflow"));
+            };
+            let Ok(init_ctx) = Context::try_new(vec!["goal".to_owned()]) else {
+                return Err(TestCaseError::fail("failed to build context"));
+            };
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
+                RecordingWorker { recorded },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            )
+            .with_artifact_store(artifacts);
+            prop_assert!(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        init_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            prop_assert!(coord.tick().is_ok());
+            prop_assert!(coord.tick().is_ok());
+            drop(coord);
+
+            let leaf_digest = if damage_prompt {
+                expected_desc.prompt_digest()
+            } else {
+                expected_desc.instruction_digest()
+            };
+            let Some(leaf_digest) = leaf_digest else {
+                return Err(TestCaseError::fail("missing leaf digest"));
+            };
+            let leaf_path = persistence.artifacts_dir().join(leaf_digest.as_str());
+            if tamper_instead_of_delete {
+                prop_assert!(std::fs::write(&leaf_path, b"corrupted-leaf-payload!").is_ok());
+            } else {
+                prop_assert!(std::fs::remove_file(&leaf_path).is_ok());
+            }
+
+            let Ok(summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("inspect_session_status failed"));
+            };
+            prop_assert_eq!(summary.disposition, StatusDisposition::Corrupt);
+            let expected_status = if tamper_instead_of_delete {
+                ArtifactStatus::Invalid
+            } else {
+                ArtifactStatus::DurablyMissing
+            };
+            let matches_unavailable = matches!(
+                &summary.jobs[0].producer,
+                super::super::JobProducerProvenance::Unavailable { status, .. }
+                    if *status == expected_status
+            );
+            prop_assert!(matches_unavailable);
+        }
     }
 }

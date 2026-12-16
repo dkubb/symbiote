@@ -859,10 +859,9 @@ mod inspect_session_status {
     fn covers_lock_errors_invalid_producer_payload_and_replay_fallbacks() {
         use symbiote_context::ContextStore;
         use symbiote_event_log::{EventId, EventLog, Proposal};
-        use symbiote_kernel::{ArtifactDigest, Fact, ROOT_SCOPE_ID};
+        use symbiote_kernel::{Fact, ROOT_SCOPE_ID};
         use symbiote_runtime::{
-            ArtifactStatus, ArtifactStore as _, InMemoryArtifactStore, ProducerDescriptor,
-            RuntimeError,
+            ArtifactStatus, ArtifactStore as _, InMemoryArtifactStore, RuntimeError,
         };
 
         let checked = (|| -> Option<()> {
@@ -881,11 +880,13 @@ mod inspect_session_status {
             let mut store = InMemoryArtifactStore::new();
             let bad_digest = store.put(b"{not-valid-producer-json").ok()?;
             assert_eq!(
-                super::super::resolve_job_producer(None, Some(&bad_digest)),
+                super::super::resolve_job_producer::<InMemoryArtifactStore>(
+                    None,
+                    Some(&bad_digest)
+                ),
                 Ok(super::super::JobProducerProvenance::Unrecorded)
             );
-            let loader = |d: &ArtifactDigest| ProducerDescriptor::load_from(&store, d);
-            let invalid = super::super::resolve_job_producer(Some(&loader), Some(&bad_digest));
+            let invalid = super::super::resolve_job_producer(Some(&store), Some(&bad_digest));
             assert!(matches!(
                 invalid,
                 Ok(super::super::JobProducerProvenance::Unavailable {
@@ -1327,6 +1328,154 @@ mod inspect_session_status {
                 inspect_session_status(&state_dir),
                 Err(crate::session::AppError::Io { operation: "open plan bindings file", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn resolve_job_producer_verifies_instruction_and_prompt_leaf_artifacts_and_severity() {
+        use symbiote_kernel::ArtifactDigest;
+        use symbiote_runtime::{
+            ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError,
+            InMemoryArtifactStore, ProviderName, RecordedProducer,
+        };
+
+        struct CorruptingLeafStore {
+            inner: InMemoryArtifactStore,
+            corrupt_target: ArtifactDigest,
+        }
+
+        impl ArtifactStore for CorruptingLeafStore {
+            fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+                self.inner.put(bytes)
+            }
+
+            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+                if digest == &self.corrupt_target {
+                    ArtifactLookup::Available(b"mismatched-leaf-bytes".to_vec())
+                } else {
+                    self.inner.get(digest)
+                }
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let mut store = InMemoryArtifactStore::new();
+            let provider = ProviderName::try_new("codex".to_owned()).ok()?;
+            let recorded = RecordedProducer::new(
+                provider,
+                None,
+                Some(b"standing-policy".to_vec()),
+                b"rendered-prompt".to_vec(),
+            );
+            let desc_digest = recorded.store_in(&mut store).ok()?;
+            let desc = recorded.to_descriptor().ok()?;
+            let instr_digest = desc.instruction_digest()?.clone();
+            let prompt_digest = desc.prompt_digest()?.clone();
+
+            // 1. Both leaves valid -> Resolved.
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Resolved { .. })
+            ));
+
+            // 2. Instruction leaf missing -> Unavailable(DurablyMissing) naming instruction.
+            store.set_status_override(instr_digest.clone(), ArtifactStatus::DurablyMissing);
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::DurablyMissing,
+                    diagnostic: Some(ref diag),
+                    ..
+                }) if diag.as_str().contains("instruction artifact")
+            ));
+
+            // 3. Instruction missing + prompt Invalid -> severity picks Invalid and names both.
+            store.set_status_override(prompt_digest.clone(), ArtifactStatus::Invalid);
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::Invalid,
+                    diagnostic: Some(ref diag),
+                    ..
+                }) if diag.as_str().contains("instruction artifact")
+                    && diag.as_str().contains("prompt artifact")
+            ));
+
+            // 4. Instruction TransientlyUnavailable + prompt Redacted -> picks TransientlyUnavailable.
+            store.set_status_override(instr_digest.clone(), ArtifactStatus::TransientlyUnavailable);
+            store.set_status_override(prompt_digest.clone(), ArtifactStatus::Redacted);
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::TransientlyUnavailable,
+                    ..
+                })
+            ));
+
+            // 5. Only prompt leaf missing -> Unavailable(DurablyMissing) naming prompt.
+            store.clear_status_override(&instr_digest);
+            store.set_status_override(prompt_digest.clone(), ArtifactStatus::DurablyMissing);
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::DurablyMissing,
+                    diagnostic: Some(ref diag),
+                    ..
+                }) if diag.as_str().contains("prompt artifact")
+            ));
+
+            // 6. Store returning mismatched bytes for a leaf fails digest integrity with Invalid.
+            store.clear_status_override(&prompt_digest);
+            let corrupt_store = CorruptingLeafStore { inner: store, corrupt_target: prompt_digest };
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&corrupt_store), Some(&desc_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::Invalid,
+                    ..
+                })
+            ));
+            assert_eq!(super::super::artifact_status_severity(ArtifactStatus::Available), 0);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_when_artifacts_dir_is_regular_file_or_unreadable() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("artifacts-dir-health").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            drop(persistence.open_session_logs::<String>().ok()?);
+
+            // Absent artifacts/ is valid.
+            assert!(inspect_session_status(&state_dir).is_ok());
+
+            // Regular file at artifacts/ fails closed with Runtime(Store(_)).
+            let artifacts_path = persistence.artifacts_dir();
+            fs::write(&artifacts_path, b"not-a-dir").ok()?;
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+            ));
+
+            // Unreadable artifacts/ directory fails closed on Unix.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                fs::remove_file(&artifacts_path).ok()?;
+                fs::create_dir(&artifacts_path).ok()?;
+                fs::set_permissions(&artifacts_path, fs::Permissions::from_mode(0o000)).ok()?;
+                let res = inspect_session_status(&state_dir);
+                fs::set_permissions(&artifacts_path, fs::Permissions::from_mode(0o700)).ok()?;
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+                ));
+            }
             Some(())
         })();
         assert_eq!(checked, Some(()));

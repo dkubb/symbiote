@@ -4402,3 +4402,188 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn assert_app_29_unhealthy_artifacts_dir_fails_closed(
+    tmp_root: &std::path::Path,
+    state_dir: &StateDirPath,
+    artifacts_dir: &std::path::Path,
+    fresh_opts: &RunPlanOptions,
+) -> Option<()> {
+    let backup_artifacts = tmp_root.join("artifacts_backup");
+    fs::rename(artifacts_dir, &backup_artifacts).ok()?;
+    fs::write(artifacts_dir, b"file-blocking-artifacts").ok()?;
+    let resume_opts = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<16>(),
+        ..fresh_opts.clone()
+    };
+    assert!(matches!(
+        inspect_session_status(state_dir),
+        Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+    ));
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        ),
+        Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+    ));
+
+    fs::remove_file(artifacts_dir).ok()?;
+    fs::rename(&backup_artifacts, artifacts_dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(artifacts_dir, fs::Permissions::from_mode(0o000)).ok()?;
+        let status_unreadable = inspect_session_status(state_dir);
+        let resume_unreadable = execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        fs::set_permissions(artifacts_dir, fs::Permissions::from_mode(0o700)).ok()?;
+        assert!(matches!(
+            status_unreadable,
+            Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+        ));
+        assert!(matches!(
+            resume_unreadable,
+            Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+        ));
+    }
+    Some(())
+}
+
+fn setup_app_29_two_step_session()
+-> Option<(ScenarioTempDir, PathBuf, StateDirPath, RunPlanOptions)> {
+    let tmp = ScenarioTempDir::new("app29-artifact-integrity").ok()?;
+    let plan_file = tmp.0.join("two_step.yaml");
+    fs::write(
+        &plan_file,
+        "tasks:\n- id: T-1\n  title: First\n  status: pending\n- id: T-2\n  title: Second\n  status: pending\n  depends_on:\n  - T-1\n",
+    )
+    .ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+    let state_path = tmp.0.join("state");
+    let state_dir = StateDirPath::from_str(state_path.to_str()?).ok()?;
+    let fresh_opts = RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<4>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+        format: OutputFormat::Json,
+    };
+    let mut first_runner = FakeProcessRunner::new();
+    first_runner.push_stdout(agy_success_stdout("step-1-done"));
+    assert_eq!(
+        execute_plan_with_spawner(
+            &fresh_opts,
+            ThreadedProcessSpawner::new(first_runner),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Err(AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<4>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        })
+    );
+    Some((tmp, state_path, state_dir, fresh_opts))
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-29`).
+#[test]
+fn app_29_status_verifies_artifacts_dir_and_leaf_provenance_consistently_with_resume() {
+    use symbiote_runtime::ArtifactStore as _;
+
+    let checked = (|| -> Option<()> {
+        let (tmp, state_path, state_dir, fresh_opts) = setup_app_29_two_step_session()?;
+
+        let healthy = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(healthy.disposition, StatusDisposition::Active);
+        let symbiote::JobProducerProvenance::Resolved { descriptor_id, descriptor } =
+            &healthy.jobs[0].producer
+        else {
+            return None;
+        };
+        let descriptor_id = descriptor_id.clone();
+        let instr_digest = descriptor.instruction_digest()?.clone();
+        let prompt_digest = descriptor.prompt_digest()?.clone();
+        let artifacts_dir = state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME);
+        let instr_path = artifacts_dir.join(instr_digest.as_str());
+        let prompt_path = artifacts_dir.join(prompt_digest.as_str());
+        let orig_instr = fs::read(&instr_path).ok()?;
+        let orig_prompt = fs::read(&prompt_path).ok()?;
+
+        // Deleted or corrupted instruction leaf -> Unavailable + Corrupt, and put fails closed.
+        fs::remove_file(&instr_path).ok()?;
+        let missing_instr = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(missing_instr.disposition, StatusDisposition::Corrupt);
+        assert!(matches!(
+            &missing_instr.jobs[0].producer,
+            symbiote::JobProducerProvenance::Unavailable {
+                descriptor_id: d,
+                status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                ..
+            } if d == &descriptor_id
+        ));
+        fs::write(&instr_path, b"corrupted-instruction-bytes").ok()?;
+        let corrupt_instr = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(corrupt_instr.disposition, StatusDisposition::Corrupt);
+        assert!(matches!(
+            &corrupt_instr.jobs[0].producer,
+            symbiote::JobProducerProvenance::Unavailable {
+                descriptor_id: d,
+                status: symbiote_runtime::ArtifactStatus::Invalid,
+                ..
+            } if d == &descriptor_id
+        ));
+        let mut rw_store = symbiote_runtime::SessionPersistence::open(&state_path)
+            .ok()?
+            .open_artifact_store()
+            .ok()?;
+        assert!(matches!(
+            rw_store.put(&orig_instr),
+            Err(symbiote_runtime::ArtifactStoreError::Backend(_))
+        ));
+        fs::write(&instr_path, &orig_instr).ok()?;
+
+        // Deleted or corrupted prompt leaf -> Unavailable + Corrupt.
+        fs::remove_file(&prompt_path).ok()?;
+        let missing_prompt = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(missing_prompt.disposition, StatusDisposition::Corrupt);
+        fs::write(&prompt_path, b"corrupted-prompt-bytes").ok()?;
+        let corrupt_prompt = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(corrupt_prompt.disposition, StatusDisposition::Corrupt);
+        assert!(matches!(
+            &corrupt_prompt.jobs[0].producer,
+            symbiote::JobProducerProvenance::Unavailable {
+                status: symbiote_runtime::ArtifactStatus::Invalid,
+                ..
+            }
+        ));
+        fs::write(&prompt_path, &orig_prompt).ok()?;
+        assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Active);
+
+        assert_app_29_unhealthy_artifacts_dir_fails_closed(
+            &tmp.0,
+            &state_dir,
+            &artifacts_dir,
+            &fresh_opts,
+        )?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
