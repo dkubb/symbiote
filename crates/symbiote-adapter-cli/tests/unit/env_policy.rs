@@ -444,22 +444,93 @@ mod child_env_policy {
                     }),
                     Some(vec!["A_DIR", "Z_DIR"])
                 );
-                assert_eq!(parsed.as_ref().map(|p| p.secret_vars().len()), Some(1));
+                assert_eq!(
+                    parsed.as_ref().map(|p| {
+                        p.secret_vars().iter().map(SecretEnvVarName::as_str).collect::<Vec<_>>()
+                    }),
+                    Some(vec!["OPENAI_API_KEY"])
+                );
 
-                assert!(serde_json::from_str::<ChildEnvPolicy>(r#"{"extra":true}"#).is_err());
-                assert!(
-                    serde_json::from_str::<ChildEnvPolicy>(
-                        r#"{"operational_vars":["OPENAI_API_KEY"]}"#
-                    )
-                    .is_err()
+                // Exact-limit arrays succeed cleanly for all three bounded collections.
+                let exact_ops: Vec<String> =
+                    (0..MAX_OPERATIONAL_ENV_VARS).map(|i| format!("OP_VAR_{i:02}")).collect();
+                let exact_secs: Vec<String> =
+                    (0..MAX_SECRET_ENV_VARS).map(|i| format!("SEC_KEY_{i:02}")).collect();
+                let exact_json = serde_json::json!({
+                    "profiles": ["network-proxy", "ca-bundle", "codex-config"],
+                    "operational_vars": exact_ops,
+                    "secret_vars": exact_secs,
+                })
+                .to_string();
+                let exact_parsed = serde_json::from_str::<ChildEnvPolicy>(&exact_json).ok();
+                assert_eq!(exact_parsed.as_ref().map(|p| p.profiles().len()), Some(3));
+                assert_eq!(
+                    exact_parsed.as_ref().map(|p| p.operational_vars().len()),
+                    Some(MAX_OPERATIONAL_ENV_VARS)
+                );
+                assert_eq!(
+                    exact_parsed.as_ref().map(|p| p.secret_vars().len()),
+                    Some(MAX_SECRET_ENV_VARS)
+                );
+
+                // Streaming bounds fail immediately on element `max + 1` before
+                // deserializing the excess element's value (even if malformed).
+                let excess_profiles = serde_json::from_str::<ChildEnvPolicy>(
+                    r#"{"profiles":["network-proxy","ca-bundle","codex-config",123]}"#,
                 );
                 assert!(
-                    serde_json::from_str::<ChildEnvPolicy>(
-                        r#"{"profiles":["network-proxy","network-proxy","network-proxy","network-proxy"]}"#
-                    )
-                    .is_err()
+                    excess_profiles
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("exceeds maximum 3"))
                 );
-                assert!(serde_json::from_str::<ChildEnvPolicy>("123").is_err());
+
+                let mut over_ops: Vec<serde_json::Value> = (0..MAX_OPERATIONAL_ENV_VARS)
+                    .map(|i| serde_json::Value::String(format!("OP_VAR_{i:02}")))
+                    .collect();
+                over_ops.push(serde_json::json!(999));
+                let excess_ops = serde_json::from_str::<ChildEnvPolicy>(
+                    &serde_json::json!({ "operational_vars": over_ops }).to_string(),
+                );
+                assert!(
+                    excess_ops
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("exceeds maximum 32"))
+                );
+
+                let mut over_secs: Vec<serde_json::Value> = (0..MAX_SECRET_ENV_VARS)
+                    .map(|i| serde_json::Value::String(format!("SEC_KEY_{i:02}")))
+                    .collect();
+                over_secs.push(serde_json::json!(999));
+                let excess_secs = serde_json::from_str::<ChildEnvPolicy>(
+                    &serde_json::json!({ "secret_vars": over_secs }).to_string(),
+                );
+                assert!(
+                    excess_secs
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("exceeds maximum 16"))
+                );
+
+                // Non-sequence field values hit Visitor::expecting for each bounded field.
+                for (bad_field_json, expected_substr) in [
+                    (r#"{"profiles":123}"#, "operational environment profiles"),
+                    (r#"{"operational_vars":123}"#, "operational environment variables"),
+                    (r#"{"secret_vars":123}"#, "secret environment variables"),
+                ] {
+                    let err = serde_json::from_str::<ChildEnvPolicy>(bad_field_json);
+                    assert!(
+                        err.as_ref().is_err_and(|e| e.to_string().contains(expected_substr)),
+                        "expected `{expected_substr}` in error for `{bad_field_json}`"
+                    );
+                }
+
+                let extra_err = serde_json::from_str::<ChildEnvPolicy>(r#"{"extra":true}"#);
+                assert!(extra_err.as_ref().is_err_and(|e| e.to_string().contains("unknown field")));
+                let secret_op_err = serde_json::from_str::<ChildEnvPolicy>(
+                    r#"{"operational_vars":["OPENAI_API_KEY"]}"#,
+                );
+                assert!(secret_op_err.as_ref().is_err_and(|e| e.to_string().contains("secret")));
+                let bad_type_err = serde_json::from_str::<ChildEnvPolicy>("123");
+                assert!(bad_type_err.is_err());
             }
         }
     }

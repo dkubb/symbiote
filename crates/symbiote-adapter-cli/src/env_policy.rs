@@ -1382,41 +1382,20 @@ verin::verus! {
             self.secret_vars.as_slice()
         }
 
-        fn try_new_verified(
+        fn from_bounded_parts_verified(
             profiles: Vec<OperationalEnvProfile>,
             operational_vars: Vec<OperationalEnvVarName>,
             secret_vars: Vec<SecretEnvVarName>,
-        ) -> (out: Result<Self, ChildEnvPolicyError>)
+        ) -> (out: Self)
+            requires
+                profiles@.len() <= MAX_OPERATIONAL_ENV_PROFILES,
+                operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS,
+                secret_vars@.len() <= MAX_SECRET_ENV_VARS,
             ensures
-                match out {
-                    Ok(policy) => {
-                        &&& policy@.profile_mask <= PROFILE_MASK_ALL
-                        &&& policy@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS
-                        &&& policy@.secret_vars.len() <= MAX_SECRET_ENV_VARS
-                    }
-                    Err(ChildEnvPolicyError::TooManyProfiles { actual }) => {
-                        actual == profiles@.len() && actual > MAX_OPERATIONAL_ENV_PROFILES
-                    }
-                    Err(ChildEnvPolicyError::TooManyOperationalVars { actual }) => {
-                        actual == operational_vars@.len() && actual > MAX_OPERATIONAL_ENV_VARS
-                    }
-                    Err(ChildEnvPolicyError::TooManySecretVars { actual }) => {
-                        actual == secret_vars@.len() && actual > MAX_SECRET_ENV_VARS
-                    }
-                },
+                out@.profile_mask <= PROFILE_MASK_ALL,
+                out@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS,
+                out@.secret_vars.len() <= MAX_SECRET_ENV_VARS,
         {
-            if profiles.len() > MAX_OPERATIONAL_ENV_PROFILES {
-                return Err(ChildEnvPolicyError::TooManyProfiles { actual: profiles.len() });
-            }
-            if operational_vars.len() > MAX_OPERATIONAL_ENV_VARS {
-                return Err(ChildEnvPolicyError::TooManyOperationalVars {
-                    actual: operational_vars.len(),
-                });
-            }
-            if secret_vars.len() > MAX_SECRET_ENV_VARS {
-                return Err(ChildEnvPolicyError::TooManySecretVars { actual: secret_vars.len() });
-            }
-
             let mut mask: u8 = 0;
             let mut p_idx: usize = 0;
             while p_idx < profiles.len()
@@ -1483,11 +1462,48 @@ verin::verus! {
                 }
             }
 
-            Ok(Self {
+            Self {
                 profile_mask: mask,
                 operational_vars: op_out,
                 secret_vars: sec_out,
-            })
+            }
+        }
+
+        fn try_new_verified(
+            profiles: Vec<OperationalEnvProfile>,
+            operational_vars: Vec<OperationalEnvVarName>,
+            secret_vars: Vec<SecretEnvVarName>,
+        ) -> (out: Result<Self, ChildEnvPolicyError>)
+            ensures
+                match out {
+                    Ok(policy) => {
+                        &&& policy@.profile_mask <= PROFILE_MASK_ALL
+                        &&& policy@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS
+                        &&& policy@.secret_vars.len() <= MAX_SECRET_ENV_VARS
+                    }
+                    Err(ChildEnvPolicyError::TooManyProfiles { actual }) => {
+                        actual == profiles@.len() && actual > MAX_OPERATIONAL_ENV_PROFILES
+                    }
+                    Err(ChildEnvPolicyError::TooManyOperationalVars { actual }) => {
+                        actual == operational_vars@.len() && actual > MAX_OPERATIONAL_ENV_VARS
+                    }
+                    Err(ChildEnvPolicyError::TooManySecretVars { actual }) => {
+                        actual == secret_vars@.len() && actual > MAX_SECRET_ENV_VARS
+                    }
+                },
+        {
+            if profiles.len() > MAX_OPERATIONAL_ENV_PROFILES {
+                return Err(ChildEnvPolicyError::TooManyProfiles { actual: profiles.len() });
+            }
+            if operational_vars.len() > MAX_OPERATIONAL_ENV_VARS {
+                return Err(ChildEnvPolicyError::TooManyOperationalVars {
+                    actual: operational_vars.len(),
+                });
+            }
+            if secret_vars.len() > MAX_SECRET_ENV_VARS {
+                return Err(ChildEnvPolicyError::TooManySecretVars { actual: secret_vars.len() });
+            }
+            Ok(Self::from_bounded_parts_verified(profiles, operational_vars, secret_vars))
         }
 
         fn try_with_operational_var_verified(
@@ -2020,14 +2036,127 @@ struct ChildEnvPolicyWireRef<'a> {
     secret_vars: &'a [SecretEnvVarName],
 }
 
+fn deserialize_bounded_seq<'de, D, T>(
+    deserializer: D,
+    max: usize,
+    label: &'static str,
+    overflow_error: ChildEnvPolicyError,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct RejectExcessSeqElement {
+        error: ChildEnvPolicyError,
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for RejectExcessSeqElement {
+        type Value = ();
+
+        fn deserialize<D2>(self, _deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            Err(serde::de::Error::custom(self.error))
+        }
+    }
+
+    struct BoundedSeqVisitor<T> {
+        max: usize,
+        label: &'static str,
+        overflow_error: ChildEnvPolicyError,
+        _marker: core::marker::PhantomData<T>,
+    }
+
+    impl<'de, T> serde::de::Visitor<'de> for BoundedSeqVisitor<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a sequence of at most {} {}", self.max, self.label)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let initial_cap = seq.size_hint().unwrap_or(0).min(self.max);
+            let mut items = Vec::with_capacity(initial_cap);
+            loop {
+                if items.len() >= self.max {
+                    let _ = seq
+                        .next_element_seed(RejectExcessSeqElement { error: self.overflow_error })?;
+                    break;
+                }
+                let Some(item) = seq.next_element::<T>()? else {
+                    break;
+                };
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedSeqVisitor {
+        max,
+        label,
+        overflow_error,
+        _marker: core::marker::PhantomData,
+    })
+}
+
+fn deserialize_bounded_profiles<'de, D>(
+    deserializer: D,
+) -> Result<Vec<OperationalEnvProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_seq(
+        deserializer,
+        MAX_OPERATIONAL_ENV_PROFILES,
+        "operational environment profiles",
+        ChildEnvPolicyError::TooManyProfiles { actual: MAX_OPERATIONAL_ENV_PROFILES + 1 },
+    )
+}
+
+fn deserialize_bounded_operational_vars<'de, D>(
+    deserializer: D,
+) -> Result<Vec<OperationalEnvVarName>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_seq(
+        deserializer,
+        MAX_OPERATIONAL_ENV_VARS,
+        "operational environment variables",
+        ChildEnvPolicyError::TooManyOperationalVars { actual: MAX_OPERATIONAL_ENV_VARS + 1 },
+    )
+}
+
+fn deserialize_bounded_secret_vars<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SecretEnvVarName>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_seq(
+        deserializer,
+        MAX_SECRET_ENV_VARS,
+        "secret environment variables",
+        ChildEnvPolicyError::TooManySecretVars { actual: MAX_SECRET_ENV_VARS + 1 },
+    )
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChildEnvPolicyWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_profiles")]
     profiles: Vec<OperationalEnvProfile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_operational_vars")]
     operational_vars: Vec<OperationalEnvVarName>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_secret_vars")]
     secret_vars: Vec<SecretEnvVarName>,
 }
 
@@ -2051,8 +2180,11 @@ impl<'de> serde::Deserialize<'de> for ChildEnvPolicy {
         D: serde::Deserializer<'de>,
     {
         let wire = ChildEnvPolicyWire::deserialize(deserializer)?;
-        Self::try_new(wire.profiles, wire.operational_vars, wire.secret_vars)
-            .map_err(serde::de::Error::custom)
+        Ok(Self::from_bounded_parts_verified(
+            wire.profiles,
+            wire.operational_vars,
+            wire.secret_vars,
+        ))
     }
 }
 

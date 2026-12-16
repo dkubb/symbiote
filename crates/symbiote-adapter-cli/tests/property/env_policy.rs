@@ -267,16 +267,78 @@ mod child_env_policy {
 
             proptest! {
                 #[test]
-                fn round_trips_any_profile_subset(mask in 0u8..8) {
+                fn round_trips_any_profile_subset_and_enforces_streaming_bounds(
+                    mask in 0u8..8,
+                    extra_profiles in 1usize..=4,
+                    extra_ops in 1usize..=4,
+                    extra_secs in 1usize..=4,
+                ) {
                     let mut policy = ChildEnvPolicy::minimal();
                     for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
                         if (mask & (1u8 << idx)) != 0 {
                             policy = policy.with_profile(profile);
                         }
                     }
-                    if let Ok(json) = serde_json::to_string(&policy) {
-                        prop_assert_eq!(serde_json::from_str::<ChildEnvPolicy>(&json).ok(), Some(policy));
+                    let json = serde_json::to_string(&policy);
+                    prop_assert!(json.is_ok());
+                    if let Ok(encoded) = json {
+                        prop_assert_eq!(
+                            serde_json::from_str::<ChildEnvPolicy>(&encoded).ok(),
+                            Some(policy)
+                        );
                     }
+
+                    let mut over_profiles: Vec<serde_json::Value> =
+                        vec![serde_json::json!("network-proxy"); MAX_OPERATIONAL_ENV_PROFILES];
+                    over_profiles.extend(vec![serde_json::json!(123); extra_profiles]);
+                    let prof_err = serde_json::from_str::<ChildEnvPolicy>(
+                        &serde_json::json!({ "profiles": over_profiles }).to_string(),
+                    );
+                    prop_assert!(
+                        prof_err.as_ref().is_err_and(|e| e.to_string().contains("exceeds maximum 3"))
+                    );
+
+                    let mut over_ops: Vec<serde_json::Value> = (0..MAX_OPERATIONAL_ENV_VARS)
+                        .map(|i| serde_json::Value::String(format!("OP_VAR_{i:02}")))
+                        .collect();
+                    over_ops.extend(vec![serde_json::json!(123); extra_ops]);
+                    let op_err = serde_json::from_str::<ChildEnvPolicy>(
+                        &serde_json::json!({ "operational_vars": over_ops }).to_string(),
+                    );
+                    prop_assert!(
+                        op_err.as_ref().is_err_and(|e| e.to_string().contains("exceeds maximum 32"))
+                    );
+
+                    let mut over_secs: Vec<serde_json::Value> = (0..MAX_SECRET_ENV_VARS)
+                        .map(|i| serde_json::Value::String(format!("SEC_KEY_{i:02}")))
+                        .collect();
+                    over_secs.extend(vec![serde_json::json!(123); extra_secs]);
+                    let sec_err = serde_json::from_str::<ChildEnvPolicy>(
+                        &serde_json::json!({ "secret_vars": over_secs }).to_string(),
+                    );
+                    prop_assert!(
+                        sec_err.as_ref().is_err_and(|e| e.to_string().contains("exceeds maximum 16"))
+                    );
+
+                    let bad_profiles = serde_json::from_str::<ChildEnvPolicy>(r#"{"profiles":123}"#);
+                    prop_assert!(
+                        bad_profiles
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("operational environment profiles"))
+                    );
+                    let bad_ops =
+                        serde_json::from_str::<ChildEnvPolicy>(r#"{"operational_vars":123}"#);
+                    prop_assert!(
+                        bad_ops
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("operational environment variables"))
+                    );
+                    let bad_secs = serde_json::from_str::<ChildEnvPolicy>(r#"{"secret_vars":123}"#);
+                    prop_assert!(
+                        bad_secs
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("secret environment variables"))
+                    );
                 }
             }
         }
