@@ -1,11 +1,12 @@
 //! Gate-honest LLVM-cov coverage runner and JSON summary evaluator for `cargo xtask coverage`.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use serde::Deserialize;
 
 pub use crate::domain::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
@@ -357,337 +358,74 @@ fn format_report_with_floor(
     out
 }
 
+#[derive(Debug, Deserialize)]
+struct LlvmCovExportDto {
+    data: Vec<LlvmCovDataDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovDataDto {
+    totals: LlvmCovTotalsDto,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovTotalsDto {
+    regions: LlvmCovAxisDto,
+    functions: LlvmCovAxisDto,
+    lines: LlvmCovAxisDto,
+    branches: LlvmCovAxisDto,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(crate) struct LlvmCovAxisDto {
+    count: u64,
+    covered: u64,
+    notcovered: Option<u64>,
+}
+
+pub(crate) fn parse_axis_dto(
+    raw: LlvmCovAxisDto,
+    axis: CoverageAxis,
+) -> Result<AxisCounts, String> {
+    let key = axis.as_str();
+    match raw.notcovered {
+        Some(notcovered) => {
+            AxisCounts::try_new(raw.count, raw.covered, notcovered).map_err(|err| {
+                format!(
+                    "invalid `{key}` totals (count={}, covered={}, notcovered={notcovered}): {err}",
+                    raw.count, raw.covered,
+                )
+            })
+        }
+        None => AxisCounts::from_count_and_covered(raw.count, raw.covered).ok_or_else(|| {
+            format!(
+                "invalid `{key}` totals: covered ({}) exceeds count ({})",
+                raw.covered, raw.count
+            )
+        }),
+    }
+}
+
 fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
-    let root = JsonParser::new(json).parse_document()?;
-    let root_obj = root
-        .as_object()
-        .ok_or_else(|| "expected JSON object at root of llvm-cov export".to_owned())?;
-    let data = root_obj
-        .get("data")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| "missing `data` array in llvm-cov JSON summary".to_owned())?;
-    if data.is_empty() {
+    let report: LlvmCovExportDto = serde_json::from_str(json)
+        .map_err(|err| format!("failed to parse llvm-cov JSON summary: {err}"))?;
+    if report.data.is_empty() {
         return Err("llvm-cov JSON summary `data` array is empty".to_owned());
     }
 
     let mut combined = CoverageTotals::default();
-    for entry in data {
-        let entry_obj = entry
-            .as_object()
-            .ok_or_else(|| "expected JSON object in llvm-cov `data` entry".to_owned())?;
-        let totals_obj = entry_obj
-            .get("totals")
-            .and_then(JsonValue::as_object)
-            .ok_or_else(|| "missing `totals` object in llvm-cov `data` entry".to_owned())?;
+    for entry in report.data {
         let parsed = CoverageTotals::new(
-            parse_axis(totals_obj, CoverageAxis::Regions)?,
-            parse_axis(totals_obj, CoverageAxis::Functions)?,
-            parse_axis(totals_obj, CoverageAxis::Lines)?,
-            parse_axis(totals_obj, CoverageAxis::Branches)?,
+            parse_axis_dto(entry.totals.regions, CoverageAxis::Regions)?,
+            parse_axis_dto(entry.totals.functions, CoverageAxis::Functions)?,
+            parse_axis_dto(entry.totals.lines, CoverageAxis::Lines)?,
+            parse_axis_dto(entry.totals.branches, CoverageAxis::Branches)?,
         );
         combined = combined
             .checked_add(parsed)
             .ok_or_else(|| "llvm-cov coverage totals overflowed u64".to_owned())?;
     }
     Ok(combined)
-}
-
-fn parse_axis(
-    totals_obj: &BTreeMap<String, JsonValue>,
-    axis: CoverageAxis,
-) -> Result<AxisCounts, String> {
-    let key = axis.as_str();
-    let axis_obj = totals_obj
-        .get(key)
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| format!("missing `{key}` object in llvm-cov `totals`"))?;
-    let count = parse_u64_field(axis_obj, key, "count")?;
-    let covered = parse_u64_field(axis_obj, key, "covered")?;
-    match axis_obj.get("notcovered") {
-        Some(raw) => {
-            let notcovered = raw.as_u64().ok_or_else(|| {
-                format!("invalid non-integer `{key}.notcovered` in llvm-cov JSON")
-            })?;
-            AxisCounts::try_new(count, covered, notcovered).map_err(|err| {
-                format!(
-                    "invalid `{key}` totals (count={count}, covered={covered}, notcovered={notcovered}): {err}"
-                )
-            })
-        }
-        None => AxisCounts::from_count_and_covered(count, covered).ok_or_else(|| {
-            format!("invalid `{key}` totals: covered ({covered}) exceeds count ({count})")
-        }),
-    }
-}
-
-fn parse_u64_field(
-    obj: &BTreeMap<String, JsonValue>,
-    axis: &str,
-    field: &str,
-) -> Result<u64, String> {
-    obj.get(field)
-        .and_then(JsonValue::as_u64)
-        .ok_or_else(|| format!("missing or non-integer `{axis}.{field}` in llvm-cov JSON"))
-}
-
-#[derive(Debug)]
-enum JsonValue {
-    Null,
-    Bool,
-    Int(u64),
-    Float,
-    Str,
-    Array(Vec<Self>),
-    Object(BTreeMap<String, Self>),
-}
-
-impl JsonValue {
-    const fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Int(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[Self]> {
-        match self {
-            Self::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    const fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
-        match self {
-            Self::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    const fn new(src: &'a str) -> Self {
-        Self { src, bytes: src.as_bytes(), pos: 0 }
-    }
-
-    fn parse_document(mut self) -> Result<JsonValue, String> {
-        let value = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!("unexpected trailing content at byte {}", self.pos));
-        }
-        Ok(value)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        let &ch =
-            self.bytes.get(self.pos).ok_or_else(|| "unexpected end of JSON input".to_owned())?;
-        match ch {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
-            b'"' => {
-                drop(self.parse_string()?);
-                Ok(JsonValue::Str)
-            }
-            b't' => self.consume_literal(b"true", JsonValue::Bool),
-            b'f' => self.consume_literal(b"false", JsonValue::Bool),
-            b'n' => self.consume_literal(b"null", JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(format!("unexpected JSON token `{}` at byte {}", ch as char, self.pos)),
-        }
-    }
-
-    fn consume_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(format!("invalid JSON literal at byte {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(format!("expected `:` after object key at byte {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            drop(map.insert(key, val));
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
-                    return Err(format!(
-                        "expected `,` or `}}` in JSON object at byte {}",
-                        self.pos
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(format!("expected `,` or `]` in JSON array at byte {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(format!("expected string at byte {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let &esc = self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| "unterminated string escape in JSON".to_owned())?;
-                match esc {
-                    b'"' | b'\\' | b'/' => {
-                        out.push(esc as char);
-                        self.pos += 1;
-                    }
-                    b'b' => {
-                        out.push('\u{0008}');
-                        self.pos += 1;
-                    }
-                    b'f' => {
-                        out.push('\u{000C}');
-                        self.pos += 1;
-                    }
-                    b'n' => {
-                        out.push('\n');
-                        self.pos += 1;
-                    }
-                    b'r' => {
-                        out.push('\r');
-                        self.pos += 1;
-                    }
-                    b't' => {
-                        out.push('\t');
-                        self.pos += 1;
-                    }
-                    b'u' => {
-                        if self.pos + 5 > self.bytes.len() {
-                            return Err("truncated unicode escape in JSON string".to_owned());
-                        }
-                        self.pos += 5;
-                        out.push('\u{FFFD}');
-                    }
-                    _ => return Err(format!("invalid JSON escape `\\{}`", esc as char)),
-                }
-                continue;
-            }
-            let ch = self.src[self.pos..]
-                .chars()
-                .next()
-                .ok_or_else(|| "unexpected end of UTF-8 string".to_owned())?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        let mut is_float_or_neg = false;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            is_float_or_neg = true;
-            self.pos += 1;
-        }
-        let digits_start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
-        }
-        if self.pos == digits_start {
-            return Err(format!("invalid JSON number at byte {start}"));
-        }
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            is_float_or_neg = true;
-            self.pos += 1;
-            let frac_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            if self.pos == frac_start {
-                return Err(format!("invalid fractional JSON number at byte {start}"));
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            is_float_or_neg = true;
-            self.pos += 1;
-            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                return Err(format!("invalid exponent in JSON number at byte {start}"));
-            }
-        }
-        if is_float_or_neg {
-            return Ok(JsonValue::Float);
-        }
-        let raw = &self.src[start..self.pos];
-        raw.parse::<u64>()
-            .map(JsonValue::Int)
-            .map_err(|err| format!("invalid integer `{raw}` at byte {start}: {err}"))
-    }
 }
 
 #[cfg(test)]

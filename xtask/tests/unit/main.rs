@@ -195,14 +195,48 @@ fn collects_unified_check_features_excluding_verus() {
 
 #[test]
 fn aggregates_dst_coverage_per_production_crate() -> Result<(), String> {
-    let sample = "\
-Filename                                  Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover\n\
-------------------------------------------------------------------------------------------------------------------------------------------------------------\n\
-crates/symbiote-kernel/src/domain.rs          100                20    80.00%          10                 2    80.00%          50                10    80.00%\n\
-symbiote-kernel/src/state.rs                  200                50    75.00%          20                 5    75.00%         150                30    80.00%\n\
-symbiote-sim/src/oracle.rs                    300                 0   100.00%          30                 0   100.00%         200                 0   100.00%\n\
-TOTAL                                         600                70    88.33%          60                 7    88.33%         400                40    90.00%\n";
-    let rows = aggregate_dst_coverage_by_crate(sample);
+    let sample = r#"{
+        "data": [{
+            "files": [
+                {
+                    "filename": "/repo/crates/symbiote-kernel/src/domain.rs",
+                    "summary": {
+                        "regions": {"count": 100, "covered": 80, "notcovered": 20, "percent": 80.0},
+                        "functions": {"count": 10, "covered": 8, "percent": 80.0},
+                        "lines": {"count": 50, "covered": 40, "percent": 80.0},
+                        "branches": {"count": 0, "covered": 0, "notcovered": 0, "percent": 0.0}
+                    }
+                },
+                {
+                    "filename": "symbiote-kernel/src/state.rs",
+                    "summary": {
+                        "regions": {"count": 200, "covered": 150, "notcovered": 50, "percent": 75.0},
+                        "functions": {"count": 20, "covered": 15, "percent": 75.0},
+                        "lines": {"count": 150, "covered": 120, "percent": 80.0}
+                    }
+                },
+                {
+                    "filename": "/repo/crates/symbiote-sim/src/oracle.rs",
+                    "summary": {
+                        "regions": {"count": 300, "covered": 300, "notcovered": 0, "percent": 100.0},
+                        "functions": {"count": 30, "covered": 30, "percent": 100.0},
+                        "lines": {"count": 200, "covered": 200, "percent": 100.0}
+                    }
+                },
+                {
+                    "filename": "/repo/apps/symbiote/src/main.rs",
+                    "summary": {
+                        "regions": {"count": 50, "covered": 25, "notcovered": 25, "percent": 50.0},
+                        "functions": {"count": 5, "covered": 3, "percent": 60.0},
+                        "lines": {"count": 40, "covered": 20, "percent": 50.0}
+                    }
+                }
+            ]
+        }],
+        "type": "llvm.coverage.json.export",
+        "version": "3.1.0"
+    }"#;
+    let rows = aggregate_dst_coverage_by_crate(sample)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "symbiote-kernel");
     assert_eq!(
@@ -216,6 +250,15 @@ TOTAL                                         600                70    88.33%   
     );
     assert_eq!(rows[0].1.axis(super::domain::CoverageAxis::Lines).format_dst_pct(), "80.00%");
     assert_eq!(super::domain::AxisCounts::zero().format_dst_pct(), "100.00%");
+
+    assert!(aggregate_dst_coverage_by_crate("").is_err());
+    assert!(aggregate_dst_coverage_by_crate(r#"{"data":[]}"#).is_err());
+    assert!(
+        aggregate_dst_coverage_by_crate(
+            r#"{"data":[{"files":[{"filename":"crates/symbiote-kernel/src/lib.rs","summary":{"regions":{"count":10,"covered":11,"notcovered":0},"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1}}}]}]}"#
+        )
+        .is_err()
+    );
     Ok(())
 }
 

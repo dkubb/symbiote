@@ -1,11 +1,14 @@
 //! Opt-in DST-only LLVM-cov runner (`cargo xtask dst-cov`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
+use serde::Deserialize;
 
+use crate::coverage::{LlvmCovAxisDto, parse_axis_dto};
 use crate::domain;
 use crate::runner::run_status;
 
@@ -17,40 +20,67 @@ static NEGATIVE_NUMERIC_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^-[0-9]+$").expect("NEGATIVE_NUMERIC_VALUE_RE must compile")
 });
 
-fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, domain::CoverageTotals)> {
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() < 10 {
-        return None;
-    }
-    let path = cols[0];
-    let normalized = path.split("crates/").nth(1).unwrap_or(path);
-    let crate_name = normalized
+#[derive(Debug, Deserialize)]
+struct LlvmCovFilesExportDto {
+    data: Vec<LlvmCovFilesDataDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovFilesDataDto {
+    files: Vec<LlvmCovFileDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovFileDto {
+    filename: String,
+    summary: LlvmCovFileSummaryDto,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovFileSummaryDto {
+    regions: LlvmCovAxisDto,
+    functions: LlvmCovAxisDto,
+    lines: LlvmCovAxisDto,
+}
+
+fn dst_production_crate_name(filename: &str) -> Option<String> {
+    let normalized = filename.replace('\\', "/");
+    let crate_rel = normalized.split("crates/").nth(1).unwrap_or(&normalized);
+    crate_rel
         .split('/')
         .next()
-        .filter(|name| name.starts_with("symbiote-") && *name != "symbiote-sim")?;
-    let counts = domain::CoverageTotals::new(
-        domain::AxisCounts::from_count_and_missed(cols[1].parse().ok()?, cols[2].parse().ok()?)?,
-        domain::AxisCounts::from_count_and_missed(cols[4].parse().ok()?, cols[5].parse().ok()?)?,
-        domain::AxisCounts::from_count_and_missed(cols[7].parse().ok()?, cols[8].parse().ok()?)?,
-        domain::AxisCounts::zero(),
-    );
-    Some((crate_name.to_owned(), counts))
+        .filter(|name| name.starts_with("symbiote-") && *name != "symbiote-sim")
+        .map(str::to_owned)
 }
 
 pub(crate) fn aggregate_dst_coverage_by_crate(
-    summary: &str,
-) -> Vec<(String, domain::CoverageTotals)> {
-    let mut per_crate: std::collections::BTreeMap<String, domain::CoverageTotals> =
-        std::collections::BTreeMap::new();
-    for line in summary.lines() {
-        if let Some((name, counts)) = parse_llvm_cov_summary_line(line) {
-            let entry = per_crate.entry(name).or_default();
-            if let Some(sum) = entry.checked_add(counts) {
-                *entry = sum;
-            }
+    json: &str,
+) -> Result<Vec<(String, domain::CoverageTotals)>, String> {
+    let report: LlvmCovFilesExportDto = serde_json::from_str(json)
+        .map_err(|err| format!("failed to parse DST llvm-cov JSON summary: {err}"))?;
+    if report.data.is_empty() {
+        return Err("DST llvm-cov JSON summary `data` array is empty".to_owned());
+    }
+
+    let mut per_crate: BTreeMap<String, domain::CoverageTotals> = BTreeMap::new();
+    for entry in report.data {
+        for file in entry.files {
+            let Some(name) = dst_production_crate_name(&file.filename) else {
+                continue;
+            };
+            let counts = domain::CoverageTotals::new(
+                parse_axis_dto(file.summary.regions, domain::CoverageAxis::Regions)?,
+                parse_axis_dto(file.summary.functions, domain::CoverageAxis::Functions)?,
+                parse_axis_dto(file.summary.lines, domain::CoverageAxis::Lines)?,
+                domain::AxisCounts::zero(),
+            );
+            let entry_totals = per_crate.entry(name).or_default();
+            *entry_totals = entry_totals
+                .checked_add(counts)
+                .ok_or_else(|| "DST llvm-cov coverage totals overflowed u64".to_owned())?;
         }
     }
-    per_crate.into_iter().collect()
+    Ok(per_crate.into_iter().collect())
 }
 
 fn forbidden_dst_coverage_target_selector(arg: &str) -> Option<&'static str> {
@@ -403,6 +433,7 @@ pub(crate) fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Resul
     let report_args = [
         "llvm-cov",
         "report",
+        "--json",
         "--summary-only",
         "--ignore-filename-regex",
         r"(crates/symbiote-sim/|apps/|tests/|\.tools/)",
@@ -413,22 +444,24 @@ pub(crate) fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Resul
         .args(report_args)
         .output()
         .map_err(|err| format!("failed to spawn `cargo llvm-cov report`: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         eprint!("{stderr}");
         return Err(format!("`cargo llvm-cov report` exited with {}", output.status));
     }
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        format!("`cargo llvm-cov report` emitted non-UTF-8 JSON on stdout: {err}")
+    })?;
 
-    let rows = aggregate_dst_coverage_by_crate(&stdout);
+    let rows = aggregate_dst_coverage_by_crate(&stdout)?;
     let mut total = domain::CoverageTotals::default();
     println!("=== DST-ONLY PRODUCTION COVERAGE (symbiote-sim --test sim_scenarios) ===");
     println!("{:<24} {:>10} {:>10} {:>10}", "Crate", "Regions", "Functions", "Lines");
     println!("{}", "-".repeat(58));
     for (name, counts) in &rows {
-        if let Some(sum) = total.checked_add(*counts) {
-            total = sum;
-        }
+        total = total
+            .checked_add(*counts)
+            .ok_or_else(|| "DST llvm-cov coverage totals overflowed u64".to_owned())?;
         println!(
             "{:<24} {:>10} {:>10} {:>10}",
             name,
