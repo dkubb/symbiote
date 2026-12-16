@@ -2930,18 +2930,26 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 let mut idle_count = 0usize;
                 let mut ticks = 0usize;
-                while !coord.worker().reports.is_empty() {
+                for _ in 0..8 {
+                    if coord.worker().reports.is_empty() {
+                        break;
+                    }
+                    let before_len = coord.worker().reports.len();
                     let outcome = if use_drain_only {
                         coord.tick_drain_only()
                     } else {
                         coord.tick()
                     };
                     ticks += 1;
+                    let expected_after =
+                        before_len.saturating_sub(MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK);
+                    prop_assert_eq!(coord.worker().reports.len(), expected_after);
                     if outcome == Ok(TickOutcome::Idle) {
                         idle_count += 1;
                     }
                     prop_assert_eq!(outcome, Ok(TickOutcome::Completed(expected_tokens.clone())));
                 }
+                prop_assert!(coord.worker().reports.is_empty());
                 prop_assert_eq!(idle_count, 0);
                 prop_assert_eq!(ticks, 3);
             }

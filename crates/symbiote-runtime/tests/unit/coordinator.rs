@@ -9373,14 +9373,22 @@ pub(in crate::coordinator) mod coordinator {
 
                 let mut ticks = 0usize;
                 let mut idle_outcomes = 0usize;
-                while !coord.worker().reports.is_empty() {
+                for _ in 0..8 {
+                    if coord.worker().reports.is_empty() {
+                        break;
+                    }
+                    let before_len = coord.worker().reports.len();
                     let outcome = coord.tick().ok()?;
                     ticks += 1;
+                    let expected_after =
+                        before_len.saturating_sub(MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK);
+                    assert_eq!(coord.worker().reports.len(), expected_after);
                     if outcome == TickOutcome::Idle {
                         idle_outcomes += 1;
                     }
                     assert_eq!(outcome, TickOutcome::Completed(expected_tokens.clone()));
                 }
+                assert!(coord.worker().reports.is_empty());
                 assert_eq!(ticks, 3);
                 assert_eq!(idle_outcomes, 0);
                 assert_eq!(coord.tick(), Ok(TickOutcome::Completed(expected_tokens)));
