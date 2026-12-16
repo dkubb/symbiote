@@ -39,6 +39,22 @@ mod plan_yaml {
         assert!(PlanYaml::try_new(String::new()).is_err());
         assert!(PlanYaml::try_new("a".repeat(MAX_PLAN_YAML_BYTES + 1)).is_err());
     }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::PlanYaml;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<PlanYaml>("123").is_err());
+            }
+        }
+    }
 }
 
 mod task_id {
@@ -63,6 +79,22 @@ mod task_id {
         assert!(TaskId::try_new("bad space".to_owned()).is_err());
         assert!(TaskId::try_new("bad:colon".to_owned()).is_err());
         assert!(TaskId::try_new("caf\u{00e9}".to_owned()).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::TaskId;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskId>("123").is_err());
+            }
+        }
     }
 }
 
@@ -149,6 +181,22 @@ mod task_status {
         assert!(TaskStatus::parse("unknown").is_err());
         assert!(TaskStatus::from_str("unknown").is_err());
     }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::TaskStatus;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskStatus>("123").is_err());
+            }
+        }
+    }
 }
 
 mod plan_filter {
@@ -192,6 +240,22 @@ mod plan_filter {
             );
         }
     }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::PlanFilter;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<PlanFilter>("123").is_err());
+            }
+        }
+    }
 }
 
 mod plan_step_kind {
@@ -220,6 +284,22 @@ mod plan_step_kind {
         assert_eq!(PlanStepKind::verus_parse_bytes(b"other"), None);
         assert!(PlanStepKind::parse("other").is_err());
         assert!(PlanStepKind::from_str("other").is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::PlanStepKind;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<PlanStepKind>("123").is_err());
+            }
+        }
     }
 }
 
@@ -271,5 +351,95 @@ mod plan_task {
                 }
             });
         assert_eq!(built, Some(()));
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_title {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskTitle;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskTitle>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_description {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskDescription;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskDescription>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_branch {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskBranch;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskBranch>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_worktree_path {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskWorktreePath;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskWorktreePath>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_assignee {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskAssignee;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<TaskAssignee>("123").is_err());
+            }
+        }
     }
 }

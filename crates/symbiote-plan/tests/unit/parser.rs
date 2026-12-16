@@ -1912,4 +1912,69 @@ tasks:
             Err(PlanParseError::DuplicateField { line: 6, ref field }) if field == "decision"
         ));
     }
+
+    #[test]
+    fn covers_tab_indentation_doc_marker_comment_and_flow_edge_cases() {
+        // Non-whitespace after `---` is not a doc marker.
+        assert!(matches!(
+            parse_str("---foo\ntasks: []\n"),
+            Err(PlanParseError::YamlSyntax { line: 1, .. })
+        ));
+        // Duplicate top-level `tasks` key.
+        assert!(matches!(
+            parse_str("tasks: []\ntasks: []\n"),
+            Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks"
+        ));
+        // Tab indentation on top-level, trailing content, tasks list, task field, depends_on,
+        // plain scalar continuation, empty scalar lookahead, quoted continuation, flow continuation,
+        // and git_prerequisites.
+        for bad in [
+            "\ttasks: []\n",
+            "tasks: []\n\tfoo: bar\n",
+            "tasks: []\nnot_a_mapping\n",
+            "tasks:\nfoo\n",
+            "tasks:\nfoo:bar\n",
+            "tasks:\n  - id: 'T-1'\n    title: 'A'\n    status: 'pending'\n\t- id: 'T-2'\n",
+            "tasks:\n  - id: 'T-1'\n\ttitle: 'A'\n    status: 'pending'\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on:\n\t- T-0\n",
+            "tasks:\n  - id: T-1\n    title: hello\n\tworld\n    status: pending\n",
+            "tasks:\n  - id: T-1\n    title: A\n    description:\n\tfoo\n    status: pending\n",
+            "tasks:\n  - id: T-1\n    title: \"hello\n\tworld\"\n    status: pending\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [\n\tT-0]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [\n    T-0]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [#foo]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-0#bar]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [&bad]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [a: b]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [] junk\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [\"\\z\"]\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-0\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-0] junk\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n\t- id: T-0\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - \tid: T-0\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: 'T-0'\n\trevision: '0123456789abcdef0123456789abcdef01234567'\n",
+            "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: null\n",
+            "tasks:\n  - id: T-1\n    title: hello\n---\n    status: pending\n",
+            "tasks:\n  - id: T-1\n    title: A\n    description:\n---\n    status: pending\n",
+        ] {
+            assert!(parse_str(bad).is_err(), "expected parse error for:\n{bad}");
+        }
+
+        // Tab after colon is valid YAML whitespace.
+        assert_eq!(parse_str("tasks:\t[]\n").map(|g| g.tasks().len()), Ok(0));
+
+        // `#` not preceded by whitespace is part of plain scalar, not a comment;
+        // trailing tab before single-quoted line break is trimmed.
+        let parsed = parse_str(
+            "tasks:\n  - id: T-1\n    title: foo#bar\n    description: 'hello\t\n      world'\n    status: pending\n",
+        );
+        assert_eq!(parsed.as_ref().map(|g| g.tasks()[0].title().as_str()), Ok("foo#bar"));
+        assert_eq!(
+            parsed
+                .as_ref()
+                .ok()
+                .and_then(|g| g.tasks()[0].description().map(TaskDescription::as_str)),
+            Some("hello world")
+        );
+    }
 }

@@ -292,6 +292,15 @@ mod arb_task_graph {
         }
         assert_eq!(supported, legal);
 
+        let short_mask_graph = super::super::build_proptest_task_graph(
+            &[TaskStatus::Pending, TaskStatus::Pending],
+            &[],
+            &[0, 15],
+            false,
+        )
+        .ok_or("two-task generator with empty edge_mask must succeed")?;
+        assert_eq!(short_mask_graph.tasks().len(), 2);
+
         let strategy = super::super::arb_task_graph(1);
         let mut runner = TestRunner::deterministic();
         let mut sampled = BTreeSet::new();
@@ -307,5 +316,23 @@ mod arb_task_graph {
         }
         assert_eq!(sampled, legal);
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+mod task_graph {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::TaskGraph;
+
+            #[test]
+            fn rejects_non_object_wire_values() {
+                assert!(serde_json::from_str::<TaskGraph>("123").is_err());
+            }
+        }
     }
 }

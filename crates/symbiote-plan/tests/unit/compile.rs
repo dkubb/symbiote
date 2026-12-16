@@ -579,3 +579,59 @@ mod task_binding {
         Ok(())
     }
 }
+
+mod compile_plan {
+    use super::*;
+
+    #[test]
+    fn propagates_transition_petri_net_and_workflow_errors_during_assembly() -> TestResult {
+        use super::super::{allocate_places, analyze_subgraph, assemble_compiled_plan};
+
+        let parallel = TaskGraph::try_new(vec![
+            make_task("T-1", TaskStatus::Pending, &[])?,
+            make_task("T-2", TaskStatus::Pending, &[])?,
+        ])?;
+        let layout = analyze_subgraph(&parallel, PlanFilter::All)?;
+
+        let mut bad_fork = allocate_places(&layout);
+        bad_fork.fork_outputs = vec![bad_fork.entry; MAX_OUTPUT_PLACES + 1];
+        assert!(matches!(
+            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_fork),
+            Err(CompileError::Transition(_))
+        ));
+
+        let mut bad_join = allocate_places(&layout);
+        bad_join.join_inputs.clear();
+        assert!(matches!(
+            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_join),
+            Err(CompileError::Transition(_))
+        ));
+
+        let mut bad_places = allocate_places(&layout);
+        bad_places.places.clear();
+        assert!(matches!(
+            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_places),
+            Err(CompileError::PetriNet(_))
+        ));
+
+        let mut bad_wf = allocate_places(&layout);
+        bad_wf.exit = bad_wf.entry;
+        assert!(matches!(
+            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_wf),
+            Err(CompileError::WorkflowNet(_))
+        ));
+
+        let chain = TaskGraph::try_new(vec![
+            make_task("T-1", TaskStatus::Pending, &[])?,
+            make_task("T-2", TaskStatus::Pending, &["T-1"])?,
+        ])?;
+        let chain_layout = analyze_subgraph(&chain, PlanFilter::All)?;
+        let mut bad_task = allocate_places(&chain_layout);
+        bad_task.edge_places.clear();
+        assert!(matches!(
+            assemble_compiled_plan(PlanFilter::All, &chain, &chain_layout, bad_task),
+            Err(CompileError::Transition(_))
+        ));
+        Ok(())
+    }
+}
