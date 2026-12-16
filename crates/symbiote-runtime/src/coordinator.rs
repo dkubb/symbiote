@@ -2112,17 +2112,21 @@ fn build_accepted_report_metadata<Item: Hash>(
     }
 }
 
+type DeriveEffectiveInputFn<'a, Item> =
+    &'a dyn Fn(
+        JobId,
+        &ContextStore<Item>,
+    ) -> Result<symbiote_context::EffectiveInput<CapabilityId, Item>, KernelError>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal recovery helper matching persisted JobSucceeded/ValidationRejected facts"
 )]
-fn is_succeeded_report_already_persisted<
-    Item: Clone + Eq + Hash + ContextItemBytes,
-    S: EventLogStore,
-    P: PatternCatalog<CapabilityId, GuardTag>,
->(
-    persisted: &PersistedState<S>,
-    catalog: &P,
+fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBytes>(
+    view: ExecutionView<'_>,
+    lookup_metadata: &dyn Fn(EventId) -> Option<AcceptedReportMetadata>,
+    resolve_proposal: &dyn Fn(&ExpansionProposal) -> Option<WorkflowNet<CapabilityId, GuardTag>>,
+    derive_input: DeriveEffectiveInputFn<'_, Item>,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     report_digest: WorkerReportDigest,
@@ -2131,14 +2135,10 @@ fn is_succeeded_report_already_persisted<
     context_delta: &[Item],
     expansion: Option<&ExpansionProposal>,
 ) -> bool {
-    let accepted = persisted.view().event_log().accepted();
+    let accepted = view.event_log().accepted();
     let expected_identity = ExpansionProposalIdentity::from_proposal(expansion);
-    let recorded_metadata = |ev_id: EventId| {
-        persisted
-            .store()
-            .accepted_report_metadata(ev_id)
-            .or_else(|| in_memory_metadata.get(&ev_id).cloned())
-    };
+    let recorded_metadata =
+        |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
     accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
         Fact::JobSucceeded {
             job: persisted_job,
@@ -2162,14 +2162,14 @@ fn is_succeeded_report_already_persisted<
             let expansion_matches = match (expansion, proposed_expansion) {
                 (None, None) => true,
                 (Some(proposal), Some(persisted_wf)) => {
-                    proposal.resolve(catalog).as_ref() == Some(persisted_wf)
+                    resolve_proposal(proposal).as_ref() == Some(persisted_wf)
                 }
                 _ => false,
             };
             if !expansion_matches {
                 return false;
             }
-            let Ok(input) = persisted.derive_effective_input(job, contexts) else {
+            let Ok(input) = derive_input(job, contexts) else {
                 return false;
             };
             let Ok(expected_ctx) = input.context().extend_checked_bytes(context_delta) else {
@@ -2188,8 +2188,8 @@ fn is_succeeded_report_already_persisted<
                     && meta.succeeded_outcome == Some(outcome)
                     && meta.report_digest == Some(report_digest);
             }
-            let missing_pattern = expansion.is_some_and(|p| p.resolve(catalog).is_none());
-            let context_overflow = match persisted.derive_effective_input(job, contexts) {
+            let missing_pattern = expansion.is_some_and(|p| resolve_proposal(p).is_none());
+            let context_overflow = match derive_input(job, contexts) {
                 Ok(input) => input.context().extend_checked_bytes(context_delta).is_err(),
                 Err(KernelError::Context(
                     ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
@@ -2214,15 +2214,36 @@ fn is_unacknowledged_report_already_persisted<
     requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
-    let view = persisted.view();
+    is_unacknowledged_report_already_persisted_dyn(
+        persisted.view(),
+        &|ev_id| persisted.store().accepted_report_metadata(ev_id),
+        &|proposal| proposal.resolve(catalog),
+        &|job, ctxs| persisted.derive_effective_input(job, ctxs),
+        contexts,
+        in_memory_metadata,
+        requires_cancel_token,
+        report,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recovery helper dispatches report variants without S/P monomorphization"
+)]
+fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + ContextItemBytes>(
+    view: ExecutionView<'_>,
+    lookup_metadata: &dyn Fn(EventId) -> Option<AcceptedReportMetadata>,
+    resolve_proposal: &dyn Fn(&ExpansionProposal) -> Option<WorkflowNet<CapabilityId, GuardTag>>,
+    derive_input: DeriveEffectiveInputFn<'_, Item>,
+    contexts: &ContextStore<Item>,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    requires_cancel_token: bool,
+    report: &WorkerReport<Item>,
+) -> bool {
     let accepted = view.event_log().accepted();
     let report_digest = compute_worker_report_digest(report);
-    let recorded_metadata = |ev_id: EventId| {
-        persisted
-            .store()
-            .accepted_report_metadata(ev_id)
-            .or_else(|| in_memory_metadata.get(&ev_id).cloned())
-    };
+    let recorded_metadata =
+        |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
     match report {
         WorkerReport::CancelAcknowledged { job } => !requires_cancel_token
             && accepted.iter().any(
@@ -2236,8 +2257,10 @@ fn is_unacknowledged_report_already_persisted<
             ),
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             is_succeeded_report_already_persisted(
-                persisted,
-                catalog,
+                view,
+                lookup_metadata,
+                resolve_proposal,
+                derive_input,
                 contexts,
                 in_memory_metadata,
                 report_digest,
@@ -2281,10 +2304,7 @@ fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerRep
     let WorkerReport::LateNotification { job, .. } = report else {
         return false;
     };
-    let Some(record) = view.job(*job) else {
-        return false;
-    };
-    let Some(count) = view.late_notification_count(*job) else {
+    let Some((record, count)) = view.job(*job).zip(view.late_notification_count(*job)) else {
         return false;
     };
     matches!(record.phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)

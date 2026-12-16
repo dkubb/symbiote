@@ -157,7 +157,11 @@ impl FileEventLogStore {
     /// Returns [`StoreError::Backend`] when `dir` is invalid, another active
     /// writer holds the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_path(dir.as_ref())
+    }
+
+    fn open_path(dir: &Path) -> Result<Self, StoreError> {
+        let dir = dir.to_path_buf();
         ensure_session_dir(&dir)?;
         let canonical_dir = canonicalize_session_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
@@ -245,7 +249,12 @@ impl FileEventLogStore {
     pub fn load_snapshot_readonly_with_health(
         dir: impl AsRef<Path>,
     ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
-        let dir = dir.as_ref();
+        Self::load_snapshot_readonly_with_health_path(dir.as_ref())
+    }
+
+    fn load_snapshot_readonly_with_health_path(
+        dir: &Path,
+    ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
         let file = File::open(&path)
@@ -536,7 +545,11 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     /// Returns [`StoreError::Backend`] when `dir` is invalid, another writer holds
     /// the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, ContextStore<Item>), StoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_path(dir.as_ref())
+    }
+
+    fn open_path(dir: &Path) -> Result<(Self, ContextStore<Item>), StoreError> {
+        let dir = dir.to_path_buf();
         ensure_session_dir(&dir)?;
         let canonical_dir = canonicalize_session_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
@@ -627,7 +640,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     pub fn load_readonly_with_health(
         dir: impl AsRef<Path>,
     ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
-        let dir = dir.as_ref();
+        Self::load_readonly_with_health_path(dir.as_ref())
+    }
+
+    fn load_readonly_with_health_path(
+        dir: &Path,
+    ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let file = match File::open(&path) {
@@ -873,7 +891,11 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or
     /// validated.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let (log, store) = FileContextLog::<Item>::open(dir)?;
+        Self::open_path(dir.as_ref())
+    }
+
+    fn open_path(dir: &Path) -> Result<Self, StoreError> {
+        let (log, store) = FileContextLog::<Item>::open_path(dir)?;
         Ok(Self { log, store })
     }
 }
@@ -960,6 +982,17 @@ impl<Item> DurableContextStore<Item> {
     }
 }
 
+struct ReplayedExistingSessionLogs<Item> {
+    canonical_dir: PathBuf,
+    dir_anchor: DirAnchor,
+    event_path: PathBuf,
+    context_path: PathBuf,
+    event_existing: Option<LockedFile>,
+    context_existing: Option<LockedFile>,
+    replayed_events: ReplayedLog,
+    replayed_contexts: ReplayedContextLog<Item>,
+}
+
 struct PreparedSessionLogs<Item> {
     canonical_dir: PathBuf,
     dir_anchor: DirAnchor,
@@ -1018,7 +1051,11 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError::Backend`] when `dir` is empty or cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_path(dir.as_ref())
+    }
+
+    fn open_path(dir: &Path) -> Result<Self, StoreError> {
+        let dir = dir.to_path_buf();
         ensure_session_dir(&dir)?;
         Ok(Self { dir })
     }
@@ -1030,7 +1067,11 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError::Backend`] when `dir` is empty, does not exist, or is not a directory.
     pub fn open_readonly(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_readonly_path(dir.as_ref())
+    }
+
+    fn open_readonly_path(dir: &Path) -> Result<Self, StoreError> {
+        let dir = dir.to_path_buf();
         ensure_existing_session_dir(&dir)?;
         Ok(Self { dir })
     }
@@ -1346,22 +1387,14 @@ impl SessionPersistence {
         .map(PreparedSessionLogs::into_stores)
     }
 
-    fn prepare_session_logs_with_hook_and_ops_dyn<Item, E, F>(
+    fn open_and_replay_existing_session_logs<Item>(
         &self,
-        guard: F,
-        before_context_create: &mut dyn FnMut(&Path),
-        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
-        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
-    ) -> Result<PreparedSessionLogs<Item>, E>
+    ) -> Result<ReplayedExistingSessionLogs<Item>, StoreError>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
-        E: From<StoreError>,
-        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
     {
-        ensure_session_dir(&self.dir).map_err(E::from)?;
-        let (canonical_dir, dir_anchor) =
-            canonicalize_and_anchor_dir(&self.dir).map_err(E::from)?;
+        ensure_session_dir(&self.dir)?;
+        let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&self.dir)?;
         let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
         let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
 
@@ -1371,16 +1404,14 @@ impl SessionPersistence {
             &event_path,
             "open event log",
             &mut || {},
-        )
-        .map_err(E::from)?;
+        )?;
         let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
             &dir_anchor,
             &canonical_dir,
             &context_path,
             "open context log",
             &mut || {},
-        )
-        .map_err(E::from)?;
+        )?;
 
         let replayed_events = match &event_existing {
             Some(file) => parse_event_log_reader_with_policy(
@@ -1392,8 +1423,7 @@ impl SessionPersistence {
                     rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
                 },
                 TrailingLinePolicy::IgnoreIncomplete,
-            )
-            .map_err(E::from)?,
+            )?,
             None => ReplayedLog::empty(),
         };
         let replayed_contexts = match &context_existing {
@@ -1404,22 +1434,45 @@ impl SessionPersistence {
                 MAX_CONTEXT_LOG_ENTRIES,
                 MAX_CONTEXT_LOG_LINES,
                 TrailingLinePolicy::IgnoreIncomplete,
-            )
-            .map_err(E::from)?,
+            )?,
             None => ReplayedContextLog::empty(),
         };
 
-        let snapshot = EventLogSnapshot {
-            accepted: replayed_events.causal_log.accepted().to_vec(),
-            rejected: replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
-        };
-        guard(&canonical_dir, &snapshot, &replayed_contexts.store)?;
-        dir_anchor.ensure_matches(&canonical_dir).map_err(E::from)?;
+        Ok(ReplayedExistingSessionLogs {
+            canonical_dir,
+            dir_anchor,
+            event_path,
+            context_path,
+            event_existing,
+            context_existing,
+            replayed_events,
+            replayed_contexts,
+        })
+    }
+
+    fn materialize_prepared_session_logs<Item>(
+        replayed: ReplayedExistingSessionLogs<Item>,
+        before_context_create: &mut dyn FnMut(&Path),
+        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<PreparedSessionLogs<Item>, StoreError> {
+        let ReplayedExistingSessionLogs {
+            canonical_dir,
+            dir_anchor,
+            event_path,
+            context_path,
+            event_existing,
+            context_existing,
+            replayed_events,
+            replayed_contexts,
+        } = replayed;
+        dir_anchor.ensure_matches(&canonical_dir)?;
         if let Some(ref file) = event_existing {
-            ensure_locked_file_still_at_path(file.as_file(), &event_path).map_err(E::from)?;
+            ensure_locked_file_still_at_path(file.as_file(), &event_path)?;
         }
         if let Some(ref file) = context_existing {
-            ensure_locked_file_still_at_path(file.as_file(), &context_path).map_err(E::from)?;
+            ensure_locked_file_still_at_path(file.as_file(), &context_path)?;
         }
 
         let spec = PairMaterializeSpec {
@@ -1444,8 +1497,7 @@ impl SessionPersistence {
             sync_dir,
             truncate,
             remove,
-        )
-        .map_err(E::from)?;
+        )?;
 
         Ok(PreparedSessionLogs {
             canonical_dir,
@@ -1456,6 +1508,35 @@ impl SessionPersistence {
             replayed_events,
             replayed_contexts,
         })
+    }
+
+    fn prepare_session_logs_with_hook_and_ops_dyn<Item, E, F>(
+        &self,
+        guard: F,
+        before_context_create: &mut dyn FnMut(&Path),
+        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<PreparedSessionLogs<Item>, E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError>,
+        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+    {
+        let replayed = self.open_and_replay_existing_session_logs::<Item>().map_err(E::from)?;
+        let snapshot = EventLogSnapshot {
+            accepted: replayed.replayed_events.causal_log.accepted().to_vec(),
+            rejected: replayed.replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
+        };
+        guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)?;
+        Self::materialize_prepared_session_logs(
+            replayed,
+            before_context_create,
+            sync_dir,
+            truncate,
+            remove,
+        )
+        .map_err(E::from)
     }
 
     /// Open and replay the session's coupled [`DurableContextStore`] owning both
