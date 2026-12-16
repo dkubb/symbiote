@@ -4086,7 +4086,7 @@ tasks:
             let out = execute_plan_with_spawner(
                 &good_opts,
                 ThreadedProcessSpawner::new(fake),
-                |_| {},
+                std::thread::sleep,
                 |_| {},
             )
             .ok()?;
@@ -4367,7 +4367,7 @@ tasks:
             let out = execute_plan_with_spawner(
                 &run_opts,
                 ThreadedProcessSpawner::new(fake),
-                |_| {},
+                std::thread::sleep,
                 |_| {},
             )
             .ok()?;

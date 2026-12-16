@@ -3300,16 +3300,19 @@ fn verify_v0_and_v1_plan_bindings_resume_and_status(
     ok_ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, agy_ok, Vec::new()));
     let resumed = execute_plan_with_spawner_and_clock(
         resume_opts,
-        ThreadedProcessSpawner::new(StdProcessRunner::with_clock_control_and_timeout(
+        StdProcessRunner::with_clock_control_and_timeout(
             Arc::clone(&clock),
             ok_ctrl,
             CliTimeoutSecs::const_new::<30>(),
-        )),
+        ),
         clock,
         |_| {},
         |_| {},
     );
-    assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))));
+    assert!(
+        matches!(resumed, Ok(PlanExecutionOutput::Executed(_))),
+        "expected v0 plan_bindings resume to execute cleanly, got {resumed:?}"
+    );
 
     let mut v1_fixture: Value =
         serde_json::from_slice(include_bytes!("../fixtures/plan_bindings_v1.json")).ok()?;
