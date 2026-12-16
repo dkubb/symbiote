@@ -150,8 +150,8 @@ background (`daas`: seek perspectives that challenge shared assumptions):
     1. **Defect already on `main`**: keep the tracked `Fix` task in `plan.yaml`
        and repair it in its own atomic commit.
     1. **Recurring pattern or taste distinction**: record it in `plan.yaml` as
-       a candidate preference, `xtask verify` check, or `dylint` lint for the
-       next `T-RATCHET-*` task.
+       a candidate preference, `xtask verify` check, `ast-grep` rule, or Clippy
+       lint for the next `T-RATCHET-*` task.
 
 ## 6. Recording engineering preferences (`spec/PREFERENCES.md`)
 
@@ -166,7 +166,7 @@ in chat history:
        what good property it preserves.
     1. **Revisit when** — concrete evidence or changed condition that would
        justify revising or retiring the preference.
-    1. **Enforcement owner & status** — `prose/rubric`, `clippy`, `dylint`,
+    1. **Enforcement owner & status** — `prose/rubric`, `clippy`, `ast-grep`,
        `xtask verify`, `type`, or `test/proof`, tagged explicitly as active or
        `planned (<TASK-ID>)`.
 - Carry the same **constraint provenance** (`origin_task`, `enforcement_owner`,
@@ -179,7 +179,7 @@ in chat history:
 - Treat personal preference as the final tiebreaker only after stating
   alternatives, criteria, and evidence.
 
-## 7. Automating lints: Clippy to the max and `dylint`
+## 7. Automating lints: Clippy to the max, `xtask verify`, and `ast-grep`
 
 Move mechanical preferences and recurring review corrections out of prompt text
 into deterministic lints as soon as they earn their cost:
@@ -197,33 +197,32 @@ into deterministic lints as soon as they earn their cost:
   with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
   in production code or tests to evade `clippy::unwrap_used` or mask invalid
   state. Propagate errors with `?` or fail loudly, and graduate recurring
-  patterns into `cargo xtask verify` and `dylint` checks.
+  patterns into `cargo xtask verify` and `ast-grep` checks.
 - **Prefer compiler-enforced boundaries over custom AST scanners**: before
   writing a new `syn` or text scanner in `xtask`, check whether Rust module
   visibility, a sealed constructor token, a `verin` type, or a built-in Clippy
   lint can reject the violation at compile time with less maintenance mass.
-- **Graduate custom preferences into `dylint`**: when a ratified preference or
-  domain-specific invariant cannot be expressed cleanly via Rust types or
-  built-in Clippy lints, implement it as a custom `dylint` lint.
-- **Auto-fix before failing**: whenever a `dylint` or Clippy lint has a safe,
-  semantics-preserving repair, implement it with a machine-applicable
-  suggestion (`Applicability::MachineApplicable` for `cargo dylint --fix` /
-  `cargo clippy --fix`) and run auto-fix deterministically before escalating to
-  the model. Verify the auto-fixed diff through normal gates. When a safe
-  auto-fix is not possible, fail the lint with a clear diagnostic explaining
-  the violated rule and expected fix.
-- **Staged adoption (for every new Clippy or `dylint` lint)**:
-    1. Run the candidate lint in **advisory** mode across the whole codebase to
+- **Graduate custom preferences into `xtask verify` or `ast-grep`**: when a
+  ratified preference or domain-specific invariant cannot be expressed cleanly
+  via Rust types or built-in Clippy lints, implement it as a
+  `cargo xtask verify` check or an `ast-grep` rule in
+  `cargo xtask primitive-audit`.
+- **Auto-fix before failing**: whenever a Clippy lint has a safe,
+  semantics-preserving repair, run `cargo clippy --fix` deterministically before
+  escalating to the model and verify the auto-fixed diff through normal gates.
+  When a safe auto-fix is not possible, fail the lint or check with a clear
+  diagnostic explaining the violated rule and expected fix.
+- **Staged adoption (for every new Clippy lint or `xtask verify` check)**:
+    1. Run the candidate rule in **advisory** mode across the whole codebase to
        calibrate false positives and true boundaries.
     1. Backtest it against the historical defective or unwanted code state where
        feasible to prove it catches the target pattern.
     1. Fix existing violations (or record an explicit finite allow-list).
-    1. Enable the lint as **blocking** across the whole codebase in its own
+    1. Enable the rule as **blocking** across the whole codebase in its own
        atomic commit, separate from product feature work.
-- **Keep verification tiered and pinned**: pin explicit Rust and `dylint`
-  toolchain/crate versions (never `latest`), keep the everyday dev check loop
-  fast, and wire heavier custom lint builds cleanly into bounded verification
-  gates.
+- **Keep verification tiered and pinned**: pin explicit Rust and tool versions
+  (never `latest`), keep the everyday dev check loop fast, and wire heavier
+  checks cleanly into bounded verification gates.
 
 ## 8. Verify every artifact class
 
@@ -285,8 +284,8 @@ Treat every friction point, repeated correction, or escaped defect as empirical
 input to the SDLC itself:
 
 1. **Capture during work (durable, non-blocking)**: workers log friction,
-   exposed preferences, and candidate Clippy/`dylint` rules in section 5 of
-   their handoff (or explicitly record `none observed`) without stopping
+   exposed preferences, and candidate Clippy/`xtask verify` rules in section 5
+   of their handoff (or explicitly record `none observed`) without stopping
    bounded product work (unless a verification failure triggers stop-the-line).
    Persist non-empty candidates into `plan.yaml` follow-up notes or tasks so
    they survive ephemeral worker chat.
@@ -298,8 +297,8 @@ input to the SDLC itself:
 1. **Validate with a historical worktree backtest**: after any bug is found and
    fixed (per `surface-hardening` and `daas`), ask what earlier detection
    technique (DST generator/fault/oracle, unit or property test strategy, Verus
-   law, `xtask verify`, `ast-grep`, Clippy, or `dylint`) could have caught that
-   class of failure before it escaped, then test the hypothesis empirically:
+   law, `xtask verify`, `ast-grep`, or Clippy) could have caught that class of
+   failure before it escaped, then test the hypothesis empirically:
     1. Create a temporary detached Git worktree at the commit immediately prior
        to the fix (`git worktree add --detach <tmp-wt> <fix-commit>~1`), before
        the new regression test and fix existed.
@@ -323,7 +322,7 @@ input to the SDLC itself:
    existing bug to fail compilation, land the tighter type and the fix together
    in one atomic commit rather than adding an ad-hoc runtime check.
 1. **Promote to the narrowest durable owner** (strongest practical layer first):
-    1. Compiler/type constraint, built-in Clippy lint, or custom `dylint` lint
+    1. Compiler/type constraint, built-in Clippy lint, or `xtask verify` check
        (moves mechanical checking out of prompt text).
     1. Automated test, property test, mutation ratchet, or Lean invariant.
     1. Focused method skill (`data-modelling`, `atomic-changes`, etc.) or
