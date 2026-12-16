@@ -18,12 +18,21 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
-/// Checked-in 4-axis coverage regression floor pinned to the `d1766bcb`
-/// production-only CI measurement (`T-TEST-COVERAGE-100-BURNDOWN`).
+/// Checked-in 4-axis workspace coverage regression floor ratcheted after
+/// Wave 7c (`516ceeac` production-only measurement: 711 regions, 26 functions,
+/// 293 lines, 58 branches missed, with modest headroom for Linux-only `cfg`
+/// branches on CI; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(2_883, 290, 2_120, 863);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(740, 30, 310, 65);
+
+/// Checked-in 4-axis standalone `xtask` coverage regression floor pinned to the
+/// `477308cd` baseline (3,361 regions, 304 functions, 2,470 lines, 1,202
+/// branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward whenever `xtask` coverage improves.
+pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
+    CoverageFloor::from_limits(3_450, 315, 2_550, 1_240);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSpec {
@@ -35,6 +44,11 @@ struct CommandSpec {
 #[cfg(test)]
 fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
     build_command_specs_with(OsStr::new("cargo"), toolchain, &[])
+}
+
+#[cfg(test)]
+fn build_xtask_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
+    build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, &[])
 }
 
 fn build_command_specs_with(
@@ -70,6 +84,53 @@ fn build_command_specs_with(
         args: vec![
             OsString::from("llvm-cov"),
             OsString::from("report"),
+            OsString::from("--json"),
+            OsString::from("--summary-only"),
+        ],
+        envs,
+    };
+    (clean, test_run, report)
+}
+
+fn build_xtask_command_specs_with(
+    cargo_program: &OsStr,
+    toolchain: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> (CommandSpec, CommandSpec, CommandSpec) {
+    let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
+    envs.extend(extra_envs.iter().cloned());
+    let clean = CommandSpec {
+        program: cargo_program.to_os_string(),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("clean"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
+        ],
+        envs: envs.clone(),
+    };
+    let test_run = CommandSpec {
+        program: cargo_program.to_os_string(),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("nextest"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
+            OsString::from("--config-file"),
+            OsString::from(".config/nextest.toml"),
+            OsString::from("--all-targets"),
+            OsString::from("--branch"),
+            OsString::from("--no-report"),
+        ],
+        envs: envs.clone(),
+    };
+    let report = CommandSpec {
+        program: cargo_program.to_os_string(),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("report"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
             OsString::from("--json"),
             OsString::from("--summary-only"),
         ],
@@ -174,7 +235,34 @@ fn run_with_cargo(
     let totals = parse_llvm_cov_totals(&json)?;
     out.write_all(format_report(totals, mode, &toolchain).as_bytes())
         .map_err(|err| format!("failed to write coverage report: {err}"))?;
-    evaluate_gate(totals, mode)
+    let workspace_gate = evaluate_gate(totals, mode);
+
+    let xtask_gate = if repo_root.join("xtask/Cargo.toml").is_file() {
+        let (x_clean, x_test, x_report) =
+            build_xtask_command_specs_with(cargo_program, toolchain.as_str(), extra_envs);
+        run_command_spec(repo_root, &x_clean)?;
+        run_command_spec(repo_root, &x_test)?;
+        let x_json = run_command_stdout(repo_root, &x_report)?;
+        let x_totals = parse_llvm_cov_totals(&x_json)?;
+        out.write_all(
+            format_report_for(
+                "XTASK COVERAGE SUMMARY",
+                "XTASK_COVERAGE_FLOOR",
+                x_totals,
+                mode,
+                &toolchain,
+                XTASK_COVERAGE_FLOOR,
+            )
+            .as_bytes(),
+        )
+        .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
+        evaluate_gate_for("xtask", "XTASK_COVERAGE_FLOOR", x_totals, mode, XTASK_COVERAGE_FLOOR)
+    } else {
+        Ok(())
+    };
+
+    workspace_gate?;
+    xtask_gate
 }
 
 fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<CoverageToolchain, String> {
@@ -220,6 +308,16 @@ fn evaluate_gate_with_floor(
     mode: CoverageMode,
     floor: CoverageFloor,
 ) -> Result<(), String> {
+    evaluate_gate_for("workspace", "WORKSPACE_COVERAGE_FLOOR", totals, mode, floor)
+}
+
+fn evaluate_gate_for(
+    scope_label: &str,
+    floor_const_name: &str,
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    floor: CoverageFloor,
+) -> Result<(), String> {
     if !totals.is_non_vacuous() {
         let mut vacuous = Vec::new();
         for &kind in CoverageAxis::members() {
@@ -228,7 +326,7 @@ fn evaluate_gate_with_floor(
             }
         }
         return Err(format!(
-            "coverage gate failed: vacuous zero-count axis detected ({}); ensure a nightly toolchain supporting `--branch` is active via `{COVERAGE_TOOLCHAIN_ENV}`",
+            "{scope_label} coverage gate failed: vacuous zero-count axis detected ({}); ensure a nightly toolchain supporting `--branch` is active via `{COVERAGE_TOOLCHAIN_ENV}`",
             vacuous.join(", ")
         ));
     }
@@ -254,7 +352,7 @@ fn evaluate_gate_with_floor(
                 }
             }
             Err(format!(
-                "coverage floor gate failed (ratchet `WORKSPACE_COVERAGE_FLOOR` down when missed counts drop below the floor; pass `--report-only` for inspection): {}",
+                "{scope_label} coverage floor gate failed (ratchet `{floor_const_name}` down when missed counts drop below the floor; pass `--report-only` for inspection): {}",
                 regressed.join(", ")
             ))
         }
@@ -276,7 +374,7 @@ fn evaluate_gate_with_floor(
                 }
             }
             Err(format!(
-                "coverage gate failed (pass `--floor` for regression gating or `--report-only` for baseline inspection): {}",
+                "{scope_label} coverage gate failed (pass `--floor` for regression gating or `--report-only` for baseline inspection): {}",
                 failed.join(", ")
             ))
         }
@@ -297,13 +395,27 @@ fn format_report_with_floor(
     toolchain: &CoverageToolchain,
     floor: CoverageFloor,
 ) -> String {
+    format_report_for(
+        "WORKSPACE COVERAGE SUMMARY",
+        "WORKSPACE_COVERAGE_FLOOR",
+        totals,
+        mode,
+        toolchain,
+        floor,
+    )
+}
+
+fn format_report_for(
+    title: &str,
+    floor_const_name: &str,
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    toolchain: &CoverageToolchain,
+    floor: CoverageFloor,
+) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "=== WORKSPACE COVERAGE SUMMARY (mode={}, toolchain={}) ===",
-        mode.as_str(),
-        toolchain.as_str(),
-    );
+    let _ =
+        writeln!(out, "=== {title} (mode={}, toolchain={}) ===", mode.as_str(), toolchain.as_str());
     if mode == CoverageMode::Floor {
         let _ = writeln!(
             out,
@@ -328,7 +440,7 @@ fn format_report_with_floor(
         if floor.can_ratchet(totals) {
             let _ = writeln!(
                 out,
-                "note: missed counts dropped below floor (regions={}, functions={}, lines={}, branches={}); ratchet `WORKSPACE_COVERAGE_FLOOR` down in `xtask/src/coverage.rs`.",
+                "note: missed counts dropped below floor (regions={}, functions={}, lines={}, branches={}); ratchet `{floor_const_name}` down in `xtask/src/coverage.rs`.",
                 totals.axis(CoverageAxis::Regions).missed_count(),
                 totals.axis(CoverageAxis::Functions).missed_count(),
                 totals.axis(CoverageAxis::Lines).missed_count(),

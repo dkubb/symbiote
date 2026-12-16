@@ -2,9 +2,10 @@ use std::ffi::{OsStr, OsString};
 
 use super::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
-    DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR, build_command_specs,
-    decode_report_stdout, evaluate_gate, evaluate_gate_with_floor, format_report,
-    format_report_with_floor, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
+    DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR,
+    build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
+    evaluate_gate_with_floor, format_report, format_report_with_floor, parse_llvm_cov_totals,
+    parse_mode, resolve_coverage_toolchain,
 };
 
 fn sample_json(
@@ -55,11 +56,55 @@ fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
 }
 
 #[test]
-fn workspace_coverage_floor_pins_d1766bcb_baseline_limits() {
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 2_883);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 290);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_120);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 863);
+fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 740);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 30);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 310);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 65);
+
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 3_450);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 315);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_550);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 1_240);
+}
+
+#[test]
+fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
+    let (clean, test_run, report) = build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN);
+    assert_eq!(
+        clean.args,
+        vec![
+            OsString::from("llvm-cov"),
+            OsString::from("clean"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
+        ]
+    );
+    assert_eq!(
+        test_run.args,
+        vec![
+            OsString::from("llvm-cov"),
+            OsString::from("nextest"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
+            OsString::from("--config-file"),
+            OsString::from(".config/nextest.toml"),
+            OsString::from("--all-targets"),
+            OsString::from("--branch"),
+            OsString::from("--no-report"),
+        ]
+    );
+    assert_eq!(
+        report.args,
+        vec![
+            OsString::from("llvm-cov"),
+            OsString::from("report"),
+            OsString::from("--manifest-path"),
+            OsString::from("xtask/Cargo.toml"),
+            OsString::from("--json"),
+            OsString::from("--summary-only"),
+        ]
+    );
 }
 
 #[test]
@@ -595,11 +640,11 @@ esac
         assert_eq!(floor_pass_res, Ok(()));
         let floor_pass_rendered = String::from_utf8_lossy(&floor_pass_out);
         assert!(floor_pass_rendered.contains("mode=floor"));
-        assert!(floor_pass_rendered.contains("<= 863"));
+        assert!(floor_pass_rendered.contains("<= 65"));
         assert!(floor_pass_rendered.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
 
         let over_floor_json =
-            sample_json((10_000, 7_116, 2_884), (1_000, 710), (8_000, 5_880), (2_000, 1_137, 863));
+            sample_json((10_000, 9_259, 741), (1_000, 970), (8_000, 7_690), (2_000, 1_935, 65));
         let over_dir = TestTempDir::new("gate-floor-fail")?;
         let (over_repo, over_cargo, over_log, over_json) =
             install_fake_cargo(&over_dir, &over_floor_json)?;
@@ -616,9 +661,36 @@ esac
         assert!(
             floor_fail_res
                 .as_ref()
-                .is_err_and(|msg| msg.contains("regions: 2884 missed > floor 2883")),
+                .is_err_and(|msg| msg.contains("regions: 741 missed > floor 740")),
             "expected --floor regression failure, got: {floor_fail_res:?}"
         );
+
+        let xtask_dir = TestTempDir::new("gate-xtask-dual")?;
+        let (xtask_repo, xtask_cargo, xtask_log, xtask_json) =
+            install_fake_cargo(&xtask_dir, &missed_json)?;
+        fs::create_dir_all(xtask_repo.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(xtask_repo.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let xtask_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        let mut dual_out = Vec::new();
+        let dual_res = run_with_cargo(
+            &xtask_repo,
+            &["--floor".to_owned()],
+            None,
+            xtask_cargo.as_os_str(),
+            &xtask_envs,
+            &mut dual_out,
+        );
+        assert_eq!(dual_res, Ok(()));
+        let dual_rendered = String::from_utf8_lossy(&dual_out);
+        assert!(dual_rendered.contains("=== WORKSPACE COVERAGE SUMMARY"));
+        assert!(dual_rendered.contains("=== XTASK COVERAGE SUMMARY"));
+        assert!(dual_rendered.contains("<= 1240"));
+        let dual_log = fs::read_to_string(&xtask_log)
+            .map_err(|err| format!("failed to read `{}`: {err}", xtask_log.display()))?;
+        assert_eq!(dual_log.lines().count(), 6);
+        assert!(dual_log.contains("--manifest-path xtask/Cargo.toml"));
         Ok(())
     }
 
