@@ -9277,6 +9277,90 @@ mod threaded_process_spawner {
     }
 
     #[test]
+    fn orphan_reaper_pool_retains_handle_when_thread_spawn_fails_and_drains_on_recovery() {
+        use std::io;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        use symbiote_runtime::ManualClock;
+
+        use super::super::{BoxedSpawnedProcess, OrphanReaperPool, adopt_orphan_with_spawner};
+
+        struct TrackedOrphanProc {
+            polls: Arc<AtomicUsize>,
+            confirm_on_poll: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for TrackedOrphanProc {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        impl SpawnedProcess for TrackedOrphanProc {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                let count = self.polls.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                if count >= self.confirm_on_poll {
+                    ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group(
+                        ContainmentTier::ProcessGroupOnly,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    ))
+                } else {
+                    ProcessStopStatus::StillRunning
+                }
+            }
+        }
+
+        let pool = Arc::new(OrphanReaperPool::new());
+        let first_polls = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let first = BoxedSpawnedProcess::new(Box::new(TrackedOrphanProc {
+            polls: Arc::clone(&first_polls),
+            confirm_on_poll: 3,
+            dropped: Arc::clone(&first_dropped),
+        }));
+
+        // Simulate thread::Builder::spawn failing (EAGAIN): ownership must NOT be dropped.
+        adopt_orphan_with_spawner(&pool, Box::new(first), ManualClock::new(), |_task| {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"))
+        });
+        assert!(!first_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 1);
+        assert_eq!(first_polls.load(AtomicOrdering::Acquire), 1);
+
+        // Next adoption succeeds at spawning the reaper and drains BOTH retained + new handles.
+        let second_polls = Arc::new(AtomicUsize::new(0));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+        let second = BoxedSpawnedProcess::new(Box::new(TrackedOrphanProc {
+            polls: Arc::clone(&second_polls),
+            confirm_on_poll: 2,
+            dropped: Arc::clone(&second_dropped),
+        }));
+        let spawned_workers = Arc::new(AtomicUsize::new(0));
+        let spawned_counter = Arc::clone(&spawned_workers);
+        adopt_orphan_with_spawner(&pool, Box::new(second), ManualClock::new(), move |task| {
+            spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
+            task();
+            Ok(())
+        });
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert!(first_dropped.load(AtomicOrdering::Acquire));
+        assert!(second_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 0);
+        assert_eq!(first_polls.load(AtomicOrdering::Acquire), 3);
+        assert_eq!(second_polls.load(AtomicOrdering::Acquire), 2);
+    }
+
+    #[test]
     fn covers_threaded_process_handle_matrix() {
         use std::collections::VecDeque;
         use std::sync::atomic::AtomicBool;

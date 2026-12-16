@@ -14,11 +14,12 @@ mod wrappers;
 
 use core::fmt;
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::io;
 use std::process::Child;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
@@ -101,19 +102,116 @@ impl<C: ManagedChildPort + Send> OrphanStopHandle for ManagedProcess<C, SystemCl
     }
 }
 
+#[cfg(test)]
 fn drive_orphan_stop_cleanup<H: OrphanStopHandle, Clk: ClockPort>(mut handle: H, clock: &Clk) {
     while !handle.try_confirm_stopped() {
         clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
     }
 }
 
+struct OrphanReaperQueue {
+    pending: VecDeque<Box<dyn OrphanStopHandle>>,
+    worker_running: bool,
+}
+
+struct OrphanReaperPool {
+    queue: Mutex<OrphanReaperQueue>,
+}
+
+impl OrphanReaperPool {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(OrphanReaperQueue {
+                pending: VecDeque::new(),
+                worker_running: false,
+            }),
+        }
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, OrphanReaperQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sweep_pending_nonblocking(&self) -> bool {
+        let batch = {
+            let mut guard = self.lock_queue();
+            core::mem::take(&mut guard.pending)
+        };
+        let mut remaining = VecDeque::new();
+        for mut handle in batch {
+            if !handle.try_confirm_stopped() {
+                remaining.push_back(handle);
+            }
+        }
+        let mut guard = self.lock_queue();
+        for handle in remaining {
+            guard.pending.push_back(handle);
+        }
+        !guard.pending.is_empty()
+    }
+
+    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
+        loop {
+            if !self.sweep_pending_nonblocking() {
+                let mut guard = self.lock_queue();
+                if guard.pending.is_empty() {
+                    guard.worker_running = false;
+                    return;
+                }
+            }
+            clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.lock_queue().pending.len()
+    }
+}
+
+static CLI_ORPHAN_REAPER: LazyLock<Arc<OrphanReaperPool>> =
+    LazyLock::new(|| Arc::new(OrphanReaperPool::new()));
+
+fn adopt_orphan_with_spawner<Clk, F>(
+    pool: &Arc<OrphanReaperPool>,
+    handle: Box<dyn OrphanStopHandle>,
+    clock: Clk,
+    spawn_worker: F,
+) where
+    Clk: ClockPort + Send + 'static,
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+{
+    let should_spawn = {
+        let mut guard = pool.lock_queue();
+        guard.pending.push_back(handle);
+        if guard.worker_running {
+            false
+        } else {
+            guard.worker_running = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let worker_pool = Arc::clone(pool);
+    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        worker_pool.run_worker_loop(&clock);
+    });
+    if spawn_worker(task).is_err() {
+        // Retain ownership of every still-unconfirmed handle in the shared
+        // pool rather than dropping it when thread creation fails, and reset
+        // `worker_running` so a subsequent adoption spawns the reaper.
+        let _ = pool.sweep_pending_nonblocking();
+        let mut guard = pool.lock_queue();
+        guard.worker_running = false;
+    }
+}
+
 fn adopt_orphan_stop_handle<H: OrphanStopHandle + 'static>(handle: H) {
-    let clock = SystemClock::new();
-    drop(
-        thread::Builder::new()
-            .name("symbiote-cli-orphan-reaper".to_owned())
-            .spawn(move || drive_orphan_stop_cleanup(handle, &clock)),
-    );
+    adopt_orphan_with_spawner(&CLI_ORPHAN_REAPER, Box::new(handle), SystemClock::new(), |task| {
+        thread::Builder::new().name("symbiote-cli-orphan-reaper".to_owned()).spawn(task).map(drop)
+    });
 }
 
 fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {

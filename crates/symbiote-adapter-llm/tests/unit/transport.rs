@@ -2924,6 +2924,93 @@ mod threaded_http_transport_spawner {
         assert!(polls.load(AtomicOrdering::Acquire) >= 2);
     }
 
+    #[test]
+    fn http_orphan_reaper_pool_retains_handle_when_thread_spawn_fails_and_drains_on_recovery() {
+        use std::io;
+        use std::sync::atomic::AtomicUsize;
+
+        use super::super::{
+            BoxedSpawnedHttpRequest, HttpOrphanReaperPool, HttpStopStatus,
+            adopt_orphan_http_with_spawner,
+        };
+
+        struct TrackedOrphanHttp {
+            polls: Arc<AtomicUsize>,
+            confirm_on_poll: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for TrackedOrphanHttp {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        impl SpawnedHttpRequest for TrackedOrphanHttp {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Err(TransportError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> HttpStopStatus {
+                let count = self.polls.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                if count >= self.confirm_on_poll {
+                    HttpStopStatus::ConfirmedStopped
+                } else {
+                    HttpStopStatus::StillRunning
+                }
+            }
+        }
+
+        let pool = Arc::new(HttpOrphanReaperPool::new());
+        let first_polls = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let first = BoxedSpawnedHttpRequest::new(Box::new(TrackedOrphanHttp {
+            polls: Arc::clone(&first_polls),
+            confirm_on_poll: 3,
+            dropped: Arc::clone(&first_dropped),
+        }));
+
+        adopt_orphan_http_with_spawner(
+            &pool,
+            first,
+            |_| {},
+            |_task| Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")),
+        );
+        assert!(!first_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 1);
+        assert_eq!(first_polls.load(AtomicOrdering::Acquire), 1);
+
+        let second_polls = Arc::new(AtomicUsize::new(0));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+        let second = BoxedSpawnedHttpRequest::new(Box::new(TrackedOrphanHttp {
+            polls: Arc::clone(&second_polls),
+            confirm_on_poll: 2,
+            dropped: Arc::clone(&second_dropped),
+        }));
+        let spawned_workers = Arc::new(AtomicUsize::new(0));
+        let spawned_counter = Arc::clone(&spawned_workers);
+        adopt_orphan_http_with_spawner(
+            &pool,
+            second,
+            |_| {},
+            move |task| {
+                spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
+                task();
+                Ok(())
+            },
+        );
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert!(first_dropped.load(AtomicOrdering::Acquire));
+        assert!(second_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 0);
+        assert_eq!(first_polls.load(AtomicOrdering::Acquire), 3);
+        assert_eq!(second_polls.load(AtomicOrdering::Acquire), 2);
+    }
+
     struct ControllableStopHandle {
         cancel_ok: Arc<AtomicBool>,
         status: Arc<Mutex<super::super::HttpStopStatus>>,
