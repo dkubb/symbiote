@@ -197,26 +197,38 @@ impl CfgExpr {
     }
 }
 
+fn path_unraw_single_ident(path: &syn::Path) -> Option<String> {
+    if path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && let Some(seg) = path.segments.first()
+        && seg.arguments.is_empty()
+    {
+        return Some(unraw_ident(&seg.ident));
+    }
+    None
+}
+
 fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
     if input.peek(syn::LitBool) {
         let lit: syn::LitBool = input.parse()?;
         return Ok(if lit.value { CfgExpr::True } else { CfgExpr::False });
     }
     let path: syn::Path = input.parse()?;
+    let single_ident = path_unraw_single_ident(&path);
     let key =
         path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect::<Vec<_>>().join("::");
     if input.peek(syn::token::Paren) {
         let content;
         let _paren = syn::parenthesized!(content in input);
-        if path.is_ident("all") {
+        if single_ident.as_deref() == Some("all") {
             let items = content.parse_terminated(parse_cfg_expr, syn::Token![,])?;
             return Ok(CfgExpr::All(items.into_iter().collect()));
         }
-        if path.is_ident("any") {
+        if single_ident.as_deref() == Some("any") {
             let items = content.parse_terminated(parse_cfg_expr, syn::Token![,])?;
             return Ok(CfgExpr::Any(items.into_iter().collect()));
         }
-        if path.is_ident("not") {
+        if single_ident.as_deref() == Some("not") {
             let inner = parse_cfg_expr(&content)?;
             if content.peek(syn::Token![,]) {
                 let _comma: syn::Token![,] = content.parse()?;
@@ -243,7 +255,7 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
         let raw_stream: TokenStream = raw.into_iter().collect();
         return Ok(CfgExpr::Atom(format!("{key}={raw_stream}")));
     }
-    if path.is_ident("test") {
+    if single_ident.as_deref() == Some("test") {
         return Ok(CfgExpr::False);
     }
     Ok(CfgExpr::Atom(key))

@@ -863,3 +863,57 @@ fn conditional_macro_rules_definitions_combine_safety_across_cfg_branches() -> R
 
     Ok(())
 }
+
+#[test]
+fn raw_cfg_identifiers_are_normalized_for_test_and_boolean_combinators() -> Result<(), String> {
+    let dir = TempDir::new("raw-cfg-idents")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    for (label, sim_src) in [
+        ("r#test", "struct Sim;\n#[cfg(r#test)]\nimpl demo_rt::ClockPort for Sim {}\n"),
+        ("r#any()", "struct Sim;\n#[cfg(r#any())]\nimpl demo_rt::ClockPort for Sim {}\n"),
+        (
+            "r#not(r#all())",
+            "struct Sim;\n#[cfg(r#not(r#all()))]\nimpl demo_rt::ClockPort for Sim {}\n",
+        ),
+        (
+            "r#all(r#test)",
+            "struct Sim;\n#[cfg(r#all(r#test))]\nimpl demo_rt::ClockPort for Sim {}\n",
+        ),
+        (
+            "cfg_attr with r#all() and r#test",
+            "struct Sim;\n#[cfg_attr(r#all(), cfg(r#test))]\nimpl demo_rt::ClockPort for Sim {}\n",
+        ),
+    ] {
+        dir.write("crates/symbiote-sim/src/lib.rs", sim_src)?;
+        let err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` not to satisfy parity"))?;
+        assert!(err.contains("demo-rt::ClockPort"), "case `{label}` got unexpected error: {err}");
+    }
+
+    // `#[cfg(r#all())]` and `#[cfg(r#not(r#test))]` remain satisfiable and credit parity.
+    for (label, sim_src) in [
+        ("r#all()", "struct Sim;\n#[cfg(r#all())]\nimpl demo_rt::ClockPort for Sim {}\n"),
+        (
+            "r#not(r#test)",
+            "struct Sim;\n#[cfg(r#not(r#test))]\nimpl demo_rt::ClockPort for Sim {}\n",
+        ),
+    ] {
+        dir.write("crates/symbiote-sim/src/lib.rs", sim_src)?;
+        assert_eq!(
+            super::check_port_parity_with(&dir.path, &manifest),
+            Ok(()),
+            "expected `{label}` to satisfy parity"
+        );
+    }
+
+    Ok(())
+}
