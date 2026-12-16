@@ -80,14 +80,15 @@ constructive `verin` types, Verus invariants, and blocking CI gates.
     `verin::verus! { ... }` as opaque `token_tree` nodes. Functions declared
     inside `verin::verus!` (`check_phase_transition`, `classify_disposition`,
     `selected_count`, `compare_tie_break`, `guarded_branch_place_count`) are
-    invisible to `ast-grep`. Graduating these checks into a post-expansion
-    `dylint` HIR lint closes this gap.
+    invisible to `ast-grep`. Graduating these checks into a `syn` macro-body
+    check in `xtask verify` closes this gap.
 1. **Un-capped `serde::Deserialize` on private helper DTOs**: structs such as
     `RawPetriNet`, `RawTransition`, `RawWorkflowNet`, and `EventLogIdSnapshot`
     derive plain `serde::Deserialize` on unbounded `Vec` / `BTreeSet` fields
-    before domain `try_new` checks run. A `dylint` rule flagging
-    `#[derive(Deserialize)]` on structs with raw `Vec` / `BTreeMap` /
-    `BTreeSet` fields (outside `verin` macros) closes this DoS vector.
+    before domain `try_new` checks run. A `syn` check in `xtask verify` or
+    `ast-grep` rule flagging `#[derive(Deserialize)]` on structs with raw `Vec`
+    / `BTreeMap` / `BTreeSet` fields (outside `verin` macros) closes this DoS
+    vector.
 
 ## 3. Priority Classification
 

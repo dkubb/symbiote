@@ -78,9 +78,9 @@ Report task handoffs in this exact order:
 1. **Ambiguities & Parent Q&A**: every clarifying question asked, its answer,
    and where the missing invariant or decision was folded into durable docs.
 1. **SDLC Friction, Preferences & Lint Candidates**: observed process/tooling
-   friction, newly exposed engineering preferences, and candidate Clippy or
-   `dylint` lints recorded durably (or explicit `none observed`, never
-   self-applied to policy mid-task).
+   friction, newly exposed engineering preferences, and candidate Clippy,
+   `xtask verify`, or `ast-grep` rules recorded durably (or explicit
+   `none observed`, never self-applied to policy mid-task).
 
 ## Utilities
 
@@ -132,7 +132,8 @@ Load these local references when needed:
 - [`references/recursive-ratchet.md`](references/recursive-ratchet.md) —
   product-vs-policy separation, parent Q&A folding, provenance hygiene,
   plan-funneled multi-angle coordination, concurrent `plan.yaml` locking,
-  recorded preferences, Clippy/`dylint` ratcheting, and the SDLC loop.
+  recorded preferences, Clippy/`xtask verify`/`ast-grep` ratcheting, and the
+  SDLC loop.
 
 ## Process
 
@@ -189,10 +190,9 @@ and apply the triad according to task maturity and boundary criticality:
 
 - **Glossary first (layer-scoped)**: use only approved terms from
   `spec/GLOSSARY.md` within each entry's declared architectural `Scope`
-  (`core`, `runtime`, `adapter-cli`, `plan`, `atlas`). Keep cross-cutting
-  domain concepts global and OS or adapter mechanics local to their owning
-  crate. Propose and define any new domain term explicitly. Never introduce
-  silent synonyms within scope.
+  (`core`, `runtime`, `adapter-cli`, `plan`, `atlas`) matching
+  `xtask/src/verify_checks/glossary.rs`. Propose and define any new domain term
+  explicitly. Never introduce silent synonyms within scope.
 - **Gherkin first at behavioral boundaries (zero symbol leakage)**: write
   `Given / When / Then` scenarios first using approved glossary terms, `@TAG`
   IDs, and `asd-ste100` Strict prose. State observable boundary inputs,
@@ -304,8 +304,7 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
-  `cargo xtask verify`, Clippy, or `dylint` (with machine-applicable auto-fixes
-  wherever safe, otherwise a clear lint failure). After bug fixes, test
+  `cargo xtask verify`, Clippy, or `ast-grep` rules. After bug fixes, test
   candidate earlier-detection techniques (DST, unit/property tests, or gates)
   in a temporary worktree at `<fix-commit>~1` and add proven techniques to
   `plan.yaml` immediately. Obtain Dan's explicit adoption for policy changes,

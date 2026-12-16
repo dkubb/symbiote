@@ -63,8 +63,16 @@ or specialized mirror, bridged to runtime code via tests and DST).
     default and unified optional features.
 - **Coverage suites:** `cargo xtask coverage` runs
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
-    under the pinned nightly toolchain (`nightly-2026-12-09`) and gates all
-    four axes (regions, functions, lines, branches). `cargo xtask dst-cov`
+    under the pinned nightly toolchain (`nightly-2026-12-09`) with default
+    workspace features and gates all four axes (regions, functions, lines,
+    branches). Because `symbiote-atlas`'s `routing` feature is non-default,
+    `crates/symbiote-atlas/src/action.rs`,
+    `crates/symbiote-atlas/src/routing.rs`, and
+    `crates/symbiote-atlas/src/sdlc.rs` are excluded from the default-feature
+    `cargo xtask coverage` report until `T-EFF-NATIVE-PROVIDERS` wires
+    `routing` into default production builds; `cargo xtask check`,
+    `cargo xtask lint`, `cargo xtask test`, and `cargo xtask verus` all
+    exercise `symbiote-atlas` with `routing` enabled. `cargo xtask dst-cov`
     runs `symbiote-sim` `sim_scenarios` via `cargo llvm-cov nextest`.
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.

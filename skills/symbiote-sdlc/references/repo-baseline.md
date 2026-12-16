@@ -29,8 +29,8 @@ Match `vs-next` from the first workspace commit and ratchet upward:
 - **Workspace Clippy lints**: `all = "deny"`, `pedantic = "deny"`,
   `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`,
   `todo = "deny"`, `unimplemented = "deny"`, `unreachable = "deny"`, plus
-  ratcheted `restriction` lints and custom `dylint` lints (with
-  `MachineApplicable` auto-fixes wherever safe).
+  ratcheted `restriction` lints, `cargo xtask verify` checks, and `ast-grep`
+  rules.
 - **Domain refinement types**: prefer `verin` (from `vs-next`) for
   parse-don't-validate refinement types, closed sets, and cross-field domain
   models.

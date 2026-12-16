@@ -1,8 +1,8 @@
 # Symbiote Engineering Preferences
 
 This file records Dan's ratified engineering preferences for `symbiote`.
-Preferences migrate upward into automated Clippy, `dylint`, `xtask verify`, or
-Verus gates over time. Every ratified entry carries structured provenance
+Preferences migrate upward into automated Clippy, `xtask verify`, `ast-grep`,
+or Verus gates over time. Every ratified entry carries structured provenance
 (`origin_task`, `enforcement_owner` with explicit `active` or
 `planned (<TASK-ID>)` status, and `Revisit when:`), enforced mechanically by
 `cargo xtask verify`.
@@ -66,7 +66,7 @@ Verus gates over time. Every ratified entry carries structured provenance
     - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `55324492`,
       `79dda6d2`).
     - `enforcement_owner`: `prose/rubric` and `cargo xtask verus` (`active`).
-    - `Revisit when:` Verus or a custom `dylint` pass mechanically detects
+    - `Revisit when:` Verus or a compiler/AST check mechanically detects
       missing `requires`/`ensures` clauses and omitted type invariants.
 - **Proof-preserving unwrappers and accessors:** Verus verifies `exec`
     functions modularly and never inherits callee `ensures` through thin
@@ -328,8 +328,8 @@ Verus gates over time. Every ratified entry carries structured provenance
        nested or structured syntax with regular expressions or ad-hoc substring
        loops. Documented `#![no_std]` exception:
        `crates/symbiote-plan/src/parser.rs` retains a bounded, deterministic
-       YAML subset parser because `yaml-rust2` requires `std` and Tier 1
-       libraries stay `#![no_std]` + `alloc`.
+       YAML subset parser because `yaml-rust2` requires `std` and
+       `symbiote-plan` (Tier 2 pure plan compiler) stays `#![no_std]` + `alloc`.
     1. **Regular token, line, or pattern extraction in `xtask`:** Default to
        `regex-lite` compiled once via `std::sync::LazyLock<Regex>` instead of
        hand-rolled `chars()`, `find()`, or `split()` scanning loops. Follow
