@@ -11,12 +11,27 @@ use crate::fault::{FaultProfile, Percent};
 use crate::rng::SimSeed;
 
 fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
+    let job_res = JobId::try_new(job);
+    assert!(job_res.is_ok(), "invalid test JobId({job}): {job_res:?}");
+    let tr_res = TransitionId::try_new(tr);
+    assert!(tr_res.is_ok(), "invalid test TransitionId({tr}): {tr_res:?}");
+    let cap_res = CapabilityId::try_new(cap);
+    assert!(cap_res.is_ok(), "invalid test CapabilityId({cap}): {cap_res:?}");
     DispatchedJob {
-        job_id: JobId::try_new(job).unwrap_or(JobId::const_new::<1>()),
+        job_id: match job_res {
+            Ok(id) => id,
+            Err(_) => JobId::const_new::<1>(),
+        },
         scope: ROOT_SCOPE_ID,
-        transition: TransitionId::try_new(tr).unwrap_or(TransitionId::const_new::<1>()),
+        transition: match tr_res {
+            Ok(id) => id,
+            Err(_) => TransitionId::const_new::<1>(),
+        },
         input: EffectiveInput::new(
-            CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
+            match cap_res {
+                Ok(id) => id,
+                Err(_) => CapabilityId::const_new::<1>(),
+            },
             Context::empty(),
         ),
         deadline_epoch_ms: None,
@@ -69,13 +84,10 @@ mod sim_worker {
             assert!(worker.has_pending_work());
 
             assert_eq!(worker.step_delivery(), 3);
-            for expected_job in [1u64, 2, 3] {
-                assert_eq!(
-                    worker.poll_report(),
-                    Some(WorkerReport::Started {
-                        job: JobId::try_new(expected_job).unwrap_or(JobId::const_new::<1>()),
-                    })
-                );
+            for expected_job in
+                [JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>()]
+            {
+                assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: expected_job }));
             }
 
             assert_eq!(worker.step_delivery(), 3);
@@ -280,15 +292,28 @@ mod sim_worker {
         use super::*;
 
         fn dispatched_with_ctx(job: u64, cap: u16, items: Vec<&str>) -> DispatchedJob<String> {
-            let ctx = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect())
-                .unwrap_or_default();
+            let ctx_res = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect());
+            assert!(ctx_res.is_ok(), "invalid test Context items: {ctx_res:?}");
+            let job_res = JobId::try_new(job);
+            assert!(job_res.is_ok(), "invalid test JobId({job}): {job_res:?}");
+            let cap_res = CapabilityId::try_new(cap);
+            assert!(cap_res.is_ok(), "invalid test CapabilityId({cap}): {cap_res:?}");
             DispatchedJob {
-                job_id: JobId::try_new(job).unwrap_or(JobId::const_new::<1>()),
+                job_id: match job_res {
+                    Ok(id) => id,
+                    Err(_) => JobId::const_new::<1>(),
+                },
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<1>(),
                 input: EffectiveInput::new(
-                    CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
-                    ctx,
+                    match cap_res {
+                        Ok(id) => id,
+                        Err(_) => CapabilityId::const_new::<1>(),
+                    },
+                    match ctx_res {
+                        Ok(val) => val,
+                        Err(_) => Context::empty(),
+                    },
                 ),
                 deadline_epoch_ms: None,
             }
@@ -431,9 +456,16 @@ mod sim_worker {
         fn variable_latency_advances_proper_subset_and_eventually_drains_all_jobs() {
             let mut worker =
                 SimWorker::new(SimSeed(42), FaultProfile::clean()).with_variable_latency(true);
-            for raw in 1u64..=6 {
+            for job_id in [
+                JobId::const_new::<1>(),
+                JobId::const_new::<2>(),
+                JobId::const_new::<3>(),
+                JobId::const_new::<4>(),
+                JobId::const_new::<5>(),
+                JobId::const_new::<6>(),
+            ] {
                 let job = DispatchedJob {
-                    job_id: JobId::try_new(raw).unwrap_or(JobId::const_new::<1>()),
+                    job_id,
                     scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<1>(),
                     input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),

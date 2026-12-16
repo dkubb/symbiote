@@ -40,7 +40,14 @@ mod sim_worker {
                     if has_beta {
                         items.push("beta".to_owned());
                     }
-                    let ctx = Context::try_new(items).unwrap_or_default();
+                    let ctx = match Context::try_new(items) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            return Err(TestCaseError::fail(format!(
+                                "unexpected Context::try_new error: {err}"
+                            )));
+                        }
+                    };
                     let job = DispatchedJob {
                         job_id: JobId::const_new::<1>(),
                         scope: ROOT_SCOPE_ID,
@@ -138,17 +145,25 @@ mod sim_worker {
         #[test]
         fn produces_identical_report_stream_for_identical_seed(
             seed in any::<u64>(),
-            job_count in 1u64..=6,
+            job_count in 1usize..=6,
             variable_latency in any::<bool>(),
             hostile_pct in crate::fault::arb_percent_bimodal(),
         ) {
+            const JOB_IDS: [JobId; 6] = [
+                JobId::const_new::<1>(),
+                JobId::const_new::<2>(),
+                JobId::const_new::<3>(),
+                JobId::const_new::<4>(),
+                JobId::const_new::<5>(),
+                JobId::const_new::<6>(),
+            ];
             let run_once = |s: u64| {
                 let mut worker = SimWorker::new(SimSeed(s), FaultProfile::chaos())
                     .with_variable_latency(variable_latency)
                     .with_hostile_report_pct(hostile_pct);
-                for id in 1..=job_count {
+                for job_id in JOB_IDS.into_iter().take(job_count) {
                     let job = DispatchedJob {
-                        job_id: JobId::try_new(id).unwrap_or(JobId::const_new::<1>()),
+                        job_id,
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<1>(),
                         input: EffectiveInput::new(

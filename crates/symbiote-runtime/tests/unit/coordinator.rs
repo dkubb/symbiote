@@ -67,15 +67,18 @@ type TestCoord = Coordinator<
 >;
 
 fn make_coordinator(capacity: usize) -> TestCoord {
+    let cap_res = Capacity::try_new(capacity);
+    assert!(cap_res.is_ok(), "invalid test Capacity({capacity}): {cap_res:?}");
+    let cap = match cap_res {
+        Ok(val) => val,
+        Err(_) => Capacity::const_new::<4>(),
+    };
     Coordinator::new(
         InMemoryEventLogStore::new(),
         InMemoryPatternCatalog::new(),
         MockWorker::default(),
         DeterministicEnv::new(),
-        SchedulerPolicy::new(
-            Capacity::try_new(capacity).unwrap_or(Capacity::const_new::<4>()),
-            CausalFifoRanker,
-        ),
+        SchedulerPolicy::new(cap, CausalFifoRanker),
         ContextStore::new(),
     )
 }

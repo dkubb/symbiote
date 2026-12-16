@@ -997,13 +997,11 @@ pub(super) mod execution_state {
         #[test]
         fn validates_multi_port_enter_and_reject_admissible_composite() {
             let mut store = ContextStore::<usize>::new();
-            let seed_id = store.intern(Context::try_new(vec![1]).ok().unwrap_or_default()).ok();
-            let left_id = store.intern(Context::try_new(vec![1, 2]).ok().unwrap_or_default()).ok();
-            let right_id = store.intern(Context::try_new(vec![1, 3]).ok().unwrap_or_default()).ok();
-            let joined_id =
-                store.intern(Context::try_new(vec![1, 2, 3]).ok().unwrap_or_default()).ok();
-            let unrelated_id =
-                store.intern(Context::try_new(vec![99]).ok().unwrap_or_default()).ok();
+            let seed_id = store.intern(Context::singleton(1)).ok();
+            let left_id = Context::try_new(vec![1, 2]).ok().and_then(|c| store.intern(c).ok());
+            let right_id = Context::try_new(vec![1, 3]).ok().and_then(|c| store.intern(c).ok());
+            let joined_id = Context::try_new(vec![1, 2, 3]).ok().and_then(|c| store.intern(c).ok());
+            let unrelated_id = store.intern(Context::singleton(99)).ok();
             let checked = two_branch_composite_wf()
                 .zip(seed_id.zip(left_id).zip(right_id.zip(joined_id)).zip(unrelated_id))
                 .and_then(|(wf, (((seed, left), (right, joined)), unrelated))| {
@@ -4265,12 +4263,10 @@ pub(super) mod execution_view {
             let g1 = GuardTag::const_new::<1>();
             let g2 = GuardTag::const_new::<2>();
             let mut store = ContextStore::<u32>::new();
-            let ctx1 = Context::try_new(vec![10, 20])
-                .ok()
-                .and_then(|c| store.intern(c).ok())
-                .unwrap_or(ContextId::const_new::<1>());
-            let checked = composite_join_workflow(false)
-                .and_then(|wf| {
+            let ctx1_opt = Context::try_new(vec![10, 20]).ok().and_then(|c| store.intern(c).ok());
+            let checked = ctx1_opt
+                .zip(composite_join_workflow(false))
+                .and_then(|(ctx1, wf)| {
                     let mut unadvanced = ExecutionState::new();
                     let e1 = EventId::try_new(1, 1).ok()?;
                     drop(
@@ -4288,9 +4284,9 @@ pub(super) mod execution_view {
                             .ok()?,
                     );
                     let advanced = advance_to_ready_composite(wf, ctx1, g1, g2)?;
-                    Some((unadvanced, advanced))
+                    Some((ctx1, unadvanced, advanced))
                 })
-                .map(|(unadvanced, state)| {
+                .map(|(ctx1, unadvanced, state)| {
                     let atomic_ready = unadvanced.view().ready_atomic_transitions()[0].clone();
                     assert_eq!(
                         unadvanced.view().derive_composite_entry_input(&atomic_ready, &store),

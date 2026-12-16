@@ -66,8 +66,12 @@ fn sample_config(with_token: bool) -> Option<OpenResponsesConfig> {
 }
 
 fn make_job(job_id: JobId, capability: CapabilityId, items: Vec<&str>) -> DispatchedJob<String> {
-    let ctx =
-        Context::try_new(items.into_iter().map(ToOwned::to_owned).collect()).unwrap_or_default();
+    let ctx_res = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect());
+    assert!(ctx_res.is_ok(), "invalid test Context items: {ctx_res:?}");
+    let ctx = match ctx_res {
+        Ok(val) => val,
+        Err(_) => Context::empty(),
+    };
     DispatchedJob {
         job_id,
         scope: ROOT_SCOPE_ID,
@@ -518,7 +522,12 @@ mod open_responses_worker_port {
     }
 
     fn sync_jid(id: u64) -> JobId {
-        JobId::try_new(id).unwrap_or(JobId::const_new::<1>())
+        let res = JobId::try_new(id);
+        assert!(res.is_ok(), "invalid test JobId({id}): {res:?}");
+        match res {
+            Ok(val) => val,
+            Err(_) => JobId::const_new::<1>(),
+        }
     }
 
     fn sync_job_with_deadline(
@@ -1194,8 +1203,9 @@ mod concurrent_open_responses_worker_port {
                 ConcurrentOpenResponsesWorkerPort::from_transport(cfg.clone(), fake, Vec::new());
             let mut sync_port = OpenResponsesWorkerPort::new(cfg, sync_fake, Vec::new());
 
-            for (raw_id, expected_item) in [(1u64, "A"), (2u64, "B")] {
-                let job_id = JobId::try_new(raw_id).unwrap_or(JobId::const_new::<1>());
+            for (job_id, expected_item) in
+                [(JobId::const_new::<1>(), "A"), (JobId::const_new::<2>(), "B")]
+            {
                 let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![]);
 
                 assert_eq!(concurrent.dispatch(job.clone()), Ok(()));
@@ -3345,7 +3355,12 @@ mod concurrent_open_responses_worker_port {
     }
 
     fn matrix_jid(id: u64) -> JobId {
-        JobId::try_new(id).unwrap_or(JobId::const_new::<1>())
+        let res = JobId::try_new(id);
+        assert!(res.is_ok(), "invalid test JobId({id}): {res:?}");
+        match res {
+            Ok(val) => val,
+            Err(_) => JobId::const_new::<1>(),
+        }
     }
 
     fn matrix_job_with_deadline(

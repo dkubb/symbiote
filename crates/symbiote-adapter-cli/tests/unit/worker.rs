@@ -329,9 +329,7 @@ mod cli_failure_summary {
                 assert!(
                     serde_json::from_str::<crate::worker::BoundedSummaryText>("\"ok\"").is_ok()
                 );
-                assert!(
-                    serde_json::from_str::<crate::worker::BoundedSummaryText>("123").is_err()
-                );
+                assert!(serde_json::from_str::<crate::worker::BoundedSummaryText>("123").is_err());
                 assert_eq!(crate::worker::sanitize_single_line("\x01a\tb c", 16), "a b c");
                 assert_eq!(crate::worker::sanitize_single_line("abcdef", 3), "abc");
             }
@@ -339,9 +337,22 @@ mod cli_failure_summary {
     }
 }
 
+fn test_job_id(raw: u64) -> JobId {
+    let res = JobId::try_new(raw);
+    assert!(res.is_ok(), "invalid test JobId({raw}): {res:?}");
+    match res {
+        Ok(id) => id,
+        Err(_) => JobId::const_new::<1>(),
+    }
+}
+
 fn make_job(job_id: JobId, capability: CapabilityId, items: Vec<&str>) -> DispatchedJob<String> {
-    let ctx =
-        Context::try_new(items.into_iter().map(ToOwned::to_owned).collect()).unwrap_or_default();
+    let ctx_res = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect());
+    assert!(ctx_res.is_ok(), "invalid test Context items: {ctx_res:?}");
+    let ctx = match ctx_res {
+        Ok(val) => val,
+        Err(_) => Context::empty(),
+    };
     DispatchedJob {
         job_id,
         scope: ROOT_SCOPE_ID,
@@ -1517,7 +1528,7 @@ mod cli_worker_port {
             let syn_cap = CapabilityId::const_new::<90>();
             let cli_cap = CapabilityId::const_new::<1>();
             let unrouted_cap = CapabilityId::const_new::<91>();
-            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+            let jid = test_job_id;
 
             assert_eq!(port.clock().now(), MonotonicInstant::ZERO);
             assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
@@ -1611,7 +1622,7 @@ mod cli_worker_port {
             ]);
             let mut port = build_sync_matrix_port(&clock, steps);
             let cli_cap = CapabilityId::const_new::<1>();
-            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+            let jid = test_job_id;
 
             let j_keep = jid(4);
             let j_can = jid(5);
@@ -1692,7 +1703,7 @@ mod cli_worker_port {
             let mut port = build_sync_matrix_port(&clock, steps);
             let syn_cap = CapabilityId::const_new::<90>();
             let cli_cap = CapabilityId::const_new::<1>();
-            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+            let jid = test_job_id;
 
             let j_non_exp = jid(10);
             assert_eq!(port.dispatch(make_job(j_non_exp, cli_cap, vec!["u1"])), Ok(()));
@@ -3110,8 +3121,9 @@ mod concurrent_cli_worker_port {
             ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), fake, Vec::new());
         let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), sync_fake, Vec::new());
 
-        for (raw_id, expected_item) in [(1u64, "A"), (2u64, "B")] {
-            let job_id = JobId::try_new(raw_id).unwrap_or(JobId::const_new::<1>());
+        for (job_id, expected_item) in
+            [(JobId::const_new::<1>(), "A"), (JobId::const_new::<2>(), "B")]
+        {
             let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![]);
 
             assert_eq!(concurrent.dispatch(job.clone()), Ok(()));
@@ -4896,7 +4908,7 @@ mod concurrent_cli_worker_port {
         );
         let syn_outcome = SyntheticOutcome::new(
             GuardTag::const_new::<7>(),
-            Context::try_new(vec!["syn-ok".to_owned()]).unwrap_or_default(),
+            Context::singleton("syn-ok".to_owned()),
         );
         let mut router = CapabilityTaskRouter::new();
         drop(router.insert(key_syn, TaskRoute::Synthetic(syn_outcome.clone())));
@@ -5322,7 +5334,7 @@ mod concurrent_cli_worker_port {
         let mut port = build_concurrent_matrix_port(&clock);
         let syn_cap = CapabilityId::const_new::<80>();
         let cli_cap = CapabilityId::const_new::<1>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
 
         assert_eq!(port.current_epoch_millis(), Some(origin));
         assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
@@ -5404,7 +5416,7 @@ mod concurrent_cli_worker_port {
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
         let unrouted_cap = CapabilityId::const_new::<81>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
         let confirmed_stop =
             ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
 
@@ -5463,7 +5475,7 @@ mod concurrent_cli_worker_port {
         let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
         let ok_output = matrix_ok_output();
         let confirmed_with_out = ProcessStopStatus::ConfirmedWithOutput {
             output: ok_output.clone(),
@@ -5538,7 +5550,7 @@ mod concurrent_cli_worker_port {
         let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
         let confirmed_stop =
             ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
 
@@ -5598,7 +5610,7 @@ mod concurrent_cli_worker_port {
         let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
 
         push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
         let j_cancel_ok = jid(14);
@@ -5652,7 +5664,7 @@ mod concurrent_cli_worker_port {
         let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
-        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let jid = test_job_id;
         let confirmed_stop =
             ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
         let confirmed_with_out = ProcessStopStatus::ConfirmedWithOutput {

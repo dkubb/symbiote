@@ -823,7 +823,12 @@ mod check_ranked_prefix {
             cap_raw in 1usize..=8,
             use_cap_ranker in any::<bool>(),
         ) {
-            let cap = Capacity::try_new(cap_raw).unwrap_or(Capacity::const_new::<1>());
+            let cap = match Capacity::try_new(cap_raw) {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(TestCaseError::fail(format!("invalid test Capacity({cap_raw}): {err}")));
+                }
+            };
             if let Ok(wf) = fan_out_join(
                 CapabilityId::const_new::<1>(),
                 vec![

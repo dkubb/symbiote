@@ -15,15 +15,30 @@ use symbiote_petri::{
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn p(raw: u16) -> PlaceId {
-    PlaceId::try_new(raw).ok().unwrap_or(PlaceId::const_new::<1>())
+    let res = PlaceId::try_new(raw);
+    assert!(res.is_ok(), "invalid test PlaceId({raw}): {res:?}");
+    match res {
+        Ok(id) => id,
+        Err(_) => PlaceId::const_new::<1>(),
+    }
 }
 
 fn t(raw: u16) -> TransitionId {
-    TransitionId::try_new(raw).ok().unwrap_or(TransitionId::const_new::<1>())
+    let res = TransitionId::try_new(raw);
+    assert!(res.is_ok(), "invalid test TransitionId({raw}): {res:?}");
+    match res {
+        Ok(id) => id,
+        Err(_) => TransitionId::const_new::<1>(),
+    }
 }
 
 fn g(raw: u16) -> GuardTag {
-    GuardTag::try_new(raw).ok().unwrap_or(GuardTag::const_new::<1>())
+    let res = GuardTag::try_new(raw);
+    assert!(res.is_ok(), "invalid test GuardTag({raw}): {res:?}");
+    match res {
+        Ok(tag) => tag,
+        Err(_) => GuardTag::const_new::<1>(),
+    }
 }
 
 fn dep_un(place: PlaceId) -> InputPort<GuardTag> {
@@ -1044,7 +1059,7 @@ fn petri_12_splice_rejects_bound_overflows() -> TestResult {
     let max_place_wf = WorkflowNet::try_new(
         PetriNet::try_new(chain_places, chain_transitions)?,
         p(1),
-        p(u16::try_from(MAX_PLACES).unwrap_or(u16::MAX)),
+        p(u16::try_from(MAX_PLACES)?),
         vec![],
     )?;
     let err_places = max_place_wf.splice(t(1), &simple_wf()?);

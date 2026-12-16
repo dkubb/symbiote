@@ -150,11 +150,9 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
             },
         ];
         for idx in 0..branches {
-            let pair = JobId::try_new((idx as u64) + 2)
-                .ok()
-                .zip(u16::try_from(idx + 2).ok().and_then(|v| TransitionId::try_new(v).ok()));
-            let (job, transition) =
-                pair.unwrap_or((JobId::const_new::<2>(), TransitionId::const_new::<2>()));
+            let job = JobId::try_new((idx as u64) + 2).ok()?;
+            let transition =
+                u16::try_from(idx + 2).ok().and_then(|v| TransitionId::try_new(v).ok())?;
             cmds.push(Command::CreateJob {
                 scope: ROOT_SCOPE_ID,
                 job,
@@ -163,7 +161,7 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
             });
         }
         for idx in 0..submit_count.min(branches) {
-            let job = JobId::try_new((idx as u64) + 2).unwrap_or(JobId::const_new::<2>());
+            let job = JobId::try_new((idx as u64) + 2).ok()?;
             cmds.push(Command::SubmitJob {
                 job,
                 deadline_epoch_ms: None,

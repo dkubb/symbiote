@@ -248,16 +248,14 @@ mod plan_submissions {
         ) {
             let checked = build_parallel_state(branches, submit_count)
                 .zip(Capacity::try_new(cap_raw).ok())
-                .map(|(state, cap)| {
+                .and_then(|(state, cap)| {
                     let view = state.view();
                     let created = view.created_jobs();
                     let admitted = view.admission_count();
                     let expected_selected = selected_count(
                         cap,
-                        AdmissionCount::try_new(admitted)
-                            .unwrap_or(AdmissionCount::const_new::<2_147_483_647>()),
-                        CreatedJobCount::try_new(created.len())
-                            .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>()),
+                        AdmissionCount::try_new(admitted).ok()?,
+                        CreatedJobCount::try_new(created.len()).ok()?,
                     );
 
                     let disp = if use_cap_ranker {
@@ -299,6 +297,7 @@ mod plan_submissions {
                             .map(SessionDisposition::Blocked);
                         assert_eq!(Some(disp), expected);
                     }
+                    Some(())
                 });
             prop_assert_eq!(checked, Some(()));
         }
@@ -337,15 +336,13 @@ mod verify_ranked_prefix {
         ) {
             let checked = build_parallel_state(branches, submit_count)
                 .zip(Capacity::try_new(cap_raw).ok())
-                .map(|(state, cap)| {
+                .and_then(|(state, cap)| {
                     let view = state.view();
                     let created = view.created_jobs();
                     let max_batch = selected_count(
                         cap,
-                        AdmissionCount::try_new(view.admission_count())
-                            .unwrap_or(AdmissionCount::const_new::<2_147_483_647>()),
-                        CreatedJobCount::try_new(created.len())
-                            .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>()),
+                        AdmissionCount::try_new(view.admission_count()).ok()?,
+                        CreatedJobCount::try_new(created.len()).ok()?,
                     );
                     let check_with = |ranked: Vec<JobId>,
                                       verify: &dyn Fn(&[JobId]) -> bool| {
@@ -374,6 +371,7 @@ mod verify_ranked_prefix {
                         let ranked = rank_created_jobs(&created, &CausalFifoRanker);
                         check_with(ranked, &|batch| verify_ranked_prefix(&view, &policy, batch));
                     }
+                    Some(())
                 });
             prop_assert_eq!(checked, Some(()));
         }

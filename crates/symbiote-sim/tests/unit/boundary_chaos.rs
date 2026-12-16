@@ -140,8 +140,13 @@ mod boundary_loop_and_retry_chaos_scenario {
         scope: ScopeInstanceId,
         capability: symbiote_kernel::CapabilityId,
     ) -> DispatchedJob<String> {
+        let res = JobId::try_new(job_id);
+        assert!(res.is_ok(), "invalid test JobId({job_id}): {res:?}");
         DispatchedJob {
-            job_id: JobId::try_new(job_id).unwrap_or(JobId::const_new::<1>()),
+            job_id: match res {
+                Ok(id) => id,
+                Err(_) => JobId::const_new::<1>(),
+            },
             scope,
             transition: TransitionId::const_new::<1>(),
             input: EffectiveInput::new(capability, Context::default()),
