@@ -152,7 +152,7 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
 ) -> Result<Option<InDoubtJobList>, AppError> {
-    if crate::status::classify_capacity_progress(view, policy.capacity())
+    if crate::status::classify_capacity_progress(view, policy)
         != crate::status::CapacityProgressState::BlockedByAdmitted
     {
         return Ok(None);

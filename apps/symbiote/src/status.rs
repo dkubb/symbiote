@@ -14,9 +14,7 @@ use symbiote_runtime::{
     ArtifactLookup, ArtifactStatus, ArtifactStore, FileArtifactStore, LogTailHealth,
     ProducerDescriptor, ProducerDescriptorLookup, RuntimeError, SessionPersistence,
 };
-use symbiote_scheduler::{
-    Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
-};
+use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions};
 
 use crate::cli::StateDirPath;
 use crate::plan_runner::{BoundedList, BoundedListError, PersistedStatusPlan};
@@ -423,7 +421,7 @@ pub(crate) enum CapacityProgressState {
 
 pub(crate) fn classify_capacity_progress(
     view: ExecutionView<'_>,
-    capacity: Capacity,
+    policy: SchedulerPolicy<CausalFifoRanker>,
 ) -> CapacityProgressState {
     if view.session_id().is_none() {
         return CapacityProgressState::NotStarted;
@@ -435,7 +433,6 @@ pub(crate) fn classify_capacity_progress(
     if has_ready_work {
         return CapacityProgressState::CanProgress;
     }
-    let policy = SchedulerPolicy::new(capacity, CausalFifoRanker);
     match plan_submissions(&view, &policy) {
         SessionDisposition::Selected(_) => CapacityProgressState::CanProgress,
         SessionDisposition::Blocked(_) => CapacityProgressState::BlockedByAdmitted,
@@ -462,7 +459,7 @@ fn classify_status_disposition(
     {
         return StatusDisposition::Corrupt;
     }
-    match classify_capacity_progress(view, plan.capacity()) {
+    match classify_capacity_progress(view, plan.scheduler_policy()) {
         CapacityProgressState::NotStarted => StatusDisposition::NotStarted,
         CapacityProgressState::CanProgress => StatusDisposition::Active,
         CapacityProgressState::BlockedByAdmitted => {

@@ -8,15 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize as _;
 use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+use symbiote_adapter_llm::ModelName;
 use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
     FormatVersion, FormatVersionProbeError, PersistedArtifactKind, probe_json_format_version,
 };
-use symbiote_scheduler::Capacity;
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
-use crate::cli::{CatalogMode, MAX_PLAN_CAPACITY, RunPlanOptions};
+use crate::cli::{
+    CatalogMode, CliProviderChoice, MAX_PLAN_CAPACITY, PlanCapacity, PlanFilterMode, RunPlanOptions,
+};
 use crate::session::AppError;
 use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
 
@@ -102,61 +105,295 @@ where
     Capacity::deserialize(deserializer).map(Some)
 }
 
+/// Typed durable run configuration persisted in `plan_bindings.json` and shared
+/// across `run-plan --resume`, `sym status`, and `sym reconcile`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SessionRunConfig {
+    pub(crate) worker_mode: CliExecutionMode,
+    pub(crate) catalog: CatalogMode,
+    pub(crate) provider: CliProviderChoice,
+    pub(crate) model: Option<ModelName>,
+    pub(crate) base_dir: WorkingDir,
+    pub(crate) capacity: Capacity,
+}
+
+impl SessionRunConfig {
+    /// Construct a typed [`SessionRunConfig`] from validated `run-plan` options
+    /// and canonicalized base directory.
+    #[must_use]
+    pub(crate) fn from_plan_options(
+        options: &RunPlanOptions,
+        capacity: Capacity,
+        base_dir: WorkingDir,
+    ) -> Self {
+        Self {
+            worker_mode: options.worker_mode,
+            catalog: options.catalog,
+            provider: options.provider,
+            model: options.model.clone(),
+            base_dir,
+            capacity,
+        }
+    }
+
+    /// Construct the canonical [`SchedulerPolicy`] derived from this run configuration.
+    #[must_use]
+    pub(crate) const fn scheduler_policy(&self) -> SchedulerPolicy<CausalFifoRanker> {
+        SchedulerPolicy::new(self.capacity, CausalFifoRanker)
+    }
+
+    /// Compare this persisted [`SessionRunConfig`] against `expected` by exact
+    /// structural equality, returning a field-specific [`AppError::InvalidConfig`]
+    /// on any mismatch.
+    pub(crate) fn verify_structural_match(&self, expected: &Self) -> Result<(), AppError> {
+        if self == expected {
+            return Ok(());
+        }
+        let Self { worker_mode, catalog, provider, model, base_dir: _, capacity } = self;
+        if *capacity != expected.capacity {
+            return Err(AppError::InvalidConfig {
+                field: "capacity",
+                detail: format!(
+                    "resumed capacity {} does not match persisted capacity {} in plan_bindings.json",
+                    expected.capacity.into_inner(),
+                    capacity.into_inner(),
+                ),
+            });
+        }
+        if *worker_mode != expected.worker_mode {
+            return Err(AppError::InvalidConfig {
+                field: "worker_mode",
+                detail: format!(
+                    "resumed worker_mode `{}` does not match persisted worker_mode `{}` in plan_bindings.json",
+                    expected.worker_mode.as_str(),
+                    worker_mode.as_str(),
+                ),
+            });
+        }
+        if *catalog != expected.catalog {
+            return Err(AppError::InvalidConfig {
+                field: "catalog",
+                detail: format!(
+                    "resumed catalog `{}` does not match persisted catalog `{}` in plan_bindings.json",
+                    expected.catalog.as_str(),
+                    catalog.as_str(),
+                ),
+            });
+        }
+        if *provider != expected.provider {
+            return Err(AppError::InvalidConfig {
+                field: "provider",
+                detail: format!(
+                    "resumed provider `{}` does not match persisted provider `{}` in plan_bindings.json",
+                    expected.provider.as_str(),
+                    provider.as_str(),
+                ),
+            });
+        }
+        if model != &expected.model {
+            return Err(AppError::InvalidConfig {
+                field: "model",
+                detail: format!(
+                    "resumed model `{}` does not match persisted model `{}` in plan_bindings.json",
+                    expected.model.as_ref().map_or("<default>", ModelName::as_str),
+                    model.as_ref().map_or("<default>", ModelName::as_str),
+                ),
+            });
+        }
+        Err(AppError::InvalidConfig {
+            field: "plan_path",
+            detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
+        })
+    }
+}
+
+/// Explicit legacy compatibility configuration for historical `plan_bindings.json`
+/// files that omitted `provider` and/or `base_dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacySessionRunConfig {
+    pub(crate) worker_mode: CliExecutionMode,
+    pub(crate) catalog: CatalogMode,
+    pub(crate) provider: Option<CliProviderChoice>,
+    pub(crate) model: Option<ModelName>,
+    pub(crate) base_dir: Option<WorkingDir>,
+    pub(crate) capacity: Capacity,
+}
+
+impl LegacySessionRunConfig {
+    const fn legacy_default() -> Self {
+        Self {
+            worker_mode: CliExecutionMode::ReadOnly,
+            catalog: CatalogMode::None,
+            provider: None,
+            model: None,
+            base_dir: None,
+            capacity: default_legacy_plan_capacity(),
+        }
+    }
+
+    fn project_for_resume(
+        &self,
+        expected: &SessionRunConfig,
+        persisted_bindings: &[PersistedPlanBinding],
+    ) -> Result<SessionRunConfig, AppError> {
+        let effective_provider = self.provider.unwrap_or(expected.provider);
+        let effective_model = if self.provider.is_some() || self.model.is_some() {
+            self.model.clone()
+        } else {
+            expected.model.clone()
+        };
+        let effective_base_dir = if let Some(persisted_base) = &self.base_dir {
+            persisted_base.clone()
+        } else {
+            // Backward-compatible legacy `plan_bindings.json` without `base_dir`:
+            // permit resume only when every bound task carries an explicit absolute path.
+            let all_absolute = persisted_bindings.iter().all(|binding| {
+                if binding.kind == PlanStepKind::Task {
+                    binding.working_dir.as_deref().is_some_and(|dir| Path::new(dir).is_absolute())
+                } else {
+                    binding.working_dir.as_deref().is_none_or(|dir| Path::new(dir).is_absolute())
+                }
+            });
+            if !all_absolute {
+                return Err(AppError::InvalidConfig {
+                    field: "plan_path",
+                    detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
+                });
+            }
+            expected.base_dir.clone()
+        };
+        Ok(SessionRunConfig {
+            worker_mode: self.worker_mode,
+            catalog: self.catalog,
+            provider: effective_provider,
+            model: effective_model,
+            base_dir: effective_base_dir,
+            capacity: self.capacity,
+        })
+    }
+}
+
+/// Closed persisted run configuration decoded from `plan_bindings.json`.
+///
+/// Newly persisted files always encode [`Self::Typed`] ([`SessionRunConfig`])
+/// and compare by structural equality on `--resume`. Legacy files omitting
+/// `provider` or `base_dir` decode into [`Self::Legacy`] with explicit
+/// fail-closed validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersistedRunConfig {
+    Typed(SessionRunConfig),
+    Legacy(LegacySessionRunConfig),
+}
+
+impl PersistedRunConfig {
+    #[must_use]
+    pub(crate) const fn capacity(&self) -> Capacity {
+        match self {
+            Self::Typed(cfg) => cfg.capacity,
+            Self::Legacy(cfg) => cfg.capacity,
+        }
+    }
+
+    pub(crate) fn resolve_for_resume(
+        &self,
+        expected: &SessionRunConfig,
+        requested_capacity: PlanCapacity,
+        persisted_bindings: &[PersistedPlanBinding],
+    ) -> Result<SessionRunConfig, AppError> {
+        let persisted_effective = match self {
+            Self::Typed(persisted) => persisted.clone(),
+            Self::Legacy(legacy) => legacy.project_for_resume(expected, persisted_bindings)?,
+        };
+        let candidate_capacity =
+            match requested_capacity.resolve_resumed(persisted_effective.capacity) {
+                Ok(cap) | Err(cap) => cap,
+            };
+        let candidate = SessionRunConfig { capacity: candidate_capacity, ..expected.clone() };
+        persisted_effective.verify_structural_match(&candidate)?;
+        Ok(persisted_effective)
+    }
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPersistedPlanBindings {
     #[serde(default = "FormatVersion::legacy_v0")]
     format_version: FormatVersion,
-    filter: String,
+    filter: PlanFilterMode,
     #[serde(default)]
     worker_mode: CliExecutionMode,
     #[serde(default)]
     catalog: CatalogMode,
     #[serde(default)]
-    provider: Option<String>,
+    provider: Option<CliProviderChoice>,
     #[serde(default)]
-    model: Option<String>,
+    model: Option<ModelName>,
     #[serde(default)]
-    base_dir: Option<String>,
+    base_dir: Option<WorkingDir>,
     #[serde(default, deserialize_with = "deserialize_present_capacity")]
     capacity: Option<Capacity>,
     bindings: Vec<PersistedPlanBinding>,
 }
 
+/// Newly encoded `plan_bindings.json` payload carrying a fully-typed
+/// [`SessionRunConfig`] flattened into the `FormatVersion` 2 wire object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct PersistedPlanBindings {
     pub(super) format_version: FormatVersion,
-    pub(super) filter: String,
-    pub(super) worker_mode: CliExecutionMode,
-    pub(super) catalog: CatalogMode,
-    pub(super) provider: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) base_dir: Option<String>,
-    pub(super) capacity: Capacity,
+    pub(super) filter: PlanFilterMode,
+    #[serde(flatten)]
+    pub(super) run_config: SessionRunConfig,
+    pub(super) bindings: Vec<PersistedPlanBinding>,
+}
+
+/// Decoded `plan_bindings.json` payload supporting both fully-typed
+/// [`SessionRunConfig`] records and fail-closed [`LegacySessionRunConfig`] files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DecodedPlanBindings {
+    pub(super) format_version: FormatVersion,
+    pub(super) filter: PlanFilterMode,
+    pub(super) run_config: PersistedRunConfig,
     pub(super) bindings: Vec<PersistedPlanBinding>,
 }
 
 /// Validated read-only status/reconcile view projected from `plan_bindings.json`.
 ///
-/// Carries the persisted scheduler [`Capacity`] alongside the root-scope
-/// synthetic `(TransitionId, CapabilityId)` keys for `PlanFork` and `PlanJoin`
-/// so `sym status` and `sym reconcile` agree with `run-plan --resume`.
+/// Carries the persisted [`PersistedRunConfig`] (scheduler [`Capacity`] and
+/// [`SchedulerPolicy`]) alongside the root-scope synthetic
+/// `(TransitionId, CapabilityId)` keys for `PlanFork` and `PlanJoin` so
+/// `sym status`, `sym reconcile`, and `run-plan --resume` share one exact
+/// effective-config resolution path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedStatusPlan {
-    capacity: Capacity,
+    run_config: PersistedRunConfig,
     synthetic_steps: BTreeSet<(TransitionId, CapabilityId)>,
 }
 
 impl PersistedStatusPlan {
+    /// Construct the legacy default plan view (`Capacity(1)` and zero synthetic steps)
+    /// used when `plan_bindings.json` is absent.
+    #[must_use]
     pub(crate) fn legacy_default() -> Self {
-        Self { capacity: default_legacy_plan_capacity(), synthetic_steps: BTreeSet::new() }
+        Self {
+            run_config: PersistedRunConfig::Legacy(LegacySessionRunConfig::legacy_default()),
+            synthetic_steps: BTreeSet::new(),
+        }
     }
 
+    /// Return the persisted scheduler [`Capacity`].
     #[must_use]
     pub(crate) const fn capacity(&self) -> Capacity {
-        self.capacity
+        self.run_config.capacity()
     }
 
+    /// Construct the canonical [`SchedulerPolicy`] derived from the persisted plan config.
+    #[must_use]
+    pub(crate) const fn scheduler_policy(&self) -> SchedulerPolicy<CausalFifoRanker> {
+        SchedulerPolicy::new(self.capacity(), CausalFifoRanker)
+    }
+
+    /// Return `true` when `(scope, transition, capability)` matches a root-scope
+    /// synthetic `PlanFork` or `PlanJoin` step.
     #[must_use]
     pub(crate) fn is_synthetic_step(
         &self,
@@ -167,14 +404,14 @@ impl PersistedStatusPlan {
         scope == ROOT_SCOPE_ID && self.synthetic_steps.contains(&(transition, capability))
     }
 
-    fn from_bindings(bindings: &PersistedPlanBindings) -> Self {
-        let synthetic_steps = bindings
+    fn from_bindings(decoded: &DecodedPlanBindings) -> Self {
+        let synthetic_steps = decoded
             .bindings
             .iter()
             .filter(|b| matches!(b.kind, PlanStepKind::PlanFork | PlanStepKind::PlanJoin))
             .map(|b| (b.transition_id, b.capability_id))
             .collect();
-        Self { capacity: bindings.capacity, synthetic_steps }
+        Self { run_config: decoded.run_config.clone(), synthetic_steps }
     }
 }
 
@@ -208,13 +445,8 @@ pub(super) fn build_persisted_plan_bindings(
         .collect();
     PersistedPlanBindings {
         format_version: FormatVersion::CURRENT,
-        filter: options.filter.as_str().to_owned(),
-        worker_mode: options.worker_mode,
-        catalog: options.catalog,
-        provider: Some(options.provider.as_str().to_owned()),
-        model: options.model.as_ref().map(|m| m.as_str().to_owned()),
-        base_dir: Some(base_dir.as_str().to_owned()),
-        capacity,
+        filter: options.filter,
+        run_config: SessionRunConfig::from_plan_options(options, capacity, base_dir.clone()),
         bindings,
     }
 }
@@ -756,7 +988,7 @@ pub(super) fn save_plan_bindings(
 pub(super) fn decode_plan_bindings_bytes(
     bytes: &[u8],
     path: &Path,
-) -> Result<PersistedPlanBindings, AppError> {
+) -> Result<DecodedPlanBindings, AppError> {
     let probed_version = probe_json_format_version(bytes, PersistedArtifactKind::PlanBindings)
         .map_err(|err| match err {
             FormatVersionProbeError::Unsupported(unsupported) => {
@@ -796,15 +1028,28 @@ pub(super) fn decode_plan_bindings_bytes(
         };
         AppError::InvalidConfig { field: "capacity", detail }
     })?;
-    Ok(PersistedPlanBindings {
+    let run_config = match (raw.provider, raw.base_dir) {
+        (Some(provider), Some(base_dir)) => PersistedRunConfig::Typed(SessionRunConfig {
+            worker_mode: raw.worker_mode,
+            catalog: raw.catalog,
+            provider,
+            model: raw.model,
+            base_dir,
+            capacity,
+        }),
+        (provider, base_dir) => PersistedRunConfig::Legacy(LegacySessionRunConfig {
+            worker_mode: raw.worker_mode,
+            catalog: raw.catalog,
+            provider,
+            model: raw.model,
+            base_dir,
+            capacity,
+        }),
+    };
+    Ok(DecodedPlanBindings {
         format_version: raw.format_version,
         filter: raw.filter,
-        worker_mode: raw.worker_mode,
-        catalog: raw.catalog,
-        provider: raw.provider,
-        model: raw.model,
-        base_dir: raw.base_dir,
-        capacity,
+        run_config,
         bindings: raw.bindings,
     })
 }
@@ -830,9 +1075,7 @@ pub(super) fn read_bounded_plan_bindings(
     Ok(bytes)
 }
 
-fn load_plan_bindings_optional(
-    state_dir: &Path,
-) -> Result<Option<PersistedPlanBindings>, AppError> {
+fn load_plan_bindings_optional(state_dir: &Path) -> Result<Option<DecodedPlanBindings>, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let mut file = match open_readonly_regular_file(&path) {
         Ok(file) => file,
@@ -854,7 +1097,7 @@ fn load_plan_bindings_optional(
     decode_plan_bindings_bytes(&bytes, &path).map(Some)
 }
 
-pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
+pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<DecodedPlanBindings, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     load_plan_bindings_optional(state_dir)?.ok_or_else(|| AppError::InvalidConfig {
         field: "state_dir",
@@ -865,11 +1108,13 @@ pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindin
     })
 }
 
+/// Load and validate `plan_bindings.json` read-only for `sym status` and `sym reconcile`,
+/// returning [`PersistedStatusPlan::legacy_default`] only when the file does not exist.
 pub(crate) fn load_persisted_status_plan(
     state_dir: &Path,
 ) -> Result<PersistedStatusPlan, AppError> {
     match load_plan_bindings_optional(state_dir)? {
-        Some(bindings) => Ok(PersistedStatusPlan::from_bindings(&bindings)),
+        Some(decoded) => Ok(PersistedStatusPlan::from_bindings(&decoded)),
         None => Ok(PersistedStatusPlan::legacy_default()),
     }
 }

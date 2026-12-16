@@ -24,7 +24,6 @@ use symbiote_runtime::{
     Coordinator, DeterministicEnv, FileContextLog, FileEventLogStore, RuntimeError,
     SessionPersistence,
 };
-use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{
     CatalogMode, ExecutionMode, MAX_PLAN_CAPACITY, PlanCapacity, ResumeMode, RunPlanOptions,
@@ -47,12 +46,13 @@ pub(crate) use self::bindings::{PersistedStatusPlan, load_persisted_status_plan}
 
 #[cfg(test)]
 use self::bindings::{
-    MAX_PLAN_BINDINGS_BYTES, PlanBindingsSaveOps, decode_plan_bindings_bytes,
-    remove_owned_plan_file_for_check, remove_plan_file_ignoring_not_found_with,
-    rollback_owned_plan_file_with_sync, save_plan_bindings,
-    save_plan_bindings_bytes_with_anchor_and_ops, save_plan_bindings_bytes_with_ops,
-    save_plan_bindings_with_dir_sync, verify_published_plan_target_with_recovery,
-    verify_temp_plan_file_with_recovery, write_and_sync_plan_file,
+    MAX_PLAN_BINDINGS_BYTES, PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
+    decode_plan_bindings_bytes, remove_owned_plan_file_for_check,
+    remove_plan_file_ignoring_not_found_with, rollback_owned_plan_file_with_sync,
+    save_plan_bindings, save_plan_bindings_bytes_with_anchor_and_ops,
+    save_plan_bindings_bytes_with_ops, save_plan_bindings_with_dir_sync,
+    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
+    write_and_sync_plan_file,
 };
 use self::bindings::{
     PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
@@ -208,7 +208,7 @@ fn validate_resume_state_readonly(
         });
     }
     let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    let _ = self::resume::validate_resume_event_snapshot(
+    drop(self::resume::validate_resume_event_snapshot(
         state_dir,
         dir,
         &snapshot,
@@ -216,7 +216,7 @@ fn validate_resume_state_readonly(
         steps,
         expected_bindings,
         requested_capacity,
-    )?;
+    )?);
     let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
     verify_snapshot_contexts_present(&snapshot.accepted, &contexts)?;
     drop(
@@ -370,10 +370,10 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         .map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::with_context_sink(
         store,
-        catalog_for_mode(params.options.catalog),
+        catalog_for_mode(bindings.run_config.catalog),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(params.effective_capacity, CausalFifoRanker),
+        bindings.run_config.scheduler_policy(),
         contexts,
         context_log,
     )
@@ -406,11 +406,11 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         params.options.capacity,
     )?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let mut resolved_capacity = params.effective_capacity;
+    let mut resolved_config = expected_bindings.run_config.clone();
     let (store, context_log, contexts) = persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, ()>(
             |canonical_dir, snapshot, contexts| {
-                let (_session_id, cap) = validate_resume_snapshot_and_plan(
+                let (_session_id, cfg) = validate_resume_snapshot_and_plan(
                     state_dir,
                     canonical_dir,
                     snapshot,
@@ -420,7 +420,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
                     expected_bindings,
                     params.options.capacity,
                 )?;
-                resolved_capacity = cap;
+                resolved_config = cfg;
                 Ok(())
             },
             |_, _| Ok(()),
@@ -431,15 +431,15 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
-        catalog_for_mode(params.options.catalog),
+        catalog_for_mode(resolved_config.catalog),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(resolved_capacity, CausalFifoRanker),
+        resolved_config.scheduler_policy(),
         contexts,
         context_log,
     )?
     .with_artifact_store(artifact_store);
-    let (recovered_session, effective_capacity) = verify_resumed_plan(
+    let (recovered_session, effective_config) = verify_resumed_plan(
         &canonical_dir,
         coord.view(),
         params.compiled,
@@ -447,7 +447,8 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         expected_bindings,
         params.options.capacity,
     )?;
-    let resumed_params = PlanLoopParams { effective_capacity, ..*params };
+    let resumed_params =
+        PlanLoopParams { effective_capacity: effective_config.capacity, ..*params };
     let recovered_count = coord.view().event_log().accepted().len();
     progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
     drive_plan_coordinator(&mut coord, recovered_session, &resumed_params, sleep, progress)

@@ -3504,7 +3504,9 @@ tasks:
                 ),
                 Ok(())
             );
-            bindings.filter = "x".repeat(super::super::MAX_PLAN_BINDINGS_BYTES + 1);
+            if let Some(first) = bindings.bindings.first_mut() {
+                first.description = Some("x".repeat(super::super::MAX_PLAN_BINDINGS_BYTES + 1));
+            }
             assert!(matches!(
                 super::super::save_plan_bindings_with_dir_sync(
                     &wrap_dir,
@@ -5695,7 +5697,7 @@ tasks:
             }
             drop(spare_coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
             assert_eq!(
-                crate::status::classify_capacity_progress(spare_coord.view(), policy3.capacity()),
+                crate::status::classify_capacity_progress(spare_coord.view(), policy3),
                 crate::status::CapacityProgressState::CanProgress
             );
             let spare_stop = super::super::classify_budget_stop(
@@ -5830,6 +5832,20 @@ tasks:
         Some(dir)
     }
 
+    fn write_json_bindings(
+        tmp: &TempPlanDir,
+        name: &str,
+        base: &Value,
+        mutate: impl FnOnce(&mut Value),
+    ) -> Option<PathBuf> {
+        let mut val = base.clone();
+        mutate(&mut val);
+        let dir = tmp.path.join(name);
+        fs::create_dir(&dir).ok()?;
+        fs::write(dir.join("plan_bindings.json"), serde_json::to_vec(&val).ok()?).ok()?;
+        Some(dir)
+    }
+
     #[test]
     fn covers_resume_plan_verification_and_legacy_bindings_variants() {
         use symbiote_context::{Context, ContextStore};
@@ -5892,40 +5908,144 @@ tasks:
                     .ok()?,
             );
 
-            let legacy_model_dir = {
-                let mut legacy_model = expected.clone();
-                legacy_model.provider = None;
-                legacy_model.model = Some("legacy-model".to_owned());
-                write_test_bindings(&tmp, "legacy-model-mismatch", &legacy_model)?
-            };
+            let base_json = serde_json::to_value(&expected).ok()?;
+            let legacy_model_dir =
+                write_json_bindings(&tmp, "legacy-model-mismatch", &base_json, |v| {
+                    if let Some(obj) = v.as_object_mut() {
+                        drop(obj.remove("provider"));
+                        drop(
+                            obj.insert(
+                                "model".to_owned(),
+                                Value::String("legacy-model".to_owned()),
+                            ),
+                        );
+                    }
+                })?;
             assert!(matches!(
                 verify(&legacy_model_dir, coord.view()),
                 Err(AppError::InvalidConfig { field: "model", .. })
             ));
 
-            let mut legacy_base = expected.clone();
-            legacy_base.base_dir = None;
-            let legacy_base_dir = write_test_bindings(&tmp, "legacy-base-none", &legacy_base)?;
+            let legacy_base_dir = write_json_bindings(&tmp, "legacy-base-none", &base_json, |v| {
+                if let Some(obj) = v.as_object_mut() {
+                    drop(obj.remove("base_dir"));
+                }
+            })?;
             assert!(verify(&legacy_base_dir, coord.view()).is_ok());
 
-            let mut legacy_syn = legacy_base;
-            if let Some(syn) = legacy_syn.bindings.iter_mut().find(|b| b.kind != PlanStepKind::Task)
-            {
-                syn.working_dir = Some("relative/path".to_owned());
-            }
-            let legacy_syn_dir = write_test_bindings(&tmp, "legacy-syn-rel", &legacy_syn)?;
-            assert!(matches!(
-                verify(&legacy_syn_dir, coord.view()),
-                Err(AppError::InvalidConfig { field: "plan_path", .. })
-            ));
-
             let mut filter_mismatch = expected.clone();
-            filter_mismatch.filter = PlanFilterMode::All.as_str().to_owned();
+            filter_mismatch.filter = PlanFilterMode::All;
             let filter_dir = write_test_bindings(&tmp, "filter-mismatch", &filter_mismatch)?;
             assert!(matches!(
                 verify(&filter_dir, coord.view()),
                 Err(AppError::InvalidConfig { field: "plan_path", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn session_run_config_enforces_structural_equality_and_legacy_projection() {
+        let checked = (|| -> Option<()> {
+            let base_cfg = super::super::SessionRunConfig {
+                worker_mode: CliExecutionMode::ReadOnly,
+                catalog: CatalogMode::None,
+                provider: CliProviderChoice::Agy,
+                model: None,
+                base_dir: symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-a".to_owned())
+                    .ok()?,
+                capacity: Capacity::const_new::<2>(),
+            };
+            assert_eq!(base_cfg.scheduler_policy().capacity(), Capacity::const_new::<2>());
+            assert_eq!(base_cfg.verify_structural_match(&base_cfg), Ok(()));
+
+            let mut diff_capacity = base_cfg.clone();
+            diff_capacity.capacity = Capacity::const_new::<4>();
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_capacity),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+
+            let mut diff_mode = base_cfg.clone();
+            diff_mode.worker_mode = CliExecutionMode::WorkspaceWrite;
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_mode),
+                Err(AppError::InvalidConfig { field: "worker_mode", .. })
+            ));
+
+            let mut diff_catalog = base_cfg.clone();
+            diff_catalog.catalog = CatalogMode::Starter;
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_catalog),
+                Err(AppError::InvalidConfig { field: "catalog", .. })
+            ));
+
+            let mut diff_provider = base_cfg.clone();
+            diff_provider.provider = CliProviderChoice::Codex;
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_provider),
+                Err(AppError::InvalidConfig { field: "provider", .. })
+            ));
+
+            let mut diff_model = base_cfg.clone();
+            diff_model.model =
+                Some(symbiote_adapter_llm::ModelName::try_new("gpt-5".to_owned()).ok()?);
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_model),
+                Err(AppError::InvalidConfig { field: "model", .. })
+            ));
+
+            let mut diff_base = base_cfg.clone();
+            diff_base.base_dir =
+                symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-b".to_owned()).ok()?;
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_base),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let legacy_omitted = super::super::PersistedRunConfig::Legacy(
+                super::super::bindings::LegacySessionRunConfig {
+                    worker_mode: base_cfg.worker_mode,
+                    catalog: base_cfg.catalog,
+                    provider: None,
+                    model: None,
+                    base_dir: None,
+                    capacity: base_cfg.capacity,
+                },
+            );
+            let rel_syn = super::super::bindings::PersistedPlanBinding {
+                capability_id: symbiote_kernel::CapabilityId::const_new::<1>(),
+                transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+                kind: PlanStepKind::PlanFork,
+                task_id: None,
+                title: None,
+                description: None,
+                git_branch: None,
+                working_dir: Some("relative/path".to_owned()),
+            };
+            assert!(matches!(
+                legacy_omitted.resolve_for_resume(&base_cfg, PlanCapacity::Default, &[rel_syn]),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+            let legacy_no_provider_with_base = super::super::PersistedRunConfig::Legacy(
+                super::super::bindings::LegacySessionRunConfig {
+                    worker_mode: base_cfg.worker_mode,
+                    catalog: base_cfg.catalog,
+                    provider: None,
+                    model: None,
+                    base_dir: Some(base_cfg.base_dir.clone()),
+                    capacity: base_cfg.capacity,
+                },
+            );
+            assert_eq!(
+                legacy_no_provider_with_base.resolve_for_resume(
+                    &base_cfg,
+                    PlanCapacity::Default,
+                    &[]
+                ),
+                Ok(base_cfg)
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -6367,7 +6487,8 @@ tasks:
         assert!(v0.is_ok());
         if let Ok(b) = v0 {
             assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
-            assert_eq!(b.capacity, Capacity::const_new::<1>());
+            assert_eq!(b.run_config.capacity(), Capacity::const_new::<1>());
+            assert!(matches!(b.run_config, super::super::PersistedRunConfig::Legacy(_)));
         }
 
         let v1 = super::super::decode_plan_bindings_bytes(
@@ -6377,7 +6498,15 @@ tasks:
         assert!(v1.is_ok());
         if let Ok(b) = v1 {
             assert_eq!(b.format_version, FormatVersion::V1);
-            assert_eq!(b.capacity, Capacity::const_new::<2>());
+            assert_eq!(b.run_config.capacity(), Capacity::const_new::<2>());
+            assert!(matches!(
+                b.run_config,
+                super::super::PersistedRunConfig::Typed(super::super::SessionRunConfig {
+                    provider: CliProviderChoice::Agy,
+                    model: None,
+                    ..
+                })
+            ));
         }
 
         let v2 = super::super::decode_plan_bindings_bytes(
@@ -6387,7 +6516,30 @@ tasks:
         assert!(v2.is_ok());
         if let Ok(b) = v2 {
             assert_eq!(b.format_version, FormatVersion::CURRENT);
-            assert_eq!(b.capacity, Capacity::const_new::<2>());
+            assert_eq!(b.run_config.capacity(), Capacity::const_new::<2>());
+            assert!(matches!(
+                b.run_config,
+                super::super::PersistedRunConfig::Typed(super::super::SessionRunConfig {
+                    provider: CliProviderChoice::Agy,
+                    model: None,
+                    ..
+                })
+            ));
+        }
+
+        // Invalid typed SessionRunConfig fields (provider, model, base_dir, filter) fail closed.
+        for bad_typed in [
+            br#"{"format_version":2,"filter":"runnable","provider":"openresponses","base_dir":"/tmp","capacity":2,"bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","provider":"","base_dir":"/tmp","capacity":2,"bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","provider":"agy","model":"","base_dir":"/tmp","capacity":2,"bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","provider":"agy","model":"bad model","base_dir":"/tmp","capacity":2,"bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","provider":"agy","base_dir":"","capacity":2,"bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"bogus","provider":"agy","base_dir":"/tmp","capacity":2,"bindings":[]}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                super::super::decode_plan_bindings_bytes(bad_typed, p),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
         }
 
         for (raw, expected) in [

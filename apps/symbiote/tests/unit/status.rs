@@ -1037,11 +1037,9 @@ mod inspect_session_status {
                     )
                     .ok()?,
             );
+            let policy2 = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
             assert_eq!(
-                super::super::classify_capacity_progress(
-                    comp_coord.view(),
-                    Capacity::const_new::<2>()
-                ),
+                super::super::classify_capacity_progress(comp_coord.view(), policy2),
                 super::super::CapacityProgressState::CanProgress
             );
             for _ in 0..4 {
@@ -1056,10 +1054,7 @@ mod inspect_session_status {
             drop(comp_coord.tick().ok()?);
             assert_ne!(comp_coord.view().ready_composite_exits().len(), 0);
             assert_eq!(
-                super::super::classify_capacity_progress(
-                    comp_coord.view(),
-                    Capacity::const_new::<2>()
-                ),
+                super::super::classify_capacity_progress(comp_coord.view(), policy2),
                 super::super::CapacityProgressState::CanProgress
             );
             Some(())

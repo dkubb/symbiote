@@ -26,7 +26,6 @@ use symbiote_runtime::{
     RuntimeEnv as _, RuntimeError, SessionBinding, SessionPersistence, WorkerError,
     WorkerJobOwnership, WorkerPort, WorkerReport, WorkerSessionError,
 };
-use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
 use crate::plan_runner::BoundedListError;
@@ -479,10 +478,10 @@ fn validate_reconcile_contexts_and_targets(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
             .map_err(RuntimeError::Kernel)?,
     );
+    drop(crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?);
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
-    drop(crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?);
     Ok(())
 }
 
@@ -599,7 +598,7 @@ fn reconcile_session_jobs_with_max_events(
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
         ReconcileWorker::default(),
         DeterministicEnv::new(),
-        SchedulerPolicy::new(plan.capacity(), CausalFifoRanker),
+        plan.scheduler_policy(),
         contexts,
         context_log,
     )?;

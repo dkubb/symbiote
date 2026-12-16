@@ -653,8 +653,12 @@ mod execute_plan_with_spawner_and_clock {
             let omitted = br#"{"filter":"runnable","bindings":[]}"#;
             let parsed_omitted = super::super::decode_plan_bindings_bytes(omitted, path);
             prop_assert!(parsed_omitted.is_ok());
+            let catalog_of = |rc: &super::super::PersistedRunConfig| match rc {
+                super::super::PersistedRunConfig::Typed(c) => c.catalog,
+                super::super::PersistedRunConfig::Legacy(c) => c.catalog,
+            };
             if let Ok(bindings) = parsed_omitted {
-                prop_assert_eq!(bindings.catalog, crate::cli::CatalogMode::None);
+                prop_assert_eq!(catalog_of(&bindings.run_config), crate::cli::CatalogMode::None);
             }
 
             let explicit_null = br#"{"filter":"runnable","catalog":null,"bindings":[]}"#;
@@ -673,7 +677,7 @@ mod execute_plan_with_spawner_and_clock {
                     mode.as_str()
                 );
                 let decoded = super::super::decode_plan_bindings_bytes(valid_json.as_bytes(), path);
-                prop_assert_eq!(decoded.ok().map(|b| b.catalog), Some(mode));
+                prop_assert_eq!(decoded.ok().map(|b| catalog_of(&b.run_config)), Some(mode));
             }
         }
 
@@ -925,7 +929,7 @@ mod execute_plan_with_spawner_and_clock {
                         prop_assert!(res.is_ok());
                         if let Ok(b) = res {
                             prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
-                            prop_assert_eq!(b.capacity.into_inner(), cap.unwrap_or(1));
+                            prop_assert_eq!(b.run_config.capacity().into_inner(), cap.unwrap_or(1));
                         }
                     }
                 },
@@ -950,7 +954,7 @@ mod execute_plan_with_spawner_and_clock {
                             let expected_ver =
                                 if v == 1 { FormatVersion::V1 } else { FormatVersion::CURRENT };
                             prop_assert_eq!(b.format_version, expected_ver);
-                            prop_assert_eq!(b.capacity.into_inner(), c);
+                            prop_assert_eq!(b.run_config.capacity().into_inner(), c);
                         }
                     }
                 },
@@ -965,6 +969,184 @@ mod execute_plan_with_spawner_and_clock {
                     prop_assert!(is_unsupported);
                 }
             }
+        }
+
+        #[test]
+        fn session_run_config_structural_match_legacy_projection_and_typed_decode_fail_closed(
+            cap_a in 1usize..=crate::cli::MAX_PLAN_CAPACITY,
+            cap_b in 1usize..=crate::cli::MAX_PLAN_CAPACITY,
+            provider_idx in 0usize..2,
+            worker_idx in 0usize..2,
+            catalog_idx in 0usize..2,
+            has_model in any::<bool>(),
+            bad_token in "[a-z0-9_-]{3,16}".prop_filter(
+                "exclude valid provider/filter names",
+                |s| !matches!(s.as_str(), "agy" | "codex" | "runnable" | "all" | "pending")
+            ),
+        ) {
+            use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+            use symbiote_adapter_llm::ModelName;
+            use symbiote_kernel::CapabilityId;
+            use symbiote_petri::TransitionId;
+            use symbiote_plan::PlanStepKind;
+
+            let providers = [CliProviderChoice::Agy, CliProviderChoice::Codex];
+            let worker_modes = [CliExecutionMode::ReadOnly, CliExecutionMode::WorkspaceWrite];
+            let catalogs = [crate::cli::CatalogMode::None, crate::cli::CatalogMode::Starter];
+            let Ok(cap_a) = Capacity::try_new(cap_a) else {
+                return Err(TestCaseError::fail("invalid cap_a"));
+            };
+            let Ok(cap_b) = Capacity::try_new(cap_b) else {
+                return Err(TestCaseError::fail("invalid cap_b"));
+            };
+            let Ok(base_a) = WorkingDir::try_new("/tmp/sym-base-a".to_owned()) else {
+                return Err(TestCaseError::fail("invalid base_a"));
+            };
+            let Ok(base_b) = WorkingDir::try_new("/tmp/sym-base-b".to_owned()) else {
+                return Err(TestCaseError::fail("invalid base_b"));
+            };
+            let Ok(model_a) = ModelName::try_new("model-alpha".to_owned()) else {
+                return Err(TestCaseError::fail("invalid model_a"));
+            };
+            let Ok(model_b) = ModelName::try_new("model-beta".to_owned()) else {
+                return Err(TestCaseError::fail("invalid model_b"));
+            };
+
+            let cfg = super::super::SessionRunConfig {
+                worker_mode: worker_modes[worker_idx],
+                catalog: catalogs[catalog_idx],
+                provider: providers[provider_idx],
+                model: if has_model { Some(model_a.clone()) } else { None },
+                base_dir: base_a.clone(),
+                capacity: cap_a,
+            };
+            prop_assert_eq!(cfg.scheduler_policy().capacity(), cap_a);
+            prop_assert_eq!(cfg.verify_structural_match(&cfg), Ok(()));
+
+            let typed = super::super::PersistedRunConfig::Typed(cfg.clone());
+            prop_assert_eq!(typed.capacity(), cap_a);
+            prop_assert_eq!(typed.resolve_for_resume(&cfg, PlanCapacity::Default, &[]), Ok(cfg.clone()));
+            let explicit_res = typed.resolve_for_resume(&cfg, PlanCapacity::Explicit(cap_b), &[]);
+            if cap_a == cap_b {
+                prop_assert_eq!(explicit_res, Ok(cfg.clone()));
+            } else {
+                let is_cap_err = matches!(
+                    explicit_res,
+                    Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
+                );
+                prop_assert!(is_cap_err);
+            }
+
+            let mut diff_mode = cfg.clone();
+            diff_mode.worker_mode = worker_modes[1 - worker_idx];
+            let is_mode_err = matches!(
+                cfg.verify_structural_match(&diff_mode),
+                Err(crate::session::AppError::InvalidConfig { field: "worker_mode", .. })
+            );
+            prop_assert!(is_mode_err);
+
+            let mut diff_cat = cfg.clone();
+            diff_cat.catalog = catalogs[1 - catalog_idx];
+            let is_cat_err = matches!(
+                cfg.verify_structural_match(&diff_cat),
+                Err(crate::session::AppError::InvalidConfig { field: "catalog", .. })
+            );
+            prop_assert!(is_cat_err);
+
+            let mut diff_prov = cfg.clone();
+            diff_prov.provider = providers[1 - provider_idx];
+            let is_prov_err = matches!(
+                cfg.verify_structural_match(&diff_prov),
+                Err(crate::session::AppError::InvalidConfig { field: "provider", .. })
+            );
+            prop_assert!(is_prov_err);
+
+            let mut diff_model = cfg.clone();
+            diff_model.model = if has_model { Some(model_b) } else { Some(model_a.clone()) };
+            let is_model_err = matches!(
+                cfg.verify_structural_match(&diff_model),
+                Err(crate::session::AppError::InvalidConfig { field: "model", .. })
+            );
+            prop_assert!(is_model_err);
+
+            let mut diff_base = cfg.clone();
+            diff_base.base_dir = base_b;
+            let is_base_err = matches!(
+                cfg.verify_structural_match(&diff_base),
+                Err(crate::session::AppError::InvalidConfig { field: "plan_path", .. })
+            );
+            prop_assert!(is_base_err);
+
+            // Legacy compatibility: omitted provider + omitted base_dir checks absolute paths.
+            let abs_task = super::super::bindings::PersistedPlanBinding {
+                capability_id: CapabilityId::const_new::<1001>(),
+                transition_id: TransitionId::const_new::<1>(),
+                kind: PlanStepKind::Task,
+                task_id: Some("T-1".to_owned()),
+                title: Some("Task".to_owned()),
+                description: None,
+                git_branch: None,
+                working_dir: Some("/tmp/abs".to_owned()),
+            };
+            let rel_task = super::super::bindings::PersistedPlanBinding {
+                working_dir: Some("relative".to_owned()),
+                ..abs_task.clone()
+            };
+            let legacy_omitted = super::super::PersistedRunConfig::Legacy(
+                super::super::bindings::LegacySessionRunConfig {
+                    worker_mode: cfg.worker_mode,
+                    catalog: cfg.catalog,
+                    provider: None,
+                    model: None,
+                    base_dir: None,
+                    capacity: cap_a,
+                },
+            );
+            prop_assert_eq!(
+                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, &[abs_task]),
+                Ok(cfg.clone())
+            );
+            let is_rel_err = matches!(
+                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, &[rel_task]),
+                Err(crate::session::AppError::InvalidConfig { field: "plan_path", .. })
+            );
+            prop_assert!(is_rel_err);
+
+            let legacy_with_base = super::super::PersistedRunConfig::Legacy(
+                super::super::bindings::LegacySessionRunConfig {
+                    worker_mode: cfg.worker_mode,
+                    catalog: cfg.catalog,
+                    provider: None,
+                    model: Some(model_a),
+                    base_dir: Some(base_a),
+                    capacity: cap_a,
+                },
+            );
+            let with_base_res = legacy_with_base.resolve_for_resume(&cfg, PlanCapacity::Default, &[]);
+            if has_model {
+                prop_assert_eq!(with_base_res, Ok(cfg));
+            } else {
+                let is_legacy_model_err = matches!(
+                    with_base_res,
+                    Err(crate::session::AppError::InvalidConfig { field: "model", .. })
+                );
+                prop_assert!(is_legacy_model_err);
+            }
+
+            // Invalid typed fields reject cleanly at decode time.
+            let p = Path::new("plan_bindings.json");
+            let bad_provider = format!(
+                r#"{{"format_version":2,"filter":"runnable","provider":"{bad_token}","base_dir":"/tmp","capacity":2,"bindings":[]}}"#
+            );
+            prop_assert!(super::super::decode_plan_bindings_bytes(bad_provider.as_bytes(), p).is_err());
+            let bad_filter = format!(
+                r#"{{"format_version":2,"filter":"{bad_token}","provider":"agy","base_dir":"/tmp","capacity":2,"bindings":[]}}"#
+            );
+            prop_assert!(super::super::decode_plan_bindings_bytes(bad_filter.as_bytes(), p).is_err());
+            let bad_model = r#"{"format_version":2,"filter":"runnable","provider":"agy","model":"has space","base_dir":"/tmp","capacity":2,"bindings":[]}"#;
+            prop_assert!(super::super::decode_plan_bindings_bytes(bad_model.as_bytes(), p).is_err());
+            let bad_base = r#"{"format_version":2,"filter":"runnable","provider":"agy","base_dir":"","capacity":2,"bindings":[]}"#;
+            prop_assert!(super::super::decode_plan_bindings_bytes(bad_base.as_bytes(), p).is_err());
         }
 
         #[test]
