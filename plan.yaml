@@ -46,10 +46,12 @@ tasks:
 - id: T-BUG-CHILD-ENV-PASS70
   title: Harden ChildEnvPolicy Verus postconditions, streaming serde bounds, RTI ownership, and DST oracle
   description: 'Follow-up from Codex Pass 70 on T-BUG-CHILD-ENV-PASSTHROUGH (P2/P3 polish; P1 CLI wrapper forwarding fixed separately): (1) P2: align per-provider secret isolation theorem with full admitted secret-name domain and prove allows_env_var equivalence to spec_policy_allows_name, strengthen ChildEnvPolicy Verus postconditions (exact membership/order/dedup/overflow), fix RTI module ownership for StdProcessRunner/provider/env_policy tests, and add @DST simulation oracle for child env isolation; (2) P3: tighten assertion strength in env_policy/provider/runner tests and enforce 3/32/16 collection bounds during streaming deserialization.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-CHILD-ENV-PASSTHROUGH
+  git_head_revision: b8ab5dc73c0a6789aa27dcb8da8c6c31a079ea01
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-APP-CLI-ENV-PASSTHROUGH-OPTIN
   title: Expose explicit provider-scoped env and secret passthrough opt-in on sym run-plan and sym run
   description: 'Maturity: publishable. Completes operator-facing child environment passthrough in apps/symbiote: crates/symbiote-adapter-cli already supports typed per-provider secret forwarding (ChildEnvPolicy / try_with_secret_var) and extra operational variables, but apps/symbiote/src/session.rs::build_cli_provider_config hardcodes default policies with no CLI opt-in. Fix: add explicit opt-in CLI flags (accepting environment variable NAMES only, never inline secret values, validated via verin domain types) to forward declared secret variable names strictly to the active provider ChildEnvPolicy and optional extra operational variable names; enforce zero secret-value leakage across CLI errors, Debug/Display, JSON/NDJSON outputs, and persisted plan_bindings.json; add lockstep @APP Gherkin scenarios and secret-canary regression tests. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -327,25 +329,31 @@ tasks:
 - id: T-BUG-ARTIFACT-STATUS-INTEGRITY-AND-DURABILITY
   title: Verify leaf artifact and directory integrity in sym status and ensure durable dedup put in FileArtifactStore
   description: 'Maturity: publishable. Fixes three coupled durable artifact integrity and status-agreement defects across crates/symbiote-runtime/src/file_store/artifact.rs and apps/symbiote/src/status.rs: (1) FileArtifactStore::put returns Ok(digest) on a deduplication hit (existing == bytes) without ensuring the parent directory entry was synced, so a retry after a rename-succeeded/sync_dir-failed crash can commit a durable Fact::JobSubmitted referencing an unsynced directory entry; (2) apps/symbiote/src/status.rs::resolve_job_producer loads only the ProducerDescriptor blob and never verifies that referenced instruction_digest and prompt_digest leaf artifacts exist and match their digests, reporting provenance Resolved and disposition Active when leaf artifacts are missing or corrupt while FileArtifactStore::put fails closed on a present-but-invalid leaf file and blocks run-plan --resume; (3) when <state_dir>/artifacts is replaced by a regular file or made unreadable, sym status maps lookup errors to ArtifactStatus::TransientlyUnavailable and reports Active/InDoubt/Completed even though run-plan --resume fails immediately in SessionPersistence::open_artifact_store. Fix: guarantee directory durability on FileArtifactStore::put deduplication hits (syncing the artifact directory on hit or tracking verified-synced digests per writable store handle); validate artifacts/ directory health and referenced instruction_digest/prompt_digest leaf availability and digest integrity in sym status so status and --resume agree fail-closed; add lockstep @RT/@APP Gherkin scenarios plus unit, property, and integration tests. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-BUG-BUDGET-STATUS-PASS69
   - T-BUG-CONCURRENT-WRITE-WORKDIR-CONFLICT
+  git_head_revision: a6b1f02d4e9e7649ec28a2956076edc3a45cbc75
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-BUG-ARTIFACT-STORE-BOUNDS-AND-PREFLIGHT
   title: Preflight prompt size before persisting artifacts, bound FileArtifactStore aggregates, and sweep orphaned .tmp-* files
   description: 'Maturity: publishable. Closes three boundedness and write-ordering gaps across crates/symbiote-runtime/src/file_store/artifact.rs, crates/symbiote-runtime/src/coordinator.rs, and crates/symbiote-adapter-cli/src/worker.rs: (1) build_cli_producer_provenance renders outbound prompt bytes without checking MAX_PROMPT_BYTES (128 KiB), so Coordinator persists unsent oversize prompts into ArtifactStore before prepare_cli_job rejects the job with ValidationRejected; (2) DEFAULT_MAX_ARTIFACT_BYTES is 16 MiB (128x MAX_PROMPT_BYTES) and FileArtifactStore imposes no aggregate file-count or total-byte ceiling across artifacts/; (3) crash-abandoned .tmp-<digest>-<pid>-<seq> files in artifacts/ are never cleaned up on writable open, resume, or reconcile. Fix: validate prompt byte bounds before persisting RecordedProducer artifacts so oversize unsent prompts never touch ArtifactStore; calibrate per-artifact and aggregate file-count/total-byte bounds with Verus-verified domain constants; safely sweep stale .tmp-* files on writable FileArtifactStore open without deleting active or unrelated files; add unit, property, and @RT/@ACLI integration tests. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-BUG-ARTIFACT-STATUS-INTEGRITY-AND-DURABILITY
+  git_head_revision: a59e76fca2a4cf688e4306e3fa43c0830f21d63d
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-BUG-READONLY-FIFO-NONBLOCKING-GUARD
   title: Reject FIFOs and non-regular files before blocking File::open in read-only session inspection paths
   description: 'Maturity: publishable. Prevents indefinite hangs in lock-free read-only session inspection: crates/symbiote-runtime/src/file_store/artifact.rs::read_bounded_file, apps/symbiote/src/plan_runner/bindings.rs::load_plan_bindings, and read-only openers for event_log.jsonl and contexts.jsonl in crates/symbiote-runtime/src/file_store/ call blocking File::open before verifying the target is a regular file, so a POSIX FIFO (mkfifo) at any of those four paths blocks sym status forever. Fix: guard all read-only state-file openers against non-regular files (symlink_metadata/metadata pre-check plus Unix O_NONBLOCK open via std::os::unix::fs::OpenOptionsExt::custom_flags and fstat is_file() verification under #![forbid(unsafe_code)]) so FIFOs, sockets, devices, and directories fail closed immediately; add Unix regression tests planting FIFOs at all four paths with bounded execution time. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-BUG-ARTIFACT-STORE-BOUNDS-AND-PREFLIGHT
+  git_head_revision: 9d858fe975c873f6a813df8cea309783e5a01347
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-MODEL-WORKTREE-COMMIT-AND-RECONCILE-PROVENANCE
   title: Record worktree start/end commits on job outcomes and durably persist reconciliation rationale
   description: 'Maturity: publishable. Closes two execution-audit provenance gaps: (1) record the git worktree start and end commit OIDs in durable job outcome metadata/artifacts during sym run-plan execution and surface them in sym status (text and JSON) so operators can trace which job execution produced which repository state; (2) durably persist operator-supplied reconciliation rationale text (for example via ArtifactStore referenced from reconciliation metadata) alongside the 63-bit witness ID in apps/symbiote/src/reconcile.rs so reconciliation reasoning survives CLI exit and appears in sym status. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -520,11 +528,13 @@ tasks:
 - id: T-SEAM-PROCESS-CONTROL-PASS71
   title: Harden ConfirmedTermination sealing, group-reap proof, stream caps, and sim cloning
   description: 'Follow-up from Codex Pass 71 on T-SEAM-CLOCK-AND-PROCESS-CONTROL (0 new P1, 7 P2, 5 P3): (1) P2: prevent public extraction/reuse of ConfirmedTermination from ProcessOutput::confirmed_with_output, require explicit group-termination confirmation instead of assuming LeaderPollStatus::Reaped proves empty group (and fail closed on default probes), retain contradictory StillRunning/Inconclusive handles on threaded kill, enforce MAX_PROCESS_OUTPUT_BYTES at shared stream accumulation boundary, avoid spawning real SystemClock orphan-reaper threads for simulated handles, anchor PinnedWorktreeSpawner clock before inner.max_timeout(), and use exclusive temp-dir creation in lib.rs composition-root test; (2) P3: fix SimProcessControlPort clone FIFO sharing, strengthen SIM-20 capacity/non-empty-stdin and APP-22 T-B deadline assertions, close RTI module ownership gaps, and preserve commit hygiene.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-SEAM-CLOCK-AND-PROCESS-CONTROL
   - T-BUG-LINUX-CI-PROCESS-GROUP-ID-AND-DRAIN-TIMING
+  git_head_revision: 66b28f45ebf25a7cef1baf0cab15d3ce942b41c9
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-BUG-CGROUP-SPAWN-CONTAINMENT-RACE
   title: Fix post-spawn cgroup attachment race and honest FullContainment classification
   description: 'Maturity: publishable. Bug/safety finding: OsProcessControl::spawn_child (crates/symbiote-adapter-cli/src/runner/ports.rs:727-755) spawns the child process via command.spawn()? before calling leaf.attach_pid(pid), yet OsManagedChild::containment_tier() (crates/symbiote-adapter-cli/src/runner/ports.rs:675,718) classifies any attached child as ContainmentTier::FullContainment. A child can fork or call setsid() in the window between spawn and cgroup attachment, escaping the leaf cgroup while termination still emits FullContainment and SessionEscapeStatus::Contained. Fix: either establish cgroup membership atomically before child execution begins (without violating #![forbid(unsafe_code)]) or narrow the classification/witness so post-spawn attachment reports an honest weaker tier until lifetime-complete containment is established. Add a deterministic spawn-to-attach ordering test in symbiote-sim and adapter-cli, update spec/features/adapter-cli.feature and spec/GLOSSARY.md if tier semantics narrow, and pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -1520,10 +1530,12 @@ tasks:
 - id: T-SDLC-PLAN-ARCHIVE-COMPACTION
   title: Support archiving completed historical tasks out of plan.yaml with full provenance resolution
   description: 'Maturity: publishable. Keeps plan.yaml concise as completed task history grows (currently 316 KB / 145 completed tasks): define a tracked archive file (for example docs/plan-archive.yaml) for completed historical tasks without live pending dependents, and update xtask/src/verify_checks/plan_provenance.rs (and commit-msg Task: resolution) to validate and resolve completed task IDs across both plan.yaml and the archive file while preserving dag-chart validation and zero broken OIDs. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-VERIFY-COMMIT-MSG-SLACK-AND-PROVENANCE-HARDENING
+  git_head_revision: f5bcb12f69caefdea1d7b114f888dd4202400502
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP
   title: Add origin_task, enforcement_owner, and Revisit when provenance to all preferences, xtask checks, and allowlists
   description: 'Maturity: publishable. Constraint-provenance sweep aligned with symbiote-sdlc 2026-12-v3 (recursive-ratchet.md sections 6-7): audit every ratified entry in spec/PREFERENCES.md, every mechanical check in xtask/src/main.rs and xtask/src/verify_checks.rs, and every allowlist entry across the workspace (UNVERIFIED_VERIN_CRATE_ALLOWLIST, COMPOSITION_ROOT_ALLOWLIST, CONTEXT_SENSITIVE_SYNONYMS, primitive-audit allowlists). Add structured provenance to every rule and check: (1) origin_task (motivating Task: ID or incident), (2) enforcement_owner and explicit active vs. planned (<TASK-ID>) status, and (3) Revisit when: (concrete evidence or changed condition that justifies revising or retiring the rule). Add a fast cargo xtask verify check rejecting new spec/PREFERENCES.md entries or xtask verify check descriptors that omit provenance metadata. Keep product/xtask commits strictly separate from spec/SDLC doc commits. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
@@ -1557,10 +1569,12 @@ tasks:
 - id: T-SDLC-README-AND-CLEANROOM-REBUILD-DRILL
   title: Add root README.md and execute a bounded clean-room spec-only rebuild drill
   description: 'Maturity: publishable. Improves onboarding and validates specification completeness: (1) author a concise, accurate root README.md summarizing workspace architecture, CLI usage, and tiered verification commands (verified by cargo xtask docs and check_doc_repo_path_references); (2) execute a bounded clean-room rebuild drill in a throwaway scratch worktree on one small, clean-boundary crate (such as symbiote-provider-contract or symbiote-scheduler), rebuilding src/ strictly from its spec/features/*.feature scenarios, glossary terms, golden fixtures, and black-box integration tests while withholding the prior implementation, and promote any discovered implicit invariants back into specs, Verus proofs, or integration tests. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-DOC-AUTHORITY-DRIFT-AND-ATLAS-COMPACTION
+  git_head_revision: da2a8d5a3417ca31e3472ab50d912b2a3bd95a9b
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-VERIFY-DST-FEATURE-TAGS
   title: Enforce @DST Gherkin scenario tag linkage to symbiote-sim in cargo xtask verify
   description: 'Maturity: publishable. Tier: fast dev loop (cargo xtask verify). Extend check_gherkin_scenario_tag_parity in xtask/src/verify_checks/gherkin.rs to enforce mechanical @DST oracle linkage: (1) tag observable contract scenarios governed by DST oracles (exit codes, refusal semantics, status/disposition classification, caps/limits, recovery outcomes) with @DST alongside their scenario @TAG ID in spec/features/*.feature; (2) fail cargo xtask verify if any @DST-tagged scenario lacks a valid @TAG ID or if its @TAG ID is not referenced inside crates/symbiote-sim/ tests/oracles. Acceptance: unit tests in xtask prove unbound @DST tags fail verification, initial DST-governed scenarios are tagged and bound in crates/symbiote-sim/, and cargo xtask ci + cargo xtask verify pass.'
@@ -2018,10 +2032,12 @@ tasks:
 - id: T-VERIFY-VERUS-OBLIGATION-FLOOR
   title: Enforce per-package Verus verified-obligation floors in xtask
   description: 'Maturity: publishable. Prevents silent proof-strength regressions across workspace crates and xtask: record per-package Verus verified-obligation floors in xtask/src/verus_runner.rs so cargo xtask verus fails closed if any package drops below its checked-in verified-obligation floor, and snapshot exported verified helper postcondition (ensures) signatures in a reviewed manifest test so deleting or weakening an ensures clause fails verification. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-VERUS-REMAINING-CRATES-BURNDOWN
+  git_head_revision: 7f48d0ec195784da44880ad5d235988a398a4fdd
+  evidence: 'macOS arm64 pre-push verification PASS at d8aa5e06: cargo xtask ci (2,875 default + unified optional-feature + doctests + 226 xtask tests + docs + doc-build + verify + commit-msg + 14-package verus with per-package minimum floors 0 errors), cargo xtask coverage --floor (workspace <= 700/28/285/59; xtask 3298/295/2375/1207 <= 3300/300/2405/1210), cargo xtask deny PASS, gh actions-lock --verify PASS.'
 - id: T-XTASK-NEXTEST
   title: Transition xtask test, coverage, dst-cov, and CI to cargo-nextest while keeping cargo test --doc
   description: 'Transition non-doc test execution in xtask and GitHub Actions CI from cargo test to cargo nextest run (keeping cargo test --workspace --doc for doctests): (1) update plan_test_invocations in xtask/src/main.rs so workspace, unified-feature, isolated schemars schema_tests, and xtask tests execute via cargo nextest run while doc tests remain on cargo test --workspace --doc; (2) update xtask/src/coverage.rs and dst-cov in xtask/src/main.rs to run cargo llvm-cov nextest; (3) add .config/nextest.toml with strict zero-retry deterministic CI/local defaults; (4) pin cargo-nextest@0.9.152 via SHA-pinned taiki-e/install-action in .github/workflows/ci.yml for both ci and coverage jobs; (5) verify workspace and xtask tests pass under nextest and update docs/verification.md and xtask unit tests.'
