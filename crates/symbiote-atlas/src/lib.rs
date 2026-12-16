@@ -16,6 +16,7 @@ mod combinators;
 #[cfg(test)]
 #[cfg(feature = "serde")]
 #[cfg(feature = "routing")]
+#[path = "../tests/unit/compact_codec_support.rs"]
 mod compact_codec;
 mod id;
 mod pattern;

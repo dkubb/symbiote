@@ -552,5 +552,5 @@ impl<'de> de::Deserializer<'de> for &mut ArityBinaryDeserializer {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/compact_codec.rs"]
+#[path = "compact_codec.rs"]
 mod tests;
