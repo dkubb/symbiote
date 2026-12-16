@@ -350,10 +350,10 @@ pub(super) fn build_concrete_port_catalog(
             let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
             if let Some(rel_targets) = found_targets.get(&def_key) {
                 for rel_target in rel_targets {
-                    for path in reexports.public_export_paths_for(&crate_ident, rel_target) {
+                    for path in reexports.public_export_paths_for(&crate_ident, rel_target)? {
                         public_paths.insert(path, key.clone());
                     }
-                    for path in reexports.export_paths_for(&crate_ident, rel_target, true) {
+                    for path in reexports.export_paths_for(&crate_ident, rel_target, true)? {
                         internal_paths.insert(path, key.clone());
                     }
                 }
@@ -385,7 +385,7 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
     let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
     let mut derives_default = false;
-    let self_aliases = SelfAliasTable::from_items(&parsed.items, entry.type_name, &CfgExpr::True);
+    let self_aliases = SelfAliasTable::from_items(&parsed.items, entry.type_name, &CfgExpr::True)?;
     collect_type_associated_api(
         &parsed.items,
         &[],
@@ -615,14 +615,19 @@ impl SelfAliasTable {
         }
     }
 
-    fn from_items(items: &[syn::Item], type_name: &str, inherited_cfg: &CfgExpr) -> Self {
+    fn from_items(
+        items: &[syn::Item],
+        type_name: &str,
+        inherited_cfg: &CfgExpr,
+    ) -> Result<Self, String> {
         let mut table = Self::default();
         let mut all_types = Vec::new();
         Self::collect_decl_items(items, &[], inherited_cfg, &mut table.mod_uses, &mut all_types);
         if all_types.is_empty() {
-            return table;
+            return Ok(table);
         }
         let max_iters = (all_types.len() + 2).max(8);
+        let mut converged = false;
         for _ in 0..max_iters {
             let mut changed = false;
             for (mod_path, alias_name, rhs_ty) in &all_types {
@@ -636,10 +641,16 @@ impl SelfAliasTable {
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
         }
-        table
+        if !converged {
+            return Err(format!(
+                "incomplete return-type alias resolution: fixpoint did not converge within {max_iters} iterations"
+            ));
+        }
+        Ok(table)
     }
 }
 

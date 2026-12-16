@@ -92,25 +92,38 @@ impl CrateExportGraph {
         raw: &[String],
         leading_colon: bool,
         mod_info: &CrateModuleExportInfo,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, String> {
+        const MAX_PRIVATE_ALIAS_STEPS: usize = 8;
         if leading_colon || raw.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut expanded = raw.to_vec();
-        for _ in 0..8 {
-            let first = expanded.first()?;
+        let mut converged = false;
+        for _ in 0..MAX_PRIVATE_ALIAS_STEPS {
+            let Some(first) = expanded.first() else {
+                return Ok(None);
+            };
             let Some(rep) = mod_info.private_aliases.get(first) else {
+                converged = true;
                 break;
             };
             if rep.first() == Some(first) {
+                converged = true;
                 break;
             }
             let mut next = rep.clone();
             next.extend(expanded.iter().skip(1).cloned());
             expanded = next;
         }
-        let first = expanded.first().map(String::as_str)?;
-        match first {
+        if !converged {
+            return Err(format!(
+                "incomplete reexport resolution: private alias expansion exceeded iteration limit ({MAX_PRIVATE_ALIAS_STEPS})"
+            ));
+        }
+        let Some(first) = expanded.first().map(String::as_str) else {
+            return Ok(None);
+        };
+        Ok(match first {
             "crate" => Some(expanded[1..].to_vec()),
             "self" => {
                 let mut out = mod_path.to_vec();
@@ -120,7 +133,7 @@ impl CrateExportGraph {
             "super" => {
                 let super_count = expanded.iter().take_while(|seg| seg.as_str() == "super").count();
                 if super_count > mod_path.len() {
-                    return None;
+                    return Ok(None);
                 }
                 let mut out = mod_path[..mod_path.len() - super_count].to_vec();
                 out.extend(expanded[super_count..].iter().cloned());
@@ -133,7 +146,7 @@ impl CrateExportGraph {
                 Some(out)
             }
             _ => None,
-        }
+        })
     }
 
     fn resolve_in_crate(
@@ -156,7 +169,7 @@ impl CrateExportGraph {
         Some(ExportBinding::Local(cur))
     }
 
-    fn resolve_reexports(&self) -> (ModuleExportMap, ModuleExportMap) {
+    fn resolve_reexports(&self) -> Result<(ModuleExportMap, ModuleExportMap), String> {
         let mut explicit_exports: ModuleExportMap = BTreeMap::new();
         let mut glob_exports: ModuleExportMap = BTreeMap::new();
         for (mod_path, info) in &self.modules {
@@ -168,12 +181,13 @@ impl CrateExportGraph {
         }
 
         let max_iters = (self.modules.len() * 2 + 4).max(16);
+        let mut converged = false;
         for _ in 0..max_iters {
             let mut changed = false;
             for (mod_path, info) in &self.modules {
                 for (local_name, raw_path, leading_colon) in &info.explicit_pub_uses {
                     let resolved =
-                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)
+                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)?
                             .and_then(|p| {
                                 Self::resolve_in_crate(&explicit_exports, &glob_exports, &p)
                             })
@@ -190,7 +204,7 @@ impl CrateExportGraph {
                 let g_map = next_glob_exports.entry(mod_path.clone()).or_default();
                 for (raw_path, leading_colon) in &info.glob_pub_uses {
                     let Some(local_path) =
-                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)
+                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)?
                     else {
                         continue;
                     };
@@ -232,17 +246,23 @@ impl CrateExportGraph {
                 changed = true;
             }
             if !changed {
+                converged = true;
                 break;
             }
         }
-        (explicit_exports, glob_exports)
+        if !converged {
+            return Err(format!(
+                "incomplete reexport resolution: fixpoint did not converge within {max_iters} iterations"
+            ));
+        }
+        Ok((explicit_exports, glob_exports))
     }
 
     pub(super) fn public_export_paths_for(
         &self,
         crate_ident: &str,
         rel_target: &[String],
-    ) -> Vec<Vec<String>> {
+    ) -> Result<Vec<Vec<String>>, String> {
         self.export_paths_for(crate_ident, rel_target, false)
     }
 
@@ -251,8 +271,9 @@ impl CrateExportGraph {
         crate_ident: &str,
         rel_target: &[String],
         include_private_mods: bool,
-    ) -> Vec<Vec<String>> {
-        let (explicit_exports, glob_exports) = self.resolve_reexports();
+    ) -> Result<Vec<Vec<String>>, String> {
+        const MAX_EXPORT_PATH_DEPTH: usize = 8;
+        let (explicit_exports, glob_exports) = self.resolve_reexports()?;
         let mut results = Vec::new();
         let mut queue: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
         let mut visited: BTreeSet<(Vec<String>, Vec<String>)> = BTreeSet::new();
@@ -293,10 +314,12 @@ impl CrateExportGraph {
                         results.push(full);
                     }
                 }
-                if (is_pub_edge || include_private_mods)
-                    && self.modules.contains_key(&dest)
-                    && public_prefix.len() < 8
-                {
+                if (is_pub_edge || include_private_mods) && self.modules.contains_key(&dest) {
+                    if public_prefix.len() >= MAX_EXPORT_PATH_DEPTH {
+                        return Err(format!(
+                            "incomplete export-path resolution: module path depth exceeded safety limit ({MAX_EXPORT_PATH_DEPTH})"
+                        ));
+                    }
                     let mut next_prefix = public_prefix.clone();
                     next_prefix.push(name);
                     queue.push((next_prefix, dest));
@@ -311,7 +334,7 @@ impl CrateExportGraph {
                 results.push(canonical);
             }
         }
-        results
+        Ok(results)
     }
 }
 
@@ -786,7 +809,9 @@ impl ImportScope {
 
     pub(super) fn resolve_chained_aliases(&mut self) -> Result<(), String> {
         // Resolve chained module aliases (e.g. `use symbiote_runtime as rt; use rt::ClockPort;`).
-        for _ in 0..8 {
+        const MAX_CHAINED_ALIAS_ITERS: usize = 8;
+        let mut converged = false;
+        for _ in 0..MAX_CHAINED_ALIAS_ITERS {
             let snapshot = self.aliases.clone();
             let globs_snapshot = self.globs.clone();
             let mut changed = false;
@@ -825,8 +850,14 @@ impl ImportScope {
                 changed = true;
             }
             if !changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return Err(format!(
+                "incomplete import resolution: chained alias fixpoint did not converge within {MAX_CHAINED_ALIAS_ITERS} iterations"
+            ));
         }
         Ok(())
     }
@@ -1049,6 +1080,7 @@ pub(super) fn extend_scope_with_type_aliases(
         return Ok(());
     }
     let max_iters = (type_aliases.len() + 2).max(8);
+    let mut converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for (alias, rhs_path, alias_cfg) in &type_aliases {
@@ -1076,8 +1108,14 @@ pub(super) fn extend_scope_with_type_aliases(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return Err(format!(
+            "incomplete type-alias resolution: fixpoint did not converge within {max_iters} iterations"
+        ));
     }
     Ok(())
 }

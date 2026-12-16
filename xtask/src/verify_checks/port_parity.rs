@@ -226,7 +226,7 @@ pub(super) fn check_port_parity_with(
     }
 
     let expected_port_paths =
-        build_expected_port_paths(&expected_ports, &discovered_traits, &crate_reexports);
+        build_expected_port_paths(&expected_ports, &discovered_traits, &crate_reexports)?;
 
     let sim_dir = repo_root.join("crates/symbiote-sim");
     if !sim_dir.join("src").is_dir() {
@@ -317,10 +317,10 @@ pub(super) fn build_port_trait_catalog(
 
             let mut rel_target = trait_info.mod_path;
             rel_target.push(trait_info.trait_name);
-            for exported_path in reexports.public_export_paths_for(&crate_ident, &rel_target) {
+            for exported_path in reexports.public_export_paths_for(&crate_ident, &rel_target)? {
                 public_paths.insert(exported_path, key.clone());
             }
-            for internal_path in reexports.export_paths_for(&crate_ident, &rel_target, true) {
+            for internal_path in reexports.export_paths_for(&crate_ident, &rel_target, true)? {
                 internal_paths.insert(internal_path, key.clone());
             }
         }
@@ -333,7 +333,7 @@ fn build_expected_port_paths(
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,
     crate_reexports: &BTreeMap<String, CrateExportGraph>,
-) -> BTreeMap<Vec<String>, (String, String)> {
+) -> Result<BTreeMap<Vec<String>, (String, String)>, String> {
     let mut expected_port_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
     for (key, &(crate_name, trait_name)) in expected_ports {
         let Some(trait_info) =
@@ -351,12 +351,12 @@ fn build_expected_port_paths(
         if let Some(reexports) = crate_reexports.get(crate_name) {
             let mut rel_target = trait_info.mod_path.clone();
             rel_target.push(trait_name.to_owned());
-            for exported_path in reexports.public_export_paths_for(crate_ident, &rel_target) {
+            for exported_path in reexports.public_export_paths_for(crate_ident, &rel_target)? {
                 expected_port_paths.insert(exported_path, key.clone());
             }
         }
     }
-    expected_port_paths
+    Ok(expected_port_paths)
 }
 
 fn is_verus_item_macro_path(path: &syn::Path) -> bool {

@@ -716,3 +716,174 @@ fn self_qualified_aliases_and_globs_resolve_through_ordinary_globs() -> Result<(
 
     Ok(())
 }
+
+#[test]
+fn fixed_iteration_and_depth_cutoffs_report_incomplete_resolution() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    // 1. Chained alias depth > 8 fails closed in composition-root isolation.
+    let comp = setup_composition_root_fixture("cutoff-chained-aliases")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+    let mut chain_src = String::from("use demo_rt as a0;\n");
+    for idx in 1..=260 {
+        let _ = writeln!(chain_src, "use a{} as a{idx};", idx - 1);
+    }
+    chain_src.push_str("pub fn bad() { let _ = a260::SystemClock::new(); }\n");
+    comp.write("crates/demo-core/src/lib.rs", &chain_src)?;
+    let chain_err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| {
+            "expected deep alias chain cutoff to report incomplete resolution".to_owned()
+        })?;
+    assert!(
+        chain_err.contains("incomplete import resolution"),
+        "unexpected chained alias cutoff error: {chain_err}"
+    );
+
+    // 2. Private alias chain > 8 in crate reexport graph fails closed in port parity.
+    let dir = TempDir::new("cutoff-reexport-graph")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let mut priv_chain = String::from("mod inner { pub trait ClockPort {} }\nuse inner as p0;\n");
+    for idx in 1..=9 {
+        let _ = writeln!(priv_chain, "use p{} as p{idx};", idx - 1);
+    }
+    priv_chain.push_str("pub use p9::ClockPort;\n");
+    dir.write("crates/demo-rt/src/lib.rs", &priv_chain)?;
+    let priv_err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+        "expected private alias chain cutoff to report incomplete resolution".to_owned()
+    })?;
+    assert!(
+        priv_err.contains("incomplete reexport resolution"),
+        "unexpected private alias cutoff error: {priv_err}"
+    );
+
+    // 3. Export path depth > 8 nested public modules fails closed.
+    let mut deep_mods = String::new();
+    for idx in 0..=9 {
+        let _ = writeln!(deep_mods, "pub mod m{idx} {{");
+    }
+    deep_mods.push_str("pub trait ClockPort {}\n");
+    for _ in 0..=9 {
+        deep_mods.push_str("}\n");
+    }
+    dir.write("crates/demo-rt/src/lib.rs", &deep_mods)?;
+    let depth_err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+        "expected export path depth cutoff to report incomplete resolution".to_owned()
+    })?;
+    assert!(
+        depth_err.contains("incomplete export-path resolution"),
+        "unexpected export depth cutoff error: {depth_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn candidate_overflow_propagates_end_to_end_through_parity_and_isolation() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let comp = setup_composition_root_fixture("e2e-candidate-overflow")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // 4096 globs fit in `scope.globs`, then resolving a multi-segment path adds the raw
+    // external-root candidate plus 4096 glob candidates -> overflows `push_unique_resolved`.
+    let mut resolved_overflow = String::new();
+    for idx in 0..4096 {
+        let _ = writeln!(resolved_overflow, "use g_{idx}::*;");
+    }
+    resolved_overflow.push_str("pub fn f() { let _ = foo::SystemClock::new(); }\n");
+    comp.write("crates/demo-core/src/lib.rs", &resolved_overflow)?;
+    let comp_resolved_err =
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected end-to-end resolved candidate overflow to fail".to_owned())?;
+    assert!(
+        comp_resolved_err.contains("incomplete import resolution")
+            && comp_resolved_err.contains("candidate count"),
+        "unexpected resolved overflow error: {comp_resolved_err}"
+    );
+
+    // 4097 globs overflows `push_unique_target` while collecting scope targets.
+    resolved_overflow.push_str("use g_4096::*;\n");
+    comp.write("crates/demo-core/src/lib.rs", &resolved_overflow)?;
+    let comp_target_err =
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected end-to-end target overflow to fail".to_owned())?;
+    assert!(
+        comp_target_err.contains("incomplete import resolution")
+            && comp_target_err.contains("target count"),
+        "unexpected target overflow error: {comp_target_err}"
+    );
+
+    // End-to-end resolved candidate overflow through `check_port_parity_with`.
+    let dir = TempDir::new("e2e-parity-overflow")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let mut sim_overflow = String::new();
+    for idx in 0..4096 {
+        let _ = writeln!(sim_overflow, "use g_{idx}::*;");
+    }
+    sim_overflow.push_str("struct Sim;\nimpl foo::ClockPort for Sim {}\n");
+    dir.write("crates/symbiote-sim/src/lib.rs", &sim_overflow)?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+    let parity_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected end-to-end parity candidate overflow to fail".to_owned())?;
+    assert!(
+        parity_err.contains("incomplete import resolution")
+            && parity_err.contains("candidate count"),
+        "unexpected parity overflow error: {parity_err}"
+    );
+
+    Ok(())
+}
