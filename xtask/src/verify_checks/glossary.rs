@@ -10,6 +10,7 @@ use regex_lite::Regex;
 use crate::collect_files;
 pub(super) use crate::domain::GlossaryScope;
 
+use super::syn_helpers::unraw_ident;
 use super::xtask_docs::is_markdown_separator_cell;
 
 // Intentionally unanchored inline extractor for single-backtick spans in glossary cells.
@@ -120,7 +121,145 @@ pub(crate) fn check_glossary_forbidden_synonyms(repo_root: &Path) -> Result<(), 
         }
     }
 
+    if repo_root.join("crates/symbiote-runtime/src/domain.rs").is_file() {
+        check_glossary_format_version_parity(repo_root)?;
+    }
+
     Ok(())
+}
+
+/// Verify that `spec/GLOSSARY.md`'s `FormatVersion` definition stays
+/// synchronized with `FormatVersion::CURRENT` in
+/// `crates/symbiote-runtime/src/domain.rs`.
+pub(super) fn check_glossary_format_version_parity(repo_root: &Path) -> Result<(), String> {
+    let domain_path = repo_root.join("crates/symbiote-runtime/src/domain.rs");
+    let domain_src = fs::read_to_string(&domain_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", domain_path.display()))?;
+    let current = extract_format_version_current_from_source(&domain_src).map_err(|err| {
+        format!("failed to resolve `FormatVersion::CURRENT` in `{}`: {err}", domain_path.display())
+    })?;
+
+    let glossary_path = repo_root.join("spec/GLOSSARY.md");
+    let glossary_md = fs::read_to_string(&glossary_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", glossary_path.display()))?;
+    let definition =
+        extract_glossary_term_definition(&glossary_md, "FormatVersion").map_err(|err| {
+            format!("invalid `FormatVersion` entry in `{}`: {err}", glossary_path.display())
+        })?;
+
+    let backtick_tokens = extract_backtick_tokens(definition);
+    let expected_range = format!("0..={current}");
+    let expected_current = current.to_string();
+    let has_range = backtick_tokens.iter().any(|tok| *tok == expected_range);
+    let has_current = backtick_tokens.iter().any(|tok| *tok == expected_current);
+    if !has_range || !has_current {
+        return Err(format!(
+            "`{}` `FormatVersion` row is out of sync with `FormatVersion::CURRENT = {current}` (expected backticked `{expected_range}` and `{expected_current}` in definition `{definition}`)",
+            glossary_path.display(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn extract_format_version_current_from_source(source: &str) -> Result<u16, String> {
+    let parsed = syn::parse_file(source)
+        .map_err(|err| format!("invalid Rust syntax in domain.rs: {err}"))?;
+    let mut found: Option<u16> = None;
+    for item in &parsed.items {
+        let syn::Item::Impl(item_impl) = item else {
+            continue;
+        };
+        if item_impl.trait_.is_some() {
+            continue;
+        }
+        let syn::Type::Path(self_path) = item_impl.self_ty.as_ref() else {
+            continue;
+        };
+        let is_format_version = self_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| unraw_ident(&seg.ident) == "FormatVersion");
+        if !is_format_version {
+            continue;
+        }
+        for impl_item in &item_impl.items {
+            let syn::ImplItem::Const(const_item) = impl_item else {
+                continue;
+            };
+            if unraw_ident(&const_item.ident) != "CURRENT" {
+                continue;
+            }
+            let parsed_val = extract_const_u16_from_expr(&const_item.expr)?;
+            if found.replace(parsed_val).is_some() {
+                return Err("duplicate `FormatVersion::CURRENT` constant definition".to_owned());
+            }
+        }
+    }
+    found.ok_or_else(|| "missing `impl FormatVersion { const CURRENT = ... }`".to_owned())
+}
+
+fn extract_const_u16_from_expr(expr: &syn::Expr) -> Result<u16, String> {
+    let syn::Expr::Call(call_expr) = expr else {
+        return Err("expected call expression for `FormatVersion::CURRENT`".to_owned());
+    };
+    if let syn::Expr::Path(func_path) = call_expr.func.as_ref()
+        && let Some(last_seg) = func_path.path.segments.last()
+        && let syn::PathArguments::AngleBracketed(angle_args) = &last_seg.arguments
+    {
+        for arg in &angle_args.args {
+            if let syn::GenericArgument::Const(syn::Expr::Lit(expr_lit)) = arg
+                && let syn::Lit::Int(int_lit) = &expr_lit.lit
+            {
+                return int_lit
+                    .base10_parse::<u16>()
+                    .map_err(|err| format!("invalid integer literal in `CURRENT`: {err}"));
+            }
+        }
+    }
+    if call_expr.args.len() == 1
+        && let Some(syn::Expr::Lit(expr_lit)) = call_expr.args.first()
+        && let syn::Lit::Int(int_lit) = &expr_lit.lit
+    {
+        return int_lit
+            .base10_parse::<u16>()
+            .map_err(|err| format!("invalid integer literal in `CURRENT`: {err}"));
+    }
+    Err("unable to extract integer literal from `FormatVersion::CURRENT` initializer".to_owned())
+}
+
+fn extract_glossary_term_definition<'a>(
+    glossary_md: &'a str,
+    target_term: &str,
+) -> Result<&'a str, String> {
+    let mut header_seen = false;
+    for (line_idx, line) in glossary_md.lines().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(str::trim).collect();
+        if cells.first().is_some_and(|c| c.eq_ignore_ascii_case("Term")) {
+            header_seen = true;
+            continue;
+        }
+        if !header_seen || cells.first().is_some_and(|c| is_markdown_separator_cell(c)) {
+            continue;
+        }
+        if cells.len() < 5 {
+            return Err(format!(
+                "glossary table row on line {} has {} columns (expected 5)",
+                line_idx + 1,
+                cells.len(),
+            ));
+        }
+        let canonical = cells[0].trim_matches('`').trim();
+        if canonical == target_term {
+            return Ok(cells[3]);
+        }
+    }
+    Err(format!("missing `{target_term}` row in glossary table"))
 }
 
 fn scopes_for_feature_path(rel_path: &Path) -> &'static [GlossaryScope] {

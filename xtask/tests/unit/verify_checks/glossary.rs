@@ -236,3 +236,78 @@ fn glossary_scope_rejects_dag_in_petri_and_accepts_dag_in_plan() -> Result<(), S
 
     Ok(())
 }
+
+#[test]
+fn glossary_format_version_parity_matches_real_repository() -> Result<(), String> {
+    let repo_root = crate::resolve_repo_root()?;
+    super::super::glossary::check_glossary_format_version_parity(&repo_root)
+}
+
+#[test]
+fn glossary_format_version_parity_rejects_stale_glossary_and_missing_entries() -> Result<(), String>
+{
+    let dir = TempDir::new("glossary-format-version-parity")?;
+    dir.write(
+        "crates/symbiote-runtime/src/domain.rs",
+        "\
+pub struct FormatVersion(u8);
+impl FormatVersion {
+    pub const CURRENT: Self = Self::const_new::<3>();
+}
+",
+    )?;
+    dir.write(
+        "spec/GLOSSARY.md",
+        "\
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `FormatVersion` | Noun | `runtime` | A discriminator (`0..=2`: `0`, `1`, `2`). | `schema_ver` |
+",
+    )?;
+
+    // Stale glossary still documenting `0..=2` fails when `FormatVersion::CURRENT` is bumped to `3`.
+    let stale_err = super::super::glossary::check_glossary_format_version_parity(&dir.path)
+        .err()
+        .ok_or("expected stale FormatVersion glossary error")?;
+    assert!(
+        stale_err.contains("FormatVersion::CURRENT = 3") && stale_err.contains("0..=3"),
+        "unexpected error: {stale_err}"
+    );
+    // Also fails through top-level `check_glossary_forbidden_synonyms`.
+    assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
+
+    // Updating the glossary to `0..=3` and `3` passes.
+    dir.write(
+        "spec/GLOSSARY.md",
+        "\
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `FormatVersion` | Noun | `runtime` | A discriminator (`0..=3`: `0`, `1`, `2`, `3`). | `schema_ver` |
+",
+    )?;
+    assert_eq!(super::super::glossary::check_glossary_format_version_parity(&dir.path), Ok(()));
+    assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+
+    // Missing `FormatVersion` row fails closed.
+    dir.write(
+        "spec/GLOSSARY.md",
+        "\
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `EventLog` | Noun | `core` | History. | `ledger` |
+",
+    )?;
+    let missing_row_err = super::super::glossary::check_glossary_format_version_parity(&dir.path)
+        .err()
+        .ok_or("expected missing FormatVersion row error")?;
+    assert!(missing_row_err.contains("FormatVersion"), "unexpected error: {missing_row_err}");
+
+    // Missing `FormatVersion::CURRENT` constant fails closed.
+    dir.write("crates/symbiote-runtime/src/domain.rs", "pub struct FormatVersion(u8);\n")?;
+    let missing_const_err = super::super::glossary::check_glossary_format_version_parity(&dir.path)
+        .err()
+        .ok_or("expected missing CURRENT const error")?;
+    assert!(missing_const_err.contains("CURRENT"), "unexpected error: {missing_const_err}");
+
+    Ok(())
+}
