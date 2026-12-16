@@ -6,25 +6,28 @@
 #![forbid(unsafe_code)]
 
 use core::num::NonZeroU64;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use serde_json::Value;
-use symbiote_atlas::{ModelName, PatternId, PatternVersion, sequence};
+use serde_json::{Map, Value, json};
+use symbiote_atlas::{ModelName, PatternId, PatternVersion, composite_step, sequence};
 use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{EventId, EventLog, Proposal};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, Fact, FailureKind,
-    INITIAL_REVISION_ID, JobId, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
-    RevisionId, ScopeInstanceId, SessionId, SessionRunSalt, SpliceRejectionReason,
+    INITIAL_REVISION_ID, JobId, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
+    RetryWitnessId, RevisionId, ScopeInstanceId, SessionId, SessionRunSalt, SpliceRejectionReason,
 };
-use symbiote_petri::{GuardTag, PortKind, TransitionId};
+use symbiote_petri::{
+    GuardTag, InputPort, PetriNet, PlaceId, PortKind, Transition, TransitionId, WorkflowNet,
+};
 use symbiote_runtime::{
     AcceptedReportMetadata, CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, ContextStoreSink,
     EVENT_LOG_FILE_NAME, EventLogStore, ExpansionProposalIdentity, FileContextLog,
-    FileEventLogStore, FormatVersion, JobReportSeq, ProducerDescriptor, ProducerPatternRef,
-    ProviderName, WorkerReportDigest, save_context_store,
+    FileEventLogStore, FormatVersion, JobReportSeq, PersistedArtifactKind, ProducerDescriptor,
+    ProducerPatternRef, ProviderName, WorkerReportDigest, save_context_store,
 };
+use verin::ClosedSet;
 
 fn sorted_object_keys(value: &Value) -> Vec<String> {
     let mut keys: Vec<String> =
@@ -478,6 +481,558 @@ fn producer_descriptor_persisted_shape_snapshot() {
         );
         assert_eq!(full_val["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
         assert_eq!(sorted_object_keys(&full_val["pattern"]), vec!["id", "version"]);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+const FORMAT_V2_SCHEMA_MANIFEST: &str = include_str!("../fixtures/format_v2.schema.json");
+
+fn live_closed_set_wire_values<E: ClosedSet + serde::Serialize>() -> Option<Vec<String>> {
+    let mut values = Vec::with_capacity(E::members().len());
+    for member in E::members() {
+        let serialized = serde_json::to_value(member).ok()?;
+        let wire = serialized.as_str()?;
+        assert_eq!(wire, member.as_str());
+        values.push(wire.to_owned());
+    }
+    Some(values)
+}
+
+fn assert_closed_set_variants_exhaustive() {
+    for member in PersistedArtifactKind::members() {
+        match member {
+            PersistedArtifactKind::EventLog
+            | PersistedArtifactKind::ContextLog
+            | PersistedArtifactKind::ContextSnapshot
+            | PersistedArtifactKind::PlanBindings
+            | PersistedArtifactKind::ProducerDescriptor => {}
+        }
+    }
+    for member in PortKind::members() {
+        match member {
+            PortKind::Dependency | PortKind::Control => {}
+        }
+    }
+    for member in CompositeEntryRejectionReason::members() {
+        match member {
+            CompositeEntryRejectionReason::ContextLimitExceeded
+            | CompositeEntryRejectionReason::RecordTooLarge
+            | CompositeEntryRejectionReason::InvalidRecord => {}
+        }
+    }
+    for member in FailureKind::members() {
+        match member {
+            FailureKind::CapabilityError
+            | FailureKind::ValidationRejected
+            | FailureKind::TimedOut
+            | FailureKind::Cancelled => {}
+        }
+    }
+    for member in RetrySafetyKind::members() {
+        match member {
+            RetrySafetyKind::TypedSemantics | RetrySafetyKind::ExplicitPolicy => {}
+        }
+    }
+    for member in SpliceRejectionReason::members() {
+        match member {
+            SpliceRejectionReason::UnknownTargetTransition
+            | SpliceRejectionReason::PlaceLimitExceeded
+            | SpliceRejectionReason::TransitionLimitExceeded
+            | SpliceRejectionReason::OutputPortLimitExceeded
+            | SpliceRejectionReason::TerminalInDegreeExceeded
+            | SpliceRejectionReason::RevisionSpaceExhausted
+            | SpliceRejectionReason::InvalidTargetOutputs => {}
+        }
+    }
+}
+
+fn infer_recursive_shape(value: &Value, parent_key: Option<&str>) -> Value {
+    match value {
+        Value::Null => Value::String("null".to_owned()),
+        Value::Bool(_) => Value::String("boolean".to_owned()),
+        Value::Number(num) => {
+            if parent_key == Some("format_version") {
+                json!({ "const": num, "type": "integer" })
+            } else {
+                Value::String("integer".to_owned())
+            }
+        }
+        Value::String(text) => {
+            if parent_key == Some("kind") {
+                json!({ "const": text, "type": "string" })
+            } else {
+                Value::String("string".to_owned())
+            }
+        }
+        Value::Array(items) => {
+            let mut seen = BTreeMap::new();
+            for item in items {
+                let shape = infer_recursive_shape(item, None);
+                if let Ok(key) = serde_json::to_string(&shape) {
+                    drop(seen.insert(key, shape));
+                }
+            }
+            json!({
+                "items": seen.into_values().collect::<Vec<_>>(),
+                "type": "array",
+            })
+        }
+        Value::Object(map) => {
+            let mut fields = Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(val) = map.get(key) {
+                    drop(fields.insert(key.clone(), infer_recursive_shape(val, Some(key))));
+                }
+            }
+            json!({
+                "fields": fields,
+                "type": "object",
+            })
+        }
+    }
+}
+
+fn build_rich_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let inner = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let t1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3],
+        CapabilityId::const_new::<1>(),
+    )
+    .ok()?;
+    let t2 = Transition::try_composite(
+        TransitionId::const_new::<2>(),
+        vec![
+            InputPort::dependency(p2, Some(GuardTag::const_new::<1>())),
+            InputPort::control(p3, Some(GuardTag::const_new::<2>())),
+        ],
+        vec![p4, p5],
+        inner,
+    )
+    .ok()?;
+    let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5], vec![t1, t2]).ok()?;
+    WorkflowNet::try_new(net, p1, p4, vec![p5]).ok()
+}
+
+fn build_nested_enum_shapes() -> Option<Map<String, Value>> {
+    let mut enums = Map::new();
+
+    let exp_samples = [
+        ExpansionProposalIdentity::None,
+        ExpansionProposalIdentity::Inline,
+        ExpansionProposalIdentity::PatternRef {
+            id: PatternId::try_new("remediation".to_owned()).ok()?,
+            version: None,
+        },
+        ExpansionProposalIdentity::PatternRef {
+            id: PatternId::try_new("remediation".to_owned()).ok()?,
+            version: Some(PatternVersion::const_new::<1>()),
+        },
+    ];
+    let mut exp_shapes = Vec::new();
+    for sample in &exp_samples {
+        match sample {
+            ExpansionProposalIdentity::None
+            | ExpansionProposalIdentity::Inline
+            | ExpansionProposalIdentity::PatternRef { .. } => {}
+        }
+        exp_shapes.push(infer_recursive_shape(&serde_json::to_value(sample).ok()?, None));
+    }
+    drop(enums.insert("ExpansionProposalIdentity".to_owned(), Value::Array(exp_shapes)));
+
+    let mut evidence_shapes = Vec::new();
+    for kind in RetrySafetyKind::members() {
+        let ev = match kind {
+            RetrySafetyKind::TypedSemantics => {
+                RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>())
+            }
+            RetrySafetyKind::ExplicitPolicy => {
+                RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<1>())
+            }
+        };
+        evidence_shapes.push(infer_recursive_shape(&serde_json::to_value(ev).ok()?, None));
+    }
+    drop(enums.insert("RetrySafetyEvidence".to_owned(), Value::Array(evidence_shapes)));
+
+    let atomic_wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let comp_wf = composite_step(atomic_wf.clone()).ok()?;
+    let atomic_body =
+        serde_json::to_value(&atomic_wf).ok()?["net"]["transitions"][0]["body"].clone();
+    let comp_body = serde_json::to_value(&comp_wf).ok()?["net"]["transitions"][0]["body"].clone();
+    drop(enums.insert(
+        "TransitionBody".to_owned(),
+        Value::Array(vec![
+            infer_recursive_shape(&atomic_body, None),
+            infer_recursive_shape(&comp_body, None),
+        ]),
+    ));
+
+    Some(enums)
+}
+
+fn build_exhaustive_fact_manifest_samples() -> Option<Vec<Fact>> {
+    let wf = build_rich_workflow()?;
+    let ev1 = EventId::try_new(1, 1).ok()?;
+    let ev2 = EventId::try_new(1, 2).ok()?;
+    let tok = KernelToken::new(ev1, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
+    let salt = SessionRunSalt::try_new(NonZeroU64::new(7)?).ok()?;
+    let digest = ArtifactDigest::from_bytes(b"manifest-producer-descriptor").ok()?;
+
+    let mut samples = build_structural_fact_samples(&wf, ev1, tok, salt);
+    samples.push(Fact::JobCreated {
+        scope: ROOT_SCOPE_ID,
+        revision: INITIAL_REVISION_ID,
+        job: JobId::const_new::<2>(),
+        transition: TransitionId::const_new::<1>(),
+        input_tokens: PortKind::members().iter().map(|&kind| (kind, tok)).collect(),
+        causes: vec![ev1],
+    });
+    for &reason in CompositeEntryRejectionReason::members() {
+        samples.push(Fact::CompositeEntryRejected {
+            parent_scope: ROOT_SCOPE_ID,
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<1>(),
+            consumed_tokens: vec![tok],
+            reason,
+            causes: vec![ev1],
+        });
+    }
+    append_lifecycle_and_splice_manifest_samples(&mut samples, wf, ev1, ev2, digest);
+    Some(samples)
+}
+
+fn append_lifecycle_and_splice_manifest_samples(
+    samples: &mut Vec<Fact>,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    ev1: EventId,
+    ev2: EventId,
+    digest: ArtifactDigest,
+) {
+    samples.extend([
+        Fact::JobSubmitted {
+            job: JobId::const_new::<1>(),
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+            causes: vec![ev1],
+        },
+        Fact::JobSubmitted {
+            job: JobId::const_new::<1>(),
+            deadline_epoch_ms: Some(EpochMillis::from_millis(1_700_000_000_000)),
+            producer_descriptor_id: Some(digest),
+            causes: vec![ev1],
+        },
+        Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1] },
+        Fact::JobInDoubt { job: JobId::const_new::<1>(), causes: vec![ev1] },
+    ]);
+    for kind in RetrySafetyKind::members() {
+        let evidence = match kind {
+            RetrySafetyKind::TypedSemantics => {
+                RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>())
+            }
+            RetrySafetyKind::ExplicitPolicy => {
+                RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>())
+            }
+        };
+        samples.push(Fact::RetryEvidenceRecorded {
+            job: JobId::const_new::<1>(),
+            evidence,
+            causes: vec![ev1],
+        });
+    }
+    samples.extend([
+        Fact::JobRetried {
+            superseded: JobId::const_new::<1>(),
+            replacement: JobId::const_new::<2>(),
+            evidence_event: ev2,
+            causes: vec![ev1, ev2],
+        },
+        Fact::CancelRequested { job: JobId::const_new::<1>(), causes: vec![ev1] },
+        Fact::CancelAcknowledged { job: JobId::const_new::<1>(), causes: vec![ev1] },
+        Fact::JobSucceeded {
+            job: JobId::const_new::<1>(),
+            outcome: GuardTag::const_new::<1>(),
+            output_context_id: ContextId::const_new::<2>(),
+            proposed_expansion: None,
+            causes: vec![ev1],
+        },
+        Fact::JobSucceeded {
+            job: JobId::const_new::<1>(),
+            outcome: GuardTag::const_new::<1>(),
+            output_context_id: ContextId::const_new::<2>(),
+            proposed_expansion: Some(wf),
+            causes: vec![ev1],
+        },
+    ]);
+    for &reason in FailureKind::members() {
+        samples.push(Fact::JobFailed { job: JobId::const_new::<1>(), reason, causes: vec![ev1] });
+    }
+    samples.extend([
+        Fact::JobCancelled { job: JobId::const_new::<1>(), causes: vec![ev1] },
+        Fact::LateNotificationRecorded {
+            job: JobId::const_new::<1>(),
+            detail: "late".to_owned(),
+            causes: vec![ev1],
+        },
+        Fact::SpliceAdmitted {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev2,
+            new_revision: RevisionId::const_new::<2>(),
+            causes: vec![ev2],
+        },
+    ]);
+    for &reason in SpliceRejectionReason::members() {
+        samples.push(Fact::SpliceRejected {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev2,
+            reason,
+            causes: vec![ev2],
+        });
+    }
+}
+
+fn attach_nested_closed_sets_for_fact_variant(
+    entry: &mut Map<String, Value>,
+    variant: &str,
+) -> Option<()> {
+    let nested = match variant {
+        "JobCreated" => {
+            Some(json!({ "input_tokens[*][0]": live_closed_set_wire_values::<PortKind>()? }))
+        }
+        "SessionStarted" | "JobSucceeded" => Some(json!({
+            "workflow.net.transitions[*].inputs[*].kind": live_closed_set_wire_values::<PortKind>()?
+        })),
+        "CompositeEntryRejected" => Some(json!({
+            "reason": live_closed_set_wire_values::<CompositeEntryRejectionReason>()?
+        })),
+        "RetryEvidenceRecorded" => Some(json!({
+            "evidence.<variant>": live_closed_set_wire_values::<RetrySafetyKind>()?
+        })),
+        "JobFailed" => Some(json!({ "reason": live_closed_set_wire_values::<FailureKind>()? })),
+        "SpliceRejected" => {
+            Some(json!({ "reason": live_closed_set_wire_values::<SpliceRejectionReason>()? }))
+        }
+        _ => None,
+    };
+    if let Some(value) = nested {
+        drop(entry.insert("nested_closed_sets".to_owned(), value));
+    }
+    Some(())
+}
+
+fn build_fact_variant_shapes() -> Option<Map<String, Value>> {
+    let samples = build_exhaustive_fact_manifest_samples()?;
+    let mut per_variant: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for fact in &samples {
+        let (variant_name, _) = expected_fact_shape(fact);
+        let serialized = serde_json::to_value(fact).ok()?;
+        let body = serialized.as_object()?.get(variant_name)?;
+        let shape = infer_recursive_shape(body, None);
+        let key = serde_json::to_string(&shape).ok()?;
+        drop(per_variant.entry(variant_name.to_owned()).or_default().insert(key, shape));
+    }
+    assert_eq!(per_variant.len(), 18);
+
+    let mut out = Map::new();
+    for (variant, shapes) in per_variant {
+        let mut entry = Map::new();
+        drop(entry.insert("shapes".to_owned(), Value::Array(shapes.into_values().collect())));
+        attach_nested_closed_sets_for_fact_variant(&mut entry, &variant)?;
+        drop(out.insert(variant, Value::Object(entry)));
+    }
+    Some(out)
+}
+
+fn build_event_log_record_shapes() -> Option<Value> {
+    let dir = std::env::temp_dir().join(format!("symbiote-manifest-evlog-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    let mut store = FileEventLogStore::open(&dir).ok()?;
+
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let mut log = EventLog::<Fact>::new();
+    let ev1 = log
+        .admit(
+            Proposal::<Fact, ()>::new(
+                EventId::try_new(1, 1).ok()?,
+                Fact::SessionStarted {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                    causes: Vec::new(),
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .ok()?
+        .clone();
+    let ev2 = log
+        .admit(
+            Proposal::<Fact, ()>::new(
+                EventId::try_new(1, 2).ok()?,
+                Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1.id()] },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .ok()?
+        .clone();
+
+    store.persist_accepted(&ev1).ok()?;
+    let meta = AcceptedReportMetadata {
+        report_digest: Some(WorkerReportDigest::from_u128(
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+        )),
+        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+            id: PatternId::try_new("remediation".to_owned()).ok()?,
+            version: Some(PatternVersion::const_new::<1>()),
+        }),
+        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+        job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::const_new::<2>())),
+    };
+    store.persist_accepted_with_metadata(&ev2, &meta).ok()?;
+    store.persist_rejected(EventId::try_new(2, 1).ok()?, "stale").ok()?;
+    store
+        .persist_rejected_with_cursor(
+            EventId::try_new(2, 2).ok()?,
+            "stale-cursor",
+            Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+        )
+        .ok()?;
+    store
+        .persist_job_report_cursor(JobId::const_new::<1>(), JobReportSeq::const_new::<4>())
+        .ok()?;
+    drop(store);
+
+    let lines: Vec<Value> = fs::read_to_string(dir.join(EVENT_LOG_FILE_NAME))
+        .ok()?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    drop(fs::remove_dir_all(&dir));
+
+    Some(json!({
+        "accepted": infer_recursive_shape(lines.first()?, None),
+        "accepted_with_metadata": infer_recursive_shape(lines.get(1)?, None),
+        "rejected": infer_recursive_shape(lines.get(2)?, None),
+        "rejected_with_cursor": infer_recursive_shape(lines.get(3)?, None),
+        "report_cursor": infer_recursive_shape(lines.get(4)?, None),
+    }))
+}
+
+fn build_context_record_shapes() -> Option<(Value, Value)> {
+    let dir = std::env::temp_dir().join(format!("symbiote-manifest-ctx-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).ok()?;
+
+    let (mut ctx_log, mut store) = FileContextLog::<String>::open(&dir).ok()?;
+    let ctx = Context::try_new(vec!["manifest-item".to_owned()]).ok()?;
+    let id = store.intern(ctx.clone()).ok()?;
+    ctx_log.persist_context(id, &ctx).ok()?;
+    ctx_log.persist_watermark(store.next_id()).ok()?;
+    ctx_log.persist_watermark(None).ok()?;
+    drop(ctx_log);
+
+    let snap_path = dir.join(CONTEXTS_FILE_NAME);
+    save_context_store(&snap_path, &store).ok()?;
+
+    let log_lines: Vec<Value> = fs::read_to_string(dir.join(CONTEXT_LOG_FILE_NAME))
+        .ok()?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let snap: Value = serde_json::from_slice(&fs::read(&snap_path).ok()?).ok()?;
+    drop(fs::remove_dir_all(&dir));
+
+    let context_log = json!({
+        "entry": infer_recursive_shape(log_lines.first()?, None),
+        "watermark_none": infer_recursive_shape(log_lines.get(2)?, None),
+        "watermark_some": infer_recursive_shape(log_lines.get(1)?, None),
+    });
+    let context_snapshot = infer_recursive_shape(&snap, None);
+    Some((context_log, context_snapshot))
+}
+
+fn build_producer_record_shapes() -> Option<Value> {
+    let minimal =
+        ProducerDescriptor::new(ProviderName::try_new("codex".to_owned()).ok()?, None, None, None);
+    let full = ProducerDescriptor::new(
+        ProviderName::try_new("codex".to_owned()).ok()?,
+        Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
+        Some(ArtifactDigest::from_bytes(b"standing-policy").ok()?),
+        Some(ArtifactDigest::from_bytes(b"rendered-prompt").ok()?),
+    )
+    .with_pattern(ProducerPatternRef::new(
+        PatternId::try_new("remediation".to_owned()).ok()?,
+        PatternVersion::const_new::<1>(),
+    ));
+    let min_val: Value = serde_json::from_slice(&minimal.encode_canonical_json()).ok()?;
+    let full_val: Value = serde_json::from_slice(&full.encode_canonical_json()).ok()?;
+    Some(json!({
+        "full": infer_recursive_shape(&full_val, None),
+        "minimal": infer_recursive_shape(&min_val, None),
+    }))
+}
+
+fn build_live_wire_schema_manifest() -> Option<Value> {
+    assert_closed_set_variants_exhaustive();
+    let (context_log, context_snapshot) = build_context_record_shapes()?;
+    Some(json!({
+        "closed_sets": {
+            "CompositeEntryRejectionReason": live_closed_set_wire_values::<CompositeEntryRejectionReason>()?,
+            "FailureKind": live_closed_set_wire_values::<FailureKind>()?,
+            "PortKind": live_closed_set_wire_values::<PortKind>()?,
+            "RetrySafetyKind": live_closed_set_wire_values::<RetrySafetyKind>()?,
+            "SpliceRejectionReason": live_closed_set_wire_values::<SpliceRejectionReason>()?,
+        },
+        "format_version": FormatVersion::CURRENT.as_u8(),
+        "nested_enums": build_nested_enum_shapes()?,
+        "persisted_artifacts": live_closed_set_wire_values::<PersistedArtifactKind>()?,
+        "records": {
+            "context_log": context_log,
+            "context_snapshot": context_snapshot,
+            "event_log": build_event_log_record_shapes()?,
+            "facts": build_fact_variant_shapes()?,
+            "producer_descriptor": build_producer_record_shapes()?,
+        },
+    }))
+}
+
+#[test]
+fn recursive_persisted_wire_schema_manifest_matches_format_version_current() {
+    let checked = (|| -> Option<()> {
+        let live = build_live_wire_schema_manifest()?;
+        assert_eq!(live["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
+        let expected: Value = serde_json::from_str(FORMAT_V2_SCHEMA_MANIFEST).ok()?;
+        assert_eq!(
+            live,
+            expected,
+            "live FormatVersion::CURRENT wire schema diverged from fixtures/format_v2.schema.json; live:\n{}",
+            serde_json::to_string_pretty(&live).unwrap_or_default()
+        );
+
+        // Negative control: renaming any nested persisted closed-set wire string fails parity.
+        let mut mutated_splice = live.clone();
+        mutated_splice["records"]["facts"]["SpliceRejected"]["nested_closed_sets"]["reason"][4] =
+            Value::String("terminal_in_degree_exceeded_renamed".to_owned());
+        assert_ne!(mutated_splice, expected);
+
+        let mut mutated_composite = live.clone();
+        mutated_composite["closed_sets"]["CompositeEntryRejectionReason"][1] =
+            Value::String("record_oversized".to_owned());
+        assert_ne!(mutated_composite, expected);
+
+        let mut mutated_version = live;
+        mutated_version["format_version"] = Value::from(FormatVersion::CURRENT.as_u8() + 1);
+        assert_ne!(mutated_version, expected);
         Some(())
     })();
     assert_eq!(checked, Some(()));

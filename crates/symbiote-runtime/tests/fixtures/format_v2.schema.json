@@ -1,0 +1,1665 @@
+{
+  "closed_sets": {
+    "CompositeEntryRejectionReason": [
+      "context_limit_exceeded",
+      "record_too_large",
+      "invalid_record"
+    ],
+    "FailureKind": [
+      "capability_error",
+      "validation_rejected",
+      "timed_out",
+      "cancelled"
+    ],
+    "PortKind": [
+      "dependency",
+      "control"
+    ],
+    "RetrySafetyKind": [
+      "typed_semantics",
+      "explicit_policy"
+    ],
+    "SpliceRejectionReason": [
+      "unknown_target_transition",
+      "place_limit_exceeded",
+      "transition_limit_exceeded",
+      "output_port_limit_exceeded",
+      "terminal_in_degree_exceeded",
+      "revision_space_exhausted",
+      "invalid_target_outputs"
+    ]
+  },
+  "format_version": 2,
+  "nested_enums": {
+    "ExpansionProposalIdentity": [
+      {
+        "fields": {
+          "kind": {
+            "const": "none",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      {
+        "fields": {
+          "kind": {
+            "const": "inline",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      {
+        "fields": {
+          "id": "string",
+          "kind": {
+            "const": "pattern_ref",
+            "type": "string"
+          },
+          "version": "null"
+        },
+        "type": "object"
+      },
+      {
+        "fields": {
+          "id": "string",
+          "kind": {
+            "const": "pattern_ref",
+            "type": "string"
+          },
+          "version": "integer"
+        },
+        "type": "object"
+      }
+    ],
+    "RetrySafetyEvidence": [
+      {
+        "fields": {
+          "typed_semantics": "integer"
+        },
+        "type": "object"
+      },
+      {
+        "fields": {
+          "explicit_policy": "integer"
+        },
+        "type": "object"
+      }
+    ],
+    "TransitionBody": [
+      {
+        "fields": {
+          "Atomic": "integer"
+        },
+        "type": "object"
+      },
+      {
+        "fields": {
+          "Composite": {
+            "fields": {
+              "entry": "integer",
+              "exit": "integer",
+              "net": {
+                "fields": {
+                  "places": {
+                    "items": [
+                      "integer"
+                    ],
+                    "type": "array"
+                  },
+                  "transitions": {
+                    "items": [
+                      {
+                        "fields": {
+                          "body": {
+                            "fields": {
+                              "Atomic": "integer"
+                            },
+                            "type": "object"
+                          },
+                          "id": "integer",
+                          "inputs": {
+                            "items": [
+                              {
+                                "fields": {
+                                  "kind": {
+                                    "const": "dependency",
+                                    "type": "string"
+                                  },
+                                  "place": "integer"
+                                },
+                                "type": "object"
+                              }
+                            ],
+                            "type": "array"
+                          },
+                          "outputs": {
+                            "items": [
+                              "integer"
+                            ],
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
+                    ],
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "terminals": {
+                "items": [],
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    ]
+  },
+  "persisted_artifacts": [
+    "event_log.jsonl",
+    "contexts.jsonl",
+    "contexts.json",
+    "plan_bindings.json",
+    "producer_descriptor.json"
+  ],
+  "records": {
+    "context_log": {
+      "entry": {
+        "fields": {
+          "context": {
+            "items": [
+              "string"
+            ],
+            "type": "array"
+          },
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "id": "integer",
+          "kind": {
+            "const": "entry",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "watermark_none": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "watermark",
+            "type": "string"
+          },
+          "next_id": "null"
+        },
+        "type": "object"
+      },
+      "watermark_some": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "watermark",
+            "type": "string"
+          },
+          "next_id": "integer"
+        },
+        "type": "object"
+      }
+    },
+    "context_snapshot": {
+      "fields": {
+        "entries": {
+          "items": [
+            {
+              "fields": {
+                "context": {
+                  "items": [
+                    "string"
+                  ],
+                  "type": "array"
+                },
+                "id": "integer"
+              },
+              "type": "object"
+            }
+          ],
+          "type": "array"
+        },
+        "format_version": {
+          "const": 2,
+          "type": "integer"
+        },
+        "next_id": "integer"
+      },
+      "type": "object"
+    },
+    "event_log": {
+      "accepted": {
+        "fields": {
+          "event": {
+            "fields": {
+              "depth": "integer",
+              "id": {
+                "fields": {
+                  "producer": "integer",
+                  "seq": "integer"
+                },
+                "type": "object"
+              },
+              "payload": {
+                "fields": {
+                  "SessionStarted": {
+                    "fields": {
+                      "causes": {
+                        "items": [],
+                        "type": "array"
+                      },
+                      "entry_outcome": "integer",
+                      "initial_context_id": "integer",
+                      "session": "integer",
+                      "workflow": {
+                        "fields": {
+                          "entry": "integer",
+                          "exit": "integer",
+                          "net": {
+                            "fields": {
+                              "places": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              },
+                              "transitions": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "body": {
+                                        "fields": {
+                                          "Atomic": "integer"
+                                        },
+                                        "type": "object"
+                                      },
+                                      "id": "integer",
+                                      "inputs": {
+                                        "items": [
+                                          {
+                                            "fields": {
+                                              "kind": {
+                                                "const": "dependency",
+                                                "type": "string"
+                                              },
+                                              "place": "integer"
+                                            },
+                                            "type": "object"
+                                          }
+                                        ],
+                                        "type": "array"
+                                      },
+                                      "outputs": {
+                                        "items": [
+                                          "integer"
+                                        ],
+                                        "type": "array"
+                                      }
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "terminals": {
+                            "items": [],
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "accepted",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "accepted_with_metadata": {
+        "fields": {
+          "event": {
+            "fields": {
+              "depth": "integer",
+              "id": {
+                "fields": {
+                  "producer": "integer",
+                  "seq": "integer"
+                },
+                "type": "object"
+              },
+              "payload": {
+                "fields": {
+                  "JobRunning": {
+                    "fields": {
+                      "causes": {
+                        "items": [
+                          {
+                            "fields": {
+                              "producer": "integer",
+                              "seq": "integer"
+                            },
+                            "type": "object"
+                          }
+                        ],
+                        "type": "array"
+                      },
+                      "job": "integer"
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "expansion_identity": {
+            "fields": {
+              "id": "string",
+              "kind": {
+                "const": "pattern_ref",
+                "type": "string"
+              },
+              "version": "integer"
+            },
+            "type": "object"
+          },
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "job_report_cursor": {
+            "items": [
+              "integer"
+            ],
+            "type": "array"
+          },
+          "kind": {
+            "const": "accepted",
+            "type": "string"
+          },
+          "report_digest": {
+            "fields": {
+              "high": "integer",
+              "low": "integer"
+            },
+            "type": "object"
+          },
+          "succeeded_outcome": "integer"
+        },
+        "type": "object"
+      },
+      "rejected": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "id": {
+            "fields": {
+              "producer": "integer",
+              "seq": "integer"
+            },
+            "type": "object"
+          },
+          "kind": {
+            "const": "rejected",
+            "type": "string"
+          },
+          "reason": "string"
+        },
+        "type": "object"
+      },
+      "rejected_with_cursor": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "id": {
+            "fields": {
+              "producer": "integer",
+              "seq": "integer"
+            },
+            "type": "object"
+          },
+          "job_report_cursor": {
+            "items": [
+              "integer"
+            ],
+            "type": "array"
+          },
+          "kind": {
+            "const": "rejected",
+            "type": "string"
+          },
+          "reason": "string"
+        },
+        "type": "object"
+      },
+      "report_cursor": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "job": "integer",
+          "kind": {
+            "const": "report_cursor",
+            "type": "string"
+          },
+          "next_expected": "integer"
+        },
+        "type": "object"
+      }
+    },
+    "facts": {
+      "CancelAcknowledged": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CancelRequested": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CompositeEntered": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "child_scope": "integer",
+              "consumed_tokens": {
+                "items": [
+                  {
+                    "fields": {
+                      "data": "integer",
+                      "origin": {
+                        "fields": {
+                          "producer": "integer",
+                          "seq": "integer"
+                        },
+                        "type": "object"
+                      },
+                      "tag": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "entry_context_id": "integer",
+              "entry_outcome": "integer",
+              "parent_revision": "integer",
+              "parent_scope": "integer",
+              "transition": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CompositeEntryRejected": {
+        "nested_closed_sets": {
+          "reason": [
+            "context_limit_exceeded",
+            "record_too_large",
+            "invalid_record"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "consumed_tokens": {
+                "items": [
+                  {
+                    "fields": {
+                      "data": "integer",
+                      "origin": {
+                        "fields": {
+                          "producer": "integer",
+                          "seq": "integer"
+                        },
+                        "type": "object"
+                      },
+                      "tag": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "parent_revision": "integer",
+              "parent_scope": "integer",
+              "reason": "string",
+              "transition": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "CompositeExited": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "child_scope": "integer",
+              "exit_token": {
+                "fields": {
+                  "data": "integer",
+                  "origin": {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  },
+                  "tag": "integer"
+                },
+                "type": "object"
+              },
+              "parent_scope": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobCancelled": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobCreated": {
+        "nested_closed_sets": {
+          "input_tokens[*][0]": [
+            "dependency",
+            "control"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "input_tokens": {
+                "items": [
+                  {
+                    "items": [
+                      "string",
+                      {
+                        "fields": {
+                          "data": "integer",
+                          "origin": {
+                            "fields": {
+                              "producer": "integer",
+                              "seq": "integer"
+                            },
+                            "type": "object"
+                          },
+                          "tag": "integer"
+                        },
+                        "type": "object"
+                      }
+                    ],
+                    "type": "array"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer",
+              "revision": "integer",
+              "scope": "integer",
+              "transition": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobFailed": {
+        "nested_closed_sets": {
+          "reason": [
+            "capability_error",
+            "validation_rejected",
+            "timed_out",
+            "cancelled"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer",
+              "reason": "string"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobInDoubt": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobRetried": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "evidence_event": {
+                "fields": {
+                  "producer": "integer",
+                  "seq": "integer"
+                },
+                "type": "object"
+              },
+              "replacement": "integer",
+              "superseded": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobRunning": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobSubmitted": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "deadline_epoch_ms": "integer",
+              "job": "integer",
+              "producer_descriptor_id": "string"
+            },
+            "type": "object"
+          },
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "JobSucceeded": {
+        "nested_closed_sets": {
+          "workflow.net.transitions[*].inputs[*].kind": [
+            "dependency",
+            "control"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer",
+              "outcome": "integer",
+              "output_context_id": "integer",
+              "proposed_expansion": "null"
+            },
+            "type": "object"
+          },
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "job": "integer",
+              "outcome": "integer",
+              "output_context_id": "integer",
+              "proposed_expansion": {
+                "fields": {
+                  "entry": "integer",
+                  "exit": "integer",
+                  "net": {
+                    "fields": {
+                      "places": {
+                        "items": [
+                          "integer"
+                        ],
+                        "type": "array"
+                      },
+                      "transitions": {
+                        "items": [
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Atomic": "integer"
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Composite": {
+                                    "fields": {
+                                      "entry": "integer",
+                                      "exit": "integer",
+                                      "net": {
+                                        "fields": {
+                                          "places": {
+                                            "items": [
+                                              "integer"
+                                            ],
+                                            "type": "array"
+                                          },
+                                          "transitions": {
+                                            "items": [
+                                              {
+                                                "fields": {
+                                                  "body": {
+                                                    "fields": {
+                                                      "Atomic": "integer"
+                                                    },
+                                                    "type": "object"
+                                                  },
+                                                  "id": "integer",
+                                                  "inputs": {
+                                                    "items": [
+                                                      {
+                                                        "fields": {
+                                                          "kind": {
+                                                            "const": "dependency",
+                                                            "type": "string"
+                                                          },
+                                                          "place": "integer"
+                                                        },
+                                                        "type": "object"
+                                                      }
+                                                    ],
+                                                    "type": "array"
+                                                  },
+                                                  "outputs": {
+                                                    "items": [
+                                                      "integer"
+                                                    ],
+                                                    "type": "array"
+                                                  }
+                                                },
+                                                "type": "object"
+                                              }
+                                            ],
+                                            "type": "array"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "terminals": {
+                                        "items": [],
+                                        "type": "array"
+                                      }
+                                    },
+                                    "type": "object"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "control",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  },
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        ],
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "terminals": {
+                    "items": [
+                      "integer"
+                    ],
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "LateNotificationRecorded": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "detail": "string",
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "RetryEvidenceRecorded": {
+        "nested_closed_sets": {
+          "evidence.<variant>": [
+            "typed_semantics",
+            "explicit_policy"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "evidence": {
+                "fields": {
+                  "explicit_policy": "integer"
+                },
+                "type": "object"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          },
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "evidence": {
+                "fields": {
+                  "typed_semantics": "integer"
+                },
+                "type": "object"
+              },
+              "job": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "SessionStarted": {
+        "nested_closed_sets": {
+          "workflow.net.transitions[*].inputs[*].kind": [
+            "dependency",
+            "control"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [],
+                "type": "array"
+              },
+              "entry_outcome": "integer",
+              "initial_context_id": "integer",
+              "run_salt": "integer",
+              "session": "integer",
+              "workflow": {
+                "fields": {
+                  "entry": "integer",
+                  "exit": "integer",
+                  "net": {
+                    "fields": {
+                      "places": {
+                        "items": [
+                          "integer"
+                        ],
+                        "type": "array"
+                      },
+                      "transitions": {
+                        "items": [
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Atomic": "integer"
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Composite": {
+                                    "fields": {
+                                      "entry": "integer",
+                                      "exit": "integer",
+                                      "net": {
+                                        "fields": {
+                                          "places": {
+                                            "items": [
+                                              "integer"
+                                            ],
+                                            "type": "array"
+                                          },
+                                          "transitions": {
+                                            "items": [
+                                              {
+                                                "fields": {
+                                                  "body": {
+                                                    "fields": {
+                                                      "Atomic": "integer"
+                                                    },
+                                                    "type": "object"
+                                                  },
+                                                  "id": "integer",
+                                                  "inputs": {
+                                                    "items": [
+                                                      {
+                                                        "fields": {
+                                                          "kind": {
+                                                            "const": "dependency",
+                                                            "type": "string"
+                                                          },
+                                                          "place": "integer"
+                                                        },
+                                                        "type": "object"
+                                                      }
+                                                    ],
+                                                    "type": "array"
+                                                  },
+                                                  "outputs": {
+                                                    "items": [
+                                                      "integer"
+                                                    ],
+                                                    "type": "array"
+                                                  }
+                                                },
+                                                "type": "object"
+                                              }
+                                            ],
+                                            "type": "array"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "terminals": {
+                                        "items": [],
+                                        "type": "array"
+                                      }
+                                    },
+                                    "type": "object"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "control",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  },
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        ],
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "terminals": {
+                    "items": [
+                      "integer"
+                    ],
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          {
+            "fields": {
+              "causes": {
+                "items": [],
+                "type": "array"
+              },
+              "entry_outcome": "integer",
+              "initial_context_id": "integer",
+              "session": "integer",
+              "workflow": {
+                "fields": {
+                  "entry": "integer",
+                  "exit": "integer",
+                  "net": {
+                    "fields": {
+                      "places": {
+                        "items": [
+                          "integer"
+                        ],
+                        "type": "array"
+                      },
+                      "transitions": {
+                        "items": [
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Atomic": "integer"
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "fields": {
+                              "body": {
+                                "fields": {
+                                  "Composite": {
+                                    "fields": {
+                                      "entry": "integer",
+                                      "exit": "integer",
+                                      "net": {
+                                        "fields": {
+                                          "places": {
+                                            "items": [
+                                              "integer"
+                                            ],
+                                            "type": "array"
+                                          },
+                                          "transitions": {
+                                            "items": [
+                                              {
+                                                "fields": {
+                                                  "body": {
+                                                    "fields": {
+                                                      "Atomic": "integer"
+                                                    },
+                                                    "type": "object"
+                                                  },
+                                                  "id": "integer",
+                                                  "inputs": {
+                                                    "items": [
+                                                      {
+                                                        "fields": {
+                                                          "kind": {
+                                                            "const": "dependency",
+                                                            "type": "string"
+                                                          },
+                                                          "place": "integer"
+                                                        },
+                                                        "type": "object"
+                                                      }
+                                                    ],
+                                                    "type": "array"
+                                                  },
+                                                  "outputs": {
+                                                    "items": [
+                                                      "integer"
+                                                    ],
+                                                    "type": "array"
+                                                  }
+                                                },
+                                                "type": "object"
+                                              }
+                                            ],
+                                            "type": "array"
+                                          }
+                                        },
+                                        "type": "object"
+                                      },
+                                      "terminals": {
+                                        "items": [],
+                                        "type": "array"
+                                      }
+                                    },
+                                    "type": "object"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "id": "integer",
+                              "inputs": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "control",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  },
+                                  {
+                                    "fields": {
+                                      "guard": "integer",
+                                      "kind": {
+                                        "const": "dependency",
+                                        "type": "string"
+                                      },
+                                      "place": "integer"
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              },
+                              "outputs": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        ],
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "terminals": {
+                    "items": [
+                      "integer"
+                    ],
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "SpliceAdmitted": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "new_revision": "integer",
+              "scope": "integer",
+              "source_result_event": {
+                "fields": {
+                  "producer": "integer",
+                  "seq": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "SpliceRejected": {
+        "nested_closed_sets": {
+          "reason": [
+            "unknown_target_transition",
+            "place_limit_exceeded",
+            "transition_limit_exceeded",
+            "output_port_limit_exceeded",
+            "terminal_in_degree_exceeded",
+            "revision_space_exhausted",
+            "invalid_target_outputs"
+          ]
+        },
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "reason": "string",
+              "scope": "integer",
+              "source_result_event": {
+                "fields": {
+                  "producer": "integer",
+                  "seq": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "producer_descriptor": {
+      "full": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "instruction_digest": "string",
+          "model": "string",
+          "pattern": {
+            "fields": {
+              "id": "string",
+              "version": "integer"
+            },
+            "type": "object"
+          },
+          "prompt_digest": "string",
+          "provider": "string"
+        },
+        "type": "object"
+      },
+      "minimal": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "provider": "string"
+        },
+        "type": "object"
+      }
+    }
+  }
+}
