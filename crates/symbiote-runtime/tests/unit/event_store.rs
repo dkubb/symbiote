@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use symbiote_context::ContextId;
 use symbiote_event_log::{Accepted, EventId, Proposal};
-use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, JobId, SessionId};
+use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
@@ -47,6 +47,12 @@ fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
         .ok()
 }
 
+fn sample_worker_fact(seq: u64, fact: Fact) -> Option<Accepted<Fact>> {
+    let id = EventId::try_new(2, seq).ok()?;
+    let mut log = symbiote_event_log::EventLog::<Fact>::new();
+    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+}
+
 fn sample_worker_succeeded(
     seq: u64,
     job: JobId,
@@ -54,16 +60,16 @@ fn sample_worker_succeeded(
     with_expansion: bool,
 ) -> Option<Accepted<Fact>> {
     let wf = sample_workflow()?;
-    let id = EventId::try_new(2, seq).ok()?;
-    let mut log = symbiote_event_log::EventLog::<Fact>::new();
-    let fact = Fact::JobSucceeded {
-        job,
-        outcome,
-        output_context_id: ContextId::const_new::<2>(),
-        proposed_expansion: with_expansion.then_some(wf),
-        causes: Vec::new(),
-    };
-    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+    sample_worker_fact(
+        seq,
+        Fact::JobSucceeded {
+            job,
+            outcome,
+            output_context_id: ContextId::const_new::<2>(),
+            proposed_expansion: with_expansion.then_some(wf),
+            causes: Vec::new(),
+        },
+    )
 }
 
 mod event_log_store {
@@ -448,6 +454,200 @@ mod in_memory_event_log_store {
                     };
                     assert!(matches!(
                         invalid.persist_accepted_with_metadata(&no_exp_ev, &resolved_without_exp),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn validates_job_succeeded_resolved_pattern_and_non_worker_fact_metadata() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let outcome = GuardTag::const_new::<2>();
+                    let pid_a = PatternId::try_new("pat-a".to_owned()).ok()?;
+                    let pid_b = PatternId::try_new("pat-b".to_owned()).ok()?;
+                    let v1 = PatternVersion::const_new::<1>();
+                    let wf = sample_workflow()?;
+
+                    // JobSucceeded with resolved_pattern and omitted expansion_identity is valid.
+                    let succ_ev = sample_worker_succeeded(1, j1, outcome, true)?;
+                    let resolved_only = AcceptedReportMetadata {
+                        resolved_pattern: Some((pid_a.clone(), v1)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let mut valid_store = InMemoryEventLogStore::new();
+                    assert_eq!(
+                        valid_store.persist_accepted_with_metadata(&succ_ev, &resolved_only),
+                        Ok(())
+                    );
+
+                    // JobSucceeded rejects mismatched PatternId and absent expansion_identity when expanded.
+                    let mut invalid = InMemoryEventLogStore::new();
+                    let wrong_pid = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                            id: pid_a,
+                            version: None,
+                        }),
+                        resolved_pattern: Some((pid_b, v1)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&succ_ev, &wrong_pid),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let missing_exp_identity = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&succ_ev, &missing_exp_identity),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+
+                    // Non-worker fact carrying WORKER_PRODUCER fails closed when metadata is non-empty.
+                    let non_worker_ev = sample_worker_fact(
+                        2,
+                        Fact::SessionStarted {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                            causes: Vec::new(),
+                        },
+                    )?;
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&non_worker_ev, &resolved_only),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn validates_validation_rejected_and_other_worker_fact_metadata() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let outcome = GuardTag::const_new::<2>();
+                    let pid_a = PatternId::try_new("pat-a".to_owned()).ok()?;
+                    let v1 = PatternVersion::const_new::<1>();
+                    let v2 = PatternVersion::const_new::<2>();
+                    let mut invalid = InMemoryEventLogStore::new();
+
+                    // ValidationRejected metadata validation: unpaired fields, orphan resolved_pattern,
+                    // contradicting resolved_pattern, matching paired resolved_pattern, and digest-only.
+                    let val_rej_ev = sample_worker_fact(
+                        3,
+                        Fact::JobFailed {
+                            job: j1,
+                            reason: FailureKind::ValidationRejected,
+                            causes: Vec::new(),
+                        },
+                    )?;
+                    let unpaired = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&val_rej_ev, &unpaired),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let orphan_resolved = AcceptedReportMetadata {
+                        resolved_pattern: Some((pid_a.clone(), v1)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&val_rej_ev, &orphan_resolved),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let contradicting_val_rej = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                            id: pid_a.clone(),
+                            version: Some(v1),
+                        }),
+                        resolved_pattern: Some((pid_a.clone(), v2)),
+                        succeeded_outcome: Some(outcome),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&val_rej_ev, &contradicting_val_rej),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let matching_val_rej = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                            id: pid_a.clone(),
+                            version: Some(v1),
+                        }),
+                        resolved_pattern: Some((pid_a.clone(), v1)),
+                        succeeded_outcome: Some(outcome),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let mut val_rej_store = InMemoryEventLogStore::new();
+                    assert_eq!(
+                        val_rej_store
+                            .persist_accepted_with_metadata(&val_rej_ev, &matching_val_rej),
+                        Ok(())
+                    );
+                    let digest_only = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(9)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let mut val_rej_digest_store = InMemoryEventLogStore::new();
+                    assert_eq!(
+                        val_rej_digest_store
+                            .persist_accepted_with_metadata(&val_rej_ev, &digest_only),
+                        Ok(())
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_succeeded_only_metadata_fields_on_other_worker_facts() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let outcome = GuardTag::const_new::<2>();
+                    let pid_a = PatternId::try_new("pat-a".to_owned()).ok()?;
+                    let v1 = PatternVersion::const_new::<1>();
+                    let running_ev =
+                        sample_worker_fact(4, Fact::JobRunning { job: j1, causes: Vec::new() })?;
+                    let digest_only = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(9)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let mut running_store = InMemoryEventLogStore::new();
+                    assert_eq!(
+                        running_store.persist_accepted_with_metadata(&running_ev, &digest_only),
+                        Ok(())
+                    );
+
+                    let mut invalid = InMemoryEventLogStore::new();
+                    let with_exp = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let with_resolved = AcceptedReportMetadata {
+                        resolved_pattern: Some((pid_a, v1)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    let with_outcome = AcceptedReportMetadata {
+                        succeeded_outcome: Some(outcome),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&running_ev, &with_exp),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&running_ev, &with_resolved),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&running_ev, &with_outcome),
                         Err(StoreError::InvalidRecord(_))
                     ));
                     Some(())
