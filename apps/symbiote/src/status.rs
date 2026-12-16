@@ -655,7 +655,7 @@ fn collect_job_summaries<A: ArtifactStore>(
 
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
 ///
-/// Shares [`crate::plan_runner::validate_session_state_readonly`] with
+/// Shares `crate::plan_runner::validate_session_state_readonly` with
 /// `run-plan --resume` and `sym reconcile` so `event_log.jsonl` replay,
 /// rejected-`EventId` restoration, and `contexts.jsonl` verification cannot
 /// diverge across readers. When contexts are missing, truncated, or corrupt
