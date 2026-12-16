@@ -365,6 +365,25 @@ mod file_event_log_store {
                     }
                     let reopened = FileEventLogStore::open(dir.path()).ok()?;
                     assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, c4)]));
+
+                    // Tampered rejected line with non-worker producer and job_report_cursor fails replay.
+                    let tampered_dir =
+                        TempSessionDir::new("event-rejected-cursor-tampered").ok()?;
+                    fs::create_dir_all(tampered_dir.path()).ok()?;
+                    let mut bad_line =
+                        serde_json::to_vec(&crate::file_store::EventLogLineRef::Rejected {
+                            format_version: crate::FormatVersion::CURRENT,
+                            id: non_worker,
+                            reason: "tampered",
+                            job_report_cursor: Some((j1, c2)),
+                        })
+                        .ok()?;
+                    bad_line.push(b'\n');
+                    fs::write(tampered_dir.path().join("event_log.jsonl"), &bad_line).ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(tampered_dir.path()),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("requires worker producer")
+                    ));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -1655,6 +1674,26 @@ mod file_event_log_store {
                 let base = TempSessionDir::new("event-ro-absent").ok()?;
                 let absent = base.path().join("absent-dir");
                 assert!(FileEventLogStore::load_snapshot_readonly_with_health(&absent).is_err());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fails_closed_when_event_log_path_is_a_dangling_symlink() {
+            let checked = (|| -> Option<()> {
+                let base = TempSessionDir::new("event-ro-dangling").ok()?;
+                fs::create_dir_all(base.path()).ok()?;
+                std::os::unix::fs::symlink(
+                    base.path().join("missing-target.jsonl"),
+                    base.path().join("event_log.jsonl"),
+                )
+                .ok()?;
+                assert!(matches!(
+                    FileEventLogStore::load_snapshot_readonly_with_health(base.path()),
+                    Err(StoreError::Backend(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
