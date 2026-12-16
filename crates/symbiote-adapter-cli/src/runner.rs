@@ -66,7 +66,9 @@ use self::ports::{build_std_command_with_env, is_allowed_child_env_key};
 use self::process_group::process_group_has_only_zombies;
 use self::process_group::status_to_process_exit;
 #[cfg(all(test, unix))]
-use self::process_group::{classify_kill_output, classify_kill_zero_output};
+use self::process_group::{
+    classify_kill_output, classify_kill_zero_output, resolve_macos_group_probe,
+};
 #[cfg(unix)]
 use self::process_group::{
     kill_process_group, probe_leader_is_zombie, probe_process_group_stopped,

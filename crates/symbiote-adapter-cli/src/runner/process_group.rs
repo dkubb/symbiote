@@ -408,6 +408,23 @@ pub(super) fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> boo
     visited == mounts.len() && active_unrestricted
 }
 
+#[cfg(all(unix, any(target_os = "macos", test)))]
+pub(super) fn resolve_macos_group_probe(
+    ps_success: bool,
+    ps_stdout: &str,
+    raw_pgid: u32,
+    check_group_absent: &mut dyn FnMut() -> io::Result<bool>,
+) -> io::Result<GroupProbeStatus> {
+    if ps_success {
+        return parse_ps_group_stop_state(ps_stdout, raw_pgid)
+            .ok_or_else(|| io::Error::other("inconclusive process group inspection"));
+    }
+    if check_group_absent()? {
+        return Ok(GroupProbeStatus::NoLiveMembers);
+    }
+    Err(io::Error::other("inconclusive process group inspection"))
+}
+
 #[cfg(unix)]
 pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupProbeStatus> {
     #[cfg(target_os = "macos")]
@@ -421,15 +438,10 @@ pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupPro
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return parse_ps_group_stop_state(&stdout, raw_pgid)
-                .ok_or_else(|| io::Error::other("inconclusive process group inspection"));
-        }
-        if process_group_is_absent_via_kill_zero(pgid)? {
-            return Ok(GroupProbeStatus::NoLiveMembers);
-        }
-        Err(io::Error::other("inconclusive process group inspection"))
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        resolve_macos_group_probe(output.status.success(), &stdout, raw_pgid, &mut || {
+            process_group_is_absent_via_kill_zero(pgid)
+        })
     }
     #[cfg(target_os = "linux")]
     {

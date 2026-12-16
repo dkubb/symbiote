@@ -1775,6 +1775,36 @@ mod os_process_control {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolves_macos_group_probe_across_ps_and_kill_zero_outcomes() {
+        use std::io;
+
+        assert_eq!(
+            super::super::resolve_macos_group_probe(true, "42 42 Z+\n", 42, &mut || Ok(false)).ok(),
+            Some(GroupProbeStatus::NoLiveMembers)
+        );
+        assert_eq!(
+            super::super::resolve_macos_group_probe(true, "42 42 S+\n", 42, &mut || Ok(true)).ok(),
+            Some(GroupProbeStatus::LiveMembersRemain)
+        );
+        assert!(
+            super::super::resolve_macos_group_probe(true, "malformed\n", 42, &mut || Ok(true))
+                .is_err()
+        );
+        assert_eq!(
+            super::super::resolve_macos_group_probe(false, "", 42, &mut || Ok(true)).ok(),
+            Some(GroupProbeStatus::NoLiveMembers)
+        );
+        assert!(super::super::resolve_macos_group_probe(false, "", 42, &mut || Ok(false)).is_err());
+        assert!(
+            super::super::resolve_macos_group_probe(false, "", 42, &mut || {
+                Err(io::Error::other("kill-zero-io-error"))
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn posix_pid_accepts_signed_range_and_rejects_zero_or_overflow() {
         assert_eq!(PosixPid::try_from_u32(0), None);
