@@ -6753,6 +6753,193 @@ mod std_process_runner {
             }
         }
 
+        fn make_managed_after_group_kill(
+            state: MatrixChildState,
+            clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+        ) -> super::super::super::ManagedProcess<
+            MatrixManagedChild,
+            std::sync::Arc<symbiote_runtime::ManualClock>,
+        > {
+            use std::sync::{Arc, Mutex};
+
+            use super::super::super::{ActiveChild, ManagedLifecycle, StreamSlots};
+
+            let mut managed = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(state))),
+                StreamSlots::empty(),
+                clock,
+                500,
+            );
+            if let ManagedLifecycle::Active(ActiveChild::Running(child)) =
+                core::mem::replace(&mut managed.lifecycle, ManagedLifecycle::OrphanAdopted)
+            {
+                managed.lifecycle =
+                    ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child));
+            }
+            managed
+        }
+
+        #[test]
+        fn covers_managed_reaped_leader_poll_stop_status_matrix() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{
+                ConfirmedTermination, LeaderPollStatus, ProcessStopStatus, StreamSlots,
+                TerminationProofBasis,
+            };
+
+            let clock = Arc::new(ManualClock::new());
+
+            // 1. Running -> LeaderPollStatus::Reaped -> LeaderReapedUnkilled probe matrix.
+            let mut st_unkilled = MatrixChildState::new(Arc::clone(&clock));
+            st_unkilled
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_unkilled.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+            st_unkilled.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_unkilled.group_probes.push_back(Err(io::Error::other("unkilled-probe-err")));
+            st_unkilled.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            let mut m_unkilled = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_unkilled))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_unkilled.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_unkilled.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_unkilled.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(
+                m_unkilled.poll_stop_status().termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderAndGroupReaped)
+            );
+
+            // 2. RunningAfterGroupKill -> LeaderPollStatus::Reaped -> LeaderReapedAfterGroupKill
+            //    probe matrix including probe error, RestrictedVisibility -> absent false,
+            //    and kill() entry from LeaderReapedAwaitingGroup.
+            let mut st_after_kill = MatrixChildState::new(Arc::clone(&clock));
+            st_after_kill
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))));
+            st_after_kill.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+            st_after_kill.group_probes.push_back(Err(io::Error::other("after-kill-probe-err")));
+            st_after_kill.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_after_kill.absent_probes.push_back(Ok(false));
+            st_after_kill.absent_probes.push_back(Ok(true));
+            let mut m_after_kill = make_managed_after_group_kill(st_after_kill, Arc::clone(&clock));
+            assert_eq!(m_after_kill.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_after_kill.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_after_kill.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_after_kill.kill(), Ok(()));
+
+            // 3. RunningAfterGroupKill + RestrictedVisibility immediate Ok(true) and Err(_).
+            for (absent_res, expect_confirmed) in
+                [(Ok(true), true), (Err(io::Error::other("absent-imm-err")), false)]
+            {
+                let mut st_imm = MatrixChildState::new(Arc::clone(&clock));
+                st_imm
+                    .leader_polls
+                    .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+                st_imm.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                st_imm.absent_probes.push_back(absent_res);
+                let mut m_imm = make_managed_after_group_kill(st_imm, Arc::clone(&clock));
+                let status = m_imm.poll_stop_status();
+                assert_eq!(status.is_confirmed(), expect_confirmed);
+            }
+        }
+
+        #[test]
+        fn covers_managed_reaped_leader_try_wait_and_kill_matrix() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{
+                ActiveChild, ChildReapState, LeaderPollStatus, ManagedLifecycle, ProcessStopStatus,
+                StreamSlots,
+            };
+
+            let clock = Arc::new(ManualClock::new());
+
+            // 1. RunningAfterGroupKill in try_wait: Running restores RunningAfterGroupKill,
+            //    Reaped enters LeaderReapedAfterGroupKill, retries LiveMembersRemain,
+            //    then transitions via RestrictedVisibility -> absent Ok(true).
+            let mut st_ragk_reaped = MatrixChildState::new(Arc::clone(&clock));
+            st_ragk_reaped.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+            st_ragk_reaped
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_ragk_reaped.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+            st_ragk_reaped.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_ragk_reaped.absent_probes.push_back(Ok(true));
+            let mut m_ragk_reaped =
+                make_managed_after_group_kill(st_ragk_reaped, Arc::clone(&clock));
+            assert_eq!(m_ragk_reaped.try_wait(), Ok(None));
+            let _ = clock.advance_millis(30);
+            assert!(matches!(m_ragk_reaped.try_wait(), Ok(Some(_))));
+
+            // 2. reap_after_group_kill on LeaderReapedUnkilled: execute_group_kill Err and
+            //    probe_group_stopped Err branches.
+            let mut st_reap_errs = MatrixChildState::new(Arc::clone(&clock));
+            st_reap_errs
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_reap_errs.group_kills.push_back(Err(io::Error::other("reaped-group-kill-err")));
+            st_reap_errs.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+            st_reap_errs.group_probes.push_back(Err(io::Error::other("reaped-group-probe-err")));
+            let mut m_reap_errs = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_reap_errs))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_reap_errs.try_wait(), Err(ProcessError::IoFailed(_))));
+            assert!(matches!(m_reap_errs.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            // 3. FullyReaped in try_wait (finalize Err then Ok) and try_abort_active (finalize Ok).
+            let mut st_full_tw = MatrixChildState::new(Arc::clone(&clock));
+            st_full_tw
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_full_tw.finalize_results.push_back(Err(io::Error::other("fin-poll-err")));
+            st_full_tw.finalize_results.push_back(Err(io::Error::other("fin-try-wait-err")));
+            st_full_tw.finalize_results.push_back(Ok(()));
+            let mut m_full_tw = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_full_tw))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_full_tw.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert!(matches!(
+                m_full_tw.lifecycle,
+                ManagedLifecycle::Active(ActiveChild::Draining {
+                    reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
+                    ..
+                })
+            ));
+            assert!(matches!(m_full_tw.try_wait(), Err(ProcessError::IoFailed(_))));
+            assert!(matches!(m_full_tw.try_wait(), Ok(Some(_))));
+
+            let mut st_full_kill = MatrixChildState::new(Arc::clone(&clock));
+            st_full_kill
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_full_kill.finalize_results.push_back(Err(io::Error::other("fin-poll-err-2")));
+            st_full_kill.finalize_results.push_back(Ok(()));
+            let mut m_full_kill = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_full_kill))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_full_kill.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_full_kill.kill(), Ok(()));
+        }
+
         #[test]
         fn covers_confirm_managed_abort_and_drive_managed_to_completion_matrix() {
             use std::io;
