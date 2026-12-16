@@ -1050,6 +1050,31 @@ fn build_transitions_and_bindings(
     Ok(BuiltTransitions { transitions, bindings, task_order })
 }
 
+fn assemble_compiled_plan(
+    filter: PlanFilter,
+    sub: &TaskGraph,
+    layout: &SubgraphLayout,
+    allocated: AllocatedPlaces,
+) -> Result<CompiledPlan, CompileError> {
+    let entry = allocated.entry;
+    let exit = allocated.exit;
+    let places = allocated.places.clone();
+    let built = build_transitions_and_bindings(sub, layout, allocated)?;
+
+    let net = PetriNet::try_new(places, built.transitions).map_err(CompileError::PetriNet)?;
+    let workflow =
+        WorkflowNet::try_new(net, entry, exit, Vec::new()).map_err(CompileError::WorkflowNet)?;
+
+    Ok(CompiledPlan {
+        filter,
+        workflow,
+        bindings: built.bindings,
+        task_order: built.task_order,
+        has_plan_fork: layout.has_plan_fork,
+        has_plan_join: layout.has_plan_join,
+    })
+}
+
 impl TaskGraph {
     /// Filter this `TaskGraph` with `filter` and compile it into a validated [`CompiledPlan`].
     ///
@@ -1072,23 +1097,7 @@ impl TaskGraph {
         let sub = self.filter(filter);
         let layout = analyze_subgraph(&sub, filter)?;
         let allocated = allocate_places(&layout);
-        let entry = allocated.entry;
-        let exit = allocated.exit;
-        let places = allocated.places.clone();
-        let built = build_transitions_and_bindings(&sub, &layout, allocated)?;
-
-        let net = PetriNet::try_new(places, built.transitions).map_err(CompileError::PetriNet)?;
-        let workflow = WorkflowNet::try_new(net, entry, exit, Vec::new())
-            .map_err(CompileError::WorkflowNet)?;
-
-        Ok(CompiledPlan {
-            filter,
-            workflow,
-            bindings: built.bindings,
-            task_order: built.task_order,
-            has_plan_fork: layout.has_plan_fork,
-            has_plan_join: layout.has_plan_join,
-        })
+        assemble_compiled_plan(filter, &sub, &layout, allocated)
     }
 }
 

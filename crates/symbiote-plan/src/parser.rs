@@ -461,7 +461,9 @@ fn parse_tasks_body(
         if is_doc_marker(line_text, "...") {
             break;
         }
-        let indent = leading_spaces(line_text, line_no)?;
+        // Tab indentation on this line was already rejected on the first item
+        // above or by `parse_single_task` before returning to this loop.
+        let indent = line_text.bytes().take_while(|&b| b == b' ').count();
         let content = &line_text[indent..];
         if indent != list_indent {
             break;
@@ -869,7 +871,7 @@ fn parse_plain_scalar(
     let (first, had_comment) = strip_inline_comment_flagged(trimmed);
     validate_plain_scalar_start(first, line_no)?;
     validate_plain_scalar_body(first, line_no)?;
-    if first.is_empty() || had_comment {
+    if had_comment {
         return Ok(first.to_owned());
     }
 

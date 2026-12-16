@@ -476,35 +476,38 @@ fn build_proptest_task_graph(
         let mut deps = Vec::new();
         for j in 0..i {
             if bit_idx < edge_mask.len() && edge_mask[bit_idx] {
-                deps.push(TaskId::from_str(&format!("T-{j:02}")).ok()?);
+                deps.extend(TaskId::from_str(&format!("T-{j:02}")));
             }
             bit_idx += 1;
         }
-        let tid = TaskId::from_str(&format!("T-{i:02}")).ok()?;
-        let title = TaskTitle::from_str(&format!("Task {i}")).ok()?;
-        let mut task = PlanTask::new(tid, title, statuses[i]).with_depends_on(deps);
-        let flags = meta_flags[i];
-        if flags & 1 != 0
-            && let Ok(desc) = TaskDescription::from_str(&format!("Description for task {i}"))
-        {
-            task = task.with_description(desc);
-        }
-        if flags & 2 != 0
-            && let Ok(branch) = TaskBranch::from_str(&format!("dkubb/add/task-{i:02}"))
-        {
-            task = task.with_git_branch(branch);
-        }
-        if flags & 4 != 0
-            && let Ok(wt) = TaskWorktreePath::from_str(&format!("worktrees/task-{i:02}"))
-        {
-            task = task.with_git_worktree_path(wt);
-        }
-        if flags & 8 != 0
-            && let Ok(assignee) = TaskAssignee::from_str(&format!("agent-{i}"))
-        {
-            task = task.with_assignee(assignee);
-        }
-        tasks.push(task);
+        let pair = TaskId::from_str(&format!("T-{i:02}"))
+            .ok()
+            .zip(TaskTitle::from_str(&format!("Task {i}")).ok());
+        tasks.extend(pair.map(|(tid, title)| {
+            let mut task = PlanTask::new(tid, title, statuses[i]).with_depends_on(deps);
+            let flags = meta_flags[i];
+            if flags & 1 != 0 {
+                task = TaskDescription::from_str(&format!("Description for task {i}"))
+                    .into_iter()
+                    .fold(task, PlanTask::with_description);
+            }
+            if flags & 2 != 0 {
+                task = TaskBranch::from_str(&format!("dkubb/add/task-{i:02}"))
+                    .into_iter()
+                    .fold(task, PlanTask::with_git_branch);
+            }
+            if flags & 4 != 0 {
+                task = TaskWorktreePath::from_str(&format!("worktrees/task-{i:02}"))
+                    .into_iter()
+                    .fold(task, PlanTask::with_git_worktree_path);
+            }
+            if flags & 8 != 0 {
+                task = TaskAssignee::from_str(&format!("agent-{i}"))
+                    .into_iter()
+                    .fold(task, PlanTask::with_assignee);
+            }
+            task
+        }));
     }
     if reverse_input {
         tasks.reverse();
