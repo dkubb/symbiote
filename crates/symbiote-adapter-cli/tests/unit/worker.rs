@@ -1411,6 +1411,33 @@ mod cli_worker_port {
             assert_eq!(stop_none.poll_confirmed(JobId::const_new::<1>()), None);
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn interpret_kill_zero_output_fails_closed_on_spawn_error_and_non_esrch_failure() {
+            use std::io;
+            use std::os::unix::process::ExitStatusExt as _;
+            use std::process::{ExitStatus, Output};
+
+            use super::super::super::interpret_kill_zero_output;
+
+            assert!(!interpret_kill_zero_output(Err(io::Error::other("kill missing"))));
+            assert!(!interpret_kill_zero_output(Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })));
+            assert!(interpret_kill_zero_output(Ok(Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"kill: 999: No such process\n".to_vec(),
+            })));
+            assert!(!interpret_kill_zero_output(Ok(Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"kill: 1: Operation not permitted\n".to_vec(),
+            })));
+        }
+
         #[test]
         fn covers_schema_sweep_unix_symlink_and_entry_budget_edges() {
             use std::collections::BTreeMap;

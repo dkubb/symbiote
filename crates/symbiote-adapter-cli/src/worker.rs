@@ -618,26 +618,32 @@ fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<crate::runner::PosixPid>
     pid_str.parse::<u32>().ok().and_then(crate::runner::PosixPid::try_from_u32)
 }
 
+#[cfg(unix)]
+fn interpret_kill_zero_output(output: io::Result<std::process::Output>) -> bool {
+    let Ok(out) = output else {
+        return false;
+    };
+    if out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stderr).contains("No such process")
+}
+
 fn is_process_dead(pid: crate::runner::PosixPid) -> bool {
     #[cfg(unix)]
     {
         use std::process::{Command, Stdio};
 
         let pid_str = pid.as_u32().to_string();
-        let Ok(output) = Command::new("/bin/kill")
-            .env_clear()
-            .args(["-0", "--", &pid_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        else {
-            return false;
-        };
-        if output.status.success() {
-            return false;
-        }
-        String::from_utf8_lossy(&output.stderr).contains("No such process")
+        interpret_kill_zero_output(
+            Command::new("/bin/kill")
+                .env_clear()
+                .args(["-0", "--", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output(),
+        )
     }
     #[cfg(not(unix))]
     {
