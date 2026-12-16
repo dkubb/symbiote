@@ -453,3 +453,116 @@ fn port_parity_resolves_transitive_reexports_and_explicit_glob_shadowing() -> Re
 
     Ok(())
 }
+
+#[test]
+fn conditional_cfg_attr_macro_use_preserves_predicate_scope() -> Result<(), String> {
+    let dir = TempDir::new("cond-cfg-attr-macro-use")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Unconditional invocation after `#[cfg_attr(feature = "a", macro_use)]` must fail closed.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "#[cfg_attr(feature = \"a\", macro_use)]\n",
+            "mod helpers {\n",
+            "    macro_rules! m { () => {}; }\n",
+            "}\n",
+            "m!();\n",
+        ),
+    )?;
+    let uncond_err =
+        super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected unconditional macro call after conditional macro_use to fail closed"
+                .to_owned()
+        })?;
+    assert!(
+        uncond_err.contains("unsupported item macro invocation `m!`"),
+        "unexpected error: {uncond_err}"
+    );
+
+    // Conditional safe `macro_use` MUST NOT erase an earlier unsafe macro under `not(feature = "a")`.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! m { () => { pub trait HiddenPort {} }; }\n",
+            "#[cfg_attr(feature = \"a\", macro_use)]\n",
+            "mod helpers {\n",
+            "    macro_rules! m { () => {}; }\n",
+            "}\n",
+            "#[cfg(not(feature = \"a\"))]\n",
+            "m!();\n",
+        ),
+    )?;
+    let shadow_err =
+        super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected outer unsafe macro under not(feature = a) to fail closed".to_owned()
+        })?;
+    assert!(
+        shadow_err.contains("unsupported item macro invocation `m!`"),
+        "unexpected error: {shadow_err}"
+    );
+
+    // Invoking `m!()` under the matching `#[cfg(feature = "a")]` branch succeeds.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "macro_rules! m { () => { pub trait HiddenPort {} }; }\n",
+            "#[cfg_attr(feature = \"a\", macro_use)]\n",
+            "mod helpers {\n",
+            "    macro_rules! m { () => {}; }\n",
+            "}\n",
+            "#[cfg(feature = \"a\")]\n",
+            "m!();\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Out-of-line module with inner `#![cfg_attr(feature = "a", macro_use)]` also scopes exports.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "mod ext_helpers;\n",
+            "#[cfg(not(feature = \"a\"))]\n",
+            "m!();\n",
+        ),
+    )?;
+    dir.write(
+        "crates/demo-rt/src/ext_helpers.rs",
+        "#![cfg_attr(feature = \"a\", macro_use)]\nmacro_rules! m { () => {}; }\n",
+    )?;
+    let ext_err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+        "expected out-of-line inner cfg_attr macro_use not to export under not(feature = a)"
+            .to_owned()
+    })?;
+    assert!(
+        ext_err.contains("unsupported item macro invocation `m!`"),
+        "unexpected error: {ext_err}"
+    );
+
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "mod ext_helpers;\n",
+            "#[cfg(feature = \"a\")]\n",
+            "m!();\n",
+        ),
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    Ok(())
+}

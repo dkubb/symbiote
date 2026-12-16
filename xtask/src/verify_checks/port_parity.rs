@@ -426,12 +426,12 @@ fn macro_rules_arm_may_emit_trait_or_mod(matcher: TokenStream, body: TokenStream
     body_may_emit_trait_or_mod(body, &bindings)
 }
 
-fn meta_has_macro_use(meta: &syn::Meta, inherited_cfg: &CfgExpr) -> bool {
+fn meta_macro_use_cfg(meta: &syn::Meta, inherited_cfg: &CfgExpr) -> CfgExpr {
     let segs: Vec<String> =
         meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     if seg_refs.as_slice() == ["macro_use"] {
-        return true;
+        return inherited_cfg.clone();
     }
     if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
         && let syn::Meta::List(list) = meta
@@ -439,14 +439,18 @@ fn meta_has_macro_use(meta: &syn::Meta, inherited_cfg: &CfgExpr) -> bool {
     {
         let combined = CfgExpr::and(inherited_cfg.clone(), pred);
         if combined.is_possibly_satisfiable() {
-            return metas.iter().any(|nested| meta_has_macro_use(nested, &combined));
+            return metas.iter().fold(CfgExpr::False, |acc, nested| {
+                CfgExpr::or(acc, meta_macro_use_cfg(nested, &combined))
+            });
         }
     }
-    false
+    CfgExpr::False
 }
 
-fn has_macro_use_attr(attrs: &[syn::Attribute], inherited_cfg: &CfgExpr) -> bool {
-    attrs.iter().any(|attr| meta_has_macro_use(&attr.meta, inherited_cfg))
+fn macro_use_attr_cfg(attrs: &[syn::Attribute], inherited_cfg: &CfgExpr) -> CfgExpr {
+    attrs.iter().fold(CfgExpr::False, |acc, attr| {
+        CfgExpr::or(acc, meta_macro_use_cfg(&attr.meta, inherited_cfg))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,7 +583,7 @@ fn collect_crate_pub_traits(
     let mut active_stack = BTreeSet::new();
     for entry in collect_crate_entry_files(pkg_dir)? {
         let mut macro_safety = BTreeMap::new();
-        collect_pub_traits_in_file(
+        let _inner_macro_use_cfg = collect_pub_traits_in_file(
             pkg_dir,
             &entry,
             true,
@@ -608,10 +612,10 @@ fn collect_pub_traits_in_file(
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
-) -> Result<(), String> {
+) -> Result<CfgExpr, String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     if !active_stack.insert(canonical.clone()) {
-        return Ok(());
+        return Ok(CfgExpr::False);
     }
     let result = (|| {
         let content = fs::read_to_string(file)
@@ -619,8 +623,9 @@ fn collect_pub_traits_in_file(
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
-            return Ok(());
+            return Ok(CfgExpr::False);
         };
+        let inner_macro_use_cfg = macro_use_attr_cfg(&parsed.attrs, &file_cfg);
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
@@ -638,7 +643,8 @@ fn collect_pub_traits_in_file(
             active_stack,
             reexports,
             out,
-        )
+        )?;
+        Ok(inner_macro_use_cfg)
     })();
     active_stack.remove(&canonical);
     result
@@ -739,7 +745,7 @@ fn collect_pub_traits_in_mod(
 ) -> Result<(), String> {
     let mut child_mod_path = mod_path.to_vec();
     child_mod_path.push(unraw_ident(&item_mod.ident));
-    let export_macros = has_macro_use_attr(&item_mod.attrs, item_cfg);
+    let outer_macro_use_cfg = macro_use_attr_cfg(&item_mod.attrs, item_cfg);
     let before_child = macro_safety.clone();
     if let Some((_, mod_items)) = &item_mod.content {
         for (inner_dir, branch_cfg) in
@@ -761,8 +767,9 @@ fn collect_pub_traits_in_mod(
                 reexports,
                 out,
             )?;
-            if export_macros {
-                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &branch_cfg);
+            let export_cfg = CfgExpr::and(branch_cfg, outer_macro_use_cfg.clone());
+            if export_cfg.is_possibly_satisfiable() {
+                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &export_cfg);
             }
         }
     } else {
@@ -770,7 +777,7 @@ fn collect_pub_traits_in_mod(
             resolve_out_of_line_mod_files_all(item_mod, path_attr_dir, submod_dir, file, item_cfg)?
         {
             let mut child_macros = before_child.clone();
-            collect_pub_traits_in_file(
+            let inner_macro_use_cfg = collect_pub_traits_in_file(
                 pkg_dir,
                 &mod_file,
                 is_path_attr,
@@ -781,8 +788,12 @@ fn collect_pub_traits_in_mod(
                 reexports,
                 out,
             )?;
-            if export_macros {
-                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &branch_cfg);
+            let export_cfg = CfgExpr::and(
+                branch_cfg,
+                CfgExpr::or(outer_macro_use_cfg.clone(), inner_macro_use_cfg),
+            );
+            if export_cfg.is_possibly_satisfiable() {
+                merge_macro_use_exports(macro_safety, &child_macros, &before_child, &export_cfg);
             }
         }
     }
@@ -819,7 +830,7 @@ fn collect_pub_traits_in_item_macro(
     if let Some(inc_file) =
         resolve_include_macro_file_strict(&item_macro.mac, file_dir, pkg_dir, file)?
     {
-        return collect_pub_traits_in_file(
+        let _inner_macro_use_cfg = collect_pub_traits_in_file(
             pkg_dir,
             &inc_file,
             true,
@@ -829,7 +840,8 @@ fn collect_pub_traits_in_item_macro(
             active_stack,
             reexports,
             out,
-        );
+        )?;
+        return Ok(());
     }
     if is_compile_error_macro_path(&item_macro.mac.path) {
         return Ok(());
