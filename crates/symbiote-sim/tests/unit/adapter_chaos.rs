@@ -496,4 +496,42 @@ mod run_llm_adapter_chaos {
             assert!(rep_a.submitted_deadlines.iter().all(Option::is_some));
         }
     }
+
+    #[test]
+    fn shared_worker_poll_report_mismatched_ack_and_tick_budget_exceeded() {
+        use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
+        use symbiote_kernel::JobId;
+        use symbiote_runtime::WorkerPort;
+
+        use super::super::{
+            AdapterLoopConfig, DelayedSharedWorker, SharedWorker, build_adapter_chaos_workflow,
+            drive_adapter_loop,
+        };
+        use crate::rng::SimSeed;
+        use crate::scenario::SimError;
+
+        let inner =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        let mut shared = SharedWorker::new(inner);
+        assert_eq!(shared.poll_report(), None);
+
+        let mut delayed = DelayedSharedWorker::new(shared.clone(), 7, false);
+        delayed.acknowledge_report(JobId::const_new::<99>());
+
+        if let Some(wf) = build_adapter_chaos_workflow() {
+            let res = drive_adapter_loop(
+                AdapterLoopConfig {
+                    seed: SimSeed(1),
+                    rng_seed: 1,
+                    profile: FaultProfile::clean(),
+                    max_ticks: 0,
+                },
+                wf,
+                &shared,
+                |_, _, _, _| {},
+                || 0,
+            );
+            assert_eq!(res, Err(SimError::TickBudgetExceeded { limit: 0 }));
+        }
+    }
 }

@@ -1,7 +1,9 @@
 //! Deterministic fault-injecting [`EventLogStore`] wrapper for DST store-fault chaos.
 
+use core::hash::Hash;
+
 use symbiote_atlas::PatternCatalog;
-use symbiote_context::Context;
+use symbiote_context::{Context, ContextItemBytes};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{CapabilityId, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
@@ -87,11 +89,77 @@ where
     })
 }
 
+/// Verify both `check_step_invariants_with_contexts` and `check_store_parity` against `coord`.
+pub(crate) fn verify_coord_step_with_contexts_and_parity<Item, S, P, W, E, R, C, A>(
+    coord: &Coordinator<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+) -> Result<(), OracleError>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes,
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+        .and_then(|()| check_store_parity(&coord.view(), coord.store()))
+}
+
+/// Retry a `Coordinator` write across transient `RuntimeError::Store` faults,
+/// enforcing context-aware step invariants and store parity both on retry and after success.
+pub(crate) fn retry_coord_write_with_contexts<Item, S, P, W, E, R, C, A, T>(
+    coord: &mut Coordinator<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+    op: impl FnMut(&mut Coordinator<Item, S, P, W, E, R, C, A>) -> Result<T, RuntimeError>,
+    store_faults_recovered: &mut usize,
+) -> Result<T, SimError>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes,
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    retry_store_write(
+        coord,
+        op,
+        |c| verify_coord_step_with_contexts_and_parity(c, capacity),
+        store_faults_recovered,
+    )
+    .and_then(|val| {
+        verify_coord_step_with_contexts_and_parity(coord, capacity)
+            .map_err(SimError::Oracle)
+            .map(|()| val)
+    })
+}
+
+/// Map a [`StoreError`] directly into [`SimError::Runtime`].
+pub(crate) const fn store_err_to_sim(err: StoreError) -> SimError {
+    SimError::Runtime(RuntimeError::Store(err))
+}
+
+/// Fail closed with [`OracleError::StateMismatch`] when `ok` is false.
+pub(crate) const fn ensure_oracle(ok: bool, field: &'static str) -> Result<(), SimError> {
+    if ok { Ok(()) } else { Err(SimError::Oracle(OracleError::StateMismatch { field })) }
+}
+
+/// Fail closed with [`SimError::SessionDidNotComplete`] (`Idle`) when `ok` is false.
+pub(crate) const fn ensure_completed(ok: bool) -> Result<(), SimError> {
+    if ok { Ok(()) } else { Err(SimError::SessionDidNotComplete(TickKind::Idle)) }
+}
+
+/// Evaluate whether every boolean check in `checks` holds.
+pub(crate) fn all_true(checks: &[bool]) -> bool {
+    checks.iter().all(|&ok| ok)
+}
+
 /// Load an `EventLogSnapshot`, mapping backend failures into `SimError::Runtime`.
 pub(crate) fn load_snapshot_for_sim(
     store: &impl EventLogStore,
 ) -> Result<EventLogSnapshot, SimError> {
-    store.load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))
+    store.load_snapshot().map_err(store_err_to_sim)
 }
 
 /// Advance `worker` delivery when work is pending, or fail closed with `SessionDidNotComplete`.

@@ -49,6 +49,72 @@ mod run_process_control_chaos {
             assert_eq!(rep.confluence_trials_passed, 8);
         }
     }
+
+    #[test]
+    fn staging_port_forwards_poll_ownership_clock_and_enforces_tick_budget() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use symbiote_adapter_cli::{
+            CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, StdProcessRunner,
+        };
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::ContextStore;
+        use symbiote_kernel::JobId;
+        use symbiote_runtime::{Coordinator, DeterministicEnv, WorkerJobOwnership, WorkerPort};
+        use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+        use super::super::{ProcessControlStagingPort, StagingMode, drive_process_control_session};
+        use crate::fault::Percent;
+        use crate::ports::{SimClock, SimProcessControlPort};
+        use crate::rng::{SimRng, SimSeed};
+        use crate::scenario::SimError;
+        use crate::store::FaultyEventLogStore;
+
+        let clock = Arc::new(SimClock::new());
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            SimProcessControlPort::new(),
+            CliTimeoutSecs::const_new::<1>(),
+        );
+        let worker = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::codex(),
+            runner,
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+        let mut staging = ProcessControlStagingPort::new(
+            worker,
+            SimRng::from_u64(1),
+            StagingMode::StandardFaults,
+        );
+        assert_eq!(staging.poll_report(), None);
+        assert_eq!(staging.job_ownership(JobId::const_new::<1>()), WorkerJobOwnership::Unknown);
+        assert!(staging.current_epoch_millis().is_some());
+
+        let state_ref = Rc::clone(&staging.0);
+        let capacity = Capacity::const_new::<2>();
+        let mut coord = Coordinator::new(
+            FaultyEventLogStore::new(SimSeed(1), Percent::ZERO),
+            InMemoryPatternCatalog::new(),
+            staging,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let mut store_faults = 0usize;
+        assert_eq!(
+            drive_process_control_session(
+                &mut coord,
+                &clock,
+                &state_ref,
+                capacity,
+                0,
+                &mut store_faults,
+            ),
+            Err(SimError::TickBudgetExceeded { limit: 0 })
+        );
+    }
 }
 
 mod run_setsid_containment_chaos {

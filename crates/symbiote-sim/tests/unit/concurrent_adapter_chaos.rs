@@ -60,6 +60,7 @@ mod run_concurrent_cli_adapter_chaos {
         let inner =
             CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
         let mut port = super::super::SharedPort::new(inner);
+        assert_eq!(port.poll_report(), None);
         assert_eq!(port.session_binding(), None);
         assert_eq!(port.bind_session(b_a), Ok(()));
         assert_eq!(port.session_binding(), Some(b_a));
@@ -68,6 +69,38 @@ mod run_concurrent_cli_adapter_chaos {
             Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
         );
         assert_eq!(port.session_binding(), Some(b_a));
+
+        if let Some(wf) = super::super::build_concurrent_adapter_workflow() {
+            let fresh_port = super::super::SharedPort::new(CliWorkerPort::new(
+                CliProviderConfig::agy(),
+                FakeProcessRunner::new(),
+                Vec::new(),
+            ));
+            let res = super::super::drive_concurrent_loop(
+                super::super::ConcLoopConfig {
+                    seed: crate::rng::SimSeed(1),
+                    profile: FaultProfile::clean(),
+                    max_ticks: 0,
+                    threaded_spawner_verified: true,
+                },
+                wf.clone(),
+                &fresh_port,
+                |_, _, _, _, _| {},
+                || 0,
+            );
+            assert_eq!(res, Err(crate::scenario::SimError::TickBudgetExceeded { limit: 0 }));
+
+            let simple_inner =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            let timed_out = super::super::drive_simple_coord_to_context(
+                simple_inner,
+                wf,
+                symbiote_context::Context::default(),
+                0,
+                false,
+            );
+            assert_eq!(timed_out, None);
+        }
     }
 
     #[test]

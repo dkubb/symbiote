@@ -19,24 +19,22 @@ use symbiote_atlas::{
 };
 use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
-use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
-    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, RuntimeError, TickKind,
-    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, TickKind, TickOutcome,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{
-    check_step_invariants, check_store_parity, verify_producer_provenance, verify_replay_confluence,
-};
+use crate::oracle::{verify_producer_provenance, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, all_true, ensure_completed, ensure_oracle, load_snapshot_for_sim,
+    retry_coord_write, start_session_with_retries, step_tick_with_store_parity,
+    verify_coord_step_and_parity,
 };
 
 /// Capability identifier for the adapter chaos main-path `Plan` `Transition`.
@@ -359,55 +357,56 @@ pub fn build_adapter_chaos_workflow() -> Option<WorkflowNet<CapabilityId, GuardT
     let p9 = PlaceId::const_new::<9>();
     let p10 = PlaceId::const_new::<10>();
 
-    let t_plan = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p5, p7, p9],
-        CAP_ADAPTER_PLAN,
-    )
-    .ok()?;
-    let t_verify = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
-        vec![p3],
-        CAP_ADAPTER_VERIFY,
-    )
-    .ok()?;
-    let t_ship = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p3, None)],
-        vec![p4],
-        CAP_ADAPTER_SHIP,
-    )
-    .ok()?;
-    let t_side_1 = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(p5, None)],
-        vec![p6],
-        CAP_ADAPTER_SIDE_1,
-    )
-    .ok()?;
-    let t_side_2 = Transition::try_atomic(
-        TransitionId::const_new::<5>(),
-        vec![InputPort::dependency(p7, None)],
-        vec![p8],
-        CAP_ADAPTER_SIDE_2,
-    )
-    .ok()?;
-    let t_side_3 = Transition::try_atomic(
-        TransitionId::const_new::<6>(),
-        vec![InputPort::dependency(p9, None)],
-        vec![p10],
-        CAP_ADAPTER_SIDE_3,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10],
-        vec![t_plan, t_verify, t_ship, t_side_1, t_side_2, t_side_3],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p5, p7, p9],
+                CAP_ADAPTER_PLAN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p3],
+                CAP_ADAPTER_VERIFY,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CAP_ADAPTER_SHIP,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p5, None)],
+                vec![p6],
+                CAP_ADAPTER_SIDE_1,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<5>(),
+                vec![InputPort::dependency(p7, None)],
+                vec![p8],
+                CAP_ADAPTER_SIDE_2,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<6>(),
+                vec![InputPort::dependency(p9, None)],
+                vec![p10],
+                CAP_ADAPTER_SIDE_3,
+            )
+            .ok(),
+        ],
+        p1,
+        p4,
+        vec![p6, p8, p10],
     )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p4, vec![p6, p8, p10]).ok()
 }
 
 /// Build the multi-version `InMemoryPatternCatalog` holding versions `v1`, `v2`, and `v3`
@@ -418,7 +417,7 @@ pub fn build_adapter_chaos_catalog() -> InMemoryPatternCatalog<CapabilityId, Gua
     let mut catalog = InMemoryPatternCatalog::new();
     let pid = PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).ok();
     let wf = sequence(vec![CAP_ADAPTER_SPLICE]).ok();
-    if let (Some(id), Some(child_wf)) = (pid, wf) {
+    let _ = pid.zip(wf).map(|(id, child_wf)| {
         for version in [
             PatternVersion::const_new::<1>(),
             PatternVersion::const_new::<2>(),
@@ -426,7 +425,7 @@ pub fn build_adapter_chaos_catalog() -> InMemoryPatternCatalog<CapabilityId, Gua
         ] {
             drop(catalog.register(Pattern::new(id.clone(), version, child_wf.clone())));
         }
-    }
+    });
     catalog
 }
 
@@ -460,34 +459,31 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
             let b = u8::try_from(rng.next_u64() & 0xff).unwrap_or(0);
             bytes.push(b);
         }
-        let Ok(d1) = store.put(&bytes) else {
-            return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-        };
-        let Ok(d2) = store.put(&bytes) else {
-            return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-        };
-        if d1 != d2 {
-            return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-        }
+        let (d1, d2) = store
+            .put(&bytes)
+            .ok()
+            .zip(store.put(&bytes).ok())
+            .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+        ensure_completed(d1 == d2)?;
         stored.push((d1, bytes));
     }
     report.stored_count = store.len();
 
     // Unstored digest must return DurablyMissing.
-    if let Ok(absent) = ArtifactDigest::from_bytes(b"never-stored-artifact-sentinel")
-        && store.get(&absent) == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
-    {
-        report.missing_faults += 1;
-    }
+    let absent = ArtifactDigest::from_bytes(b"never-stored-artifact-sentinel")
+        .ok()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    report.missing_faults += usize::from(
+        store.get(&absent) == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+    );
 
     // Oversized payload must fail closed with PayloadTooLarge without mutating len().
     let oversized = vec![0xABu8; max_bytes + 1];
-    if store.put(&oversized)
-        == Err(ArtifactStoreError::PayloadTooLarge { size: max_bytes + 1, max_bytes })
-        && store.len() == report.stored_count
-    {
-        report.oversized_rejections += 1;
-    }
+    report.oversized_rejections += usize::from(all_true(&[
+        store.put(&oversized)
+            == Err(ArtifactStoreError::PayloadTooLarge { size: max_bytes + 1, max_bytes }),
+        store.len() == report.stored_count,
+    ]));
 
     let fault_modes = [
         ArtifactStatus::Available,
@@ -502,13 +498,10 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
         for &status in &fault_modes {
             store.set_status_override(digest.clone(), status);
             let lookup = store.get(digest);
-            if lookup.status() != status {
-                return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-            }
+            ensure_completed(lookup.status() == status)?;
             match (status, lookup) {
-                (ArtifactStatus::Available, ArtifactLookup::Available(got))
-                    if got == *expected_bytes =>
-                {
+                (ArtifactStatus::Available, ArtifactLookup::Available(got)) => {
+                    ensure_completed(got == *expected_bytes)?;
                     report.available_hits += 1;
                 }
                 (
@@ -532,13 +525,9 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
         // Seeded fault followed by clear_status_override must restore exact bytes.
         let picked = fault_modes[1 + ((idx + rng.next_usize_below(4)) % 4)];
         store.set_status_override(digest.clone(), picked);
-        if store.get(digest) != ArtifactLookup::Unavailable(picked) {
-            return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-        }
+        ensure_completed(store.get(digest) == ArtifactLookup::Unavailable(picked))?;
         store.clear_status_override(digest);
-        if store.get(digest) != ArtifactLookup::Available(expected_bytes.clone()) {
-            return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-        }
+        ensure_completed(store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()))?;
         report.available_hits += 1;
     }
 
@@ -571,12 +560,10 @@ pub fn run_cli_adapter_chaos(
             let mut config = CliProviderConfig::new(provider);
             if seed.is_multiple_of(2) {
                 config.model = CliModelName::from_str("sim-model-v1").ok();
-                if let Some(extra) = CliArg::try_new("--verbose".to_owned())
+                config.extra_args = CliArg::try_new("--verbose".to_owned())
                     .ok()
                     .and_then(|arg| ExtraCliArgs::try_new(vec![arg]).ok())
-                {
-                    config.extra_args = extra;
-                }
+                    .unwrap_or_default();
             }
             let shared = SharedWorker::new(CliWorkerPort::with_clock(
                 config,
@@ -587,11 +574,14 @@ pub fn run_cli_adapter_chaos(
             let shared_stage = shared.clone();
             let shared_count = shared.clone();
             drive_adapter_loop(
-                SimSeed(seed),
-                seed ^ 0x94d0_49bb_1331_11eb,
+                AdapterLoopConfig {
+                    seed: SimSeed(seed),
+                    rng_seed: seed ^ 0x94d0_49bb_1331_11eb,
+                    profile,
+                    max_ticks: 1024,
+                },
                 workflow,
                 &shared,
-                profile,
                 move |job, cap, rng, pre_cancel| {
                     stage_cli_response(&shared_stage, job, cap, provider, rng, pre_cancel);
                 },
@@ -625,13 +615,13 @@ pub fn run_llm_adapter_chaos(
             if !seed.is_multiple_of(3) {
                 cfg = cfg
                     .with_bearer_token(bearer)
-                    .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
+                    .ok()
+                    .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
             }
-            if seed.is_multiple_of(2)
-                && let Ok(instructions) =
-                    SystemInstructions::try_new("Return strict Symbiote JSON only.".to_owned())
-            {
-                cfg = cfg.with_instructions(instructions);
+            if seed.is_multiple_of(2) {
+                cfg = SystemInstructions::try_new("Return strict Symbiote JSON only.".to_owned())
+                    .ok()
+                    .map_or(cfg.clone(), |instructions| cfg.with_instructions(instructions));
             }
             let shared = SharedWorker::new(OpenResponsesWorkerPort::with_clock(
                 cfg,
@@ -642,11 +632,14 @@ pub fn run_llm_adapter_chaos(
             let shared_stage = shared.clone();
             let shared_count = shared.clone();
             drive_adapter_loop(
-                SimSeed(seed),
-                seed ^ 0xbf58_476d_1ce4_e5b9,
+                AdapterLoopConfig {
+                    seed: SimSeed(seed),
+                    rng_seed: seed ^ 0xbf58_476d_1ce4_e5b9,
+                    profile,
+                    max_ticks: 1024,
+                },
                 workflow,
                 &shared,
-                profile,
                 move |job, cap, rng, pre_cancel| {
                     stage_llm_response(&shared_stage, job, cap, rng, pre_cancel);
                 },
@@ -656,12 +649,18 @@ pub fn run_llm_adapter_chaos(
     )
 }
 
-fn drive_adapter_loop<W, Stage, Count>(
+#[derive(Debug, Clone, Copy)]
+struct AdapterLoopConfig {
     seed: SimSeed,
     rng_seed: u64,
+    profile: FaultProfile,
+    max_ticks: usize,
+}
+
+fn drive_adapter_loop<W, Stage, Count>(
+    cfg: AdapterLoopConfig,
     workflow: WorkflowNet<CapabilityId, GuardTag>,
     shared: &SharedWorker<W>,
-    profile: FaultProfile,
     mut stage_response: Stage,
     count_invocations: Count,
 ) -> Result<AdapterChaosReport, SimError>
@@ -670,6 +669,7 @@ where
     Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>),
     Count: FnOnce() -> usize,
 {
+    let AdapterLoopConfig { seed, rng_seed, profile, max_ticks } = cfg;
     let catalog = build_adapter_chaos_catalog();
     let capacity = Capacity::const_new::<4>();
     let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
@@ -706,7 +706,7 @@ where
     let recovery =
         AdapterRecoveryCtx { catalog: &catalog, worker: &delayed_worker, capacity, profile };
 
-    while stats.ticks < 1024 {
+    while stats.ticks < max_ticks {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
             capacity,
@@ -730,22 +730,17 @@ where
             }
             TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
                 Fact::JobSubmitted { job, .. } => {
-                    if let Some(cap) = coord.view().job(job).map(|r| r.capability) {
-                        stage_response(job, cap, &mut rng, &mut pre_cancel_on_running);
-                    }
+                    let _ = coord.view().job(job).map(|r| {
+                        stage_response(job, r.capability, &mut rng, &mut pre_cancel_on_running);
+                    });
                 }
                 Fact::JobRunning { job, .. } if pre_cancel_on_running.remove(&job) => {
-                    drop(retry_store_write(
+                    drop(retry_coord_write(
                         &mut coord,
+                        capacity,
                         |c| c.request_cancel(job),
-                        |c| {
-                            check_step_invariants(&c.view(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
                         &mut stats.store_faults_recovered,
                     )?);
-                    check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
                 _ => {}
             },
@@ -761,7 +756,7 @@ where
         coord = recovery.maybe_recover(coord, &mut rng, &mut stats)?;
     }
 
-    Err(SimError::TickBudgetExceeded { limit: 1024 })
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 struct AdapterRecoveryCtx<'a, W> {
@@ -831,9 +826,7 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
     )
     .map_err(SimError::Runtime)?
     .with_artifact_store(durable_artifacts);
-    check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
-    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-    Ok(recovered)
+    verify_coord_step_and_parity(&recovered, capacity).map_err(SimError::Oracle).map(|()| recovered)
 }
 
 fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
@@ -850,15 +843,10 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
     >,
     exit_tokens: &[symbiote_kernel::KernelToken],
 ) -> Result<AdapterChaosReport, SimError> {
-    let snapshot =
-        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let snapshot = load_snapshot_for_sim(coord.store())?;
     let resolved_provenance =
         verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
-    if resolved_provenance == 0 {
-        return Err(SimError::Oracle(crate::oracle::OracleError::StateMismatch {
-            field: "adapter_producer_provenance_empty",
-        }));
-    }
+    ensure_oracle(resolved_provenance > 0, "adapter_producer_provenance_empty")?;
     verify_replay_confluence(&snapshot, seed.as_u64() ^ 0x369d_ea0f_31a5_3f85, 8)
         .map_err(SimError::Oracle)
         .map(|conf| {
@@ -918,10 +906,9 @@ fn build_main_provider_json(cap: CapabilityId, splice_mode: usize) -> serde_json
                 let inline_wf = sequence(vec![CAP_ADAPTER_SPLICE])
                     .ok()
                     .and_then(|wf| serde_json::to_value(&wf).ok());
-                inline_wf.map_or_else(
-                    || json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } }),
-                    |wf_val| json!({ "InlineWorkflow": wf_val }),
-                )
+                let fallback =
+                    json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } });
+                inline_wf.map_or(fallback, |wf_val| json!({ "InlineWorkflow": wf_val }))
             }
             1 => json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } }),
             2 => json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 3 } }),

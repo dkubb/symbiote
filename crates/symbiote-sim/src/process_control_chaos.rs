@@ -26,26 +26,23 @@ use symbiote_adapter_cli::{
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
-use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, RuntimeError, TickKind,
-    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, TickKind, TickOutcome, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{
-    check_step_invariants_with_contexts, check_store_parity, verify_replay_confluence_with_contexts,
-};
+use crate::oracle::verify_replay_confluence_with_contexts;
 use crate::ports::{
     SimCgroupV2Fs, SimChildScript, SimClock, SimOutputPlan, SimProcessControlPort, SimStdinPlan,
 };
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, all_true, load_snapshot_for_sim, retry_coord_write_with_contexts,
+    start_session_with_retries, step_tick_with_store_parity,
 };
 
 /// Capability identifier for the process-control chaos fork `Transition`.
@@ -167,64 +164,7 @@ pub fn build_process_control_workflow() -> Option<WorkflowNet<CapabilityId, Guar
     let timeout_in = PlaceId::const_new::<13>();
     let timeout_term = PlaceId::const_new::<14>();
 
-    let fork_tr = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(entry_place, None)],
-        vec![alpha_in, beta_in, kill_in, probe_in, init_in, timeout_in],
-        CAP_PCTRL_FORK,
-    )
-    .ok()?;
-    let alpha_tr = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(alpha_in, None)],
-        vec![alpha_out],
-        CAP_PCTRL_MAIN_A,
-    )
-    .ok()?;
-    let beta_tr = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(beta_in, None)],
-        vec![beta_out],
-        CAP_PCTRL_MAIN_B,
-    )
-    .ok()?;
-    let join_tr = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(alpha_out, None), InputPort::dependency(beta_out, None)],
-        vec![exit_place],
-        CAP_PCTRL_JOIN,
-    )
-    .ok()?;
-    let kill_tr = Transition::try_atomic(
-        TransitionId::const_new::<5>(),
-        vec![InputPort::dependency(kill_in, None)],
-        vec![kill_term],
-        CAP_PCTRL_SIDE_KILL,
-    )
-    .ok()?;
-    let probe_tr = Transition::try_atomic(
-        TransitionId::const_new::<6>(),
-        vec![InputPort::dependency(probe_in, None)],
-        vec![probe_term],
-        CAP_PCTRL_SIDE_PROBE,
-    )
-    .ok()?;
-    let init_tr = Transition::try_atomic(
-        TransitionId::const_new::<7>(),
-        vec![InputPort::dependency(init_in, None)],
-        vec![init_term],
-        CAP_PCTRL_SIDE_INIT,
-    )
-    .ok()?;
-    let timeout_tr = Transition::try_atomic(
-        TransitionId::const_new::<8>(),
-        vec![InputPort::dependency(timeout_in, None)],
-        vec![timeout_term],
-        CAP_PCTRL_SIDE_TIMEOUT,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![
             entry_place,
             alpha_in,
@@ -241,16 +181,68 @@ pub fn build_process_control_workflow() -> Option<WorkflowNet<CapabilityId, Guar
             timeout_in,
             timeout_term,
         ],
-        vec![fork_tr, alpha_tr, beta_tr, join_tr, kill_tr, probe_tr, init_tr, timeout_tr],
-    )
-    .ok()?;
-    WorkflowNet::try_new(
-        net,
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(entry_place, None)],
+                vec![alpha_in, beta_in, kill_in, probe_in, init_in, timeout_in],
+                CAP_PCTRL_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(alpha_in, None)],
+                vec![alpha_out],
+                CAP_PCTRL_MAIN_A,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(beta_in, None)],
+                vec![beta_out],
+                CAP_PCTRL_MAIN_B,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(alpha_out, None), InputPort::dependency(beta_out, None)],
+                vec![exit_place],
+                CAP_PCTRL_JOIN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<5>(),
+                vec![InputPort::dependency(kill_in, None)],
+                vec![kill_term],
+                CAP_PCTRL_SIDE_KILL,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<6>(),
+                vec![InputPort::dependency(probe_in, None)],
+                vec![probe_term],
+                CAP_PCTRL_SIDE_PROBE,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<7>(),
+                vec![InputPort::dependency(init_in, None)],
+                vec![init_term],
+                CAP_PCTRL_SIDE_INIT,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<8>(),
+                vec![InputPort::dependency(timeout_in, None)],
+                vec![timeout_term],
+                CAP_PCTRL_SIDE_TIMEOUT,
+            )
+            .ok(),
+        ],
         entry_place,
         exit_place,
         vec![kill_term, probe_term, init_term, timeout_term],
     )
-    .ok()
 }
 
 fn format_codex_ok_stdout(delta: &str) -> Vec<u8> {
@@ -481,11 +473,8 @@ impl WorkerPort<String> for ProcessControlStagingPort {
 }
 
 fn verify_sync_abort_exhaustion_and_confirmed_init_cleanup() -> (bool, bool) {
-    let Ok(program) = ProgramName::try_new("codex".to_owned()) else {
-        return (false, false);
-    };
     let spec = CommandSpec {
-        program,
+        program: ProgramName::CODEX,
         args: CommandArgs::empty(),
         stdin: CommandStdin::empty(),
         working_dir: None,
@@ -537,8 +526,10 @@ fn verify_sync_abort_exhaustion_and_confirmed_init_cleanup() -> (bool, bool) {
                 }
             }
             confirmed_witness.is_some_and(|w| {
-                w.basis() == TerminationProofBasis::LeaderAndGroupReaped
-                    && w.is_os_group_confirmed()
+                all_true(&[
+                    w.basis() == TerminationProofBasis::LeaderAndGroupReaped,
+                    w.is_os_group_confirmed(),
+                ])
             })
         }
         Ok(_) | Err(ProcessFailure::Terminal(_) | ProcessFailure::Unconfirmed { .. }) => false,
@@ -568,8 +559,7 @@ fn finalize_process_control_run(
     exit_tokens: &[symbiote_kernel::KernelToken],
     state_ref: &Rc<RefCell<ProcessControlStagingState>>,
 ) -> Result<ProcessControlChaosReport, SimError> {
-    let snapshot =
-        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let snapshot = load_snapshot_for_sim(coord.store())?;
     let confluence = verify_replay_confluence_with_contexts(
         &snapshot,
         coord.contexts(),
@@ -638,10 +628,11 @@ fn drive_process_control_session(
     clock: &Arc<SimClock>,
     state_ref: &Rc<RefCell<ProcessControlStagingState>>,
     capacity: Capacity,
+    max_ticks: usize,
     store_faults_recovered: &mut usize,
 ) -> Result<(usize, Vec<symbiote_kernel::KernelToken>), SimError> {
     let mut ticks = 0usize;
-    while ticks < MAX_PCTRL_TICKS {
+    while ticks < max_ticks {
         let Some(outcome) =
             step_tick_with_store_parity(coord, capacity, &mut ticks, store_faults_recovered)?
         else {
@@ -654,18 +645,12 @@ fn drive_process_control_session(
                 if let Fact::JobRunning { job, .. } = accepted.payload().clone()
                     && state_ref.borrow_mut().cancel_on_running.remove(&job)
                 {
-                    drop(retry_store_write(
+                    drop(retry_coord_write_with_contexts(
                         coord,
+                        capacity,
                         |c| c.request_cancel(job),
-                        |c| {
-                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
                         store_faults_recovered,
                     )?);
-                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                        .map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
             }
             TickOutcome::ReportRefused { .. } => {}
@@ -678,7 +663,7 @@ fn drive_process_control_session(
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_PCTRL_TICKS })
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 /// Run the deterministic `ProcessControlPort` fault-injection chaos scenario
@@ -742,6 +727,7 @@ pub fn run_process_control_chaos(
         &clock,
         &state_ref,
         capacity,
+        MAX_PCTRL_TICKS,
         &mut store_faults_recovered,
     )?;
     finalize_process_control_run(SimSeed(seed), ticks, &coord, &exit_tokens, &state_ref)
@@ -765,25 +751,32 @@ struct SetsidWitnessProbe {
 }
 
 fn verify_sim_cgroup_v2_leaf(seed: SimSeed) -> Option<SimCgroupLeafStats> {
-    let root = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote").ok()?;
-    let leader_pid = NonZeroU32::new(10_000)?;
-    let escapee_pid = NonZeroU32::new(10_001)?;
+    let leader_pid = NonZeroU32::MIN.saturating_add(9_999);
+    let escapee_pid = NonZeroU32::MIN.saturating_add(10_000);
     let leaf_name = CgroupLeafName::for_spawn(leader_pid, seed.as_u64());
     let fs = SimCgroupV2Fs::new();
-    let mut leaf = CgroupV2Leaf::prepare(&root, &leaf_name, fs.clone()).ok()?;
-    leaf.attach_pid(leader_pid).ok()?;
-    let _added = fs.add_descendant_pid(leaf.leaf_dir(), escapee_pid);
-    leaf.kill_cgroup().ok()?;
-    let procs_after_kill = Some(leaf.probe_empty().ok()?);
-    let live_pids_after_kill = fs.total_live_pids();
-    let kill_writes = fs.kill_writes();
-    leaf.cleanup_leaf().ok()?;
-    Some(SimCgroupLeafStats {
-        kill_writes,
-        procs_after_kill,
-        live_pids_after_kill,
-        leaf_count_after_cleanup: fs.leaf_count(),
-    })
+    CgroupV2Root::try_new("/sys/fs/cgroup/symbiote")
+        .ok()
+        .and_then(|root| CgroupV2Leaf::prepare(&root, &leaf_name, fs.clone()).ok())
+        .and_then(|mut leaf| {
+            leaf.attach_pid(leader_pid)
+                .ok()
+                .and_then(|()| {
+                    let _added = fs.add_descendant_pid(leaf.leaf_dir(), escapee_pid);
+                    leaf.kill_cgroup().ok()
+                })
+                .and_then(|()| leaf.probe_empty().ok())
+                .and_then(|procs| {
+                    let live_pids_after_kill = fs.total_live_pids();
+                    let kill_writes = fs.kill_writes();
+                    leaf.cleanup_leaf().ok().map(|()| SimCgroupLeafStats {
+                        kill_writes,
+                        procs_after_kill: Some(procs),
+                        live_pids_after_kill,
+                        leaf_count_after_cleanup: fs.leaf_count(),
+                    })
+                })
+        })
 }
 
 fn probe_setsid_witnesses(seed: SimSeed, tier: ContainmentTier) -> Option<SetsidWitnessProbe> {
@@ -810,23 +803,21 @@ fn probe_setsid_witnesses(seed: SimSeed, tier: ContainmentTier) -> Option<Setsid
         CliTimeoutSecs::const_new::<1>(),
     );
 
-    let mut h_esc = runner.spawn(&spec).ok()?;
-    h_esc.kill().ok()?;
-    let w_esc = h_esc.poll_stop_status().termination()?;
-
-    let mut h_same = runner.spawn(&spec).ok()?;
-    h_same.kill().ok()?;
-    let w_same = h_same.poll_stop_status().termination()?;
-
-    let completed = runner.run(&spec).ok()?;
-    Some(SetsidWitnessProbe {
-        escapee_basis: w_esc.basis(),
-        escapee_tier: w_esc.containment_tier(),
-        escapee_status: w_esc.escape_status(),
-        same_group_status: w_same.escape_status(),
-        completed_output_tier: completed.containment_tier,
-        cgroup_stats,
-    })
+    let spawn_and_kill = |r: &mut StdProcessRunner<Arc<SimClock>, SimProcessControlPort>| {
+        r.spawn(&spec).ok().and_then(|mut handle| {
+            handle.kill().ok().and_then(|()| handle.poll_stop_status().termination())
+        })
+    };
+    spawn_and_kill(&mut runner).zip(spawn_and_kill(&mut runner)).zip(runner.run(&spec).ok()).map(
+        |((w_esc, w_same), completed)| SetsidWitnessProbe {
+            escapee_basis: w_esc.basis(),
+            escapee_tier: w_esc.containment_tier(),
+            escapee_status: w_esc.escape_status(),
+            same_group_status: w_same.escape_status(),
+            completed_output_tier: completed.containment_tier,
+            cgroup_stats,
+        },
+    )
 }
 
 fn finalize_setsid_containment_run(
@@ -837,8 +828,7 @@ fn finalize_setsid_containment_run(
     exit_tokens: &[symbiote_kernel::KernelToken],
     state_ref: &Rc<RefCell<ProcessControlStagingState>>,
 ) -> Result<SetsidContainmentReport, SimError> {
-    let snapshot =
-        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let snapshot = load_snapshot_for_sim(coord.store())?;
     let confluence = verify_replay_confluence_with_contexts(
         &snapshot,
         coord.contexts(),
@@ -953,6 +943,7 @@ pub fn run_setsid_containment_chaos(
         &clock,
         &state_ref,
         capacity,
+        MAX_PCTRL_TICKS,
         &mut store_faults_recovered,
     )?;
     finalize_setsid_containment_run(SimSeed(seed), tier, ticks, &coord, &exit_tokens, &state_ref)

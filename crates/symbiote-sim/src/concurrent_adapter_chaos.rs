@@ -29,24 +29,21 @@ use symbiote_adapter_llm::{
 use symbiote_atlas::{InMemoryPatternCatalog, PatternId};
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
-use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, InMemoryEventLogStore,
-    RuntimeError, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickKind, TickOutcome,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{
-    OracleError, check_step_invariants_with_contexts, check_store_parity,
-    verify_producer_provenance, verify_replay_confluence_with_contexts,
-};
+use crate::oracle::{verify_producer_provenance, verify_replay_confluence_with_contexts};
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim,
+    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
+    verify_coord_step_with_contexts_and_parity,
 };
 
 /// Capability identifier for the concurrent adapter fork `Transition`.
@@ -123,76 +120,77 @@ pub fn build_concurrent_adapter_workflow() -> Option<WorkflowNet<CapabilityId, G
     let p_s3_in = PlaceId::const_new::<13>();
     let p_s3_term = PlaceId::const_new::<14>();
 
-    let t_fork = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p_entry, None)],
-        vec![alpha_in, beta_in, gamma_in, p_s1_in, p_s2_in, p_s3_in],
-        CAP_CONC_FORK,
-    )
-    .ok()?;
-    let t_alpha = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(alpha_in, None)],
-        vec![alpha_out],
-        CAP_CONC_WORK_A,
-    )
-    .ok()?;
-    let t_beta = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(beta_in, None)],
-        vec![beta_out],
-        CAP_CONC_WORK_B,
-    )
-    .ok()?;
-    let t_gamma = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(gamma_in, None)],
-        vec![gamma_out],
-        CAP_CONC_WORK_C,
-    )
-    .ok()?;
-    let t_join = Transition::try_atomic(
-        TransitionId::const_new::<5>(),
-        vec![
-            InputPort::dependency(alpha_out, None),
-            InputPort::dependency(beta_out, None),
-            InputPort::dependency(gamma_out, None),
-        ],
-        vec![p_exit],
-        CAP_CONC_JOIN,
-    )
-    .ok()?;
-    let t_s1 = Transition::try_atomic(
-        TransitionId::const_new::<6>(),
-        vec![InputPort::dependency(p_s1_in, None)],
-        vec![p_s1_term],
-        CAP_CONC_SIDE_1,
-    )
-    .ok()?;
-    let t_s2 = Transition::try_atomic(
-        TransitionId::const_new::<7>(),
-        vec![InputPort::dependency(p_s2_in, None)],
-        vec![p_s2_term],
-        CAP_CONC_SIDE_2,
-    )
-    .ok()?;
-    let t_s3 = Transition::try_atomic(
-        TransitionId::const_new::<8>(),
-        vec![InputPort::dependency(p_s3_in, None)],
-        vec![p_s3_term],
-        CAP_CONC_SIDE_3,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![
             p_entry, alpha_in, beta_in, gamma_in, alpha_out, beta_out, gamma_out, p_exit, p_s1_in,
             p_s1_term, p_s2_in, p_s2_term, p_s3_in, p_s3_term,
         ],
-        vec![t_fork, t_alpha, t_beta, t_gamma, t_join, t_s1, t_s2, t_s3],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p_entry, None)],
+                vec![alpha_in, beta_in, gamma_in, p_s1_in, p_s2_in, p_s3_in],
+                CAP_CONC_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(alpha_in, None)],
+                vec![alpha_out],
+                CAP_CONC_WORK_A,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(beta_in, None)],
+                vec![beta_out],
+                CAP_CONC_WORK_B,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(gamma_in, None)],
+                vec![gamma_out],
+                CAP_CONC_WORK_C,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<5>(),
+                vec![
+                    InputPort::dependency(alpha_out, None),
+                    InputPort::dependency(beta_out, None),
+                    InputPort::dependency(gamma_out, None),
+                ],
+                vec![p_exit],
+                CAP_CONC_JOIN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<6>(),
+                vec![InputPort::dependency(p_s1_in, None)],
+                vec![p_s1_term],
+                CAP_CONC_SIDE_1,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<7>(),
+                vec![InputPort::dependency(p_s2_in, None)],
+                vec![p_s2_term],
+                CAP_CONC_SIDE_2,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<8>(),
+                vec![InputPort::dependency(p_s3_in, None)],
+                vec![p_s3_term],
+                CAP_CONC_SIDE_3,
+            )
+            .ok(),
+        ],
+        p_entry,
+        p_exit,
+        vec![p_s1_term, p_s2_term, p_s3_term],
     )
-    .ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_s1_term, p_s2_term, p_s3_term]).ok()
 }
 
 struct SharedPort<W>(Rc<RefCell<W>>);
@@ -406,21 +404,21 @@ fn build_cli_task_router() -> CapabilityTaskRouter {
         TaskRouteKey::root(TransitionId::const_new::<5>(), CAP_CONC_JOIN),
         TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), join_ctx)),
     ));
-    if let (Ok(instr), Ok(dir_a)) = (
-        PromptText::try_new("Execute parallel task A in isolated worktree.".to_owned()),
-        WorkingDir::try_new("worktrees/task-a".to_owned()),
-    ) {
-        drop(router.insert(
-            TaskRouteKey::root(TransitionId::const_new::<2>(), CAP_CONC_WORK_A),
-            TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(dir_a))),
-        ));
-    }
-    if let Ok(dir_b) = WorkingDir::try_new("worktrees/task-b".to_owned()) {
+    let _ = PromptText::try_new("Execute parallel task A in isolated worktree.".to_owned())
+        .ok()
+        .zip(WorkingDir::try_new("worktrees/task-a".to_owned()).ok())
+        .map(|(instr, dir_a)| {
+            drop(router.insert(
+                TaskRouteKey::root(TransitionId::const_new::<2>(), CAP_CONC_WORK_A),
+                TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(dir_a))),
+            ));
+        });
+    let _ = WorkingDir::try_new("worktrees/task-b".to_owned()).ok().map(|dir_b| {
         drop(router.insert(
             TaskRouteKey::root(TransitionId::const_new::<3>(), CAP_CONC_WORK_B),
             TaskRoute::Cli(CliTaskRoute::with_working_dir(dir_b)),
         ));
-    }
+    });
     router
 }
 
@@ -607,17 +605,13 @@ fn stage_concurrent_llm_job(
     }
 }
 
-fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
-    let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {
-        return false;
-    };
-    let mut runner = FakeProcessRunner::new();
-    runner.push_stdout(format_cli_ok_stdout(provider, "threaded-cli"));
-    let port = ConcurrentCliWorkerPort::new(
-        CliProviderConfig::new(provider),
-        ThreadedProcessSpawner::new(runner),
-        Vec::new(),
-    );
+fn drive_simple_coord_to_context<W: WorkerPort<String>>(
+    port: W,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    init: Context<String>,
+    max_steps: usize,
+    yield_on_block: bool,
+) -> Option<Vec<String>> {
     let mut coord = Coordinator::new(
         InMemoryEventLogStore::new(),
         InMemoryPatternCatalog::new(),
@@ -626,96 +620,73 @@ fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
         SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
         ContextStore::new(),
     );
-    let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
-    if coord
-        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
-        .is_err()
-    {
-        return false;
-    }
-    for step in 0..2048 {
-        match coord.tick() {
-            Ok(TickOutcome::Completed(tokens)) => {
-                let items = tokens
-                    .first()
-                    .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .map_or_default(|c| c.items().to_vec());
-                return items == vec!["t".to_owned(), "threaded-cli".to_owned()];
+    coord.start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>()).ok()?;
+    for step in 0..max_steps {
+        match coord.tick().ok()? {
+            TickOutcome::Completed(tokens) => {
+                return Some(
+                    tokens
+                        .first()
+                        .and_then(|tok| coord.contexts().get(*tok.data()))
+                        .map_or_default(|c| c.items().to_vec()),
+                );
             }
-            Ok(TickOutcome::Blocked { .. }) => {
+            TickOutcome::Blocked { .. } if yield_on_block => {
                 if step < 32 {
                     std::thread::yield_now();
                 } else {
                     std::thread::sleep(core::time::Duration::from_millis(1));
                 }
             }
-            Ok(TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) => {}
-            _ => return false,
+            TickOutcome::Blocked { .. }
+            | TickOutcome::Progressed(_)
+            | TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Stuck(_) | TickOutcome::Idle => return None,
         }
     }
-    false
+    None
+}
+
+fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
+    symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]).is_ok_and(|wf| {
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(format_cli_ok_stdout(provider, "threaded-cli"));
+        let port = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::new(provider),
+            ThreadedProcessSpawner::new(runner),
+            Vec::new(),
+        );
+        let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+        drive_simple_coord_to_context(port, wf, init, 2048, true)
+            == Some(vec!["t".to_owned(), "threaded-cli".to_owned()])
+    })
 }
 
 fn verify_threaded_llm_spawner() -> bool {
-    let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {
-        return false;
-    };
-    let (Ok(url), Ok(model), Ok(token)) = (
-        EndpointUrl::from_str("https://api.example.com/v1"),
-        ModelName::from_str("gpt-5.4"),
-        BearerToken::try_new("sk-sim-threaded"),
-    ) else {
-        return false;
-    };
-    let mut transport = FakeHttpTransport::new();
-    let Ok(body) = HttpResponseBody::try_new(format_llm_ok_body("threaded-llm")) else {
-        return false;
-    };
-    transport.push_json_ok(body);
-    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
-        return false;
-    };
-    let port = ConcurrentOpenResponsesWorkerPort::new(
-        cfg,
-        ThreadedHttpTransportSpawner::new(transport),
-        Vec::new(),
-    );
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        port,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-        ContextStore::new(),
-    );
-    let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
-    if coord
-        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
-        .is_err()
-    {
-        return false;
-    }
-    for step in 0..2048 {
-        match coord.tick() {
-            Ok(TickOutcome::Completed(tokens)) => {
-                let items = tokens
-                    .first()
-                    .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .map_or_default(|c| c.items().to_vec());
-                return items == vec!["t".to_owned(), "threaded-llm".to_owned()];
-            }
-            Ok(TickOutcome::Blocked { .. }) => {
-                if step < 32 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(core::time::Duration::from_millis(1));
-                }
-            }
-            Ok(TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) => {}
-            _ => return false,
-        }
-    }
-    false
+    symbiote_atlas::sequence(vec![CAP_CONC_WORK_A])
+        .ok()
+        .zip(EndpointUrl::from_str("https://api.example.com/v1").ok())
+        .zip(ModelName::from_str("gpt-5.4").ok())
+        .zip(BearerToken::try_new("sk-sim-threaded").ok())
+        .zip(HttpResponseBody::try_new(format_llm_ok_body("threaded-llm")).ok())
+        .and_then(|((((wf, url), model), token), body)| {
+            OpenResponsesConfig::new(url, model)
+                .with_bearer_token(token)
+                .ok()
+                .map(|cfg| (wf, cfg, body))
+        })
+        .is_some_and(|(wf, cfg, body)| {
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(body);
+            let port = ConcurrentOpenResponsesWorkerPort::new(
+                cfg,
+                ThreadedHttpTransportSpawner::new(transport),
+                Vec::new(),
+            );
+            let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+            drive_simple_coord_to_context(port, wf, init, 2048, true)
+                == Some(vec!["t".to_owned(), "threaded-llm".to_owned()])
+        })
 }
 
 fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutput, ProcessError> {
@@ -733,197 +704,198 @@ fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutpu
 }
 
 fn verify_cli_runner_domain_boundaries() -> bool {
-    let bad_prog = ProgramName::try_new("").is_err()
-        && ProgramName::try_new("bad\nprog").is_err()
-        && ProgramName::from_str("curl").as_ref().is_ok_and(|p| p == &ProgramName::CURL);
-    let bad_args =
-        CommandArgs::try_new(vec!["x".to_owned(); 129]).is_err() && CommandArgs::empty().is_empty();
-    let bad_dir = WorkingDir::try_new("   ".to_owned()).is_err();
-    let exit_checks = ProcessExit::SUCCESS.is_success()
-        && !ProcessExit::Signaled.is_success()
-        && !ProcessExit::Exited(ExitCode::const_new::<7>()).to_string().is_empty()
-        && !ProcessExit::Signaled.to_string().is_empty();
-    bad_prog && bad_args && bad_dir && exit_checks
+    all_true(&[
+        ProgramName::try_new("").is_err(),
+        ProgramName::try_new("bad\nprog").is_err(),
+        ProgramName::from_str("curl").as_ref().is_ok_and(|p| p == &ProgramName::CURL),
+        CommandArgs::try_new(vec!["x".to_owned(); 129]).is_err(),
+        CommandArgs::empty().is_empty(),
+        WorkingDir::try_new("   ".to_owned()).is_err(),
+        ProcessExit::SUCCESS.is_success(),
+        !ProcessExit::Signaled.is_success(),
+        !ProcessExit::Exited(ExitCode::const_new::<7>()).to_string().is_empty(),
+        !ProcessExit::Signaled.to_string().is_empty(),
+    ])
 }
 
 fn verify_std_process_runner_lifecycle() -> bool {
-    if !verify_cli_runner_domain_boundaries() {
-        return false;
-    }
-    let (Ok(sh), Ok(stdin_val), Ok(tmp_dir)) = (
-        ProgramName::try_new("/bin/sh"),
-        CommandStdin::try_new("hello-stdin".to_owned()),
-        WorkingDir::try_new(std::env::temp_dir().to_string_lossy().into_owned()),
-    ) else {
-        return false;
-    };
-    let Ok(echo_args) =
-        CommandArgs::try_new(vec!["-c".to_owned(), "cat; echo err-line >&2; exit 0".to_owned()])
-    else {
-        return false;
-    };
-    let echo_spec = CommandSpec {
-        program: sh.clone(),
-        args: echo_args,
-        stdin: stdin_val,
-        working_dir: Some(tmp_dir.clone()),
-    };
+    let boundaries_ok = verify_cli_runner_domain_boundaries();
+    let setup = ProgramName::try_new("/bin/sh")
+        .ok()
+        .zip(CommandStdin::try_new("hello-stdin".to_owned()).ok())
+        .zip(WorkingDir::try_new(std::env::temp_dir().to_string_lossy().into_owned()).ok())
+        .zip(
+            CommandArgs::try_new(vec![
+                "-c".to_owned(),
+                "cat; echo err-line >&2; exit 0".to_owned(),
+            ])
+            .ok(),
+        )
+        .zip(CommandArgs::try_new(vec!["-c".to_owned(), "sleep 10".to_owned()]).ok())
+        .zip(ProgramName::try_new("/nonexistent-symbiote-sim-bin").ok());
+    let lifecycle_ok = setup.is_some_and(
+        |(((((sh, stdin_val), tmp_dir), echo_args), sleep_args), missing_prog)| {
+            let echo_spec = CommandSpec {
+                program: sh.clone(),
+                args: echo_args,
+                stdin: stdin_val,
+                working_dir: Some(tmp_dir.clone()),
+            };
+            let mut runner = StdProcessRunner::new();
+            let echo_ok =
+                runner.run(&echo_spec).ok().zip(runner.spawn(&echo_spec).ok()).is_some_and(
+                    |(sync_out, mut handle)| {
+                        all_true(&[
+                            sync_out.exit.is_success(),
+                            sync_out.stdout == "hello-stdin",
+                            sync_out.stderr.trim() == "err-line",
+                            !format!("{handle:?}").is_empty(),
+                            wait_spawned_process(&mut handle).is_ok_and(|spawn_out| {
+                                all_true(&[spawn_out == sync_out, handle.try_wait().is_err()])
+                            }),
+                        ])
+                    },
+                );
 
-    let mut runner = StdProcessRunner::new();
-    let Ok(sync_out) = runner.run(&echo_spec) else {
-        return false;
-    };
-    if !sync_out.exit.is_success()
-        || sync_out.stdout != "hello-stdin"
-        || sync_out.stderr.trim() != "err-line"
-    {
-        return false;
-    }
+            let sleep_spec = CommandSpec {
+                program: sh,
+                args: sleep_args,
+                stdin: CommandStdin::empty(),
+                working_dir: Some(tmp_dir),
+            };
+            let sleep_ok = runner.spawn(&sleep_spec).is_ok_and(|mut sleeper| {
+                all_true(&[matches!(sleeper.try_wait(), Ok(None)), sleeper.kill().is_ok()])
+            });
 
-    let Ok(mut handle) = runner.spawn(&echo_spec) else {
-        return false;
-    };
-    if format!("{handle:?}").is_empty() {
-        return false;
-    }
-    let Ok(spawn_out) = wait_spawned_process(&mut handle) else {
-        return false;
-    };
-    if spawn_out != sync_out || handle.try_wait().is_ok() {
-        return false;
-    }
+            let missing_spec = CommandSpec {
+                program: missing_prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let sync_missing = runner.run(&missing_spec);
+            let spawn_missing = runner.spawn(&missing_spec);
+            let missing_ok = all_true(&[
+                matches!(&sync_missing, Err(ProcessError::SpawnFailed { .. })),
+                matches!(&spawn_missing, Err(ProcessError::SpawnFailed { .. })),
+                sync_missing.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            ]);
 
-    // Spawn a sleeping child and terminate it non-blockingly via `kill()`.
-    let Ok(sleep_args) = CommandArgs::try_new(vec!["-c".to_owned(), "sleep 10".to_owned()]) else {
-        return false;
-    };
-    let sleep_spec = CommandSpec {
-        program: sh,
-        args: sleep_args,
-        stdin: CommandStdin::empty(),
-        working_dir: Some(tmp_dir),
-    };
-    let Ok(mut sleeper) = runner.spawn(&sleep_spec) else {
-        return false;
-    };
-    if !matches!(sleeper.try_wait(), Ok(None)) || sleeper.kill().is_err() {
-        return false;
-    }
-
-    // Non-existent binary must fail closed with `ProcessError::SpawnFailed`.
-    let Ok(missing_prog) = ProgramName::try_new("/nonexistent-symbiote-sim-bin") else {
-        return false;
-    };
-    let missing_spec = CommandSpec {
-        program: missing_prog,
-        args: CommandArgs::empty(),
-        stdin: CommandStdin::empty(),
-        working_dir: None,
-    };
-    let sync_missing = runner.run(&missing_spec);
-    let spawn_missing = runner.spawn(&missing_spec);
-    matches!(&sync_missing, Err(ProcessError::SpawnFailed { .. }))
-        && matches!(&spawn_missing, Err(ProcessError::SpawnFailed { .. }))
-        && sync_missing.as_ref().is_err_and(|e| !e.to_string().is_empty())
+            all_true(&[echo_ok, sleep_ok, missing_ok])
+        },
+    );
+    all_true(&[boundaries_ok, lifecycle_ok])
 }
 
 fn verify_llm_config_and_header_boundaries() -> bool {
-    let url_bad = EndpointUrl::from_str("ftp://bad.example.com")
-        .is_err_and(|e| !e.to_string().is_empty())
-        && EndpointUrl::from_str("https:///missing-host").is_err_and(|e| !e.to_string().is_empty())
-        && EndpointUrl::from_str("https://bad host.example.com/v1")
-            .is_err_and(|e| !e.to_string().is_empty());
-    let token_ok = BearerToken::try_new("sk-top-secret-42").is_ok_and(|tok| {
-        let dbg = format!("{tok:?}");
-        !dbg.contains("sk-top-secret-42") && tok.expose_secret() == "sk-top-secret-42"
-    });
-    let token_bad =
-        BearerToken::try_new("").is_err() && BearerToken::try_new("bad\nsecret").is_err();
-    let header_bad = HttpHeaderName::try_new("Bad Header").is_err()
-        && HttpHeaderPlainValue::try_new("bad\r\nheader").is_err()
-        && NonZeroU16::new(99).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err())
-        && NonZeroU16::new(600).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err())
-        && NonZeroU16::new(601).is_some_and(|nz| TimeoutSecs::try_new(nz).is_err());
-    let status_ok = HttpStatusCode::OK.is_success()
-        && HttpStatusCode::REQUEST_TIMEOUT.is_timeout()
-        && !HttpStatusCode::REQUEST_TIMEOUT.is_success();
-    url_bad && token_ok && token_bad && header_bad && status_ok
+    all_true(&[
+        EndpointUrl::from_str("ftp://bad.example.com").is_err_and(|e| !e.to_string().is_empty()),
+        EndpointUrl::from_str("https:///missing-host").is_err_and(|e| !e.to_string().is_empty()),
+        EndpointUrl::from_str("https://bad host.example.com/v1")
+            .is_err_and(|e| !e.to_string().is_empty()),
+        BearerToken::try_new("sk-top-secret-42").is_ok_and(|tok| {
+            let dbg = format!("{tok:?}");
+            all_true(&[
+                !dbg.contains("sk-top-secret-42"),
+                tok.expose_secret() == "sk-top-secret-42",
+            ])
+        }),
+        BearerToken::try_new("").is_err(),
+        BearerToken::try_new("bad\nsecret").is_err(),
+        HttpHeaderName::try_new("Bad Header").is_err(),
+        HttpHeaderPlainValue::try_new("bad\r\nheader").is_err(),
+        NonZeroU16::new(99).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err()),
+        NonZeroU16::new(600).is_some_and(|nz| HttpStatusCode::try_new(nz).is_err()),
+        NonZeroU16::new(601).is_some_and(|nz| TimeoutSecs::try_new(nz).is_err()),
+        HttpStatusCode::OK.is_success(),
+        HttpStatusCode::REQUEST_TIMEOUT.is_timeout(),
+        !HttpStatusCode::REQUEST_TIMEOUT.is_success(),
+    ])
 }
 
 fn verify_curl_http_transport_chaos() -> bool {
-    if !verify_llm_config_and_header_boundaries() {
-        return false;
-    }
-    let (Ok(url), Ok(model), Ok(token), Ok(sys), Ok(h_name), Ok(h_val), Ok(body)) = (
-        EndpointUrl::from_str("https://api.example.com/v1/responses"),
-        ModelName::from_str("gpt-5.4"),
-        BearerToken::try_new("sk-curl-secret-\"\\"),
-        SystemInstructions::try_new("You are deterministic.\nReturn JSON.".to_owned()),
-        HttpHeaderName::from_str("X-Symbiote-Trace"),
-        HttpHeaderPlainValue::from_str("val\"quote\\slash space"),
-        HttpBody::from_str("{\"model\":\"gpt-5.4\"}"),
-    ) else {
-        return false;
-    };
-    let Ok(headers) = HttpHeaders::try_new(vec![
-        HttpHeader {
-            name: HttpHeaderName::AUTHORIZATION,
-            value: HttpHeaderValue::Bearer(token.clone()),
-        },
-        HttpHeader { name: h_name, value: HttpHeaderValue::Plain(h_val) },
-    ]) else {
-        return false;
-    };
-    let req = HttpRequest {
-        url: url.clone(),
-        headers,
-        body,
-        timeout_secs: TimeoutSecs::const_new::<15>(),
-    };
+    let boundaries_ok = verify_llm_config_and_header_boundaries();
+    let setup = EndpointUrl::from_str("https://api.example.com/v1/responses")
+        .ok()
+        .zip(ModelName::from_str("gpt-5.4").ok())
+        .zip(BearerToken::try_new("sk-curl-secret-\"\\").ok())
+        .zip(SystemInstructions::try_new("You are deterministic.\nReturn JSON.".to_owned()).ok())
+        .zip(HttpHeaderName::from_str("X-Symbiote-Trace").ok())
+        .zip(HttpHeaderPlainValue::from_str("val\"quote\\slash space").ok())
+        .zip(HttpBody::from_str("{\"model\":\"gpt-5.4\"}").ok())
+        .and_then(|((((((url, model), token), sys), h_name), h_val), body)| {
+            HttpHeaders::try_new(vec![
+                HttpHeader {
+                    name: HttpHeaderName::AUTHORIZATION,
+                    value: HttpHeaderValue::Bearer(token.clone()),
+                },
+                HttpHeader { name: h_name, value: HttpHeaderValue::Plain(h_val) },
+            ])
+            .ok()
+            .map(|headers| (url, model, token, sys, headers, body))
+        });
 
-    let mut runner = FakeProcessRunner::new();
-    runner.push_stdout(format!("{}\n200", format_llm_ok_body("curl-sync")));
-    runner.push_output(ProcessOutput::new(
-        ProcessExit::Exited(ExitCode::const_new::<28>()),
-        String::new(),
-        "operation timed out".to_owned(),
-    ));
-    runner.push_output(ProcessOutput::new(
-        ProcessExit::Exited(ExitCode::const_new::<7>()),
-        String::new(),
-        "failed to connect".to_owned(),
-    ));
-    runner.push_stdout("missing-status-trailer");
-    runner.push_stdout("body\nnot-a-code");
-    runner.push_stdout("body\n999");
+    let curl_ok = setup.is_some_and(|(url, model, token, sys, headers, body)| {
+        let req = HttpRequest {
+            url: url.clone(),
+            headers,
+            body,
+            timeout_secs: TimeoutSecs::const_new::<15>(),
+        };
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(format!("{}\n200", format_llm_ok_body("curl-sync")));
+        runner.push_output(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::const_new::<28>()),
+            String::new(),
+            "operation timed out".to_owned(),
+        ));
+        runner.push_output(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::const_new::<7>()),
+            String::new(),
+            "failed to connect".to_owned(),
+        ));
+        runner.push_stdout("missing-status-trailer");
+        runner.push_stdout("body\nnot-a-code");
+        runner.push_stdout("body\n999");
 
-    let mut transport = CurlHttpTransport::new(runner);
-    let ok_resp = transport.post_json(&req);
-    let timed_out = transport.post_json(&req);
-    let conn_err = transport.post_json(&req);
-    let no_trailer = transport.post_json(&req);
-    let bad_code = transport.post_json(&req);
-    let out_of_range = transport.post_json(&req);
+        let mut transport = CurlHttpTransport::new(runner);
+        let ok_resp = transport.post_json(&req);
+        let timed_out = transport.post_json(&req);
+        let conn_err = transport.post_json(&req);
+        let no_trailer = transport.post_json(&req);
+        let bad_code = transport.post_json(&req);
+        let out_of_range = transport.post_json(&req);
 
-    // Pre-cancelled cancellable call must skip execution entirely.
-    let cancelled = AtomicBool::new(true);
-    let skipped = transport.post_json_cancellable(&req, &cancelled);
+        // Pre-cancelled cancellable call must skip execution entirely.
+        let cancelled = AtomicBool::new(true);
+        let skipped = transport.post_json_cancellable(&req, &cancelled);
 
-    let sync_ok = ok_resp.as_ref().is_ok_and(|r| r.status_code == HttpStatusCode::OK)
-        && matches!(timed_out, Err(TransportError::TimedOut(_)))
-        && matches!(conn_err, Err(TransportError::IoFailed(_)))
-        && matches!(no_trailer, Err(TransportError::InvalidResponse(_)))
-        && matches!(bad_code, Err(TransportError::InvalidResponse(_)))
-        && matches!(out_of_range, Err(TransportError::InvalidResponse(_)))
-        && matches!(skipped, Ok(None));
+        let sync_ok = all_true(&[
+            ok_resp.as_ref().is_ok_and(|r| r.status_code == HttpStatusCode::OK),
+            matches!(timed_out, Err(TransportError::TimedOut(_))),
+            matches!(conn_err, Err(TransportError::IoFailed(_))),
+            matches!(no_trailer, Err(TransportError::InvalidResponse(_))),
+            matches!(bad_code, Err(TransportError::InvalidResponse(_))),
+            matches!(out_of_range, Err(TransportError::InvalidResponse(_))),
+            matches!(skipped, Ok(None)),
+        ]);
 
-    // Verify `BearerToken` is passed via stdin config and NEVER in process argv.
-    let stdin_and_argv_safe = transport.runner().recorded().first().is_some_and(|spec| {
-        spec.stdin.as_str().contains("Authorization: Bearer sk-curl-secret-")
-            && spec.args.as_slice().iter().all(|a| !a.contains("sk-curl-secret-"))
+        // Verify `BearerToken` is passed via stdin config and NEVER in process argv.
+        let stdin_and_argv_safe = transport.runner().recorded().first().is_some_and(|spec| {
+            all_true(&[
+                spec.stdin.as_str().contains("Authorization: Bearer sk-curl-secret-"),
+                spec.args.as_slice().iter().all(|a| !a.contains("sk-curl-secret-")),
+            ])
+        });
+
+        all_true(&[
+            sync_ok,
+            stdin_and_argv_safe,
+            verify_curl_spawner_port(url, model, token, sys, &req),
+        ])
     });
 
-    sync_ok && stdin_and_argv_safe && verify_curl_spawner_port(url, model, token, sys, &req)
+    all_true(&[boundaries_ok, curl_ok])
 }
 
 fn verify_curl_spawner_port(
@@ -945,64 +917,38 @@ fn verify_curl_spawner_port(
         killed: false,
     });
     let mut curl_spawner = CurlHttpTransport::new(spawner);
-    let Ok(mut spawned_req) = curl_spawner.spawn_post_json(req) else {
-        return false;
-    };
-    let polled_pending = matches!(spawned_req.try_poll(), Ok(None));
-    let cancel_ok = spawned_req.cancel().is_ok();
-
-    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
-        return false;
-    };
-    let cfg = cfg.with_instructions(sys).with_timeout_secs(TimeoutSecs::const_new::<20>());
-    let mut spawner2 = ChaosProcessSpawner::default();
-    spawner2.push_handle(ScriptedProcessHandle {
-        polls_remaining: 1,
-        cancel_errors_remaining: 0,
-        outcome: Some(Ok(ProcessOutput::new(
-            ProcessExit::SUCCESS,
-            format!("{}\n200", format_llm_ok_body("curl-port")),
-            String::new(),
-        ))),
-        killed: false,
+    let spawn_cancel_ok = curl_spawner.spawn_post_json(req).is_ok_and(|mut spawned_req| {
+        all_true(&[matches!(spawned_req.try_poll(), Ok(None)), spawned_req.cancel().is_ok()])
     });
-    let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {
-        return false;
-    };
-    let port =
-        ConcurrentOpenResponsesWorkerPort::new(cfg, CurlHttpTransport::new(spawner2), Vec::new());
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        port,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-        ContextStore::new(),
-    );
-    let init = Context::try_new(vec!["c".to_owned()]).unwrap_or_default();
-    if coord
-        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
-        .is_err()
-    {
-        return false;
-    }
-    let mut port_done = false;
-    for _ in 0..64 {
-        match coord.tick() {
-            Ok(TickOutcome::Completed(tokens)) => {
-                let items = tokens
-                    .first()
-                    .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .map_or_default(|c| c.items().to_vec());
-                port_done = items == vec!["c".to_owned(), "curl-port".to_owned()];
-                break;
-            }
-            Ok(TickOutcome::Progressed(_) | TickOutcome::Blocked { .. }) => {}
-            _ => break,
-        }
-    }
 
-    polled_pending && cancel_ok && port_done
+    let port_ok = OpenResponsesConfig::new(url, model)
+        .with_bearer_token(token)
+        .ok()
+        .zip(symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]).ok())
+        .is_some_and(|(cfg, wf)| {
+            let cfg = cfg.with_instructions(sys).with_timeout_secs(TimeoutSecs::const_new::<20>());
+            let mut spawner2 = ChaosProcessSpawner::default();
+            spawner2.push_handle(ScriptedProcessHandle {
+                polls_remaining: 1,
+                cancel_errors_remaining: 0,
+                outcome: Some(Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    format!("{}\n200", format_llm_ok_body("curl-port")),
+                    String::new(),
+                ))),
+                killed: false,
+            });
+            let port = ConcurrentOpenResponsesWorkerPort::new(
+                cfg,
+                CurlHttpTransport::new(spawner2),
+                Vec::new(),
+            );
+            let init = Context::try_new(vec!["c".to_owned()]).unwrap_or_default();
+            drive_simple_coord_to_context(port, wf, init, 64, false)
+                == Some(vec!["c".to_owned(), "curl-port".to_owned()])
+        });
+
+    all_true(&[spawn_cancel_ok, port_ok])
 }
 
 #[derive(Default)]
@@ -1031,15 +977,10 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
     counters: &ConcLoopCounters,
     threaded_spawner_verified: bool,
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
-    let snapshot =
-        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let snapshot = load_snapshot_for_sim(coord.store())?;
     let resolved_provenance =
         verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
-    if resolved_provenance == 0 {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "concurrent_adapter_producer_provenance_empty",
-        }));
-    }
+    ensure_oracle(resolved_provenance > 0, "concurrent_adapter_producer_provenance_empty")?;
     let conf = verify_replay_confluence_with_contexts(
         &snapshot,
         coord.contexts(),
@@ -1100,26 +1041,32 @@ fn recover_concurrent_coord<W: WorkerPort<String>>(
     )
     .map_err(SimError::Runtime)?
     .with_artifact_store(durable_artifacts);
-    check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
-        .map_err(SimError::Oracle)?;
-    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-    Ok(recovered)
+    verify_coord_step_with_contexts_and_parity(&recovered, capacity)
+        .map_err(SimError::Oracle)
+        .map(|()| recovered)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConcLoopConfig {
+    seed: SimSeed,
+    profile: FaultProfile,
+    max_ticks: usize,
+    threaded_spawner_verified: bool,
 }
 
 fn drive_concurrent_loop<W, Stage, InFlight>(
-    seed: SimSeed,
+    cfg: ConcLoopConfig,
     workflow: WorkflowNet<CapabilityId, GuardTag>,
     shared: &SharedPort<W>,
-    profile: FaultProfile,
     mut stage_for_created: Stage,
     in_flight_count: InFlight,
-    threaded_spawner_verified: bool,
 ) -> Result<ConcurrentAdapterChaosReport, SimError>
 where
     W: WorkerPort<String>,
     Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize),
     InFlight: Fn() -> usize,
 {
+    let ConcLoopConfig { seed, profile, max_ticks, threaded_spawner_verified } = cfg;
     let capacity = Capacity::const_new::<4>();
     let store = FaultyEventLogStore::new(
         SimSeed(seed.as_u64() ^ 0xa54f_f53a_5f1d_36f1),
@@ -1148,7 +1095,7 @@ where
     let mut rng = SimRng::from_u64(seed.as_u64() ^ 0x94d0_49bb_1331_11eb);
     let mut cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
 
-    while counters.ticks < MAX_CONC_TICKS {
+    while counters.ticks < max_ticks {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
             capacity,
@@ -1172,29 +1119,23 @@ where
             }
             TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
                 Fact::JobCreated { job, .. } => {
-                    if let Some(capability) = coord.view().job(job).map(|r| r.capability) {
+                    let _ = coord.view().job(job).map(|r| {
                         stage_for_created(
                             job,
-                            capability,
+                            r.capability,
                             &mut rng,
                             &mut cancel_on_running,
                             &mut counters.cancel_retry_faults_injected,
                         );
-                    }
+                    });
                 }
                 Fact::JobRunning { job, .. } if cancel_on_running.remove(&job) => {
-                    drop(retry_store_write(
+                    drop(retry_coord_write_with_contexts(
                         &mut coord,
+                        capacity,
                         |c| c.request_cancel(job),
-                        |c| {
-                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
                         &mut counters.store_faults_recovered,
                     )?);
-                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                        .map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
                 _ => {}
             },
@@ -1215,7 +1156,7 @@ where
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_CONC_TICKS })
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 fn seeded_concurrent_sim_clock(seed: u64) -> symbiote_runtime::ManualClock {
@@ -1259,17 +1200,19 @@ pub fn run_concurrent_cli_adapter_chaos(
     let shared_stage = shared.clone();
     let shared_count = shared.clone();
     let threaded_ok = verify_threaded_cli_spawner(provider);
-    if !threaded_ok {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "threaded_cli_spawner" }));
-    }
-    if seed % 10 == 1 && !verify_std_process_runner_lifecycle() {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "std_process_runner" }));
+    ensure_oracle(threaded_ok, "threaded_cli_spawner")?;
+    if seed % 10 == 1 {
+        ensure_oracle(verify_std_process_runner_lifecycle(), "std_process_runner")?;
     }
     let report = drive_concurrent_loop(
-        SimSeed(seed),
+        ConcLoopConfig {
+            seed: SimSeed(seed),
+            profile,
+            max_ticks: MAX_CONC_TICKS,
+            threaded_spawner_verified: threaded_ok,
+        },
         workflow,
         &shared,
-        profile,
         move |job, cap, rng, cancel_set, retry_faults| {
             stage_concurrent_cli_job(
                 &mut shared_stage.0.borrow_mut(),
@@ -1282,15 +1225,10 @@ pub fn run_concurrent_cli_adapter_chaos(
             );
         },
         move || shared_count.0.borrow().in_flight_count(),
-        threaded_ok,
     )?;
     let expected: Vec<String> =
         EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    if report.final_context_items != expected {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "concurrent_cli_context",
-        }));
-    }
+    ensure_oracle(report.final_context_items == expected, "concurrent_cli_context")?;
     Ok(report)
 }
 
@@ -1307,20 +1245,19 @@ pub fn run_concurrent_llm_adapter_chaos(
     seed: u64,
     profile: FaultProfile,
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
-    let workflow = build_concurrent_adapter_workflow()
+    let (workflow, cfg) = build_concurrent_adapter_workflow()
+        .zip(EndpointUrl::from_str("https://api.example.com/v1").ok())
+        .zip(ModelName::from_str("gpt-5.4").ok())
+        .zip(BearerToken::try_new("sk-sim-concurrent").ok())
+        .and_then(|(((workflow, url), model), token)| {
+            OpenResponsesConfig::new(url, model)
+                .with_bearer_token(token)
+                .ok()
+                .map(|cfg| (workflow, cfg))
+        })
         .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let (Ok(url), Ok(model), Ok(token)) = (
-        EndpointUrl::from_str("https://api.example.com/v1"),
-        ModelName::from_str("gpt-5.4"),
-        BearerToken::try_new("sk-sim-concurrent"),
-    ) else {
-        return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-    };
     let catalog_ids: Vec<PatternId> =
         PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
-    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
-        return Err(SimError::SessionDidNotComplete(TickKind::Idle));
-    };
     let port = ConcurrentOpenResponsesWorkerPort::with_clock(
         cfg,
         ChaosHttpSpawner::default(),
@@ -1331,17 +1268,17 @@ pub fn run_concurrent_llm_adapter_chaos(
     let shared_stage = shared.clone();
     let shared_count = shared.clone();
     let threaded_ok = verify_threaded_llm_spawner();
-    if !threaded_ok {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "threaded_llm_spawner" }));
-    }
-    if !verify_curl_http_transport_chaos() {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "curl_http_transport" }));
-    }
+    ensure_oracle(threaded_ok, "threaded_llm_spawner")?;
+    ensure_oracle(verify_curl_http_transport_chaos(), "curl_http_transport")?;
     let report = drive_concurrent_loop(
-        SimSeed(seed),
+        ConcLoopConfig {
+            seed: SimSeed(seed),
+            profile,
+            max_ticks: MAX_CONC_TICKS,
+            threaded_spawner_verified: threaded_ok,
+        },
         workflow,
         &shared,
-        profile,
         move |job, cap, rng, cancel_set, retry_faults| {
             stage_concurrent_llm_job(
                 &mut shared_stage.0.borrow_mut(),
@@ -1353,15 +1290,10 @@ pub fn run_concurrent_llm_adapter_chaos(
             );
         },
         move || shared_count.0.borrow().in_flight_count(),
-        threaded_ok,
     )?;
     let expected: Vec<String> =
         EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    if report.final_context_items != expected {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "concurrent_llm_context",
-        }));
-    }
+    ensure_oracle(report.final_context_items == expected, "concurrent_llm_context")?;
     Ok(report)
 }
 

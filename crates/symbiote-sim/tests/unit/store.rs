@@ -1013,5 +1013,29 @@ mod faulty_event_log_store {
             ),
             Err(SimError::Runtime(_))
         ));
+
+        assert_eq!(super::super::ensure_oracle(true, "ok"), Ok(()));
+        assert_eq!(
+            super::super::ensure_oracle(false, "bad"),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "bad" }))
+        );
+        assert_eq!(super::super::ensure_completed(true), Ok(()));
+        assert_eq!(
+            super::super::ensure_completed(false),
+            Err(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+        assert!(super::super::all_true(&[true, true]));
+        assert!(!super::super::all_true(&[true, false]));
+        assert!(matches!(
+            super::super::retry_coord_write_with_contexts(
+                &mut coord,
+                Capacity::const_new::<2>(),
+                |_| Err::<(), _>(RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::SessionNotStarted
+                )),
+                &mut recovered,
+            ),
+            Err(SimError::Runtime(_))
+        ));
     }
 }
