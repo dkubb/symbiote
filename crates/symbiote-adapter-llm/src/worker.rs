@@ -54,25 +54,30 @@ fn build_open_responses_producer_provenance(
     catalog_ids: &[PatternId],
     job: &DispatchedJob<String>,
 ) -> ProducerProvenance {
-    let Ok(provider) = ProviderName::try_new("openresponses".to_owned()) else {
-        return ProducerProvenance::Synthetic;
-    };
-    let user_prompt =
-        render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::OpenAiStrict);
-    let standing_instructions =
-        config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
-    let outbound_prompt = serde_json::json!({
-        "instructions": config.instructions.as_ref().map(SystemInstructions::as_str),
-        "input": user_prompt,
-    })
-    .to_string()
-    .into_bytes();
-    ProducerProvenance::Recorded(RecordedProducer::new(
-        provider,
-        Some(config.model.clone()),
-        standing_instructions,
-        outbound_prompt,
-    ))
+    ProviderName::try_new("openresponses".to_owned()).map_or(
+        ProducerProvenance::Synthetic,
+        |provider| {
+            let user_prompt = render_job_prompt_for_profile(
+                job,
+                catalog_ids,
+                ResponseSchemaProfile::OpenAiStrict,
+            );
+            let standing_instructions =
+                config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
+            let outbound_prompt = serde_json::json!({
+                "instructions": config.instructions.as_ref().map(SystemInstructions::as_str),
+                "input": user_prompt,
+            })
+            .to_string()
+            .into_bytes();
+            ProducerProvenance::Recorded(RecordedProducer::new(
+                provider,
+                Some(config.model.clone()),
+                standing_instructions,
+                outbound_prompt,
+            ))
+        },
+    )
 }
 
 verin::verus! {
