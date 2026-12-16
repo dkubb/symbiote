@@ -2039,8 +2039,7 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 }
 
 struct ThreadedHttpOutcome {
-    result: Result<HttpResponse, TransportError>,
-    unconfirmed_stop: Option<BoxedSpawnedHttpRequest>,
+    result: Result<HttpResponse, TransportFailure>,
 }
 
 fn reap_joined_http_worker(
@@ -2107,20 +2106,25 @@ impl ThreadedHttpHandle {
 
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<HttpResponse, TransportError>> {
         match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedHttpOutcome { result, unconfirmed_stop: Some(stop) }) => {
+            Some(ThreadedHttpOutcome {
+                result: Err(TransportFailure::Unconfirmed { error, stop_handle: Some(stop) }),
+            }) => {
                 self.state = ThreadedHttpStopState::UnconfirmedWithHandle(stop);
-                Some(result)
+                Some(Err(error))
             }
             Some(ThreadedHttpOutcome {
-                result: err @ Err(TransportError::UnconfirmedTermination(_)),
-                unconfirmed_stop: None,
+                result: Err(TransportFailure::Unconfirmed { error, stop_handle: None }),
             }) => {
                 self.state = ThreadedHttpStopState::UnconfirmedPermanent;
-                Some(err)
+                Some(Err(error))
             }
-            Some(ThreadedHttpOutcome { result, unconfirmed_stop: None }) => {
+            Some(ThreadedHttpOutcome { result: Err(TransportFailure::Terminal(error)) }) => {
                 self.state = ThreadedHttpStopState::ConfirmedStopped;
-                Some(result)
+                Some(Err(error))
+            }
+            Some(ThreadedHttpOutcome { result: Ok(response) }) => {
+                self.state = ThreadedHttpStopState::ConfirmedStopped;
+                Some(Ok(response))
             }
             None => {
                 self.state = ThreadedHttpStopState::ConfirmedStopped;
@@ -2314,18 +2318,14 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
                         Some(&cancelled_worker),
                     )
                 };
-                let (outcome, unconfirmed_stop) = match call_result {
-                    Ok(Some(response)) => (Ok(response), None),
+                let outcome = match call_result {
+                    Ok(Some(response)) => Ok(response),
                     Ok(None) => return,
-                    Err(TransportFailure::Terminal(error)) => (Err(error), None),
-                    Err(TransportFailure::Unconfirmed { error, stop_handle }) => {
-                        (Err(error), stop_handle)
-                    }
+                    Err(failure) => Err(failure),
                 };
-                let must_deliver = unconfirmed_stop.is_some()
-                    || matches!(outcome, Err(TransportError::UnconfirmedTermination(_)));
+                let must_deliver = matches!(outcome, Err(TransportFailure::Unconfirmed { .. }));
                 if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(ThreadedHttpOutcome { result: outcome, unconfirmed_stop }));
+                    drop(tx.send(ThreadedHttpOutcome { result: outcome }));
                 }
             })
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;

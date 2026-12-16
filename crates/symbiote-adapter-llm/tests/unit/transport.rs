@@ -3608,3 +3608,205 @@ mod shared_http_transport {
         }
     }
 }
+
+mod threaded_http_handle {
+    use std::sync::mpsc;
+
+    use super::super::{
+        HttpStopStatus, ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportFailure,
+    };
+    use super::*;
+
+    #[derive(Clone)]
+    struct GatedHandlelessUnconfirmedHttpTransport {
+        error: TransportError,
+        entered_tx: Option<mpsc::SyncSender<()>>,
+        release_rx: Option<Arc<Mutex<Option<mpsc::Receiver<()>>>>>,
+    }
+
+    impl HttpTransport for GatedHandlelessUnconfirmedHttpTransport {
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(self.error.clone())
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, TransportFailure> {
+            if let Some(tx) = self.entered_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx_holder) = self.release_rx.take()
+                && let Ok(mut guard) = rx_holder.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Err(TransportFailure::Unconfirmed { error: self.error.clone(), stop_handle: None })
+        }
+    }
+
+    fn spawn_handleless_unconfirmed(
+        error: TransportError,
+    ) -> Option<(ThreadedHttpHandle, mpsc::Receiver<()>, mpsc::SyncSender<()>)> {
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let transport = GatedHandlelessUnconfirmedHttpTransport {
+            error,
+            entered_tx: Some(entered_tx),
+            release_rx: Some(Arc::new(Mutex::new(Some(release_rx)))),
+        };
+        let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+        let req = sample_request(Vec::new(), r#"{"job":1}"#)?;
+        let handle = spawner.spawn_post_json(&req).ok()?;
+        Some((handle, entered_rx, release_tx))
+    }
+
+    mod spawned_http_request {
+        use super::*;
+
+        mod try_poll {
+            use super::*;
+
+            #[test]
+            fn preserves_handleless_unconfirmed_non_unconfirmed_error_as_permanent() {
+                #[derive(Clone)]
+                struct SilentHttpTransport;
+                impl HttpTransport for SilentHttpTransport {
+                    fn post_json(
+                        &mut self,
+                        _req: &HttpRequest,
+                    ) -> Result<HttpResponse, TransportError> {
+                        Err(TransportError::NoScriptedResponse)
+                    }
+                    fn post_json_with_stop_handle(
+                        &mut self,
+                        _req: &HttpRequest,
+                        _budget_ms: Option<u64>,
+                        _cancelled: Option<&AtomicBool>,
+                    ) -> Result<Option<HttpResponse>, TransportFailure> {
+                        Ok(None)
+                    }
+                }
+
+                let spawned = spawn_handleless_unconfirmed(TransportError::TimedOut(
+                    "upstream timed out".to_owned(),
+                ));
+                assert!(spawned.is_some());
+                if let Some((mut handle, entered_rx, release_tx)) = spawned {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert_eq!(handle.try_poll(), Ok(None));
+                    assert_eq!(release_tx.send(()), Ok(()));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut observed = None;
+                    while Instant::now() < deadline {
+                        match handle.try_poll() {
+                            Ok(None) => thread::sleep(Duration::from_millis(1)),
+                            Ok(Some(_)) => break,
+                            Err(err) => {
+                                observed = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        observed,
+                        Some(TransportError::TimedOut("upstream timed out".to_owned()))
+                    );
+                    assert!(matches!(
+                        handle.try_poll(),
+                        Err(TransportError::UnconfirmedTermination(_))
+                    ));
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                }
+
+                if let Some(req) = sample_request(Vec::new(), r#"{"job":2}"#) {
+                    let mut silent_spawner = ThreadedHttpTransportSpawner::new(SilentHttpTransport);
+                    if let Ok(mut silent) = silent_spawner.spawn_post_json(&req) {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut observed = None;
+                        while Instant::now() < deadline {
+                            match silent.try_poll() {
+                                Ok(None) => thread::sleep(Duration::from_millis(1)),
+                                Ok(Some(_)) => break,
+                                Err(err) => {
+                                    observed = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            observed,
+                            Some(TransportError::IoFailed(
+                                "HTTP worker thread exited without response".to_owned()
+                            ))
+                        );
+                        assert_eq!(
+                            silent.try_poll(),
+                            Err(TransportError::IoFailed(
+                                "HTTP handle already completed".to_owned()
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod cancel {
+            use super::*;
+
+            #[test]
+            fn cancellation_never_converts_handleless_unconfirmed_into_confirmed_stopped() {
+                let spawned = spawn_handleless_unconfirmed(TransportError::TimedOut(
+                    "timed out without stop handle".to_owned(),
+                ));
+                assert!(spawned.is_some());
+                if let Some((mut handle, entered_rx, release_tx)) = spawned {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(handle.cancel().is_err());
+                    assert!(handle.is_cancelled());
+                    assert_eq!(release_tx.send(()), Ok(()));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                        assert!(Instant::now() < deadline, "timed out waiting for HTTP worker");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    assert!(matches!(
+                        handle.cancel(),
+                        Err(TransportError::UnconfirmedTermination(_))
+                    ));
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            #[test]
+            fn reports_inconclusive_after_cancelled_handleless_unconfirmed_io_failure() {
+                let spawned = spawn_handleless_unconfirmed(TransportError::IoFailed(
+                    "socket closed without stop confirmation".to_owned(),
+                ));
+                assert!(spawned.is_some());
+                if let Some((mut handle, entered_rx, release_tx)) = spawned {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(handle.cancel().is_err());
+                    assert_eq!(release_tx.send(()), Ok(()));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                        assert!(Instant::now() < deadline, "timed out waiting for HTTP worker");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    assert!(matches!(
+                        handle.cancel(),
+                        Err(TransportError::UnconfirmedTermination(_))
+                    ));
+                }
+            }
+        }
+    }
+}

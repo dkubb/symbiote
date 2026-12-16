@@ -2013,9 +2013,79 @@ mod threaded_process_handle {
     use proptest::prelude::*;
 
     use super::super::{
-        CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner, ProcessSpawner as _,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner, ProcessError,
+        ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner as _, ProcessStopStatus,
         ProgramName, SpawnedProcess as _, ThreadedProcessHandle, ThreadedProcessSpawner,
     };
+
+    fn prop_process_error(kind: u8) -> ProcessError {
+        match kind % 5 {
+            0 => ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() },
+            1 => ProcessError::IoFailed("pipe broken".to_owned()),
+            2 => {
+                ProcessError::SpawnFailed { program: "cli".to_owned(), detail: "eagain".to_owned() }
+            }
+            3 => ProcessError::NoScriptedResponse,
+            _ => ProcessError::UnconfirmedTermination("unconfirmed".to_owned()),
+        }
+    }
+
+    #[derive(Clone)]
+    struct PropGatedHandlelessUnconfirmedRunner {
+        error: ProcessError,
+        entered_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        release_rx: Option<std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>>,
+    }
+
+    impl ProcessRunner for PropGatedHandlelessUnconfirmedRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            Err(self.error.clone())
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if let Some(tx) = self.entered_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx_holder) = self.release_rx.take()
+                && let Ok(mut guard) = rx_holder.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            Err(ProcessFailure::Unconfirmed { error: self.error.clone(), stop_handle: None })
+        }
+    }
+
+    fn spawn_handleless_unconfirmed(
+        error: ProcessError,
+    ) -> Option<(
+        ThreadedProcessHandle,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    )> {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let runner = PropGatedHandlelessUnconfirmedRunner {
+            error,
+            entered_tx: Some(entered_tx),
+            release_rx: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)))),
+        };
+        let mut spawner = ThreadedProcessSpawner::new(runner);
+        let spec = CommandSpec {
+            program: ProgramName::try_new("cli".to_owned()).ok()?,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let handle = spawner.spawn(&spec).ok()?;
+        Some((handle, entered_rx, release_tx))
+    }
 
     fn spawn_handle(stdout: String) -> Option<ThreadedProcessHandle> {
         let mut fake = FakeProcessRunner::new();
@@ -2080,6 +2150,91 @@ mod threaded_process_handle {
                         prop_assert!(handle.try_wait().is_err());
                     }
                 }
+
+                #[test]
+                fn preserves_handleless_unconfirmed_across_error_variants(err_kind in 0u8..5) {
+                    #[derive(Clone)]
+                    struct PropSilentExitRunner;
+                    impl ProcessRunner for PropSilentExitRunner {
+                        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                            Err(ProcessError::NoScriptedResponse)
+                        }
+                        fn run_with_stop_handle(
+                            &mut self,
+                            _spec: &CommandSpec,
+                            _timeout: Option<CliTimeoutSecs>,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&std::sync::atomic::AtomicBool>,
+                        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                            Ok(None)
+                        }
+                    }
+
+                    let expected = prop_process_error(err_kind);
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(expected.clone())
+                    {
+                        prop_assert_eq!(
+                            entered_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                            Ok(())
+                        );
+                        prop_assert_eq!(handle.try_wait(), Ok(None));
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        let mut observed = None;
+                        while std::time::Instant::now() < deadline {
+                            match handle.try_wait() {
+                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                                Ok(Some(_)) => break,
+                                Err(err) => {
+                                    observed = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        prop_assert_eq!(observed, Some(expected));
+                        let repoll_unconfirmed = matches!(
+                            handle.try_wait(),
+                            Err(ProcessError::UnconfirmedTermination(_))
+                        );
+                        prop_assert!(repoll_unconfirmed);
+                        prop_assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                    }
+
+                    if let Ok(program) = ProgramName::try_new("cli".to_owned()) {
+                        let spec = CommandSpec {
+                            program,
+                            args: CommandArgs::empty(),
+                            stdin: CommandStdin::empty(),
+                            working_dir: None,
+                        };
+                        let mut silent_spawner = ThreadedProcessSpawner::new(PropSilentExitRunner);
+                        if let Ok(mut silent) = silent_spawner.spawn(&spec) {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            let mut observed = None;
+                            while std::time::Instant::now() < deadline {
+                                match silent.try_wait() {
+                                    Ok(None) => {
+                                        std::thread::sleep(std::time::Duration::from_millis(1));
+                                    }
+                                    Ok(Some(_)) => break,
+                                    Err(err) => {
+                                        observed = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            prop_assert_eq!(
+                                observed,
+                                Some(ProcessError::IoFailed(
+                                    "worker thread exited without output".to_owned()
+                                ))
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -2101,6 +2256,30 @@ mod threaded_process_handle {
                         prop_assert_eq!(handle.kill(), Ok(()));
                     }
                 }
+
+                #[test]
+                fn cancelled_handleless_unconfirmed_never_confirms(err_kind in 0u8..5) {
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(prop_process_error(err_kind))
+                    {
+                        prop_assert_eq!(
+                            entered_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                            Ok(())
+                        );
+                        prop_assert!(handle.kill().is_err());
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.poll_stop_status() == ProcessStopStatus::StillRunning {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        prop_assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                        let is_unconfirmed =
+                            matches!(handle.kill(), Err(ProcessError::UnconfirmedTermination(_)));
+                        prop_assert!(is_unconfirmed);
+                    }
+                }
             }
         }
 
@@ -2120,6 +2299,32 @@ mod threaded_process_handle {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         prop_assert!(handle.poll_stop_status().is_confirmed());
+                    }
+                }
+
+                #[test]
+                fn stays_inconclusive_for_handleless_unconfirmed(
+                    err_kind in 0u8..5,
+                    cancel_first in any::<bool>(),
+                ) {
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(prop_process_error(err_kind))
+                    {
+                        prop_assert_eq!(
+                            entered_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                            Ok(())
+                        );
+                        if cancel_first {
+                            prop_assert!(handle.kill().is_err());
+                        }
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.poll_stop_status() == ProcessStopStatus::StillRunning {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        prop_assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
                     }
                 }
             }

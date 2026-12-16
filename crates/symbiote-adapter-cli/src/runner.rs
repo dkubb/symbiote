@@ -885,8 +885,7 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessSpawne
 }
 
 struct ThreadedProcessOutcome {
-    result: Result<ProcessOutput, ProcessError>,
-    unconfirmed_stop: Option<BoxedSpawnedProcess>,
+    result: Result<ProcessOutput, ProcessFailure>,
 }
 
 fn reap_joined_worker(
@@ -958,22 +957,29 @@ impl ThreadedProcessHandle {
 
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<ProcessOutput, ProcessError>> {
         match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedProcessOutcome { result, unconfirmed_stop: Some(stop) }) => {
+            Some(ThreadedProcessOutcome {
+                result: Err(ProcessFailure::Unconfirmed { error, stop_handle: Some(stop) }),
+            }) => {
                 self.state = ThreadedStopState::UnconfirmedWithHandle(stop);
-                Some(result)
+                Some(Err(error))
             }
             Some(ThreadedProcessOutcome {
-                result: err @ Err(ProcessError::UnconfirmedTermination(_)),
-                unconfirmed_stop: None,
+                result: Err(ProcessFailure::Unconfirmed { error, stop_handle: None }),
             }) => {
                 self.state = ThreadedStopState::UnconfirmedPermanent;
-                Some(err)
+                Some(Err(error))
             }
-            Some(ThreadedProcessOutcome { result, unconfirmed_stop: None }) => {
+            Some(ThreadedProcessOutcome { result: Err(ProcessFailure::Terminal(error)) }) => {
                 self.state = ThreadedStopState::ConfirmedStopped(
                     ConfirmedTermination::from_threaded_worker_exit(),
                 );
-                Some(result)
+                Some(Err(error))
+            }
+            Some(ThreadedProcessOutcome { result: Ok(output) }) => {
+                self.state = ThreadedStopState::ConfirmedStopped(
+                    ConfirmedTermination::from_threaded_worker_exit(),
+                );
+                Some(Ok(output))
             }
             None => {
                 self.state = ThreadedStopState::ConfirmedStopped(
@@ -1313,18 +1319,14 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
                         Some(&cancelled_worker),
                     ),
                 };
-                let (outcome, unconfirmed_stop) = match call_result {
-                    Ok(Some(output)) => (Ok(output), None),
+                let outcome = match call_result {
+                    Ok(Some(output)) => Ok(output),
                     Ok(None) => return,
-                    Err(ProcessFailure::Terminal(error)) => (Err(error), None),
-                    Err(ProcessFailure::Unconfirmed { error, stop_handle }) => {
-                        (Err(error), stop_handle)
-                    }
+                    Err(failure) => Err(failure),
                 };
-                let must_deliver = unconfirmed_stop.is_some()
-                    || matches!(outcome, Err(ProcessError::UnconfirmedTermination(_)));
+                let must_deliver = matches!(outcome, Err(ProcessFailure::Unconfirmed { .. }));
                 if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(ThreadedProcessOutcome { result: outcome, unconfirmed_stop }));
+                    drop(tx.send(ThreadedProcessOutcome { result: outcome }));
                 }
             })
             .map_err(|err| ProcessError::SpawnFailed {

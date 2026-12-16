@@ -646,3 +646,241 @@ mod shared_http_transport {
         }
     }
 }
+
+mod threaded_http_handle {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use super::super::{
+        HttpStopStatus, HttpTransportSpawner as _, SpawnedHttpRequest as _, ThreadedHttpHandle,
+        ThreadedHttpTransportSpawner, TransportFailure,
+    };
+    use super::*;
+
+    fn prop_transport_error(kind: u8) -> TransportError {
+        match kind % 5 {
+            0 => TransportError::TimedOut("timeout".to_owned()),
+            1 => TransportError::IoFailed("io".to_owned()),
+            2 => TransportError::InvalidResponse("invalid".to_owned()),
+            3 => TransportError::NoScriptedResponse,
+            _ => TransportError::UnconfirmedTermination("unconfirmed".to_owned()),
+        }
+    }
+
+    #[derive(Clone)]
+    struct PropGatedHandlelessUnconfirmedHttpTransport {
+        error: TransportError,
+        entered_tx: Option<mpsc::SyncSender<()>>,
+        release_rx: Option<Arc<Mutex<Option<mpsc::Receiver<()>>>>>,
+    }
+
+    impl HttpTransport for PropGatedHandlelessUnconfirmedHttpTransport {
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(self.error.clone())
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, TransportFailure> {
+            if let Some(tx) = self.entered_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx_holder) = self.release_rx.take()
+                && let Ok(mut guard) = rx_holder.lock()
+                && let Some(rx) = guard.take()
+            {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Err(TransportFailure::Unconfirmed { error: self.error.clone(), stop_handle: None })
+        }
+    }
+
+    fn spawn_handleless_unconfirmed(
+        error: TransportError,
+    ) -> Option<(ThreadedHttpHandle, mpsc::Receiver<()>, mpsc::SyncSender<()>)> {
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let transport = PropGatedHandlelessUnconfirmedHttpTransport {
+            error,
+            entered_tx: Some(entered_tx),
+            release_rx: Some(Arc::new(Mutex::new(Some(release_rx)))),
+        };
+        let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+        let url = EndpointUrl::from_str("https://api.example.com/v1/responses").ok()?;
+        let body = HttpBody::from_str("{}").ok()?;
+        let req = HttpRequest {
+            url,
+            headers: HttpHeaders::empty(),
+            body,
+            timeout_secs: TimeoutSecs::const_new::<10>(),
+        };
+        let handle = spawner.spawn_post_json(&req).ok()?;
+        Some((handle, entered_rx, release_tx))
+    }
+
+    mod spawned_http_request {
+        use super::*;
+
+        mod try_poll {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn preserves_handleless_unconfirmed_across_error_variants(err_kind in 0u8..5) {
+                    #[derive(Clone)]
+                    struct PropSilentHttpTransport;
+                    impl HttpTransport for PropSilentHttpTransport {
+                        fn post_json(
+                            &mut self,
+                            _req: &HttpRequest,
+                        ) -> Result<HttpResponse, TransportError> {
+                            Err(TransportError::NoScriptedResponse)
+                        }
+                        fn post_json_with_stop_handle(
+                            &mut self,
+                            _req: &HttpRequest,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<HttpResponse>, TransportFailure> {
+                            Ok(None)
+                        }
+                    }
+
+                    let expected = prop_transport_error(err_kind);
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(expected.clone())
+                    {
+                        prop_assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        prop_assert_eq!(handle.try_poll(), Ok(None));
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut observed = None;
+                        while Instant::now() < deadline {
+                            match handle.try_poll() {
+                                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                                Ok(Some(_)) => break,
+                                Err(err) => {
+                                    observed = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        prop_assert_eq!(observed, Some(expected));
+                        let repoll_unconfirmed = matches!(
+                            handle.try_poll(),
+                            Err(TransportError::UnconfirmedTermination(_))
+                        );
+                        prop_assert!(repoll_unconfirmed);
+                        prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    }
+
+                    if let (Ok(url), Ok(body)) = (
+                        EndpointUrl::from_str("https://api.example.com/v1/responses"),
+                        HttpBody::from_str("{}"),
+                    ) {
+                        let req = HttpRequest {
+                            url,
+                            headers: HttpHeaders::empty(),
+                            body,
+                            timeout_secs: TimeoutSecs::const_new::<10>(),
+                        };
+                        let mut silent_spawner =
+                            ThreadedHttpTransportSpawner::new(PropSilentHttpTransport);
+                        if let Ok(mut silent) = silent_spawner.spawn_post_json(&req) {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            let mut observed = None;
+                            while Instant::now() < deadline {
+                                match silent.try_poll() {
+                                    Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                                    Ok(Some(_)) => break,
+                                    Err(err) => {
+                                        observed = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            prop_assert_eq!(
+                                observed,
+                                Some(TransportError::IoFailed(
+                                    "HTTP worker thread exited without response".to_owned()
+                                ))
+                            );
+                            prop_assert_eq!(
+                                silent.try_poll(),
+                                Err(TransportError::IoFailed(
+                                    "HTTP handle already completed".to_owned()
+                                ))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod cancel {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn cancelled_handleless_unconfirmed_never_confirms(err_kind in 0u8..5) {
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(prop_transport_error(err_kind))
+                    {
+                        prop_assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        prop_assert!(handle.cancel().is_err());
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                            prop_assert!(Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                        let is_unconfirmed = matches!(
+                            handle.cancel(),
+                            Err(TransportError::UnconfirmedTermination(_))
+                        );
+                        prop_assert!(is_unconfirmed);
+                    }
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn stays_inconclusive_for_handleless_unconfirmed(
+                    err_kind in 0u8..5,
+                    cancel_first in any::<bool>(),
+                ) {
+                    if let Some((mut handle, entered_rx, release_tx)) =
+                        spawn_handleless_unconfirmed(prop_transport_error(err_kind))
+                    {
+                        prop_assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        if cancel_first {
+                            prop_assert!(handle.cancel().is_err());
+                        }
+                        prop_assert_eq!(release_tx.send(()), Ok(()));
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                            prop_assert!(Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    }
+                }
+            }
+        }
+    }
+}
