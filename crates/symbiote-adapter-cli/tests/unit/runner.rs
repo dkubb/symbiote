@@ -9282,9 +9282,11 @@ mod threaded_process_spawner {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
-        use symbiote_runtime::ManualClock;
-
         use super::super::{BoxedSpawnedProcess, OrphanReaperPool, adopt_orphan_with_spawner};
+
+        fn yield_sleep(_: Duration) {
+            thread::yield_now();
+        }
 
         struct TrackedOrphanProc {
             polls: Arc<AtomicUsize>,
@@ -9330,7 +9332,7 @@ mod threaded_process_spawner {
         }));
 
         // Simulate thread::Builder::spawn failing (EAGAIN): ownership must NOT be dropped.
-        adopt_orphan_with_spawner(&pool, Box::new(first), ManualClock::new(), |_task| {
+        adopt_orphan_with_spawner(&pool, Box::new(first), yield_sleep, &mut |_task| {
             Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"))
         });
         assert!(!first_dropped.load(AtomicOrdering::Acquire));
@@ -9347,7 +9349,7 @@ mod threaded_process_spawner {
         }));
         let spawned_workers = Arc::new(AtomicUsize::new(0));
         let spawned_counter = Arc::clone(&spawned_workers);
-        adopt_orphan_with_spawner(&pool, Box::new(second), ManualClock::new(), move |task| {
+        adopt_orphan_with_spawner(&pool, Box::new(second), yield_sleep, &mut move |task| {
             spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
             task();
             Ok(())
@@ -9358,6 +9360,91 @@ mod threaded_process_spawner {
         assert_eq!(pool.pending_len(), 0);
         assert_eq!(first_polls.load(AtomicOrdering::Acquire), 3);
         assert_eq!(second_polls.load(AtomicOrdering::Acquire), 2);
+    }
+
+    #[test]
+    fn orphan_reaper_pool_queues_additional_handle_without_spawning_duplicate_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        use super::super::{BoxedSpawnedProcess, OrphanReaperPool, adopt_orphan_with_spawner};
+
+        fn yield_sleep(_: Duration) {
+            thread::yield_now();
+        }
+
+        struct QueuedOrphanProc {
+            polls: Arc<AtomicUsize>,
+            confirm_on_poll: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for QueuedOrphanProc {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        impl SpawnedProcess for QueuedOrphanProc {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                let count = self.polls.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                if count >= self.confirm_on_poll {
+                    ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group(
+                        ContainmentTier::ProcessGroupOnly,
+                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    ))
+                } else {
+                    ProcessStopStatus::StillRunning
+                }
+            }
+        }
+
+        let pool = Arc::new(OrphanReaperPool::new());
+        let spawned_workers = Arc::new(AtomicUsize::new(0));
+        let primary_dropped = Arc::new(AtomicBool::new(false));
+        let secondary_dropped = Arc::new(AtomicBool::new(false));
+        let primary = BoxedSpawnedProcess::new(Box::new(QueuedOrphanProc {
+            polls: Arc::new(AtomicUsize::new(0)),
+            confirm_on_poll: 1,
+            dropped: Arc::clone(&primary_dropped),
+        }));
+        let secondary = BoxedSpawnedProcess::new(Box::new(QueuedOrphanProc {
+            polls: Arc::new(AtomicUsize::new(0)),
+            confirm_on_poll: 2,
+            dropped: Arc::clone(&secondary_dropped),
+        }));
+
+        let mut deferred_task: Option<Box<dyn FnOnce() + Send + 'static>> = None;
+        adopt_orphan_with_spawner(&pool, Box::new(primary), yield_sleep, &mut |task| {
+            spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
+            deferred_task = Some(task);
+            Ok(())
+        });
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool.pending_len(), 1);
+
+        adopt_orphan_with_spawner(&pool, Box::new(secondary), yield_sleep, &mut |_task| {
+            spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
+            Ok(())
+        });
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool.pending_len(), 2);
+
+        assert!(deferred_task.is_some());
+        if let Some(task) = deferred_task {
+            task();
+        }
+        assert!(primary_dropped.load(AtomicOrdering::Acquire));
+        assert!(secondary_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 0);
     }
 
     #[test]

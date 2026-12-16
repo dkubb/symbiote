@@ -132,7 +132,7 @@ impl OrphanReaperPool {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sweep_pending_nonblocking(&self) -> bool {
+    fn sweep_pending_nonblocking(&self, clear_running_always: bool) -> bool {
         let batch = {
             let mut guard = self.lock_queue();
             core::mem::take(&mut guard.pending)
@@ -147,19 +147,16 @@ impl OrphanReaperPool {
         for handle in remaining {
             guard.pending.push_back(handle);
         }
-        !guard.pending.is_empty()
+        let has_pending = !guard.pending.is_empty();
+        if clear_running_always || !has_pending {
+            guard.worker_running = false;
+        }
+        has_pending
     }
 
-    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
-        loop {
-            if !self.sweep_pending_nonblocking() {
-                let mut guard = self.lock_queue();
-                if guard.pending.is_empty() {
-                    guard.worker_running = false;
-                    return;
-                }
-            }
-            clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
+    fn run_worker_loop(&self, sleep: fn(Duration)) {
+        while self.sweep_pending_nonblocking(false) {
+            sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
         }
     }
 
@@ -172,15 +169,12 @@ impl OrphanReaperPool {
 static CLI_ORPHAN_REAPER: LazyLock<Arc<OrphanReaperPool>> =
     LazyLock::new(|| Arc::new(OrphanReaperPool::new()));
 
-fn adopt_orphan_with_spawner<Clk, F>(
+fn adopt_orphan_with_spawner(
     pool: &Arc<OrphanReaperPool>,
     handle: Box<dyn OrphanStopHandle>,
-    clock: Clk,
-    spawn_worker: F,
-) where
-    Clk: ClockPort + Send + 'static,
-    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
-{
+    sleep: fn(Duration),
+    spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+) {
     let should_spawn = {
         let mut guard = pool.lock_queue();
         guard.pending.push_back(handle);
@@ -196,15 +190,13 @@ fn adopt_orphan_with_spawner<Clk, F>(
     }
     let worker_pool = Arc::clone(pool);
     let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        worker_pool.run_worker_loop(&clock);
+        worker_pool.run_worker_loop(sleep);
     });
     if spawn_worker(task).is_err() {
         // Retain ownership of every still-unconfirmed handle in the shared
         // pool rather than dropping it when thread creation fails, and reset
         // `worker_running` so a subsequent adoption spawns the reaper.
-        let _ = pool.sweep_pending_nonblocking();
-        let mut guard = pool.lock_queue();
-        guard.worker_running = false;
+        let _ = pool.sweep_pending_nonblocking(true);
     }
 }
 
