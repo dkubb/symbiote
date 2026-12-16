@@ -841,4 +841,42 @@ mod extract_cli_assistant_text {
             Ok("fresh-turn-2".to_owned())
         );
     }
+
+    #[test]
+    fn covers_provider_serde_errors_and_gateway_negative_branches() {
+        assert!(serde_json::from_str::<CliArg>("123").is_err());
+        assert!(serde_json::from_str::<ExtraCliArgs>("123").is_err());
+        assert!(serde_json::from_str::<CliProviderKind>("123").is_err());
+        assert!(serde_json::from_str::<CliExecutionMode>("123").is_err());
+
+        // Direct provider object missing context_delta -> unrecognized receipt.
+        assert!(matches!(
+            extract_cli_assistant_text(CliProviderKind::Agy, r#"{"outcome":1}"#),
+            Err(CliGatewayError::MalformedProviderOutput(_))
+        ));
+        // Agy receipt with null structured_output falls through to response.
+        assert_eq!(
+            extract_cli_assistant_text(
+                CliProviderKind::Agy,
+                r#"{"status":"SUCCESS","structured_output":null,"response":"fallback-text"}"#,
+            ),
+            Ok("fallback-text".to_owned())
+        );
+        // Agy receipt with non-string response fails with MissingAssistantText.
+        assert_eq!(
+            extract_cli_assistant_text(
+                CliProviderKind::Agy,
+                r#"{"status":"SUCCESS","response":123}"#,
+            ),
+            Err(CliGatewayError::MissingAssistantText)
+        );
+        // Codex item.completed with non-object item and agent_message with non-string text are ignored.
+        assert_eq!(
+            extract_cli_assistant_text(
+                CliProviderKind::Codex,
+                "{\"type\":\"item.completed\",\"item\":123}\n{\"type\":\"agent_message\",\"text\":456}\n{\"type\":\"turn.completed\"}"
+            ),
+            Err(CliGatewayError::MissingAssistantText)
+        );
+    }
 }

@@ -753,4 +753,32 @@ mod cgroup_v2_leaf {
             assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
         }
     }
+
+    #[test]
+    fn covers_verin_serde_errors_and_leaf_ord_state_tiebreaker() {
+        use super::super::{RawCgroupLeafName, RawCgroupV2Root};
+
+        assert!(serde_json::from_str::<RawCgroupV2Root>("\"/sys/fs/cgroup\"").is_ok());
+        assert!(serde_json::from_str::<RawCgroupV2Root>("123").is_err());
+        assert!(serde_json::from_str::<RawCgroupLeafName>("\"leaf-1\"").is_ok());
+        assert!(serde_json::from_str::<RawCgroupLeafName>("123").is_err());
+        assert!(serde_json::from_str::<CgroupV2Root>("123").is_err());
+        assert!(serde_json::from_str::<CgroupLeafName>("123").is_err());
+        assert!(serde_json::from_str::<CgroupControlFile>("123").is_err());
+        assert!(serde_json::from_str::<CgroupProcsState>("123").is_err());
+        assert!(serde_json::from_str::<CgroupLeafState>("123").is_err());
+
+        let checked = sample_root_and_leaf().zip(NonZeroU32::new(42)).map(|((root, name), pid)| {
+            let fs1 = MockCgroupV2Fs::new_ready();
+            let fs2 = MockCgroupV2Fs::new_ready();
+            if let (Ok(leaf_prepared), Ok(mut leaf_attached)) =
+                (CgroupV2Leaf::prepare(&root, &name, fs1), CgroupV2Leaf::prepare(&root, &name, fs2))
+            {
+                assert_eq!(leaf_attached.attach_pid(pid), Ok(()));
+                assert_eq!(leaf_prepared.leaf_dir(), leaf_attached.leaf_dir());
+                assert!(leaf_prepared < leaf_attached);
+            }
+        });
+        assert_eq!(checked, Some(()));
+    }
 }

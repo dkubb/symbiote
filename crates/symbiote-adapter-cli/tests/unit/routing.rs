@@ -289,3 +289,16 @@ mod render_routed_job_prompt {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod unrouted_job_policy {
+    use super::*;
+
+    #[test]
+    fn rejects_non_string_deserialization() {
+        assert_eq!(
+            serde_json::from_str::<UnroutedJobPolicy>("\"fail-closed\"").ok(),
+            Some(UnroutedJobPolicy::FailClosed)
+        );
+        assert!(serde_json::from_str::<UnroutedJobPolicy>("123").is_err());
+    }
+}
