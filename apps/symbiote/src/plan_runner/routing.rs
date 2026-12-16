@@ -110,16 +110,13 @@ pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), Proces
 
 fn verify_and_deduct_budget_dyn(
     clock: &dyn symbiote_runtime::ClockPort,
+    started_at: symbiote_runtime::MonotonicInstant,
     ceiling: Option<CliTimeoutSecs>,
     spec: &CommandSpec,
     timeout: Option<CliTimeoutSecs>,
     budget_ms: Option<u64>,
 ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
     let limit = shortest_pinned_limit(timeout, ceiling, budget_ms);
-    if let Some((limit_secs, 0)) = limit {
-        return Err(ProcessError::TimedOut { timeout: limit_secs });
-    }
-    let started_at = clock.now();
     verify_pinned_working_dir(spec)?;
     match limit {
         Some((limit_secs, limit_ms)) => {
@@ -136,6 +133,7 @@ fn verify_and_deduct_budget_dyn(
 
 fn verify_and_deduct_required_budget_dyn(
     clock: &dyn symbiote_runtime::ClockPort,
+    started_at: symbiote_runtime::MonotonicInstant,
     ceiling: Option<CliTimeoutSecs>,
     spec: &CommandSpec,
     timeout: CliTimeoutSecs,
@@ -143,10 +141,6 @@ fn verify_and_deduct_required_budget_dyn(
 ) -> Result<(CliTimeoutSecs, u64), ProcessError> {
     let limit_secs = ceiling.map_or(timeout, |cap| timeout.min(cap));
     let limit_ms = budget_ms.map_or(limit_secs.as_millis(), |ms| limit_secs.as_millis().min(ms));
-    if limit_ms == 0 {
-        return Err(ProcessError::TimedOut { timeout: limit_secs });
-    }
-    let started_at = clock.now();
     verify_pinned_working_dir(spec)?;
     let elapsed_ms = clock.now().saturating_duration_since(started_at);
     let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
@@ -163,9 +157,32 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
-        verify_and_deduct_budget_dyn(
+        if budget_ms == Some(0) {
+            let limit_secs = shortest_pinned_limit(timeout, self.inner.max_timeout(), Some(0))
+                .map_or(CliTimeoutSecs::DEFAULT, |(secs, _)| secs);
+            return Err(ProcessError::TimedOut { timeout: limit_secs });
+        }
+        let started_at = self.clock.now();
+        let ceiling = self.inner.max_timeout();
+        verify_and_deduct_budget_dyn(&self.clock, started_at, ceiling, spec, timeout, budget_ms)
+    }
+
+    fn verify_and_deduct_required_budget(
+        &self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: Option<u64>,
+    ) -> Result<(CliTimeoutSecs, u64), ProcessError> {
+        if budget_ms == Some(0) {
+            let limit_secs = self.inner.max_timeout().map_or(timeout, |cap| timeout.min(cap));
+            return Err(ProcessError::TimedOut { timeout: limit_secs });
+        }
+        let started_at = self.clock.now();
+        let ceiling = self.inner.max_timeout();
+        verify_and_deduct_required_budget_dyn(
             &self.clock,
-            self.inner.max_timeout(),
+            started_at,
+            ceiling,
             spec,
             timeout,
             budget_ms,
@@ -194,13 +211,7 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        let (limit, remaining_ms) = verify_and_deduct_required_budget_dyn(
-            &self.clock,
-            self.inner.max_timeout(),
-            spec,
-            timeout,
-            None,
-        )?;
+        let (limit, remaining_ms) = self.verify_and_deduct_required_budget(spec, timeout, None)?;
         self.inner.spawn_with_budget(spec, limit, remaining_ms)
     }
 
@@ -210,13 +221,8 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        let (limit, remaining_ms) = verify_and_deduct_required_budget_dyn(
-            &self.clock,
-            self.inner.max_timeout(),
-            spec,
-            timeout,
-            Some(budget_ms),
-        )?;
+        let (limit, remaining_ms) =
+            self.verify_and_deduct_required_budget(spec, timeout, Some(budget_ms))?;
         self.inner.spawn_with_budget(spec, limit, remaining_ms)
     }
 
@@ -226,15 +232,10 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let (limit, remaining_ms) = verify_and_deduct_budget_dyn(
-            &self.clock,
-            self.inner.max_timeout(),
-            spec,
-            timeout,
-            budget_ms,
-        )
-        .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
-        .unzip();
+        let (limit, remaining_ms) = self
+            .verify_and_deduct_budget(spec, timeout, budget_ms)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
+            .unzip();
         self.inner.spawn_with_stop_handle(spec, limit, remaining_ms)
     }
 
@@ -245,15 +246,10 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let (limit, remaining_ms) = verify_and_deduct_budget_dyn(
-            &self.clock,
-            self.inner.max_timeout(),
-            spec,
-            timeout,
-            budget_ms,
-        )
-        .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
-        .unzip();
+        let (limit, remaining_ms) = self
+            .verify_and_deduct_budget(spec, timeout, budget_ms)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
+            .unzip();
         self.inner.spawn_with_env_policy(spec, env_policy, limit, remaining_ms)
     }
 }

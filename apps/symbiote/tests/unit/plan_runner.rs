@@ -1042,6 +1042,116 @@ mod execute_plan_with_spawner_and_clock {
         assert_eq!(checked, Some(()));
     }
 
+    struct NoopAnchoredHandle;
+    impl symbiote_adapter_cli::SpawnedProcess for NoopAnchoredHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct AdvancingMaxTimeoutSpawner {
+        clock: Arc<symbiote_runtime::ManualClock>,
+        advance_ms: u64,
+        ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+        observed_budgets: Vec<Option<u64>>,
+    }
+
+    impl ProcessSpawner for AdvancingMaxTimeoutSpawner {
+        type Handle = NoopAnchoredHandle;
+        fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+            let _ = self.clock.advance_millis(self.advance_ms);
+            self.ceiling
+        }
+        fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.observed_budgets.push(None);
+            Ok(NoopAnchoredHandle)
+        }
+        fn spawn_with_budget(
+            &mut self,
+            _: &CommandSpec,
+            _: symbiote_adapter_cli::CliTimeoutSecs,
+            budget_ms: u64,
+        ) -> Result<Self::Handle, ProcessError> {
+            self.observed_budgets.push(Some(budget_ms));
+            Ok(NoopAnchoredHandle)
+        }
+        fn spawn_with_stop_handle(
+            &mut self,
+            _: &CommandSpec,
+            _: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+            self.observed_budgets.push(budget_ms);
+            Ok(NoopAnchoredHandle)
+        }
+        fn spawn_with_env_policy(
+            &mut self,
+            _: &CommandSpec,
+            _: &symbiote_adapter_cli::ChildEnvPolicy,
+            _: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+            self.observed_budgets.push(budget_ms);
+            Ok(NoopAnchoredHandle)
+        }
+    }
+
+    #[test]
+    fn anchors_pinned_worktree_spawner_clock_before_inner_max_timeout() {
+        use symbiote_adapter_cli::{
+            ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandStdin, ProcessFailure, ProgramName,
+            WorkingDir,
+        };
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("routing-anchor").ok()?;
+            let canon_dir = fs::canonicalize(&tmp.path).ok()?;
+            let spec = CommandSpec {
+                program: ProgramName::try_new("echo".to_owned()).ok()?,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: WorkingDir::try_new(canon_dir.to_str()?.to_owned()).ok(),
+            };
+            let two = CliTimeoutSecs::const_new::<2>();
+            let clock = Arc::new(symbiote_runtime::ManualClock::new());
+            let mut spawner = super::super::PinnedWorktreeSpawner::new(
+                AdvancingMaxTimeoutSpawner {
+                    clock: Arc::clone(&clock),
+                    advance_ms: 400,
+                    ceiling: Some(two),
+                    observed_budgets: Vec::new(),
+                },
+                Arc::clone(&clock),
+            );
+            let policy = ChildEnvPolicy::minimal();
+            assert!(spawner.spawn(&spec).is_ok());
+            assert!(spawner.spawn_with_timeout(&spec, two).is_ok());
+            assert!(spawner.spawn_with_budget(&spec, two, 1_000).is_ok());
+            assert!(spawner.spawn_with_stop_handle(&spec, Some(two), Some(1_000)).is_ok());
+            assert!(spawner.spawn_with_env_policy(&spec, &policy, Some(two), Some(1_000)).is_ok());
+            assert_eq!(
+                spawner.inner.observed_budgets,
+                vec![Some(1_600), Some(1_600), Some(600), Some(600), Some(600)]
+            );
+            spawner.inner.advance_ms = 1_000;
+            spawner.inner.observed_budgets.clear();
+            assert!(matches!(
+                spawner.spawn_with_budget(&spec, two, 1_000),
+                Err(ProcessError::TimedOut { timeout }) if timeout == two
+            ));
+            assert!(matches!(
+                spawner.spawn_with_stop_handle(&spec, Some(two), Some(1_000)),
+                Err(ProcessFailure::Terminal(ProcessError::TimedOut { timeout })) if timeout == two
+            ));
+            assert_eq!(spawner.inner.observed_budgets, Vec::new());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn validates_working_dir_prompt_and_router_bounds() {
         use symbiote_adapter_cli::{
