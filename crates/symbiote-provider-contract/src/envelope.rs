@@ -442,7 +442,7 @@ const fn json_error_category_label(category: serde_json::error::Category) -> &'s
 #[must_use]
 pub fn serde_json_error_summary(err: &serde_json::Error) -> String {
     let class = json_error_category_label(err.classify());
-    if err.line() == 0 && err.column() == 0 {
+    if err.line() == 0 {
         format!("json {class} error")
     } else {
         format!("json {class} error at line {} column {}", err.line(), err.column())
@@ -459,25 +459,25 @@ impl core::error::Error for ParseError {}
 #[must_use]
 pub fn provider_response_json_schema() -> serde_json::Value {
     let mut root = schemars::schema_for!(ProviderResponseDto);
-    let mut pattern_schema = pattern_json_schema::<CapabilityId, GuardTag>().to_value();
+    let mut pattern_schema = pattern_json_schema::<CapabilityId, GuardTag>();
 
     let root_obj = root.ensure_object();
-    let pattern_defs: Vec<(String, serde_json::Value)> = pattern_schema
+    let pattern_obj = pattern_schema.ensure_object();
+    let pattern_defs: Vec<(String, serde_json::Value)> = pattern_obj
         .get("$defs")
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    if let Some(pattern_obj) = pattern_schema.as_object_mut() {
-        drop(pattern_obj.remove("$defs"));
-        drop(pattern_obj.remove("$schema"));
-    }
+    drop(pattern_obj.remove("$defs"));
+    drop(pattern_obj.remove("$schema"));
+    let pattern_value = pattern_schema.to_value();
     let _ = root_obj.get_mut("$defs").and_then(serde_json::Value::as_object_mut).map(|defs_obj| {
         for (name, def_schema) in &pattern_defs {
             let _entry = defs_obj.entry(name.clone()).or_insert(def_schema.clone());
         }
-        drop(defs_obj.insert("Pattern".to_owned(), pattern_schema));
+        drop(defs_obj.insert("Pattern".to_owned(), pattern_value));
     });
 
     root.to_value()
