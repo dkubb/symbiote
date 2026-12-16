@@ -322,6 +322,71 @@ mod file_event_log_store {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn fails_closed_when_poisoned_or_exceeding_max_line_bytes() {
+                use super::super::super::super::locking::LockedFile;
+
+                let checked = (|| -> Option<()> {
+                    let base = TempSessionDir::new("event-cursor-edges").ok()?;
+                    let poison_dir = base.path().join("poison-event");
+                    let mut ev_store = FileEventLogStore::open(&poison_dir).ok()?;
+                    let ro_ev = File::open(poison_dir.join(EVENT_LOG_FILE_NAME)).ok()?;
+                    ev_store.file = LockedFile(ro_ev);
+                    assert!(
+                        ev_store
+                            .append_with_op(4, |f| {
+                                use std::io::Write as _;
+                                f.write_all(b"fail")
+                            })
+                            .is_err()
+                    );
+                    assert!(ev_store.is_poisoned());
+                    assert!(
+                        ev_store
+                            .persist_job_report_cursor(
+                                JobId::const_new::<1>(),
+                                JobReportSeq::const_new::<2>(),
+                            )
+                            .is_err()
+                    );
+
+                    let tiny_dir = base.path().join("tiny-cursor");
+                    let mut tiny_ev = FileEventLogStore::open(&tiny_dir).ok()?;
+                    tiny_ev.max_line_bytes = 8;
+                    assert!(matches!(
+                        tiny_ev.persist_job_report_cursor(
+                            JobId::const_new::<1>(),
+                            JobReportSeq::const_new::<2>(),
+                        ),
+                        Err(StoreError::RecordTooLarge { limit: 8, .. })
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod persist_rejected {
+            use super::super::super::super::wire::encode_rejected_line_bounded;
+            use super::*;
+
+            #[test]
+            fn handles_empty_reason_overflow_and_multibyte_utf8_truncation_boundary() {
+                let checked = EventId::try_new(1, 1).ok().map(|id| {
+                    assert!(matches!(
+                        encode_rejected_line_bounded(id, "", None, 10),
+                        Err(StoreError::RecordTooLarge { limit: 10, .. })
+                    ));
+
+                    let (_, empty_line) =
+                        encode_rejected_line_bounded(id, "", None, 1024).unwrap_or_default();
+                    let tight_limit = empty_line.len() + 2;
+                    let res = encode_rejected_line_bounded(id, "🦀🦀🦀", None, tight_limit);
+                    assert!(matches!(res, Ok((ref reason, _)) if reason.is_empty()));
+                });
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 
@@ -1392,6 +1457,160 @@ mod file_event_log_store {
                 "expected fail-closed Backend error at rejected cap, got {res:?}"
             );
             assert_eq!(store.accepted(), []);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    mod load_snapshot_readonly_with_health {
+        use super::*;
+
+        #[test]
+        fn fails_closed_when_session_directory_does_not_exist() {
+            let checked = (|| -> Option<()> {
+                let base = TempSessionDir::new("event-ro-absent").ok()?;
+                let absent = base.path().join("absent-dir");
+                assert!(FileEventLogStore::load_snapshot_readonly_with_health(&absent).is_err());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    #[test]
+    fn locking_and_torn_tail_helpers_fail_closed_on_missing_stale_and_readonly_targets() {
+        use super::super::locking::{
+            CreateLockedError, LockedFile, collect_missing_dir_chain, ensure_dir_durable_with,
+            hard_link_path, remove_path,
+        };
+        use super::super::platform::DirAnchor;
+        use super::super::truncate_torn_log_tail;
+
+        let checked = (|| -> Option<()> {
+            let base = TempSessionDir::new("locking-edges").ok()?;
+            fs::create_dir_all(base.path()).ok()?;
+
+            // truncate_torn_log_tail fails on a read-only File handle.
+            let ro_path = base.path().join("ro.jsonl");
+            fs::write(&ro_path, b"partial").ok()?;
+            let mut ro_file = File::open(&ro_path).ok()?;
+            assert!(truncate_torn_log_tail(&mut ro_file, 0, "truncate test", &ro_path).is_err());
+
+            // Single relative nonexistent component falls back to "." existing parent.
+            let rel = PathBuf::from(format!("symbiote-nonexistent-rel-dir-{}", std::process::id()));
+            let (missing, parent) = collect_missing_dir_chain(&rel);
+            assert_eq!(missing, vec![rel]);
+            assert_eq!(parent, PathBuf::from("."));
+
+            // ensure_dir_durable_with propagates sync failure on newly created child dir.
+            let child = base.path().join("sub");
+            let err = ensure_dir_durable_with(&child, "create test dir", |p| {
+                if p == child {
+                    return Err(StoreError::Backend("child sync fail".to_owned()));
+                }
+                Ok(())
+            });
+            assert!(matches!(
+                err,
+                Err(StoreError::Backend(ref m)) if m.contains("child sync fail")
+            ));
+
+            // Missing parent directory fails DirAnchor::open across locking entry points.
+            let missing_dir = base.path().join("no-such-dir");
+            let missing_file = missing_dir.join("event_log.jsonl");
+            assert!(
+                LockedFile::try_open_existing_locked_with_hook(&missing_file, "open", || {})
+                    .is_err()
+            );
+            assert!(
+                LockedFile::create_new_locked_result_with_ops(
+                    &missing_file,
+                    "create",
+                    |_| {},
+                    LockedFile::lock_ref,
+                    hard_link_path,
+                    remove_path,
+                )
+                .is_err()
+            );
+            assert!(LockedFile::open_or_create_locked(&missing_file, "open").is_err());
+
+            // Pre-open stale DirAnchor fails ensure_matches inside try_open_existing_locked_in_dir.
+            let stale_dir = base.path().join("stale-dir");
+            let stale_moved = base.path().join("stale-moved");
+            fs::create_dir_all(&stale_dir).ok()?;
+            let stale_anchor = DirAnchor::open(&stale_dir).ok()?;
+            fs::rename(&stale_dir, &stale_moved).ok()?;
+            fs::create_dir_all(&stale_dir).ok()?;
+            assert!(
+                LockedFile::try_open_existing_locked_in_dir_with_hook(
+                    &stale_anchor,
+                    &stale_dir,
+                    &stale_dir.join("event_log.jsonl"),
+                    "open",
+                    &mut || {},
+                )
+                .is_err()
+            );
+
+            // Directory replaced during before_lock fails post-lock dir_anchor.ensure_matches.
+            let raced_dir = base.path().join("raced-dir");
+            let raced_moved = base.path().join("raced-moved");
+            fs::create_dir_all(&raced_dir).ok()?;
+            let raced_file = raced_dir.join("event_log.jsonl");
+            fs::write(&raced_file, b"").ok()?;
+            assert!(
+                LockedFile::try_open_existing_locked_with_hook(&raced_file, "open", || {
+                    drop(fs::rename(&raced_dir, &raced_moved));
+                    drop(fs::create_dir_all(&raced_dir));
+                })
+                .is_err()
+            );
+
+            // Directory replaced when hard_link returns AlreadyExists fails closed as Fatal.
+            let link_dir = base.path().join("link-dir");
+            let link_moved = base.path().join("link-moved");
+            fs::create_dir_all(&link_dir).ok()?;
+            let link_file = link_dir.join("event_log.jsonl");
+            let link_err = LockedFile::create_new_locked_result_with_ops(
+                &link_file,
+                "create",
+                |_| {},
+                LockedFile::lock_ref,
+                |_src, _dst| {
+                    drop(fs::rename(&link_dir, &link_moved));
+                    drop(fs::create_dir_all(&link_dir));
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"))
+                },
+                remove_path,
+            );
+            assert!(matches!(link_err, Err(CreateLockedError::Fatal(_))));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_directory_fails_closed_on_create_and_guarded_session_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::super::locking::LockedFile;
+
+        let checked = (|| -> Option<()> {
+            let base = TempSessionDir::new("locking-ro-dir").ok()?;
+            let ro_dir = base.path().join("readonly-dir");
+            fs::create_dir_all(&ro_dir).ok()?;
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).ok()?;
+            let create_res =
+                LockedFile::create_new_locked(&ro_dir.join("event_log.jsonl"), "create");
+            let pair_res = SessionPersistence::open_readonly(&ro_dir)
+                .ok()?
+                .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()));
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(create_res.is_err());
+            assert!(pair_res.is_err());
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -3317,6 +3536,52 @@ mod file_context_log {
         use super::*;
 
         #[test]
+        fn context_log_line_decoder_rejects_malformed_shapes_and_invalid_field_types() {
+            use super::super::super::wire::ContextLogLine;
+
+            assert!(serde_json::from_str::<ContextLogLine<String>>(r#"{"kind":123}"#).is_err());
+            assert!(serde_json::from_str::<ContextLogLine<String>>(r"[1,2]").is_err());
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(r#"{"kind":"entry",123:1}"#)
+                    .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(
+                    r#"{"kind":"entry","id":"bad","context":[]}"#,
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(
+                    r#"{"kind":"entry","id":1,"context":"bad"}"#,
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(
+                    r#"{"kind":"watermark","next_id":"bad"}"#,
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(
+                    r#"{"kind":"entry","id":1,"context":[],"extra":true}"#,
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(
+                    r#"{"kind":"watermark","next_id":1,"extra":true}"#,
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<ContextLogLine<String>>(r#"{"kind":"unknown"}"#).is_err()
+            );
+            assert!(serde_json::from_str::<ContextLogLine<String>>(r#"{"id":1}"#).is_err());
+        }
+
+        #[test]
         fn opens_replays_truncates_torn_tail_and_rejects_lock_contention() {
             let checked = (|| -> Option<()> {
                 let dir = TempSessionDir::new("context-open-isolated").ok()?;
@@ -4017,6 +4282,135 @@ mod file_context_log {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    mod load_readonly_with_health {
+        use super::*;
+
+        #[test]
+        fn fails_closed_on_missing_directory_and_unreadable_context_log() {
+            let checked = (|| -> Option<()> {
+                let base = TempSessionDir::new("ctx-ro-edges").ok()?;
+                let absent = base.path().join("absent-dir");
+                assert!(FileContextLog::<String>::load_readonly_with_health(&absent).is_err());
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+
+                    let ctx_dir = base.path().join("unreadable-ctx-file");
+                    fs::create_dir_all(&ctx_dir).ok()?;
+                    let ctx_file = ctx_dir.join(CONTEXT_LOG_FILE_NAME);
+                    fs::write(&ctx_file, b"").ok()?;
+                    fs::set_permissions(&ctx_file, fs::Permissions::from_mode(0o000)).ok()?;
+                    let ro_res = FileContextLog::<String>::load_readonly_with_health(&ctx_dir);
+                    fs::set_permissions(&ctx_file, fs::Permissions::from_mode(0o600)).ok()?;
+                    assert!(ro_res.is_err());
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod context_store_sink {
+        use super::*;
+
+        mod persist_context {
+            use super::*;
+
+            #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+            struct UnreadableContextItem(String);
+
+            impl symbiote_context::ContextItemBytes for UnreadableContextItem {
+                fn context_item_bytes(&self) -> usize {
+                    self.0.len()
+                }
+            }
+
+            impl<'de> serde::Deserialize<'de> for UnreadableContextItem {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    _deserializer: D,
+                ) -> Result<Self, D::Error> {
+                    Err(serde::de::Error::custom("intentionally unreadable context item"))
+                }
+            }
+
+            #[test]
+            fn fails_closed_when_serialized_item_cannot_round_trip_through_decoder() {
+                let checked = (|| -> Option<()> {
+                    let base = TempSessionDir::new("ctx-unreadable-item").ok()?;
+                    let (mut log, _) =
+                        FileContextLog::<UnreadableContextItem>::open(base.path()).ok()?;
+                    let ctx =
+                        Context::try_new(vec![UnreadableContextItem("opaque".to_owned())]).ok()?;
+                    assert!(matches!(
+                        log.persist_context(ContextId::const_new::<1>(), &ctx),
+                        Err(StoreError::InvalidRecord(ref msg))
+                            if msg.contains("not readable by context log decoder")
+                    ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod ensure_persisted {
+            use super::super::super::super::locking::LockedFile;
+            use super::*;
+
+            #[test]
+            fn fails_closed_when_context_log_is_poisoned() {
+                let checked = (|| -> Option<()> {
+                    let base = TempSessionDir::new("ctx-poison-ensure").ok()?;
+                    let (mut ctx_log, _) = FileContextLog::<String>::open(base.path()).ok()?;
+                    let ro_ctx = File::open(base.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
+                    ctx_log.file = LockedFile(ro_ctx);
+                    assert!(
+                        ctx_log
+                            .append_with_op(4, |f| {
+                                use std::io::Write as _;
+                                f.write_all(b"fail")
+                            })
+                            .is_err()
+                    );
+                    assert!(
+                        ctx_log
+                            .ensure_persisted(ContextId::const_new::<1>(), &Context::empty())
+                            .is_err()
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+}
+
+mod durable_context_store {
+    use super::*;
+
+    mod open {
+        use super::*;
+
+        #[test]
+        fn fails_closed_when_target_path_is_a_regular_file() {
+            let checked = (|| -> Option<()> {
+                let base = TempSessionDir::new("durable-ctx-file-target").ok()?;
+                fs::create_dir_all(base.path()).ok()?;
+                let file_target = base.path().join("regular-file");
+                fs::write(&file_target, b"x").ok()?;
+                assert!(DurableContextStore::<String>::open(&file_target).is_err());
+                let bad_persistence = SessionPersistence { dir: file_target.clone() };
+                assert!(
+                    bad_persistence
+                        .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
+                        .is_err()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 

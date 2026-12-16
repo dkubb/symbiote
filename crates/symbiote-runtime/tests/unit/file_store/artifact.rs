@@ -108,13 +108,131 @@ mod file_artifact_store {
                 ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
             );
 
-            // A directory occupying an artifact digest path reports Invalid.
-            let dir_digest = ArtifactDigest::from_bytes(b"dir-occupying-slot").ok()?;
+            // A directory occupying an artifact digest path reports Invalid on get and Backend on put.
+            let dir_digest = ArtifactDigest::from_bytes(b"dir-slot").ok()?;
             fs::create_dir(store.artifact_path(&dir_digest)).ok()?;
             assert_eq!(
                 store.get(&dir_digest),
                 ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
             );
+            assert!(matches!(
+                store.put(b"dir-slot"),
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("unreadable or invalid")
+            ));
+
+            // Opening against a regular file fails ensure_session_dir.
+            let file_root = dir.path.join("not-a-dir");
+            fs::write(&file_root, b"x").ok()?;
+            assert!(FileArtifactStore::open(&file_root).is_err());
+
+            // Replacing an open store's root directory with a file causes put to fail closed.
+            let mut doomed = FileArtifactStore::open(dir.path.join("doomed-root")).ok()?;
+            fs::remove_dir_all(doomed.dir()).ok()?;
+            fs::write(doomed.dir(), b"blocker").ok()?;
+            assert!(matches!(doomed.put(b"payload"), Err(ArtifactStoreError::Backend(_))));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn publish_temp_artifact_with_cleans_up_on_write_rename_and_sync_errors() {
+        use std::fs::OpenOptions;
+        use std::io;
+
+        let dir = TempDir::new("publish-errors");
+        let checked = (|| -> Option<()> {
+            fs::create_dir_all(&dir.path).ok()?;
+            let target = dir.path.join("target-blob");
+
+            // 1. Write/sync failure unlinks temp file and returns Backend.
+            let tmp_write = dir.path.join(".tmp-write-fail");
+            let file_write =
+                OpenOptions::new().write(true).create_new(true).open(&tmp_write).ok()?;
+            let write_err = FileArtifactStore::publish_temp_artifact_with(
+                file_write,
+                &tmp_write,
+                &target,
+                &dir.path,
+                b"abc",
+                &mut |_f, _b| Err(io::Error::other("simulated write failure")),
+                &mut |src, dst| fs::rename(src, dst),
+                &mut |_d| Ok(()),
+            );
+            assert!(matches!(
+                write_err,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("failed to write temp artifact")
+            ));
+            assert!(!tmp_write.exists());
+
+            // 2. Rename failure unlinks temp file and returns Backend.
+            let tmp_rename = dir.path.join(".tmp-rename-fail");
+            let file_rename =
+                OpenOptions::new().write(true).create_new(true).open(&tmp_rename).ok()?;
+            let rename_err = FileArtifactStore::publish_temp_artifact_with(
+                file_rename,
+                &tmp_rename,
+                &target,
+                &dir.path,
+                b"abc",
+                &mut |_f, _b| Ok(()),
+                &mut |_src, _dst| Err(io::Error::other("simulated rename failure")),
+                &mut |_d| Ok(()),
+            );
+            assert!(matches!(
+                rename_err,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("failed to publish artifact")
+            ));
+            assert!(!tmp_rename.exists());
+
+            // 3. Directory sync failure propagates Backend error.
+            let tmp_sync = dir.path.join(".tmp-sync-fail");
+            let file_sync = OpenOptions::new().write(true).create_new(true).open(&tmp_sync).ok()?;
+            let sync_err = FileArtifactStore::publish_temp_artifact_with(
+                file_sync,
+                &tmp_sync,
+                &target,
+                &dir.path,
+                b"abc",
+                &mut |_f, _b| Ok(()),
+                &mut |src, dst| fs::rename(src, dst),
+                &mut |_d| Err(crate::event_store::StoreError::Backend("sync fail".to_owned())),
+            );
+            assert!(matches!(
+                sync_err,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("sync fail")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_transiently_unavailable_for_unreadable_file_and_fails_put_in_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("unix-perms");
+        let checked = (|| -> Option<()> {
+            let mut store = FileArtifactStore::open(&dir.path).ok()?;
+            let digest = store.put(b"secret").ok()?;
+            let blob_path = store.artifact_path(&digest);
+
+            // Chmod 0o000 triggers PermissionDenied (!= NotFound) -> TransientlyUnavailable.
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o000)).ok()?;
+            let lookup = store.get(&digest);
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).ok()?;
+            assert_eq!(lookup, ArtifactLookup::Unavailable(ArtifactStatus::TransientlyUnavailable));
+
+            // Read-only directory triggers temp file creation error on put.
+            fs::set_permissions(&dir.path, fs::Permissions::from_mode(0o500)).ok()?;
+            let put_res = store.put(b"new-blob-fails-create");
+            fs::set_permissions(&dir.path, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(matches!(
+                put_res,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("failed to create temp artifact")
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));
