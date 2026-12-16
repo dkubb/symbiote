@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod commit_msg;
 mod coverage;
 mod domain;
 mod dst_cov;
@@ -62,6 +63,9 @@ enum TaskCommand {
     /// Verify AST hygiene, layer isolation, and TCB manifest.
     #[verin(wire = "verify")]
     Verify,
+    /// Validate commit subjects and `Task:` trailers in a git revision range.
+    #[verin(wire = "commit-msg")]
+    CommitMsg,
     /// Run Verus formal verification on Verus-enabled crates.
     #[verin(wire = "verus")]
     Verus,
@@ -129,6 +133,8 @@ fn print_usage() {
     for &variant in TaskCommand::members() {
         if variant == TaskCommand::Coverage {
             eprintln!("  coverage [--floor|--report-only]");
+        } else if variant == TaskCommand::CommitMsg {
+            eprintln!("  commit-msg [RANGE]");
         } else {
             eprintln!("  {}", variant.as_str());
         }
@@ -152,6 +158,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::Docs => runner::run_docs(repo_root),
         TaskCommand::DocBuild => runner::run_doc_build(repo_root),
         TaskCommand::Verify => run_verify(repo_root),
+        TaskCommand::CommitMsg => commit_msg::run(repo_root, extra_args),
         TaskCommand::Verus => verus_runner::run_verus(repo_root),
         TaskCommand::Coverage => coverage::run(repo_root, extra_args),
         TaskCommand::DstCov => dst_cov::run_dst_coverage(repo_root, extra_args),
@@ -167,6 +174,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
             runner::run_docs(repo_root)?;
             runner::run_doc_build(repo_root)?;
             run_verify(repo_root)?;
+            commit_msg::run(repo_root, &[])?;
             verus_runner::run_verus(repo_root)
         }
     }

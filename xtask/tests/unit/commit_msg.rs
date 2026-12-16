@@ -1,0 +1,257 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{
+    CommitRangeSpec, DEFAULT_COMMIT_MSG_BASELINE, parse_commit_range, run_with_baseline,
+    validate_commit_message,
+};
+use crate::domain::{AtomicCommitVerb, TaskId};
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct CommitTempDir {
+    path: PathBuf,
+}
+
+impl CommitTempDir {
+    fn new(label: &str) -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("symbiote-commit-msg-{label}-{pid}-{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!("failed to create `{}`: {err}", candidate.display()));
+                }
+            }
+        }
+        Err(format!("exhausted temp dir candidates for `{label}`"))
+    }
+
+    fn write(&self, rel: &str, content: &str) -> Result<(), String> {
+        let target = self.path.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+        }
+        fs::write(&target, content)
+            .map_err(|err| format!("failed to write `{}`: {err}", target.display()))
+    }
+}
+
+impl Drop for CommitTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to run git {args:?}: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git {args:?} failed with {}: {}", output.status, stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn run_git_ok(dir: &Path, args: &[&str]) -> Result<(), String> {
+    run_git(dir, args).map(|_| ())
+}
+
+fn sample_task_ids() -> Result<BTreeSet<TaskId>, String> {
+    let mut set = BTreeSet::new();
+    for raw in ["T-TASK-ONE", "T-TASK-TWO", "T-SDLC-SOP"] {
+        let id = TaskId::try_new(raw.to_owned()).map_err(|err| err.to_string())?;
+        set.insert(id);
+    }
+    Ok(set)
+}
+
+#[test]
+fn parses_default_and_explicit_commit_ranges_and_rejects_invalid_args() {
+    assert_eq!(parse_commit_range(&[]), Ok(CommitRangeSpec::DefaultSinceBaseline));
+    assert_eq!(
+        parse_commit_range(&["origin/main..HEAD".to_owned()]),
+        Ok(CommitRangeSpec::Explicit("origin/main..HEAD".to_owned()))
+    );
+    assert!(parse_commit_range(&["--unknown".to_owned()]).is_err());
+    assert!(parse_commit_range(&["   ".to_owned()]).is_err());
+    assert!(parse_commit_range(&["a..b".to_owned(), "c..d".to_owned()]).is_err());
+    assert_eq!(DEFAULT_COMMIT_MSG_BASELINE.len(), 40);
+    assert!(DEFAULT_COMMIT_MSG_BASELINE.starts_with("d766ad76"));
+}
+
+#[test]
+fn accepts_valid_atomic_subjects_task_trailers_and_optional_generated_by() -> Result<(), String> {
+    let ids = sample_task_ids()?;
+
+    for &verb in AtomicCommitVerb::members() {
+        let msg = format!("{} sample change\n\nTask: T-TASK-ONE\n", verb.as_str());
+        assert_eq!(
+            validate_commit_message("1234567890abcdef", &msg, &ids),
+            Ok(()),
+            "verb `{}` should be accepted",
+            verb.as_str()
+        );
+    }
+
+    let with_body_and_generated = "\
+Change recursive-ratchet.md to mark commit-msg gate active
+
+Update SDLC documentation to match active CI enforcement.
+
+Task: T-SDLC-SOP
+Generated-by: antigravity/gemini-3.1-pro
+Co-authored-by: Dan Kubb <dan.kubb@gmail.com>
+";
+    assert_eq!(validate_commit_message("abcdef0123456789", with_body_and_generated, &ids), Ok(()));
+
+    let multi_task = "\
+Add shared helper across two tasks
+
+Task: T-TASK-ONE
+Task: T-TASK-TWO
+";
+    assert_eq!(validate_commit_message("abcdef0123456789", multi_task, &ids), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_unknown_or_malformed_trailers_and_wip_or_non_atomic_subjects()
+-> Result<(), String> {
+    let ids = sample_task_ids()?;
+
+    for (label, msg, expected_fragment) in [
+        ("empty message", "", "empty commit message"),
+        ("wip uppercase", "[WIP] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
+        ("wip lowercase", "[wip] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
+        ("single word subject", "Add\n\nTask: T-TASK-ONE\n", "<Verb> <summary>"),
+        ("non-atomic verb", "Update parser\n\nTask: T-TASK-ONE\n", "atomic-changes"),
+        ("missing trailer block", "Add parser check\n", "missing a required `Task: <ID>`"),
+        (
+            "only generated-by trailer",
+            "Add parser check\n\nGenerated-by: antigravity\n",
+            "missing a required `Task: <ID>`",
+        ),
+        (
+            "task buried in body prose",
+            "Add parser check\n\nTask: T-TASK-ONE\n\nTrailing prose paragraph.\n",
+            "not a valid git trailer block",
+        ),
+        (
+            "unknown task ID",
+            "Add parser check\n\nTask: T-DOES-NOT-EXIST\n",
+            "unknown `Task: T-DOES-NOT-EXIST`",
+        ),
+        ("empty task value", "Add parser check\n\nTask:\n", "invalid `Task:` trailer value"),
+        (
+            "non-canonical task casing",
+            "Add parser check\n\ntask: T-TASK-ONE\n",
+            "non-canonical `task:`",
+        ),
+        (
+            "empty generated-by value",
+            "Add parser check\n\nTask: T-TASK-ONE\nGenerated-by:   \n",
+            "empty `Generated-by:`",
+        ),
+    ] {
+        let err = validate_commit_message("deadbeef01234567", msg, &ids)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail validation"))?;
+        assert!(
+            err.contains(expected_fragment),
+            "case `{label}` expected `{expected_fragment}`, got: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn validates_commit_ranges_after_baseline_ignores_merges_and_fails_on_bad_commits()
+-> Result<(), String> {
+    let dir = CommitTempDir::new("git-range")?;
+    run_git_ok(&dir.path, &["init", "--quiet"])?;
+    run_git_ok(&dir.path, &["config", "user.email", "test@example.com"])?;
+    run_git_ok(&dir.path, &["config", "user.name", "Test User"])?;
+
+    dir.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-TASK-ONE\n",
+            "  title: First task\n",
+            "  status: pending\n",
+            "- id: T-SDLC-SOP\n",
+            "  title: SDLC doc task\n",
+            "  status: pending\n",
+        ),
+    )?;
+    run_git_ok(&dir.path, &["add", "plan.yaml"])?;
+    // Pre-baseline commit intentionally lacks a `Task:` trailer and must NOT be rejected.
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Historical pre-gate commit"])?;
+    let baseline = run_git(&dir.path, &["rev-parse", "HEAD"])?;
+
+    // Empty range at baseline passes cleanly with 0 commits checked.
+    assert_eq!(run_with_baseline(&dir.path, &[], &baseline), Ok(0));
+
+    // Add a valid commit on a feature branch and merge it with `--no-ff` (no `Task:` on merge).
+    run_git_ok(&dir.path, &["checkout", "--quiet", "-b", "feature"])?;
+    dir.write("a.txt", "one\n")?;
+    run_git_ok(&dir.path, &["add", "a.txt"])?;
+    run_git_ok(
+        &dir.path,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "Add feature file",
+            "-m",
+            "Task: T-TASK-ONE\nGenerated-by: test-runner",
+        ],
+    )?;
+    run_git_ok(&dir.path, &["checkout", "--quiet", "-"])?;
+    run_git_ok(
+        &dir.path,
+        &["merge", "--quiet", "--no-ff", "feature", "-m", "Merge feature into main"],
+    )?;
+
+    // `--no-merges` skips the merge commit while verifying the feature commit.
+    assert_eq!(run_with_baseline(&dir.path, &[], &baseline), Ok(1));
+
+    // Unreachable baseline SHA fails closed with `fetch-depth: 0` guidance.
+    let unreachable_err =
+        run_with_baseline(&dir.path, &[], "0000000000000000000000000000000000000000")
+            .err()
+            .ok_or_else(|| "expected unreachable baseline SHA to fail".to_owned())?;
+    assert!(unreachable_err.contains("fetch-depth: 0"));
+
+    // Adding a commit without a `Task:` trailer fails both default baseline and explicit range.
+    dir.write("b.txt", "two\n")?;
+    run_git_ok(&dir.path, &["add", "b.txt"])?;
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Add file missing trailer"])?;
+
+    let missing_err = run_with_baseline(&dir.path, &[], &baseline)
+        .err()
+        .ok_or_else(|| "expected commit missing Task trailer to fail".to_owned())?;
+    assert!(missing_err.contains("missing a required `Task: <ID>`"));
+
+    let explicit_err = run_with_baseline(&dir.path, &["HEAD~1..HEAD".to_owned()], &baseline)
+        .err()
+        .ok_or_else(|| "expected explicit range check to fail".to_owned())?;
+    assert!(explicit_err.contains("missing a required `Task: <ID>`"));
+
+    Ok(())
+}

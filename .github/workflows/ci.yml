@@ -22,7 +22,7 @@ defaults:
 
 jobs:
   ci:
-    name: CI Gate (fmt, check, clippy, test, docs, doc-build, verify, verus)
+    name: CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)
     runs-on: ubuntu-24.04
     env:
       VERUS_Z3_PATH: ${{ github.workspace }}/.tools/verus-x86-linux/z3
@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
       - name: Verify GitHub Actions lockfile
         uses: github/gh-actions-lock@verify/v0.5.1
       - name: Install Rust 1.100.1 (rustfmt, clippy)

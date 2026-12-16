@@ -451,6 +451,40 @@ const _: () =
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AuditRuleId(String);
 
+/// Closed nine-verb `atomic-changes` commit subject verb set in canonical
+/// transformation-priority order.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AtomicCommitVerb {
+    /// Remove dead code, obsolete paths, or unused surfaces.
+    #[verin(wire = "Remove")]
+    Remove,
+    /// Fix a defect or failing invariant.
+    #[verin(wire = "Fix")]
+    Fix,
+    /// Move files, modules, or symbols without changing behavior.
+    #[verin(wire = "Move")]
+    Move,
+    /// Rename identifiers, files, or symbols without changing behavior.
+    #[verin(wire = "Rename")]
+    Rename,
+    /// Refactor internal structure without changing external behavior.
+    #[verin(wire = "Refactor")]
+    Refactor,
+    /// Change existing behavior, configuration, or contracts.
+    #[verin(wire = "Change")]
+    Change,
+    /// Add new behavior, types, checks, or documentation.
+    #[verin(wire = "Add")]
+    Add,
+    /// Upgrade a dependency or pinned toolchain version.
+    #[verin(wire = "Upgrade")]
+    Upgrade,
+    /// Downgrade a dependency or pinned toolchain version.
+    #[verin(wire = "Downgrade")]
+    Downgrade,
+}
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
