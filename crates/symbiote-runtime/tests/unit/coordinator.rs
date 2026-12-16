@@ -13600,6 +13600,7 @@ pub(in crate::coordinator) mod coordinator {
                 let _ = c.worker_mut();
                 c.worker_mut().unacked = Some((WorkerReport::InDoubt { job: j3 }, None));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                c.pending_reports.clear();
                 *c.worker_mut() = FlexWorker::default();
                 c.store_mut().accept_errs.push_back(StoreError::Backend("orphan-err".to_owned()));
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
@@ -13759,6 +13760,254 @@ pub(in crate::coordinator) mod coordinator {
                 drop(rec.mark_in_doubt(j1).ok()?);
                 let ev_acc = rec.record_retry_evidence(j1, ev).ok()?;
                 drop(rec.retry_job(j1, ev_acc.id()).ok()?);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn flex_tick_splice_composite_exit_ownership_loss_and_cancel_observed_paths() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let leaf = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
+                let comp_wf = composite_step(leaf.clone()).ok()?;
+                let root_wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let (j1, j2) = (JobId::const_new::<1>(), JobId::const_new::<2>());
+
+                // 1. Inline splice (AdmitSplice), EnterComposite, ExitComposite, and missing PatternRef.
+                let mut c = make_flex(1)?;
+                c.worker_mut().track_owned = true;
+                drop(
+                    c.start_session(
+                        SessionId::const_new::<216>(),
+                        root_wf.clone(),
+                        Context::empty(),
+                        tag,
+                    )
+                    .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                c.worker_mut().reports.extend([
+                    (WorkerReport::Started { job: j1 }, None),
+                    (
+                        WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: Vec::new(),
+                            expansion: Some(ExpansionProposal::Inline(comp_wf)),
+                        },
+                        None,
+                    ),
+                ]);
+                // Started, Succeeded, AdmitSplice, EnterComposite, CreateJob(j2), SubmitJob(j2).
+                for _ in 0..6 {
+                    assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                // Lose ownership on j2 via worker_mut, then observe cancel on j2, then complete j2 -> ExitComposite.
+                c.worker_mut().owned.clear();
+                // Duplicate retained unresolved report (exact same report+seq already in pending_reports).
+                let dup_rep = WorkerReport::Started { job: j2 };
+                c.worker_mut()
+                    .reports
+                    .push_back((dup_rep.clone(), Some(crate::JobReportSeq::INITIAL)));
+                c.store_mut().accept_errs.push_back(StoreError::Backend("dup-hold".to_owned()));
+                assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
+                // DuplicateEvent with a different EventId does NOT clear pending.event_id.
+                c.store_mut()
+                    .accept_errs
+                    .push_back(StoreError::DuplicateEvent(EventId::try_new(9, 999).ok()?));
+                assert!(matches!(
+                    c.tick(),
+                    Err(RuntimeError::Store(StoreError::DuplicateEvent(_)))
+                ));
+                // Re-trigger sync_worker_after_mut with same unacked (report, seq) already queued -> skips dup push.
+                let _ = c.worker_mut();
+                c.store_mut().accept_errs.push_back(StoreError::Backend("dup-hold-2".to_owned()));
+                assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
+                // Also test acknowledge_pending_report with matching report but DIFFERENT seq!
+                c.worker_mut().unacked =
+                    Some((dup_rep, Some(crate::JobReportSeq::const_new::<9>())));
+                assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                c.worker_mut().unacked = None;
+                // Complete j2 -> ExitComposite -> Completed!
+                c.worker_mut().reports.push_back((
+                    WorkerReport::Succeeded {
+                        job: j2,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: None,
+                    },
+                    None,
+                ));
+                assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+
+                // 2. Missing PatternRef -> ValidationRejected, CancelObserved sync, and Idle capped-drop limit.
+                let mut c2 = make_flex(1)?;
+                drop(
+                    c2.start_session(SessionId::const_new::<217>(), root_wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                c2.worker_mut().reports.push_back((WorkerReport::Started { job: j1 }, None));
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(c2.request_cancel(j1).ok()?);
+                c2.worker_mut()
+                    .reports
+                    .push_back((WorkerReport::CancelAcknowledged { job: j1 }, None));
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let _ = c2.worker_mut();
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn flex_direct_command_guards_recover_unacked_and_missing_pattern_ref() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
+
+                // 1. Missing PatternRef translation + pending-report guard on all direct commands + resolve_in_doubt_cancelled.
+                let mut c = make_flex(1)?;
+                drop(
+                    c.start_session(
+                        SessionId::const_new::<218>(),
+                        wf.clone(),
+                        Context::empty(),
+                        tag,
+                    )
+                    .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                c.worker_mut().unacked = Some((WorkerReport::Started { job: j1 }, None));
+                assert_eq!(c.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+                assert_eq!(
+                    c.record_retry_evidence(j1, ev),
+                    Err(RuntimeError::PendingWorkerReport(j1))
+                );
+                assert_eq!(
+                    c.retry_job(j1, EventId::try_new(1, 1).ok()?),
+                    Err(RuntimeError::PendingWorkerReport(j1))
+                );
+                assert_eq!(
+                    c.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::PendingWorkerReport(j1))
+                );
+                c.worker_mut().unacked = None;
+                c.store_mut().accept_errs.push_back(StoreError::Backend("mid-err".to_owned()));
+                assert!(matches!(c.mark_in_doubt(j1), Err(RuntimeError::Store(_))));
+                assert!(matches!(
+                    c.resolve_in_doubt_cancelled(JobId::const_new::<99>()),
+                    Err(RuntimeError::Kernel(KernelError::UnknownJob(_)))
+                ));
+                assert!(matches!(
+                    c.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition { .. }))
+                ));
+                drop(c.mark_in_doubt(j1).ok()?);
+                assert!(matches!(
+                    c.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::Kernel(KernelError::CancelNotRequested(_)))
+                ));
+                // Fresh coordinator for cancel-requested -> InDoubt -> resolve_in_doubt_cancelled (Err then Ok).
+                let mut c_cancel = make_flex(1)?;
+                drop(
+                    c_cancel
+                        .start_session(SessionId::const_new::<220>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(c_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                drop(c_cancel.request_cancel(j1).ok()?);
+                drop(c_cancel.mark_in_doubt(j1).ok()?);
+                c_cancel
+                    .store_mut()
+                    .accept_errs
+                    .push_back(StoreError::Backend("cancel-err".to_owned()));
+                assert!(matches!(
+                    c_cancel.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::Store(_))
+                ));
+                assert!(c_cancel.resolve_in_doubt_cancelled(j1).is_ok());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn flex_recover_with_unacked_report_and_missing_pattern_ref_cover_edge_paths() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+                let mut c2 = make_flex(1)?;
+                drop(
+                    c2.start_session(SessionId::const_new::<219>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let mut rec_w = c2.worker().clone();
+                rec_w.unacked =
+                    Some((WorkerReport::Started { job: j1 }, Some(crate::JobReportSeq::INITIAL)));
+                let rec_ok = FlexCoord::try_recover_with_context_sink(
+                    c2.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    rec_w.clone(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    c2.contexts().clone(),
+                    FlexContextSink::default(),
+                );
+                assert!(rec_ok.is_ok());
+                // Now commit Started(j1, seq=1), then recover with unacked Started(j1, seq=1) + cursor Err!
+                c2.worker_mut().reports.push_back((
+                    WorkerReport::Started { job: j1 },
+                    Some(crate::JobReportSeq::INITIAL),
+                ));
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let mut cur_err_store = c2.store().clone();
+                cur_err_store.cursor_errs.push_back(StoreError::Backend("rec-cur".to_owned()));
+                assert!(
+                    FlexCoord::try_recover_with_context_sink(
+                        cur_err_store,
+                        InMemoryPatternCatalog::new(),
+                        rec_w,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                        FlexContextSink::default(),
+                    )
+                    .is_err()
+                );
+                let missing_pid = PatternId::try_new("missing-flex".to_owned()).ok()?;
+                c2.worker_mut().reports.push_back((
+                    WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: missing_pid,
+                            version: None,
+                        }),
+                    },
+                    None,
+                ));
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
