@@ -13,29 +13,45 @@ mod run_continuous_sweep {
                 assert_eq!(m.start_seed, SimSeed(1));
                 assert_eq!(m.seed_count, 10);
                 assert_eq!(m.confluence_trials_per_run, 4);
-                // Per seed: 21 prior tracks + 2 plan-to-Petri differential + 3 concurrent adapters
-                // = 26 sessions/seed, plus 2 file-store parity sessions on every 10th seed = 262.
-                assert_eq!(m.total_sessions, 262);
+                // Per seed: 20 core tracks (+ 6 adapter tracks when `adapters` is enabled),
+                // plus 2 file-store parity sessions on every 10th seed when `file-store` is enabled.
+                let expected_sessions = 200
+                    + if cfg!(feature = "adapters") { 60 } else { 0 }
+                    + if cfg!(feature = "file-store") { 2 } else { 0 };
+                assert_eq!(m.total_sessions, expected_sessions);
                 assert!(m.total_ticks > 1000);
                 assert!(m.total_crashes_recovered > 0);
                 assert!(m.total_store_faults_recovered > 0);
-                assert!(m.total_splices_admitted >= 220);
+                assert!(m.total_splices_admitted >= 160);
                 assert!(m.total_splices_rejected >= 30);
                 assert!(m.total_composite_entry_rejections >= 20);
                 assert!(m.total_retries_executed > 0);
                 assert!(m.total_cancel_races > 0);
                 assert_eq!(m.total_stuck_diagnosed, 4);
                 assert!(m.total_blocked_ticks > 0);
-                assert!(m.total_adapter_validation_failures > 0);
-                assert!(m.total_adapter_capability_failures > 0);
-                assert!(m.total_adapter_timeout_failures > 0);
-                assert!(m.total_adapter_cancelled_jobs > 0);
-                assert_eq!(m.total_artifact_faults_verified, 500);
                 assert!(m.total_reports_refused > 0);
                 assert_eq!(m.total_generated_differential_verified, 10);
                 assert_eq!(m.total_plans_verified, 10);
-                assert_eq!(m.total_file_store_runs_verified, 1);
-                assert!(m.total_confluence_trials_passed >= 1300);
+                if cfg!(feature = "adapters") {
+                    assert!(m.total_splices_admitted >= 220);
+                    assert!(m.total_adapter_validation_failures > 0);
+                    assert!(m.total_adapter_capability_failures > 0);
+                    assert!(m.total_adapter_timeout_failures > 0);
+                    assert!(m.total_adapter_cancelled_jobs > 0);
+                    assert_eq!(m.total_artifact_faults_verified, 500);
+                } else {
+                    assert_eq!(m.total_artifact_faults_verified, 0);
+                }
+                if cfg!(feature = "file-store") {
+                    assert_eq!(m.total_file_store_runs_verified, 1);
+                } else {
+                    assert_eq!(m.total_file_store_runs_verified, 0);
+                }
+                if cfg!(all(feature = "adapters", feature = "file-store")) {
+                    assert!(m.total_confluence_trials_passed >= 1300);
+                } else {
+                    assert!(m.total_confluence_trials_passed >= 700);
+                }
             }),
             Ok(())
         );
@@ -410,7 +426,6 @@ mod run_continuous_sweep {
 
     #[test]
     fn rejects_invalid_generated_plan_file_store_and_adapter_reports() {
-        use crate::fault::FaultProfile;
         use crate::generator::run_generated_workflow_chaos;
         use crate::plan_chaos::run_plan_to_petri_chaos;
 
@@ -463,6 +478,7 @@ mod run_continuous_sweep {
             use super::super::{check_and_record_adapter, check_and_record_concurrent};
             use crate::adapter_chaos::run_llm_adapter_chaos;
             use crate::concurrent_adapter_chaos::run_concurrent_llm_adapter_chaos;
+            use crate::fault::FaultProfile;
 
             let ok_ctx = vec!["ok".to_owned()];
             if let Ok(mut ad) = run_llm_adapter_chaos(1, FaultProfile::clean()) {

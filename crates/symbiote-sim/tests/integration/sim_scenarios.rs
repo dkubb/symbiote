@@ -12,19 +12,25 @@ use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickKind, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+#[cfg(all(feature = "adapters", feature = "file-store"))]
+use symbiote_sim::run_continuous_sweep;
+#[cfg(feature = "file-store")]
+use symbiote_sim::run_file_store_chaos;
 use symbiote_sim::{
     BranchSelection, CAP_PLAN, CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4,
     CAP_SCHED_JOIN, CAP_SCHED_START, CancelRaceMode, CapabilityBehavior, DemoScenario,
-    EXPECTED_ADAPTER_CONTEXT, EXPECTED_CONCURRENT_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT,
-    EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, EXPECTED_PROCESS_CONTROL_CONTEXT,
+    EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT,
     EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome, InvariantOracle, Percent, SimSeed,
-    SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED, run_artifact_store_chaos,
-    run_cli_adapter_chaos, run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
-    run_concurrent_splice_overflow_chaos, run_continuous_sweep, run_deep_hierarchy_scenario,
-    run_file_store_chaos, run_generated_workflow_chaos, run_guarded_branching_scenario,
-    run_hierarchical_splice_demo, run_llm_adapter_chaos, run_plan_to_petri_chaos,
-    run_process_control_chaos, run_scheduler_stress_scenario, run_seed_sweep,
-    verify_replay_confluence,
+    SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED, run_concurrent_splice_overflow_chaos,
+    run_deep_hierarchy_scenario, run_generated_workflow_chaos, run_guarded_branching_scenario,
+    run_hierarchical_splice_demo, run_plan_to_petri_chaos, run_scheduler_stress_scenario,
+    run_seed_sweep, verify_replay_confluence,
+};
+#[cfg(feature = "adapters")]
+use symbiote_sim::{
+    EXPECTED_ADAPTER_CONTEXT, EXPECTED_CONCURRENT_CONTEXT, EXPECTED_PROCESS_CONTROL_CONTEXT,
+    run_artifact_store_chaos, run_cli_adapter_chaos, run_concurrent_cli_adapter_chaos,
+    run_concurrent_llm_adapter_chaos, run_llm_adapter_chaos, run_process_control_chaos,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -470,6 +476,7 @@ fn sim_10_multi_policy_scheduler_stress_enforces_capacity_and_preserves_canonica
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-11`).
+#[cfg(feature = "adapters")]
 #[test]
 fn sim_11_artifact_store_fault_injection_exercises_all_five_statuses_and_size_bounds() {
     for seed in 1u64..=12 {
@@ -490,6 +497,7 @@ fn sim_11_artifact_store_fault_injection_exercises_all_five_statuses_and_size_bo
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-12`).
+#[cfg(feature = "adapters")]
 #[test]
 fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_recovery() {
     use symbiote_adapter_cli::CliProviderKind;
@@ -550,6 +558,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-13`).
+#[cfg(all(feature = "adapters", feature = "file-store"))]
 #[test]
 fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
     let result = run_continuous_sweep(500, 10, 4, FaultProfile::chaos());
@@ -585,6 +594,7 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
 ///
 /// Run explicitly via:
 /// `cargo test -p symbiote-sim stress_500_seeds_all_scenarios -- --ignored --nocapture`
+#[cfg(all(feature = "adapters", feature = "file-store"))]
 #[test]
 #[ignore = "500-seed continuous DST stress sweep; invoke with --ignored"]
 fn stress_500_seeds_all_scenarios() {
@@ -775,6 +785,7 @@ fn sim_17_plan_to_petri_chaos_compiles_and_converges_across_filters_and_capaciti
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-18`).
+#[cfg(feature = "file-store")]
 #[test]
 fn sim_18_durable_file_store_chaos_matches_memory_and_rejects_corruptions() {
     let expected = canonical_context();
@@ -801,6 +812,7 @@ fn sim_18_durable_file_store_chaos_matches_memory_and_rejects_corruptions() {
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-19`).
+#[cfg(feature = "adapters")]
 #[test]
 fn sim_19_concurrent_adapters_handle_parallel_execution_router_and_cancel_pending_retries() {
     use symbiote_adapter_cli::CliProviderKind;
@@ -1036,6 +1048,7 @@ fn same_transition_sibling_splices_stay_isolated_in_all_and_first_only_modes() {
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-20`).
+#[cfg(feature = "adapters")]
 #[test]
 fn sim_20_process_control_fault_injection_preserves_coordinator_safety_and_confluence() {
     let expected: Vec<String> =
@@ -1061,6 +1074,7 @@ fn sim_20_process_control_fault_injection_preserves_coordinator_safety_and_confl
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-21`).
+#[cfg(feature = "adapters")]
 #[test]
 fn sim_21_setsid_containment_chaos_verifies_full_and_process_group_only_boundaries() {
     use symbiote_adapter_cli::{

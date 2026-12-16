@@ -146,11 +146,13 @@ pub(crate) const fn ensure_oracle(ok: bool, field: &'static str) -> Result<(), S
 }
 
 /// Fail closed with [`OracleError::StoreSnapshotMismatch`] when `ok` is false.
+#[cfg(any(feature = "file-store", test))]
 pub(crate) const fn ensure_snapshot_parity(ok: bool, detail: &'static str) -> Result<(), SimError> {
     if ok { Ok(()) } else { Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { detail })) }
 }
 
 /// Fail closed with [`SimError::SessionDidNotComplete`] (`Idle`) when `ok` is false.
+#[cfg(any(feature = "adapters", test))]
 pub(crate) const fn ensure_completed(ok: bool) -> Result<(), SimError> {
     if ok { Ok(()) } else { Err(SimError::SessionDidNotComplete(TickKind::Idle)) }
 }
