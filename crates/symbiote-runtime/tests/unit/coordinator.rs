@@ -5525,6 +5525,7 @@ pub(in crate::coordinator) mod coordinator {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use super::*;
+        use crate::{AcceptedReportMetadata, ExpansionProposalIdentity, WorkerReportDigest};
 
         struct DropSpyWorker {
             inner: DurableMockWorker,
@@ -6513,6 +6514,396 @@ pub(in crate::coordinator) mod coordinator {
                     ),
                 ] {
                     assert_eq!(check_cancel(req_tok, &report), expected);
+                }
+                let cancel_ev_id = cancel_coord.store().accepted().last()?.id();
+                let cancel_report =
+                    WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled };
+                let check_mem = |reports: &BTreeMap<_, _>| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &cancel_coord.persisted,
+                        &catalog,
+                        cancel_coord.contexts(),
+                        &empty_meta,
+                        reports,
+                        false,
+                        &cancel_report,
+                    )
+                };
+                assert!(check_mem(&cancel_coord.persisted_reports));
+                assert!(!check_mem(&BTreeMap::from([(
+                    cancel_ev_id,
+                    WorkerReport::Started { job: j1 },
+                )])));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn deduplicates_succeeded_reports_against_in_memory_exact_reports() {
+            let checked = (|| -> Option<()> {
+                let (wf, tag, j1) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                );
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let empty_meta = BTreeMap::new();
+                let mut plain = make_coordinator(1);
+                drop(
+                    plain
+                        .start_session(SessionId::const_new::<101>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(plain.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let ok_a = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["a".to_owned()],
+                    expansion: None,
+                };
+                let ok_b = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["b".to_owned()],
+                    expansion: None,
+                };
+                plain
+                    .worker_mut()
+                    .reports
+                    .extend([WorkerReport::Started { job: j1 }, ok_a.clone()]);
+                for _ in 0..2 {
+                    assert_eq!(plain.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let check = |r: &WorkerReport<String>| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &plain.persisted,
+                        &catalog,
+                        plain.contexts(),
+                        &empty_meta,
+                        &plain.persisted_reports,
+                        false,
+                        r,
+                    )
+                };
+                assert!(check(&ok_a));
+                assert!(!check(&ok_b));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn deduplicates_succeeded_inline_expansion_reports_across_metadata_branches() {
+            let checked = (|| -> Option<()> {
+                let (wf, wf_a, wf_b, tag, j1) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    sequence(vec![CapabilityId::const_new::<2>()]).ok()?,
+                    sequence(vec![CapabilityId::const_new::<3>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                );
+                let pid_a = PatternId::try_new("pat-a".to_owned()).ok()?;
+                let v1 = PatternVersion::const_new::<1>();
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
+                let mut inline_c = Coordinator::new(
+                    NoMetadataStore(InMemoryEventLogStore::new()),
+                    catalog.clone(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    inline_c
+                        .start_session(SessionId::const_new::<102>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(inline_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let inline_a = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::Inline(wf_a)),
+                };
+                let inline_b = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::Inline(wf_b)),
+                };
+                inline_c
+                    .worker_mut()
+                    .reports
+                    .extend([WorkerReport::Started { job: j1 }, inline_a.clone()]);
+                for _ in 0..2 {
+                    assert_eq!(inline_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let inline_ev_id = inline_c.store().0.accepted().last()?.id();
+                let resolved_meta = BTreeMap::from([(
+                    inline_ev_id,
+                    AcceptedReportMetadata {
+                        resolved_pattern: Some((pid_a, v1)),
+                        ..AcceptedReportMetadata::default()
+                    },
+                )]);
+                let check = |meta: &BTreeMap<_, _>, r: &WorkerReport<String>| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &inline_c.persisted,
+                        &catalog,
+                        inline_c.contexts(),
+                        meta,
+                        &empty_reports,
+                        false,
+                        r,
+                    )
+                };
+                assert!(check(&inline_c.persisted_report_metadata, &inline_a));
+                assert!(!check(&empty_meta, &inline_b));
+                assert!(!check(&resolved_meta, &inline_a));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn deduplicates_succeeded_pattern_ref_reports_across_legacy_and_pinned_branches() {
+            let checked = (|| -> Option<()> {
+                let (wf, wf_a, tag, j1) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    sequence(vec![CapabilityId::const_new::<2>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                );
+                let (pid_a, pid_b, pid_missing) = (
+                    PatternId::try_new("pat-a".to_owned()).ok()?,
+                    PatternId::try_new("pat-b".to_owned()).ok()?,
+                    PatternId::try_new("pat-missing".to_owned()).ok()?,
+                );
+                let (v1, v2) = (PatternVersion::const_new::<1>(), PatternVersion::const_new::<2>());
+                let mut catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                catalog.register(Pattern::new(pid_a.clone(), v1, wf_a.clone())).ok()?;
+                catalog.register(Pattern::new(pid_b.clone(), v1, wf_a)).ok()?;
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
+
+                let mut pat_c = Coordinator::new(
+                    NoMetadataStore(InMemoryEventLogStore::new()),
+                    catalog.clone(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    pat_c
+                        .start_session(SessionId::const_new::<103>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(pat_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let pat_report = |id, version| WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::PatternRef { id, version }),
+                };
+                let pat_a_v1 = pat_report(pid_a.clone(), Some(v1));
+                let pat_a_v2 = pat_report(pid_a.clone(), Some(v2));
+                let pat_b_latest = pat_report(pid_b, None);
+                let pat_missing = pat_report(pid_missing, None);
+                pat_c
+                    .worker_mut()
+                    .reports
+                    .extend([WorkerReport::Started { job: j1 }, pat_a_v1.clone()]);
+                for _ in 0..2 {
+                    assert_eq!(pat_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let pat_ev_id = pat_c.store().0.accepted().last()?.id();
+                let pinned_only_meta = BTreeMap::from([(
+                    pat_ev_id,
+                    AcceptedReportMetadata {
+                        resolved_pattern: Some((pid_a, v1)),
+                        ..AcceptedReportMetadata::default()
+                    },
+                )]);
+                let check = |meta: &BTreeMap<_, _>, r: &WorkerReport<String>| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &pat_c.persisted,
+                        &catalog,
+                        pat_c.contexts(),
+                        meta,
+                        &empty_reports,
+                        false,
+                        r,
+                    )
+                };
+                // Legacy metadata-free path falls back to proposal.resolve(catalog).
+                assert!(check(&empty_meta, &pat_a_v1));
+                assert!(!check(&empty_meta, &pat_missing));
+                // Pinned resolved_pattern path checks exact id and pinned version.
+                assert!(check(&pinned_only_meta, &pat_a_v1));
+                assert!(!check(&pinned_only_meta, &pat_a_v2));
+                assert!(!check(&pinned_only_meta, &pat_b_latest));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn deduplicates_direct_validation_rejected_failures_across_metadata_branches() {
+            let checked = (|| -> Option<()> {
+                let (wf, tag, j1) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                );
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
+                let mut val_c = Coordinator::new(
+                    NoMetadataStore(InMemoryEventLogStore::new()),
+                    catalog.clone(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    val_c
+                        .start_session(SessionId::const_new::<104>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(val_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let val_report =
+                    WorkerReport::Failed { job: j1, reason: FailureKind::ValidationRejected };
+                val_c
+                    .worker_mut()
+                    .reports
+                    .extend([WorkerReport::Started { job: j1 }, val_report.clone()]);
+                for _ in 0..2 {
+                    assert_eq!(val_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let val_ev_id = val_c.store().0.accepted().last()?.id();
+                let val_digest = val_c.persisted_report_metadata.get(&val_ev_id)?.report_digest?;
+                let wrong_digest = WorkerReportDigest::from_u128(0xdead_beef);
+                let check = |meta: &BTreeMap<_, _>, reports: &BTreeMap<_, _>| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &val_c.persisted,
+                        &catalog,
+                        val_c.contexts(),
+                        meta,
+                        reports,
+                        false,
+                        &val_report,
+                    )
+                };
+                assert!(check(&empty_meta, &val_c.persisted_reports));
+                assert!(check(&val_c.persisted_report_metadata, &empty_reports));
+                for bad_meta in [
+                    AcceptedReportMetadata {
+                        report_digest: Some(wrong_digest),
+                        ..AcceptedReportMetadata::default()
+                    },
+                    AcceptedReportMetadata {
+                        succeeded_outcome: Some(tag),
+                        report_digest: Some(val_digest),
+                        ..AcceptedReportMetadata::default()
+                    },
+                    AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        succeeded_outcome: Some(tag),
+                        report_digest: Some(val_digest),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ] {
+                    assert!(!check(&BTreeMap::from([(val_ev_id, bad_meta)]), &empty_reports));
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn deduplicates_timed_out_failures_across_reason_in_memory_and_metadata_branches() {
+            let checked = (|| -> Option<()> {
+                let (wf, tag, j1) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                );
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
+                let wrong_digest = WorkerReportDigest::from_u128(0xdead_beef);
+                let mut fail_c = Coordinator::new(
+                    NoMetadataStore(InMemoryEventLogStore::new()),
+                    catalog.clone(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    fail_c
+                        .start_session(SessionId::const_new::<105>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(fail_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let timeout_report =
+                    WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut };
+                let cap_err_report =
+                    WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError };
+                fail_c
+                    .worker_mut()
+                    .reports
+                    .extend([WorkerReport::Started { job: j1 }, timeout_report.clone()]);
+                for _ in 0..2 {
+                    assert_eq!(fail_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let fail_ev_id = fail_c.store().0.accepted().last()?.id();
+                let forged_fail = BTreeMap::from([(fail_ev_id, WorkerReport::Started { job: j1 })]);
+                let check =
+                    |meta: &BTreeMap<_, _>, reports: &BTreeMap<_, _>, r: &WorkerReport<String>| {
+                        crate::coordinator::is_unacknowledged_report_already_persisted(
+                            &fail_c.persisted,
+                            &catalog,
+                            fail_c.contexts(),
+                            meta,
+                            reports,
+                            false,
+                            r,
+                        )
+                    };
+                assert!(!check(&empty_meta, &empty_reports, &cap_err_report));
+                assert!(check(&empty_meta, &fail_c.persisted_reports, &timeout_report));
+                assert!(!check(&empty_meta, &forged_fail, &timeout_report));
+                for bad_meta in [
+                    AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    },
+                    AcceptedReportMetadata {
+                        succeeded_outcome: Some(tag),
+                        ..AcceptedReportMetadata::default()
+                    },
+                    AcceptedReportMetadata {
+                        report_digest: Some(wrong_digest),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ] {
+                    assert!(!check(
+                        &BTreeMap::from([(fail_ev_id, bad_meta)]),
+                        &empty_reports,
+                        &timeout_report
+                    ));
                 }
                 Some(())
             })();
