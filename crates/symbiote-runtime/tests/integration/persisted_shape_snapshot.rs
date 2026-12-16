@@ -24,8 +24,9 @@ use symbiote_petri::{
 use symbiote_runtime::{
     AcceptedReportMetadata, CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, ContextStoreSink,
     EVENT_LOG_FILE_NAME, EventLogStore, ExpansionProposalIdentity, FileContextLog,
-    FileEventLogStore, FormatVersion, JobReportSeq, PersistedArtifactKind, ProducerDescriptor,
-    ProducerPatternRef, ProviderName, WorkerReportDigest, save_context_store,
+    FileEventLogStore, FormatVersion, JobReportSeq, LogTailHealth, PersistedArtifactKind,
+    ProducerDescriptor, ProducerPatternRef, ProviderName, SessionPersistence, WorkerReportDigest,
+    save_context_store,
 };
 use verin::ClosedSet;
 
@@ -1033,6 +1034,208 @@ fn recursive_persisted_wire_schema_manifest_matches_format_version_current() {
         let mut mutated_version = live;
         mutated_version["format_version"] = Value::from(FormatVersion::CURRENT.as_u8() + 1);
         assert_ne!(mutated_version, expected);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+const EVENT_LOG_V2_ALL_FACTS: &str = include_str!("../fixtures/event_log_v2_all_facts.jsonl");
+
+fn build_all_facts_v2_jsonl() -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("symbiote-all-facts-gen-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    let mut store = FileEventLogStore::open(&dir).ok()?;
+
+    let wf = build_rich_workflow()?;
+    let ev1 = EventId::try_new(1, 1).ok()?;
+    let ev2 = EventId::try_new(1, 2).ok()?;
+    let tok = KernelToken::new(ev1, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
+    let salt = SessionRunSalt::try_new(NonZeroU64::new(7)?).ok()?;
+    let digest = ArtifactDigest::from_bytes(b"v2-all-facts-producer-descriptor").ok()?;
+
+    let mut facts = vec![
+        Fact::SessionStarted {
+            session: SessionId::const_new::<42>(),
+            workflow: wf.clone(),
+            initial_context_id: ContextId::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<1>(),
+            run_salt: Some(salt),
+            causes: Vec::new(),
+        },
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: INITIAL_REVISION_ID,
+            job: JobId::const_new::<1>(),
+            transition: TransitionId::const_new::<1>(),
+            input_tokens: PortKind::members().iter().map(|&kind| (kind, tok)).collect(),
+            causes: vec![ev1],
+        },
+        Fact::CompositeEntered {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<2>(),
+            consumed_tokens: vec![tok],
+            entry_context_id: ContextId::const_new::<2>(),
+            entry_outcome: GuardTag::const_new::<1>(),
+            causes: vec![ev1],
+        },
+    ];
+    for &reason in CompositeEntryRejectionReason::members() {
+        facts.push(Fact::CompositeEntryRejected {
+            parent_scope: ROOT_SCOPE_ID,
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<2>(),
+            consumed_tokens: vec![tok],
+            reason,
+            causes: vec![ev1],
+        });
+    }
+    facts.push(Fact::CompositeExited {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: ScopeInstanceId::const_new::<2>(),
+        exit_token: tok,
+        causes: vec![ev1],
+    });
+    append_lifecycle_and_splice_manifest_samples(&mut facts, wf, ev1, ev2, digest);
+
+    let mut log = EventLog::<Fact>::new();
+    for (idx, fact) in facts.into_iter().enumerate() {
+        let seq = u64::try_from(idx + 1).ok()?;
+        let id = EventId::try_new(1, seq).ok()?;
+        let accepted =
+            log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()?.clone();
+        if matches!(accepted.payload(), Fact::JobSucceeded { proposed_expansion: Some(_), .. }) {
+            let meta = AcceptedReportMetadata {
+                report_digest: Some(WorkerReportDigest::from_u128(
+                    0xc20c_cd32_66d5_4f95_6a0f_247c_9cf1_7986,
+                )),
+                expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                    id: PatternId::try_new("remediation".to_owned()).ok()?,
+                    version: Some(PatternVersion::const_new::<1>()),
+                }),
+                succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::const_new::<2>())),
+            };
+            store.persist_accepted_with_metadata(&accepted, &meta).ok()?;
+        } else {
+            store.persist_accepted(&accepted).ok()?;
+        }
+    }
+    store
+        .persist_rejected_with_cursor(
+            EventId::try_new(2, 1).ok()?,
+            "v2-fixture-stale-report",
+            Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+        )
+        .ok()?;
+    store
+        .persist_job_report_cursor(JobId::const_new::<1>(), JobReportSeq::const_new::<4>())
+        .ok()?;
+    drop(store);
+
+    let text = fs::read_to_string(dir.join(EVENT_LOG_FILE_NAME)).ok()?;
+    drop(fs::remove_dir_all(&dir));
+    Some(text)
+}
+
+#[test]
+fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
+    let checked = (|| -> Option<()> {
+        let expected_jsonl = build_all_facts_v2_jsonl()?;
+        assert_eq!(
+            EVENT_LOG_V2_ALL_FACTS, expected_jsonl,
+            "fixtures/event_log_v2_all_facts.jsonl drifted from live FileEventLogStore v2 output;\nEXPECTED_ALL_FACTS_START\n{expected_jsonl}EXPECTED_ALL_FACTS_END"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("symbiote-all-facts-load-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).ok()?;
+        fs::write(dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V2_ALL_FACTS).ok()?;
+
+        let persistence = SessionPersistence::open_readonly(&dir).ok()?;
+        let (ro_loaded, tail_health) =
+            persistence.load_readonly_event_log_snapshot_with_health().ok()?;
+        let store = FileEventLogStore::open(&dir).ok()?;
+        let loaded = store.load_snapshot().ok()?;
+        assert_eq!(ro_loaded, loaded);
+        assert_eq!(tail_health, LogTailHealth::Clean);
+
+        let mut seen_variants = BTreeSet::new();
+        let mut seen_ports = BTreeSet::new();
+        let mut seen_comp_rejects = BTreeSet::new();
+        let mut seen_retry_kinds = BTreeSet::new();
+        let mut seen_failures = BTreeSet::new();
+        let mut seen_splice_rejects = BTreeSet::new();
+
+        for accepted in &loaded.accepted {
+            let (variant, _) = expected_fact_shape(accepted.payload());
+            let _ = seen_variants.insert(variant);
+            match accepted.payload() {
+                Fact::JobCreated { input_tokens, .. } => {
+                    for &(kind, _) in input_tokens {
+                        let _ = seen_ports.insert(kind);
+                    }
+                }
+                Fact::CompositeEntryRejected { reason, .. } => {
+                    let _ = seen_comp_rejects.insert(*reason);
+                }
+                Fact::RetryEvidenceRecorded { evidence, .. } => {
+                    let _ = seen_retry_kinds.insert(evidence.kind());
+                }
+                Fact::JobFailed { reason, .. } => {
+                    let _ = seen_failures.insert(*reason);
+                }
+                Fact::SpliceRejected { reason, .. } => {
+                    let _ = seen_splice_rejects.insert(*reason);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(seen_variants.len(), 18);
+        assert_eq!(seen_ports.len(), PortKind::members().len());
+        assert_eq!(seen_comp_rejects.len(), CompositeEntryRejectionReason::members().len());
+        assert_eq!(seen_retry_kinds.len(), RetrySafetyKind::members().len());
+        assert_eq!(seen_failures.len(), FailureKind::members().len());
+        assert_eq!(seen_splice_rejects.len(), SpliceRejectionReason::members().len());
+        assert_eq!(loaded.rejected.len(), 1);
+        assert_eq!(
+            store.job_report_cursors().get(&JobId::const_new::<1>()),
+            Some(&JobReportSeq::const_new::<4>())
+        );
+
+        // Round-trip every decoded record back through a fresh FileEventLogStore.
+        let rt_dir =
+            std::env::temp_dir().join(format!("symbiote-all-facts-rt-{}", std::process::id()));
+        drop(fs::remove_dir_all(&rt_dir));
+        let mut rt_store = FileEventLogStore::open(&rt_dir).ok()?;
+        for accepted in &loaded.accepted {
+            if let Some(meta) = store.accepted_report_metadata(accepted.id()) {
+                rt_store.persist_accepted_with_metadata(accepted, &meta).ok()?;
+            } else {
+                rt_store.persist_accepted(accepted).ok()?;
+            }
+        }
+        for (id, reason) in store.rejected_reasons() {
+            rt_store
+                .persist_rejected_with_cursor(
+                    *id,
+                    reason,
+                    Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+                )
+                .ok()?;
+        }
+        for (job, next_expected) in store.job_report_cursors() {
+            rt_store.persist_job_report_cursor(job, next_expected).ok()?;
+        }
+        let reloaded = rt_store.load_snapshot().ok()?;
+        assert_eq!(reloaded, loaded);
+        assert_eq!(rt_store.job_report_cursors(), store.job_report_cursors());
+
+        drop(fs::remove_dir_all(&dir));
+        drop(fs::remove_dir_all(&rt_dir));
         Some(())
     })();
     assert_eq!(checked, Some(()));
