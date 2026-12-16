@@ -2,9 +2,58 @@ use proptest::prelude::*;
 use symbiote_provider_contract::{ModelName, PromptText, provider_response_json_schema};
 
 use super::{
-    CliExecutionMode, CliProviderConfig, CliProviderKind, build_command_spec,
-    extract_cli_assistant_text,
+    CliArg, CliExecutionMode, CliProviderConfig, CliProviderKind, ExtraCliArgs, MAX_EXTRA_CLI_ARGS,
+    build_command_spec, extract_cli_assistant_text,
 };
+
+mod extra_cli_args {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn rejects_reserved_flags_and_overflow_while_accepting_bounded_args(
+                count in 0usize..=8,
+                reserved_idx in 0usize..6,
+            ) {
+                const RESERVED: [&str; 6] = [
+                    "--json-schema",
+                    "--json-schema={}",
+                    "--json-schema=",
+                    "--output-schema",
+                    "--output-schema=/tmp/schema.json",
+                    "--output-schema=",
+                ];
+                let mut args = Vec::with_capacity(count);
+                for idx in 0..count {
+                    let arg = CliArg::try_new(format!("--flag-{idx}"));
+                    prop_assert!(arg.is_ok());
+                    if let Ok(parsed) = arg {
+                        args.push(parsed);
+                    }
+                }
+                let built = ExtraCliArgs::try_new(args.clone());
+                prop_assert_eq!(built.as_ref().map(ExtraCliArgs::as_slice), Ok(args.as_slice()));
+
+                let bad_arg = CliArg::try_new(RESERVED[reserved_idx].to_owned());
+                prop_assert!(bad_arg.is_ok());
+                if let Ok(bad) = bad_arg {
+                    let res = ExtraCliArgs::try_new(vec![bad]);
+                    prop_assert!(res.as_ref().is_err_and(|e| e.to_string().contains("reserved")));
+                }
+
+                let fill = CliArg::try_new("--ok".to_owned());
+                prop_assert!(fill.is_ok());
+                if let Ok(fill_arg) = fill {
+                    let over = ExtraCliArgs::try_new(vec![fill_arg; MAX_EXTRA_CLI_ARGS + 1]);
+                    prop_assert!(over.is_err());
+                }
+            }
+        }
+    }
+}
 
 mod cli_execution_mode {
     use super::*;
@@ -155,36 +204,295 @@ mod cli_provider_kind {
 
 mod cli_provider_config {
     use super::*;
-    use crate::env_policy::{ChildEnvPolicy, SecretEnvVarName};
+    use crate::env_policy::{
+        ChildEnvPolicy, ChildEnvPolicyError, EnvVarName, OperationalEnvProfile,
+        OperationalEnvVarName, SecretEnvVarName,
+    };
+    use crate::runner::{CliTimeoutSecs, ProgramName};
 
-    proptest! {
-        #[test]
-        fn default_configs_forbid_secrets_and_round_trip_explicit_opt_in_json(
-            provider_idx in 0usize..2,
-            secret_idx in 0u8..8,
-            canary in "[a-zA-Z0-9]{16,32}",
-        ) {
-            let kind = CliProviderKind::members()[provider_idx];
-            let base = CliProviderConfig::new(kind);
-            prop_assert!(!base.env_policy.allows_any_secret());
-            prop_assert_eq!(base.env_policy.clone(), kind.default_env_policy());
+    mod new {
+        use super::*;
 
-            let secret_key = format!("PROVIDER_{secret_idx:02}_API_KEY");
-            if let Ok(sec) = SecretEnvVarName::try_new(secret_key)
-                && let Ok(cfg) = base.try_with_secret_env_var(sec)
-            {
-                let dbg = format!("{cfg:?}");
-                let json = serde_json::to_string(&cfg).ok();
-                prop_assert!(!dbg.contains(&canary));
-                if let Some(ref encoded) = json {
-                    prop_assert!(!encoded.contains(&canary));
-                    prop_assert_eq!(
-                        serde_json::from_str::<CliProviderConfig>(encoded).ok(),
-                        Some(cfg.clone())
-                    );
+        proptest! {
+            #[test]
+            fn constructs_zero_secret_defaults_for_every_provider(provider_idx in 0usize..2) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let cfg = CliProviderConfig::new(kind);
+                prop_assert_eq!(cfg.provider, kind);
+                prop_assert_eq!(cfg.program, kind.default_program());
+                prop_assert_eq!(cfg.execution_mode, CliExecutionMode::ReadOnly);
+                prop_assert_eq!(cfg.timeout_secs, CliTimeoutSecs::DEFAULT);
+                prop_assert_eq!(cfg.env_policy.clone(), kind.default_env_policy());
+                prop_assert!(!cfg.env_policy.allows_any_secret());
+            }
+        }
+    }
+
+    mod agy {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_new_agy_with_proxy_and_ca_without_codex_home(secret_idx in 0u8..8) {
+                let cfg = CliProviderConfig::agy();
+                prop_assert_eq!(cfg.clone(), CliProviderConfig::new(CliProviderKind::Agy));
+                prop_assert_eq!(cfg.program, ProgramName::AGY);
+                prop_assert_eq!(cfg.env_policy.clone(), ChildEnvPolicy::network_proxy_and_ca());
+                prop_assert!(!cfg.env_policy.allows_any_secret());
+                let codex_home = EnvVarName::try_new("CODEX_HOME");
+                prop_assert_eq!(
+                    codex_home.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                    Ok(false)
+                );
+                let secret = EnvVarName::try_new(format!("PROVIDER_{secret_idx:02}_API_KEY"));
+                prop_assert_eq!(
+                    secret.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                    Ok(false)
+                );
+            }
+        }
+    }
+
+    mod codex {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_new_codex_with_codex_home_and_zero_secrets(secret_idx in 0u8..8) {
+                let cfg = CliProviderConfig::codex();
+                prop_assert_eq!(cfg.clone(), CliProviderConfig::new(CliProviderKind::Codex));
+                prop_assert_eq!(cfg.program, ProgramName::CODEX);
+                prop_assert_eq!(cfg.env_policy.clone(), ChildEnvPolicy::codex_operational());
+                prop_assert!(!cfg.env_policy.allows_any_secret());
+                let codex_home = EnvVarName::try_new("CODEX_HOME");
+                prop_assert_eq!(
+                    codex_home.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                    Ok(true)
+                );
+                let secret = EnvVarName::try_new(format!("PROVIDER_{secret_idx:02}_API_KEY"));
+                prop_assert_eq!(
+                    secret.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                    Ok(false)
+                );
+            }
+        }
+    }
+
+    mod with_execution_mode {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn updates_only_execution_mode(provider_idx in 0usize..2, mode_idx in 0usize..2) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let mode = CliExecutionMode::members()[mode_idx];
+                let base = CliProviderConfig::new(kind);
+                let updated = base.clone().with_execution_mode(mode);
+                prop_assert_eq!(updated.execution_mode, mode);
+                prop_assert_eq!(updated.provider, base.provider);
+                prop_assert_eq!(updated.program, base.program);
+                prop_assert_eq!(updated.timeout_secs, base.timeout_secs);
+                prop_assert_eq!(updated.env_policy, base.env_policy);
+            }
+        }
+    }
+
+    mod with_timeout_secs {
+        use super::*;
+        use core::num::NonZeroU16;
+
+        proptest! {
+            #[test]
+            fn updates_only_timeout_secs(provider_idx in 0usize..2, secs in 1u16..=3_600) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let timeout = NonZeroU16::new(secs).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                prop_assert!(timeout.is_some());
+                if let Some(timeout) = timeout {
+                    let base = CliProviderConfig::new(kind);
+                    let updated = base.clone().with_timeout_secs(timeout);
+                    prop_assert_eq!(updated.timeout_secs, timeout);
+                    prop_assert_eq!(updated.provider, base.provider);
+                    prop_assert_eq!(updated.execution_mode, base.execution_mode);
+                    prop_assert_eq!(updated.env_policy, base.env_policy);
                 }
-                let minimal = cfg.with_env_policy(ChildEnvPolicy::minimal());
-                prop_assert!(!minimal.env_policy.allows_any_secret());
+            }
+        }
+    }
+
+    mod with_env_policy {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn replaces_only_env_policy_for_any_profile_mask(
+                provider_idx in 0usize..2,
+                mask in 0u8..8,
+            ) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let mut policy = ChildEnvPolicy::minimal();
+                for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                    if (mask & (1u8 << idx)) != 0 {
+                        policy = policy.with_profile(profile);
+                    }
+                }
+                let base = CliProviderConfig::new(kind);
+                let updated = base.clone().with_env_policy(policy.clone());
+                prop_assert_eq!(updated.env_policy, policy);
+                prop_assert_eq!(updated.provider, base.provider);
+                prop_assert_eq!(updated.program, base.program);
+                prop_assert_eq!(updated.execution_mode, base.execution_mode);
+                prop_assert_eq!(updated.timeout_secs, base.timeout_secs);
+            }
+        }
+    }
+
+    mod try_with_operational_env_var {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn appends_non_secret_var_and_propagates_overflow(
+                provider_idx in 0usize..2,
+                op_idx in 0u8..16,
+            ) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let op_name = format!("CUSTOM_OP_{op_idx:02}");
+                let op = OperationalEnvVarName::try_new(op_name.clone());
+                prop_assert!(op.is_ok());
+                if let Ok(op) = op {
+                    let updated = CliProviderConfig::new(kind).try_with_operational_env_var(op);
+                    prop_assert!(updated.is_ok());
+                    if let Ok(cfg) = updated {
+                        prop_assert!(!cfg.env_policy.allows_any_secret());
+                        let parsed = EnvVarName::try_new(op_name);
+                        prop_assert_eq!(
+                            parsed.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                            Ok(true)
+                        );
+                    }
+                }
+
+                let filled = (0..crate::MAX_OPERATIONAL_ENV_VARS).try_fold(
+                    CliProviderConfig::new(kind),
+                    |cfg, idx| {
+                        OperationalEnvVarName::try_new(format!("FULL_OP_{idx:02}"))
+                            .ok()
+                            .and_then(|var| cfg.try_with_operational_env_var(var).ok())
+                    },
+                );
+                let extra = OperationalEnvVarName::try_new("ZZ_OVERFLOW_OP").ok();
+                prop_assert_eq!(
+                    filled.zip(extra).map(|(cfg, var)| cfg.try_with_operational_env_var(var)),
+                    Some(Err(ChildEnvPolicyError::TooManyOperationalVars {
+                        actual: crate::MAX_OPERATIONAL_ENV_VARS + 1
+                    }))
+                );
+            }
+        }
+    }
+
+    mod try_with_secret_env_var {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn scopes_opt_in_secret_and_propagates_overflow(
+                provider_idx in 0usize..2,
+                secret_idx in 0u8..8,
+            ) {
+                let kind = CliProviderKind::members()[provider_idx];
+                let sibling_kind = CliProviderKind::members()[1 - provider_idx];
+                let secret_key = format!("PROVIDER_{secret_idx:02}_API_KEY");
+                let sec = SecretEnvVarName::try_new(secret_key.clone());
+                prop_assert!(sec.is_ok());
+                if let Ok(sec) = sec {
+                    let updated = CliProviderConfig::new(kind).try_with_secret_env_var(sec);
+                    prop_assert!(updated.is_ok());
+                    if let Ok(cfg) = updated {
+                        prop_assert!(cfg.env_policy.allows_any_secret());
+                        let env_key = EnvVarName::try_new(secret_key.clone());
+                        prop_assert_eq!(
+                            env_key.as_ref().map(|n| cfg.env_policy.allows_env_var(n)),
+                            Ok(true)
+                        );
+                        let sibling = CliProviderConfig::new(sibling_kind);
+                        prop_assert!(!sibling.env_policy.allows_any_secret());
+                        prop_assert_eq!(
+                            env_key.as_ref().map(|n| sibling.env_policy.allows_env_var(n)),
+                            Ok(false)
+                        );
+                    }
+                }
+
+                let filled = (0..crate::MAX_SECRET_ENV_VARS).try_fold(
+                    CliProviderConfig::new(kind),
+                    |cfg, idx| {
+                        SecretEnvVarName::try_new(format!("FULL_SEC_{idx:02}_KEY"))
+                            .ok()
+                            .and_then(|var| cfg.try_with_secret_env_var(var).ok())
+                    },
+                );
+                let extra = SecretEnvVarName::try_new("ZZ_OVERFLOW_KEY").ok();
+                prop_assert_eq!(
+                    filled.zip(extra).map(|(cfg, var)| cfg.try_with_secret_env_var(var)),
+                    Some(Err(ChildEnvPolicyError::TooManySecretVars {
+                        actual: crate::MAX_SECRET_ENV_VARS + 1
+                    }))
+                );
+            }
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod deserialize {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_explicit_opt_in_and_defaults_omitted_env_policy(
+                    provider_idx in 0usize..2,
+                    secret_idx in 0u8..8,
+                ) {
+                    let kind = CliProviderKind::members()[provider_idx];
+                    let minimal_json = serde_json::json!({
+                        "provider": kind.as_str(),
+                        "program": kind.default_program().as_str(),
+                    })
+                    .to_string();
+                    prop_assert_eq!(
+                        serde_json::from_str::<CliProviderConfig>(&minimal_json).ok(),
+                        Some(CliProviderConfig::new(kind))
+                    );
+
+                    let secret_key = format!("PROVIDER_{secret_idx:02}_API_KEY");
+                    let sec = SecretEnvVarName::try_new(secret_key);
+                    prop_assert!(sec.is_ok());
+                    if let Ok(sec) = sec {
+                        let built = CliProviderConfig::new(kind).try_with_secret_env_var(sec);
+                        prop_assert!(built.is_ok());
+                        if let Ok(cfg) = built {
+                            let encoded = serde_json::to_string(&cfg);
+                            prop_assert!(encoded.is_ok());
+                            if let Ok(json) = encoded {
+                                prop_assert_eq!(
+                                    serde_json::from_str::<CliProviderConfig>(&json).ok(),
+                                    Some(cfg)
+                                );
+                            }
+                        }
+                    }
+
+                    let bad_json = serde_json::json!({
+                        "provider": kind.as_str(),
+                        "program": kind.default_program().as_str(),
+                        "unknown_field": true,
+                    })
+                    .to_string();
+                    let err = serde_json::from_str::<CliProviderConfig>(&bad_json);
+                    prop_assert!(err.as_ref().is_err_and(|e| e.to_string().contains("unknown field")));
+                }
             }
         }
     }

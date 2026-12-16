@@ -3,10 +3,11 @@ use core::str::FromStr;
 use proptest::prelude::*;
 
 use super::{
-    CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, ChildEnvPolicy, ChildEnvPolicyError, EnvVarName,
-    EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, MAX_OPERATIONAL_ENV_PROFILES,
-    MAX_OPERATIONAL_ENV_VARS, MAX_SECRET_ENV_VARS, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
-    OperationalEnvVarName, OperationalEnvVarNameError, SecretEnvVarName,
+    BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, ChildEnvPolicy,
+    ChildEnvPolicyError, EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES,
+    MAX_OPERATIONAL_ENV_PROFILES, MAX_OPERATIONAL_ENV_VARS, MAX_SECRET_ENV_VARS,
+    NETWORK_PROXY_ENV_VARS, OperationalEnvProfile, OperationalEnvVarName,
+    OperationalEnvVarNameError, SecretEnvVarName,
 };
 
 mod child_env_policy_error {
@@ -52,10 +53,12 @@ mod child_env_policy {
                 const TOKENS: [&str; 5] = ["KEY", "SECRET", "TOKEN", "PASSWORD", "AUTH"];
                 let policy = ChildEnvPolicy::default();
                 let name = format!("{prefix}_{}", TOKENS[token_idx]);
-                if let Ok(parsed) = EnvVarName::try_new(name) {
-                    prop_assert!(!policy.allows_env_var(&parsed));
-                }
+                let parsed = EnvVarName::try_new(name);
+                prop_assert_eq!(parsed.as_ref().map(|p| policy.allows_env_var(p)), Ok(false));
                 prop_assert!(!policy.allows_any_secret());
+                prop_assert_eq!(policy.profiles(), Vec::<OperationalEnvProfile>::new());
+                prop_assert!(policy.operational_vars().is_empty());
+                prop_assert!(policy.secret_vars().is_empty());
             }
         }
     }
@@ -65,10 +68,27 @@ mod child_env_policy {
 
         proptest! {
             #[test]
-            fn clone_equals_original(profile_idx in 0usize..3) {
+            fn clone_equals_original(profile_idx in 0usize..3, op_idx in 0u8..8, sec_idx in 0u8..8) {
                 let profile = OperationalEnvProfile::members()[profile_idx];
-                let policy = ChildEnvPolicy::minimal().with_profile(profile);
-                prop_assert_eq!(policy.clone(), policy);
+                let op = OperationalEnvVarName::try_new(format!("CUSTOM_OP_{op_idx:02}"));
+                let sec = SecretEnvVarName::try_new(format!("CUSTOM_KEY_{sec_idx:02}"));
+                prop_assert!(op.is_ok());
+                prop_assert!(sec.is_ok());
+                if let (Ok(op), Ok(sec)) = (op, sec) {
+                    let built = ChildEnvPolicy::minimal()
+                        .with_profile(profile)
+                        .try_with_operational_var(op)
+                        .and_then(|p| p.try_with_secret_var(sec));
+                    prop_assert!(built.is_ok());
+                    if let Ok(policy) = built {
+                        let cloned = policy.clone();
+                        prop_assert_eq!(cloned.clone(), policy.clone());
+                        prop_assert_eq!(cloned.profiles(), policy.profiles());
+                        prop_assert_eq!(cloned.operational_vars(), policy.operational_vars());
+                        prop_assert_eq!(cloned.secret_vars(), policy.secret_vars());
+                        prop_assert!(cloned.allows_any_secret());
+                    }
+                }
             }
         }
     }
@@ -99,6 +119,7 @@ mod child_env_policy {
                     vec![],
                     vec![],
                 );
+                prop_assert!(p1.is_ok());
                 prop_assert_eq!(p1, p2);
 
                 prop_assert_eq!(
@@ -115,7 +136,9 @@ mod child_env_policy {
                     })
                 );
 
-                if let Ok(op) = OperationalEnvVarName::try_new("CUSTOM_DIR") {
+                let op = OperationalEnvVarName::try_new("CUSTOM_DIR");
+                prop_assert!(op.is_ok());
+                if let Ok(op) = op {
                     prop_assert_eq!(
                         ChildEnvPolicy::try_new(
                             Vec::new(),
@@ -128,7 +151,9 @@ mod child_env_policy {
                     );
                 }
 
-                if let Ok(sec) = SecretEnvVarName::try_new("OPENAI_API_KEY") {
+                let sec = SecretEnvVarName::try_new("OPENAI_API_KEY");
+                prop_assert!(sec.is_ok());
+                if let Ok(sec) = sec {
                     prop_assert_eq!(
                         ChildEnvPolicy::try_new(
                             Vec::new(),
@@ -152,17 +177,30 @@ mod child_env_policy {
             fn insertion_is_idempotent_and_order_independent(a in 0u8..16, b in 0u8..16) {
                 let name_a = format!("CUSTOM_DIR_{a:02}");
                 let name_b = format!("CUSTOM_DIR_{b:02}");
-                if let (Ok(va), Ok(vb)) = (
-                    OperationalEnvVarName::try_new(name_a),
-                    OperationalEnvVarName::try_new(name_b),
-                ) {
+                let va = OperationalEnvVarName::try_new(name_a.clone());
+                let vb = OperationalEnvVarName::try_new(name_b.clone());
+                prop_assert!(va.is_ok());
+                prop_assert!(vb.is_ok());
+                if let (Ok(va), Ok(vb)) = (va, vb) {
                     let p1 = ChildEnvPolicy::minimal()
                         .try_with_operational_var(va.clone())
                         .and_then(|p| p.try_with_operational_var(vb.clone()));
                     let p2 = ChildEnvPolicy::minimal()
                         .try_with_operational_var(vb)
                         .and_then(|p| p.try_with_operational_var(va));
-                    prop_assert_eq!(p1, p2);
+                    prop_assert!(p1.is_ok());
+                    prop_assert_eq!(p1.clone(), p2);
+                    if let Ok(policy) = p1 {
+                        let mut expected = vec![name_a, name_b];
+                        expected.sort();
+                        expected.dedup();
+                        let actual: Vec<String> = policy
+                            .operational_vars()
+                            .iter()
+                            .map(|v| v.as_str().to_owned())
+                            .collect();
+                        prop_assert_eq!(actual, expected);
+                    }
                 }
             }
         }
@@ -176,17 +214,30 @@ mod child_env_policy {
             fn insertion_is_idempotent_and_order_independent(a in 0u8..16, b in 0u8..16) {
                 let name_a = format!("PROVIDER_{a:02}_API_KEY");
                 let name_b = format!("PROVIDER_{b:02}_API_KEY");
-                if let (Ok(va), Ok(vb)) = (
-                    SecretEnvVarName::try_new(name_a),
-                    SecretEnvVarName::try_new(name_b),
-                ) {
+                let va = SecretEnvVarName::try_new(name_a.clone());
+                let vb = SecretEnvVarName::try_new(name_b.clone());
+                prop_assert!(va.is_ok());
+                prop_assert!(vb.is_ok());
+                if let (Ok(va), Ok(vb)) = (va, vb) {
                     let p1 = ChildEnvPolicy::minimal()
                         .try_with_secret_var(va.clone())
                         .and_then(|p| p.try_with_secret_var(vb.clone()));
                     let p2 = ChildEnvPolicy::minimal()
                         .try_with_secret_var(vb)
                         .and_then(|p| p.try_with_secret_var(va));
-                    prop_assert_eq!(p1, p2);
+                    prop_assert!(p1.is_ok());
+                    prop_assert_eq!(p1.clone(), p2);
+                    if let Ok(policy) = p1 {
+                        let mut expected = vec![name_a, name_b];
+                        expected.sort();
+                        expected.dedup();
+                        let actual: Vec<String> = policy
+                            .secret_vars()
+                            .iter()
+                            .map(|v| v.as_str().to_owned())
+                            .collect();
+                        prop_assert_eq!(actual, expected);
+                    }
                 }
             }
         }
@@ -218,24 +269,84 @@ mod child_env_policy {
         proptest! {
             #[test]
             fn isolates_provider_a_secret_from_provider_b(
+                mask in 0u8..8,
                 id_a in 0u8..8,
                 id_b in 8u8..16,
             ) {
+                let mut policy_a = ChildEnvPolicy::minimal();
+                for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                    if (mask & (1u8 << idx)) != 0 {
+                        policy_a = policy_a.with_profile(profile);
+                    }
+                }
+                let op_a_raw = format!("CUSTOM_DIR_{id_a:02}");
                 let key_a = format!("PROVIDER_{id_a:02}_API_KEY");
+                let custom_sec_a = format!("STRIPE_LIVE_{id_a:02}");
                 let key_b = format!("PROVIDER_{id_b:02}_API_KEY");
-                if let (Ok(sa), Ok(sb), Ok(ea), Ok(eb)) = (
-                    SecretEnvVarName::try_new(key_a.clone()),
-                    SecretEnvVarName::try_new(key_b.clone()),
-                    EnvVarName::try_new(key_a),
-                    EnvVarName::try_new(key_b),
-                ) {
-                    let policy_a = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sa);
-                    let policy_b = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sb);
-                    if let (Ok(pa), Ok(pb)) = (policy_a, policy_b) {
+
+                let op_a = OperationalEnvVarName::try_new(op_a_raw.clone());
+                let sa = SecretEnvVarName::try_new(key_a.clone());
+                let csa = SecretEnvVarName::try_new(custom_sec_a.clone());
+                let sb = SecretEnvVarName::try_new(key_b.clone());
+                let ea = EnvVarName::try_new(key_a);
+                let eca = EnvVarName::try_new(custom_sec_a);
+                let eb = EnvVarName::try_new(key_b);
+                let eop = EnvVarName::try_new(op_a_raw);
+                let e_unlisted = EnvVarName::try_new("UNLISTED_EXTRA_VAR");
+                prop_assert!(op_a.is_ok());
+                prop_assert!(sa.is_ok());
+                prop_assert!(csa.is_ok());
+                prop_assert!(sb.is_ok());
+                prop_assert!(ea.is_ok());
+                prop_assert!(eca.is_ok());
+                prop_assert!(eb.is_ok());
+                prop_assert!(eop.is_ok());
+                prop_assert!(e_unlisted.is_ok());
+
+                if let (
+                    Ok(op_a),
+                    Ok(sa),
+                    Ok(csa),
+                    Ok(sb),
+                    Ok(ea),
+                    Ok(eca),
+                    Ok(eb),
+                    Ok(eop),
+                    Ok(e_unlisted),
+                ) = (op_a, sa, csa, sb, ea, eca, eb, eop, e_unlisted)
+                {
+                    let pa_res = policy_a
+                        .try_with_operational_var(op_a)
+                        .and_then(|p| p.try_with_secret_var(sa))
+                        .and_then(|p| p.try_with_secret_var(csa));
+                    let pb_res = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sb);
+                    prop_assert!(pa_res.is_ok());
+                    prop_assert!(pb_res.is_ok());
+                    if let (Ok(pa), Ok(pb)) = (pa_res, pb_res) {
+                        for &base in BASE_ALLOWED_CHILD_ENV_EXACT {
+                            let parsed = EnvVarName::try_new(base);
+                            prop_assert_eq!(parsed.as_ref().map(|n| pa.allows_env_var(n)), Ok(true));
+                        }
+                        for &profile in OperationalEnvProfile::members() {
+                            let expected = pa.has_profile(profile);
+                            for &var in profile.env_vars() {
+                                let parsed = EnvVarName::try_new(var);
+                                prop_assert_eq!(
+                                    parsed.as_ref().map(|n| pa.allows_env_var(n)),
+                                    Ok(expected)
+                                );
+                            }
+                        }
+                        prop_assert!(pa.allows_env_var(&eop));
                         prop_assert!(pa.allows_env_var(&ea));
+                        prop_assert!(pa.allows_env_var(&eca));
                         prop_assert!(!pa.allows_env_var(&eb));
+                        prop_assert!(!pa.allows_env_var(&e_unlisted));
+
                         prop_assert!(pb.allows_env_var(&eb));
                         prop_assert!(!pb.allows_env_var(&ea));
+                        prop_assert!(!pb.allows_env_var(&eca));
+                        prop_assert!(!pb.allows_env_var(&eop));
                     }
                 }
             }
@@ -252,12 +363,23 @@ mod child_env_policy {
                 #[test]
                 fn serializes_cleanly_for_any_profile_subset(mask in 0u8..8) {
                     let mut policy = ChildEnvPolicy::minimal();
+                    let mut expected_profiles = Vec::new();
                     for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
                         if (mask & (1u8 << idx)) != 0 {
                             policy = policy.with_profile(profile);
+                            expected_profiles.push(profile.as_str());
                         }
                     }
-                    prop_assert!(serde_json::to_string(&policy).is_ok());
+                    let encoded = serde_json::to_string(&policy);
+                    let profiles_json = serde_json::to_string(&expected_profiles);
+                    prop_assert!(encoded.is_ok());
+                    prop_assert!(profiles_json.is_ok());
+                    if let (Ok(json), Ok(profiles_arr)) = (encoded, profiles_json) {
+                        let expected = format!(
+                            r#"{{"profiles":{profiles_arr},"operational_vars":[],"secret_vars":[]}}"#
+                        );
+                        prop_assert_eq!(json, expected);
+                    }
                 }
             }
         }
@@ -379,9 +501,11 @@ mod secret_env_var_name {
         proptest! {
             #[test]
             fn clone_equals_original(valid in valid_posix_env_strategy()) {
-                if let Ok(secret) = SecretEnvVarName::try_new(valid) {
+                let parsed = SecretEnvVarName::try_new(valid.clone());
+                prop_assert!(parsed.is_ok());
+                if let Ok(secret) = parsed {
                     let cloned = secret.clone();
-                    prop_assert_eq!(cloned.as_str(), secret.as_str());
+                    prop_assert_eq!(cloned.as_str(), valid.as_str());
                     prop_assert_eq!(cloned, secret);
                 }
             }
@@ -400,9 +524,8 @@ mod secret_env_var_name {
                 proptest! {
                     #[test]
                     fn display_matches_as_str(valid in valid_posix_env_strategy()) {
-                        if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
-                            prop_assert_eq!(secret.to_string(), valid);
-                        }
+                        let parsed = SecretEnvVarName::try_new(valid.clone());
+                        prop_assert_eq!(parsed.as_ref().map(ToString::to_string), Ok(valid));
                     }
                 }
             }
@@ -454,7 +577,9 @@ mod secret_env_var_name {
             proptest! {
                 #[test]
                 fn serializes_to_exact_json_string(valid in valid_posix_env_strategy()) {
-                    if let Ok(secret) = SecretEnvVarName::try_new(valid.clone()) {
+                    let parsed = SecretEnvVarName::try_new(valid.clone());
+                    prop_assert!(parsed.is_ok());
+                    if let Ok(secret) = parsed {
                         prop_assert_eq!(
                             serde_json::to_string(&secret).ok(),
                             Some(format!("\"{valid}\""))
@@ -574,9 +699,11 @@ mod operational_env_var_name {
             #[test]
             fn clone_equals_original(idx in 0usize..4) {
                 const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
-                if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                let parsed = OperationalEnvVarName::try_new(CLEAN[idx]);
+                prop_assert!(parsed.is_ok());
+                if let Ok(op) = parsed {
                     let cloned = op.clone();
-                    prop_assert_eq!(cloned.as_str(), op.as_str());
+                    prop_assert_eq!(cloned.as_str(), CLEAN[idx]);
                     prop_assert_eq!(cloned, op);
                 }
             }
@@ -596,9 +723,9 @@ mod operational_env_var_name {
                     #[test]
                     fn display_matches_as_str(idx in 0usize..4) {
                         const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
-                        if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
-                            prop_assert_eq!(op.to_string(), CLEAN[idx]);
-                        }
+                        let parsed = OperationalEnvVarName::try_new(CLEAN[idx]);
+                        let rendered = parsed.as_ref().map(ToString::to_string);
+                        prop_assert_eq!(rendered.as_deref(), Ok(CLEAN[idx]));
                     }
                 }
             }
@@ -657,7 +784,9 @@ mod operational_env_var_name {
                 #[test]
                 fn serializes_to_exact_json_string(idx in 0usize..4) {
                     const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
-                    if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                    let parsed = OperationalEnvVarName::try_new(CLEAN[idx]);
+                    prop_assert!(parsed.is_ok());
+                    if let Ok(op) = parsed {
                         prop_assert_eq!(
                             serde_json::to_string(&op).ok(),
                             Some(format!("\"{}\"", CLEAN[idx]))
@@ -842,9 +971,11 @@ mod env_var_name {
         proptest! {
             #[test]
             fn clone_equals_original(valid in valid_posix_env_strategy()) {
-                if let Ok(name) = EnvVarName::try_new(valid) {
+                let parsed = EnvVarName::try_new(valid.clone());
+                prop_assert!(parsed.is_ok());
+                if let Ok(name) = parsed {
                     let cloned = name.clone();
-                    prop_assert_eq!(cloned.as_str(), name.as_str());
+                    prop_assert_eq!(cloned.as_str(), valid.as_str());
                     prop_assert_eq!(cloned, name);
                 }
             }
@@ -863,9 +994,8 @@ mod env_var_name {
                 proptest! {
                     #[test]
                     fn display_matches_as_str(valid in valid_posix_env_strategy()) {
-                        if let Ok(name) = EnvVarName::try_new(valid.clone()) {
-                            prop_assert_eq!(name.to_string(), valid);
-                        }
+                        let parsed = EnvVarName::try_new(valid.clone());
+                        prop_assert_eq!(parsed.as_ref().map(ToString::to_string), Ok(valid));
                     }
                 }
             }
@@ -911,7 +1041,9 @@ mod env_var_name {
             proptest! {
                 #[test]
                 fn serializes_to_exact_json_string(valid in valid_posix_env_strategy()) {
-                    if let Ok(name) = EnvVarName::try_new(valid.clone()) {
+                    let parsed = EnvVarName::try_new(valid.clone());
+                    prop_assert!(parsed.is_ok());
+                    if let Ok(name) = parsed {
                         let encoded = serde_json::to_string(&name).ok();
                         prop_assert_eq!(encoded, Some(format!("\"{valid}\"")));
                     }

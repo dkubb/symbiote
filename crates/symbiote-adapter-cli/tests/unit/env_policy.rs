@@ -84,9 +84,32 @@ mod child_env_policy {
                 vec![OperationalEnvProfile::NetworkProxy, OperationalEnvProfile::CaBundle],
                 op_vars(&["CUSTOM_DIR"]),
                 sec_vars(&["OPENAI_API_KEY"]),
-            )
-            .ok();
-            assert_eq!(policy.clone(), policy);
+            );
+            assert!(policy.is_ok());
+            if let Ok(original) = policy {
+                let cloned = original.clone();
+                assert_eq!(cloned, original);
+                assert_eq!(
+                    cloned.profiles(),
+                    vec![OperationalEnvProfile::NetworkProxy, OperationalEnvProfile::CaBundle]
+                );
+                assert_eq!(
+                    cloned
+                        .operational_vars()
+                        .iter()
+                        .map(OperationalEnvVarName::as_str)
+                        .collect::<Vec<_>>(),
+                    vec!["CUSTOM_DIR"]
+                );
+                assert_eq!(
+                    cloned.secret_vars().iter().map(SecretEnvVarName::as_str).collect::<Vec<_>>(),
+                    vec!["OPENAI_API_KEY"]
+                );
+                assert!(cloned.allows_any_secret());
+                if let Ok(key) = EnvVarName::try_new("OPENAI_API_KEY") {
+                    assert!(cloned.allows_env_var(&key));
+                }
+            }
         }
     }
 
@@ -193,13 +216,13 @@ mod child_env_policy {
                     .ok()
                     .and_then(|var| acc.try_with_operational_var(var).ok())
             });
+            let expected_sorted: Vec<String> =
+                (0..MAX_OPERATIONAL_ENV_VARS).map(|idx| format!("OP_VAR_{idx:02}")).collect();
             assert_eq!(
-                filled.as_ref().map(|p| p.operational_vars().len()),
-                Some(MAX_OPERATIONAL_ENV_VARS)
-            );
-            assert_eq!(
-                filled.as_ref().map(|p| p.operational_vars()[0].as_str()),
-                Some("OP_VAR_00")
+                filled.as_ref().map(|p| {
+                    p.operational_vars().iter().map(|v| v.as_str().to_owned()).collect::<Vec<_>>()
+                }),
+                Some(expected_sorted)
             );
 
             let dup = filled.clone().zip(OperationalEnvVarName::try_new("OP_VAR_15").ok()).map(
@@ -264,8 +287,14 @@ mod child_env_policy {
                     .ok()
                     .and_then(|var| acc.try_with_secret_var(var).ok())
             });
-            assert_eq!(filled.as_ref().map(|p| p.secret_vars().len()), Some(MAX_SECRET_ENV_VARS));
-            assert_eq!(filled.as_ref().map(|p| p.secret_vars()[0].as_str()), Some("SEC_KEY_00"));
+            let expected_sorted: Vec<String> =
+                (0..MAX_SECRET_ENV_VARS).map(|idx| format!("SEC_KEY_{idx:02}")).collect();
+            assert_eq!(
+                filled.as_ref().map(|p| {
+                    p.secret_vars().iter().map(|v| v.as_str().to_owned()).collect::<Vec<_>>()
+                }),
+                Some(expected_sorted)
+            );
             assert_eq!(filled.as_ref().map(ChildEnvPolicy::allows_any_secret), Some(true));
 
             let dup = filled.clone().zip(SecretEnvVarName::try_new("SEC_KEY_07").ok()).map(
@@ -365,11 +394,13 @@ mod child_env_policy {
             let isolated = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS")
                 .ok()
                 .zip(SecretEnvVarName::try_new("OPENAI_API_KEY").ok())
+                .zip(SecretEnvVarName::try_new("STRIPE_LIVE_VAL").ok())
                 .zip(SecretEnvVarName::try_new("GEMINI_API_KEY").ok())
-                .and_then(|((op, sec_a), sec_b)| {
+                .and_then(|(((op, sec_a), custom_sec_a), sec_b)| {
                     let a = ChildEnvPolicy::codex_operational()
                         .try_with_operational_var(op)
                         .and_then(|p| p.try_with_secret_var(sec_a))
+                        .and_then(|p| p.try_with_secret_var(custom_sec_a))
                         .ok();
                     let b = ChildEnvPolicy::network_proxy_and_ca().try_with_secret_var(sec_b).ok();
                     a.zip(b)
@@ -379,12 +410,16 @@ mod child_env_policy {
                     check_allows(a, "CODEX_HOME", true);
                     check_allows(a, "NODE_EXTRA_CA_CERTS", true);
                     check_allows(a, "OPENAI_API_KEY", true);
+                    check_allows(a, "STRIPE_LIVE_VAL", true);
                     check_allows(a, "GEMINI_API_KEY", false);
                     check_allows(a, "AWS_SECRET_ACCESS_KEY", false);
+                    check_allows(a, "UNDECLARED_VAR", false);
 
                     check_allows(b, "GEMINI_API_KEY", true);
                     check_allows(b, "OPENAI_API_KEY", false);
+                    check_allows(b, "STRIPE_LIVE_VAL", false);
                     check_allows(b, "CODEX_HOME", false);
+                    check_allows(b, "NODE_EXTRA_CA_CERTS", false);
                 }),
                 Some(())
             );
@@ -562,8 +597,13 @@ mod secret_env_var_name {
 
         #[test]
         fn clones_preserving_exact_secret_name() {
-            let name = SecretEnvVarName::try_new("OPENAI_API_KEY").ok();
-            assert_eq!(name.clone(), name);
+            let parsed = SecretEnvVarName::try_new("OPENAI_API_KEY");
+            assert!(parsed.is_ok());
+            if let Ok(name) = parsed {
+                let cloned = name.clone();
+                assert_eq!(cloned, name);
+                assert_eq!(cloned.as_str(), "OPENAI_API_KEY");
+            }
         }
     }
 
@@ -721,8 +761,13 @@ mod operational_env_var_name {
 
         #[test]
         fn clones_preserving_exact_operational_name() {
-            let name = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS").ok();
-            assert_eq!(name.clone(), name);
+            let parsed = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS");
+            assert!(parsed.is_ok());
+            if let Ok(name) = parsed {
+                let cloned = name.clone();
+                assert_eq!(cloned, name);
+                assert_eq!(cloned.as_str(), "NODE_EXTRA_CA_CERTS");
+            }
         }
     }
 
@@ -1021,10 +1066,13 @@ mod env_var_name {
 
         #[test]
         fn clones_preserving_exact_name() {
-            let name = EnvVarName::try_new("CODEX_HOME").ok();
-            let cloned = name.clone();
-            assert_eq!(cloned, name);
-            assert_eq!(cloned.as_ref().map(EnvVarName::as_str), Some("CODEX_HOME"));
+            let parsed = EnvVarName::try_new("CODEX_HOME");
+            assert!(parsed.is_ok());
+            if let Ok(name) = parsed {
+                let cloned = name.clone();
+                assert_eq!(cloned, name);
+                assert_eq!(cloned.as_str(), "CODEX_HOME");
+            }
         }
     }
 

@@ -11,7 +11,7 @@ use super::{
     extract_cli_assistant_text,
 };
 use crate::env_policy::{
-    ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
+    ChildEnvPolicy, ChildEnvPolicyError, EnvVarName, OperationalEnvVarName, SecretEnvVarName,
 };
 use crate::runner::{ProgramName, WorkingDir};
 
@@ -46,44 +46,64 @@ mod extra_cli_args {
         assert!(schemars::schema_for!(ExtraCliArgs).as_object().is_some());
     }
 
-    #[test]
-    fn rejects_reserved_schema_flags_in_constructor_and_serde() {
-        for reserved in [
-            "--json-schema",
-            "--json-schema={}",
-            "--json-schema=",
-            "--output-schema",
-            "--output-schema=/tmp/custom.json",
-            "--output-schema=",
-        ] {
-            if let Ok(arg) = CliArg::from_str(reserved) {
-                let err = ExtraCliArgs::try_new(vec![arg]);
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn rejects_reserved_schema_flags_in_constructor_and_serde() {
+            for reserved in [
+                "--json-schema",
+                "--json-schema={}",
+                "--json-schema=",
+                "--output-schema",
+                "--output-schema=/tmp/custom.json",
+                "--output-schema=",
+            ] {
+                let parsed_arg = CliArg::from_str(reserved);
+                assert!(parsed_arg.is_ok(), "expected valid CliArg for `{reserved}`");
+                if let Ok(arg) = parsed_arg {
+                    let err = ExtraCliArgs::try_new(vec![arg]);
+                    assert!(
+                        err.as_ref().is_err_and(|e| e.to_string().contains("reserved")),
+                        "expected reserved flag error for `{reserved}`"
+                    );
+                }
+                let json_arr = serde_json::json!([reserved]).to_string();
                 assert!(
-                    err.as_ref().is_err_and(|e| e.to_string().contains("reserved")),
-                    "expected reserved flag error for `{reserved}`"
+                    serde_json::from_str::<ExtraCliArgs>(&json_arr)
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("reserved")),
+                    "serde must reject reserved flag `{reserved}`"
+                );
+                let cfg_json = serde_json::json!({
+                    "provider": "codex",
+                    "program": "codex",
+                    "extra_args": [reserved],
+                })
+                .to_string();
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(&cfg_json)
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("reserved")),
+                    "CliProviderConfig serde must reject reserved flag `{reserved}`"
                 );
             }
-            let json_arr = serde_json::json!([reserved]).to_string();
-            assert!(
-                serde_json::from_str::<ExtraCliArgs>(&json_arr).is_err(),
-                "serde must reject reserved flag `{reserved}`"
-            );
-            let cfg_json = serde_json::json!({
-                "provider": "codex",
-                "program": "codex",
-                "extra_args": [reserved],
-            })
-            .to_string();
-            assert!(
-                serde_json::from_str::<CliProviderConfig>(&cfg_json).is_err(),
-                "CliProviderConfig serde must reject reserved flag `{reserved}`"
-            );
-        }
 
-        // Unrelated flags sharing a prefix remain permitted.
-        for allowed in ["--json-schema-note", "--output-schema-dir"] {
-            if let Ok(arg) = CliArg::from_str(allowed) {
-                assert!(ExtraCliArgs::try_new(vec![arg]).is_ok());
+            // Unrelated flags sharing a prefix remain permitted.
+            for allowed in ["--json-schema-note", "--output-schema-dir"] {
+                let parsed_arg = CliArg::from_str(allowed);
+                assert!(parsed_arg.is_ok(), "expected valid CliArg for `{allowed}`");
+                if let Ok(arg) = parsed_arg {
+                    let built = ExtraCliArgs::try_new(vec![arg.clone()]);
+                    assert_eq!(built.as_ref().map(ExtraCliArgs::as_slice), Ok(&[arg][..]));
+                }
+            }
+
+            let fill_arg = CliArg::from_str("--flag");
+            assert!(fill_arg.is_ok());
+            if let Ok(arg) = fill_arg {
+                let too_many = ExtraCliArgs::try_new(vec![arg; MAX_EXTRA_CLI_ARGS + 1]);
+                assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
             }
         }
     }
@@ -167,72 +187,93 @@ mod cli_provider_config {
     use super::*;
     use crate::runner::CliTimeoutSecs;
 
-    #[test]
-    fn constructs_path_resolved_defaults_and_round_trips_json() {
-        let agy = CliProviderConfig::agy();
-        assert_eq!(agy.provider, CliProviderKind::Agy);
-        assert_eq!(agy.provider.schema_profile(), ResponseSchemaProfile::Standard);
-        assert_eq!(agy.program, ProgramName::AGY);
-        assert_eq!(agy.execution_mode, CliExecutionMode::ReadOnly);
-        assert_eq!(agy.extra_args, ExtraCliArgs::empty());
-        assert_eq!(agy.model, None);
-        assert_eq!(agy.working_dir, None);
-        assert_eq!(agy.timeout_secs, CliTimeoutSecs::DEFAULT);
+    mod new {
+        use super::*;
 
-        let agy_write = agy
-            .clone()
-            .with_execution_mode(CliExecutionMode::WorkspaceWrite)
-            .with_timeout_secs(CliTimeoutSecs::const_new::<45>());
-        assert_eq!(agy_write.execution_mode, CliExecutionMode::WorkspaceWrite);
-        assert_eq!(agy_write.timeout_secs, CliTimeoutSecs::const_new::<45>());
+        #[test]
+        fn constructs_path_resolved_defaults_with_provider_env_policy() {
+            let agy = CliProviderConfig::new(CliProviderKind::Agy);
+            assert_eq!(agy.provider, CliProviderKind::Agy);
+            assert_eq!(agy.provider.schema_profile(), ResponseSchemaProfile::Standard);
+            assert_eq!(agy.program, ProgramName::AGY);
+            assert_eq!(agy.execution_mode, CliExecutionMode::ReadOnly);
+            assert_eq!(agy.extra_args, ExtraCliArgs::empty());
+            assert_eq!(agy.model, None);
+            assert_eq!(agy.working_dir, None);
+            assert_eq!(agy.timeout_secs, CliTimeoutSecs::DEFAULT);
+            assert_eq!(agy.env_policy, ChildEnvPolicy::network_proxy_and_ca());
+            assert!(!agy.env_policy.allows_any_secret());
 
-        let codex = CliProviderConfig::codex();
-        assert_eq!(codex.provider, CliProviderKind::Codex);
-        assert_eq!(codex.provider.schema_profile(), ResponseSchemaProfile::OpenAiStrict);
-        assert_eq!(codex.program, ProgramName::CODEX);
-        assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
-        assert_eq!(codex.timeout_secs, CliTimeoutSecs::DEFAULT);
-        let codex_write = codex.with_execution_mode(CliExecutionMode::WorkspaceWrite);
-        assert_eq!(codex_write.execution_mode, CliExecutionMode::WorkspaceWrite);
+            let codex = CliProviderConfig::new(CliProviderKind::Codex);
+            assert_eq!(codex.provider, CliProviderKind::Codex);
+            assert_eq!(codex.provider.schema_profile(), ResponseSchemaProfile::OpenAiStrict);
+            assert_eq!(codex.program, ProgramName::CODEX);
+            assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
+            assert_eq!(codex.extra_args, ExtraCliArgs::empty());
+            assert_eq!(codex.model, None);
+            assert_eq!(codex.working_dir, None);
+            assert_eq!(codex.timeout_secs, CliTimeoutSecs::DEFAULT);
+            assert_eq!(codex.env_policy, ChildEnvPolicy::codex_operational());
+            assert!(!codex.env_policy.allows_any_secret());
+        }
+    }
 
-        let encoded = serde_json::to_string(&agy_write);
-        assert_eq!(
-            encoded.ok().and_then(|s| serde_json::from_str::<CliProviderConfig>(&s).ok()),
-            Some(agy_write)
-        );
-        assert_eq!(
-            serde_json::from_str::<CliProviderConfig>(r#"{"provider":"agy","program":"agy"}"#).ok(),
-            Some(agy)
-        );
-        assert!(
-            serde_json::from_str::<CliProviderConfig>(
-                r#"{"provider":"agy","program":"agy","extra_field":1}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<CliProviderConfig>(
-                r#"{"provider":"agy","program":"agy","execution_mode":"invalid"}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<CliProviderConfig>(
-                r#"{"provider":"agy","program":"agy","timeout_secs":0}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<CliProviderConfig>(
-                r#"{"provider":"codex","program":"codex","env_policy":{"operational_vars":["OPENAI_API_KEY"]}}"#
-            )
-            .is_err()
-        );
-        assert_eq!(
-            serde_json::from_str::<CliProviderConfig>(r#"{"provider":"codex","program":"codex"}"#)
-                .ok(),
-            Some(CliProviderConfig::codex())
-        );
+    mod agy {
+        use super::*;
+
+        #[test]
+        fn constructs_default_agy_provider_config() {
+            let cfg = CliProviderConfig::agy();
+            assert_eq!(cfg, CliProviderConfig::new(CliProviderKind::Agy));
+            assert_eq!(cfg.provider, CliProviderKind::Agy);
+            assert_eq!(cfg.program, ProgramName::AGY);
+            assert_eq!(cfg.env_policy, ChildEnvPolicy::network_proxy_and_ca());
+        }
+    }
+
+    mod codex {
+        use super::*;
+
+        #[test]
+        fn constructs_default_codex_provider_config() {
+            let cfg = CliProviderConfig::codex();
+            assert_eq!(cfg, CliProviderConfig::new(CliProviderKind::Codex));
+            assert_eq!(cfg.provider, CliProviderKind::Codex);
+            assert_eq!(cfg.program, ProgramName::CODEX);
+            assert_eq!(cfg.env_policy, ChildEnvPolicy::codex_operational());
+        }
+    }
+
+    mod with_execution_mode {
+        use super::*;
+
+        #[test]
+        fn overrides_sandbox_execution_mode_without_changing_other_fields() {
+            let agy = CliProviderConfig::agy();
+            let agy_write = agy.clone().with_execution_mode(CliExecutionMode::WorkspaceWrite);
+            assert_eq!(agy_write.execution_mode, CliExecutionMode::WorkspaceWrite);
+            assert_eq!(agy_write.provider, agy.provider);
+            assert_eq!(agy_write.program, agy.program);
+            assert_eq!(agy_write.env_policy, agy.env_policy);
+
+            let codex_write =
+                CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite);
+            assert_eq!(codex_write.execution_mode, CliExecutionMode::WorkspaceWrite);
+        }
+    }
+
+    mod with_timeout_secs {
+        use super::*;
+
+        #[test]
+        fn overrides_timeout_secs_without_changing_other_fields() {
+            let base = CliProviderConfig::agy();
+            let updated = base.clone().with_timeout_secs(CliTimeoutSecs::const_new::<45>());
+            assert_eq!(updated.timeout_secs, CliTimeoutSecs::const_new::<45>());
+            assert_eq!(updated.provider, base.provider);
+            assert_eq!(updated.execution_mode, base.execution_mode);
+            assert_eq!(updated.env_policy, base.env_policy);
+        }
     }
 
     mod with_env_policy {
@@ -240,8 +281,16 @@ mod cli_provider_config {
 
         #[test]
         fn overrides_scoped_env_policy() {
-            let cfg = CliProviderConfig::agy().with_env_policy(ChildEnvPolicy::minimal());
+            let base = CliProviderConfig::agy();
+            let cfg = base.clone().with_env_policy(ChildEnvPolicy::minimal());
             assert_eq!(cfg.env_policy, ChildEnvPolicy::minimal());
+            assert_eq!(cfg.provider, base.provider);
+            assert_eq!(cfg.program, base.program);
+            assert_eq!(cfg.timeout_secs, base.timeout_secs);
+
+            let custom =
+                CliProviderConfig::codex().with_env_policy(ChildEnvPolicy::network_proxy_and_ca());
+            assert_eq!(custom.env_policy, ChildEnvPolicy::network_proxy_and_ca());
         }
     }
 
@@ -250,19 +299,29 @@ mod cli_provider_config {
 
         #[test]
         fn adds_non_secret_operational_var_and_propagates_capacity_error() {
-            let added = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS")
-                .ok()
-                .and_then(|v| CliProviderConfig::codex().try_with_operational_env_var(v).ok());
-            assert_eq!(
-                added.as_ref().map(|c| {
-                    c.env_policy
-                        .operational_vars()
-                        .iter()
-                        .map(OperationalEnvVarName::as_str)
-                        .collect::<Vec<_>>()
-                }),
-                Some(vec!["NODE_EXTRA_CA_CERTS"])
-            );
+            let op = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS");
+            assert!(op.is_ok());
+            if let Ok(var) = op {
+                let added = CliProviderConfig::codex().try_with_operational_env_var(var);
+                assert!(added.is_ok());
+                if let Ok(cfg) = added {
+                    assert_eq!(
+                        cfg.env_policy
+                            .operational_vars()
+                            .iter()
+                            .map(OperationalEnvVarName::as_str)
+                            .collect::<Vec<_>>(),
+                        vec!["NODE_EXTRA_CA_CERTS"]
+                    );
+                    assert_eq!(
+                        cfg.env_policy.profiles(),
+                        ChildEnvPolicy::codex_operational().profiles()
+                    );
+                    assert!(!cfg.env_policy.allows_any_secret());
+                    let parsed = EnvVarName::try_new("NODE_EXTRA_CA_CERTS");
+                    assert_eq!(parsed.as_ref().map(|n| cfg.env_policy.allows_env_var(n)), Ok(true));
+                }
+            }
 
             let full = (0..crate::MAX_OPERATIONAL_ENV_VARS).try_fold(
                 CliProviderConfig::agy(),
@@ -289,12 +348,31 @@ mod cli_provider_config {
 
         #[test]
         fn scopes_opt_in_secret_to_declaring_provider_and_propagates_capacity_error() {
-            let codex = SecretEnvVarName::try_new("OPENAI_API_KEY")
-                .ok()
-                .and_then(|v| CliProviderConfig::codex().try_with_secret_env_var(v).ok());
-            assert_eq!(codex.as_ref().map(|c| c.env_policy.allows_any_secret()), Some(true));
-            let agy = CliProviderConfig::agy();
-            assert!(!agy.env_policy.allows_any_secret());
+            let sec = SecretEnvVarName::try_new("OPENAI_API_KEY");
+            assert!(sec.is_ok());
+            if let Ok(var) = sec {
+                let codex = CliProviderConfig::codex().try_with_secret_env_var(var);
+                assert!(codex.is_ok());
+                if let Ok(cfg) = codex {
+                    assert!(cfg.env_policy.allows_any_secret());
+                    assert_eq!(
+                        cfg.env_policy
+                            .secret_vars()
+                            .iter()
+                            .map(SecretEnvVarName::as_str)
+                            .collect::<Vec<_>>(),
+                        vec!["OPENAI_API_KEY"]
+                    );
+                    let openai = EnvVarName::try_new("OPENAI_API_KEY");
+                    assert_eq!(openai.as_ref().map(|n| cfg.env_policy.allows_env_var(n)), Ok(true));
+                    let agy = CliProviderConfig::agy();
+                    assert!(!agy.env_policy.allows_any_secret());
+                    assert_eq!(
+                        openai.as_ref().map(|n| agy.env_policy.allows_env_var(n)),
+                        Ok(false)
+                    );
+                }
+            }
 
             let full =
                 (0..crate::MAX_SECRET_ENV_VARS).try_fold(CliProviderConfig::codex(), |cfg, idx| {
@@ -311,6 +389,69 @@ mod cli_provider_config {
                     actual: crate::MAX_SECRET_ENV_VARS + 1
                 }))
             );
+        }
+    }
+
+    mod serde {
+        use super::*;
+
+        mod deserialize {
+            use super::*;
+
+            #[test]
+            fn round_trips_json_defaults_provider_policy_and_rejects_invalid_fields() {
+                let agy = CliProviderConfig::agy();
+                let agy_write = agy
+                    .clone()
+                    .with_execution_mode(CliExecutionMode::WorkspaceWrite)
+                    .with_timeout_secs(CliTimeoutSecs::const_new::<45>());
+
+                let encoded = serde_json::to_string(&agy_write);
+                assert_eq!(
+                    encoded.ok().and_then(|s| serde_json::from_str::<CliProviderConfig>(&s).ok()),
+                    Some(agy_write)
+                );
+                assert_eq!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"agy","program":"agy"}"#
+                    )
+                    .ok(),
+                    Some(agy)
+                );
+                assert_eq!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"codex","program":"codex"}"#
+                    )
+                    .ok(),
+                    Some(CliProviderConfig::codex())
+                );
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"agy","program":"agy","extra_field":1}"#
+                    )
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("unknown field"))
+                );
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"agy","program":"agy","execution_mode":"invalid"}"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"agy","program":"agy","timeout_secs":0}"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(
+                        r#"{"provider":"codex","program":"codex","env_policy":{"operational_vars":["OPENAI_API_KEY"]}}"#
+                    )
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("secret"))
+                );
+            }
         }
     }
 }
@@ -509,7 +650,9 @@ mod build_command_spec {
                 symbiote_provider_contract::MAX_PROMPT_BYTES
             );
 
-            if let Ok(schema_path) = CliArg::from_str("/tmp/symbiote-schema.json") {
+            let schema_path_res = CliArg::from_str("/tmp/symbiote-schema.json");
+            assert!(schema_path_res.is_ok());
+            if let Ok(schema_path) = schema_path_res {
                 let codex_with_schema =
                     build_command_spec_with_output_schema(&codex_cfg, &prompt, Some(&schema_path));
                 assert_eq!(codex_with_schema.args.len(), 7 + 2 + 2 + MAX_EXTRA_CLI_ARGS + 1);
