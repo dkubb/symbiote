@@ -379,6 +379,194 @@ pub(super) fn build_concrete_port_catalog(
     Ok(ConcretePortCatalog { port_by_key, public_paths, internal_paths })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-path discovery threads repo root, package dir, source file, module path, cfg, target file, cycle guard, and output set"
+)]
+fn collect_file_mod_paths_in_file(
+    repo_root: &Path,
+    pkg_dir: &Path,
+    file: &Path,
+    is_root_or_path_attr: bool,
+    mod_path: &[String],
+    inherited_cfg: &CfgExpr,
+    target_rel_file: &str,
+    active_stack: &mut BTreeSet<PathBuf>,
+    out_mod_paths: &mut BTreeSet<Vec<String>>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let result = (|| {
+        let content = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+            return Ok(());
+        };
+        let rel_file = normalize_repo_rel_path(repo_root, file);
+        if rel_file == target_rel_file {
+            out_mod_paths.insert(mod_path.to_vec());
+        }
+        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let (path_attr_dir, submod_dir) =
+            module_search_dirs_for_known_root(file, is_root_or_path_attr);
+        collect_file_mod_paths_in_items(
+            repo_root,
+            pkg_dir,
+            file,
+            file_dir,
+            &path_attr_dir,
+            &submod_dir,
+            mod_path,
+            &file_cfg,
+            &parsed.items,
+            target_rel_file,
+            active_stack,
+            out_mod_paths,
+        )
+    })();
+    active_stack.remove(&canonical);
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module-path discovery threads repo root, package dir, source file dirs, module path, cfg, target file, cycle guard, and output set"
+)]
+fn collect_file_mod_paths_in_items(
+    repo_root: &Path,
+    pkg_dir: &Path,
+    source_file: &Path,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    mod_path: &[String],
+    inherited_cfg: &CfgExpr,
+    items: &[syn::Item],
+    target_rel_file: &str,
+    active_stack: &mut BTreeSet<PathBuf>,
+    out_mod_paths: &mut BTreeSet<Vec<String>>,
+) -> Result<(), String> {
+    for item in items {
+        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+            continue;
+        };
+        match item {
+            syn::Item::Mod(item_mod) => {
+                let mut child_mod_path = mod_path.to_vec();
+                child_mod_path.push(unraw_ident(&item_mod.ident));
+                if let Some((_, mod_items)) = &item_mod.content {
+                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                        &item_cfg,
+                    )? {
+                        collect_file_mod_paths_in_items(
+                            repo_root,
+                            pkg_dir,
+                            source_file,
+                            file_dir,
+                            &inner_dir,
+                            &inner_dir,
+                            &child_mod_path,
+                            &branch_cfg,
+                            mod_items,
+                            target_rel_file,
+                            active_stack,
+                            out_mod_paths,
+                        )?;
+                    }
+                } else {
+                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
+                        item_mod,
+                        path_attr_dir,
+                        submod_dir,
+                        source_file,
+                        &item_cfg,
+                    )? {
+                        collect_file_mod_paths_in_file(
+                            repo_root,
+                            pkg_dir,
+                            &mod_file,
+                            is_path_attr,
+                            &child_mod_path,
+                            &branch_cfg,
+                            target_rel_file,
+                            active_stack,
+                            out_mod_paths,
+                        )?;
+                    }
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                if let Some(inc_file) = resolve_include_macro_file_strict(
+                    &item_macro.mac,
+                    file_dir,
+                    pkg_dir,
+                    source_file,
+                )? {
+                    collect_file_mod_paths_in_file(
+                        repo_root,
+                        pkg_dir,
+                        &inc_file,
+                        true,
+                        mod_path,
+                        &item_cfg,
+                        target_rel_file,
+                        active_stack,
+                        out_mod_paths,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn discover_defining_file_mod_paths(
+    repo_root: &Path,
+    entry: ConcreteRealWorldPort,
+) -> Result<Vec<Vec<String>>, String> {
+    let full_path = repo_root.join(entry.defining_file);
+    let mut pkg_dir = None;
+    let mut cur = full_path.parent();
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            pkg_dir = Some(dir.to_path_buf());
+            break;
+        }
+        if dir == repo_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(pkg_dir) = pkg_dir else {
+        return Ok(vec![Vec::new()]);
+    };
+    let mut mod_paths = BTreeSet::new();
+    let mut active_stack = BTreeSet::new();
+    for root in collect_crate_entry_files(&pkg_dir)? {
+        collect_file_mod_paths_in_file(
+            repo_root,
+            &pkg_dir,
+            &root.path,
+            true,
+            &[],
+            &CfgExpr::True,
+            entry.defining_file,
+            &mut active_stack,
+            &mut mod_paths,
+        )?;
+    }
+    if mod_paths.is_empty() { Ok(vec![Vec::new()]) } else { Ok(mod_paths.into_iter().collect()) }
+}
+
 pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
     repo_root: &Path,
     entry: ConcreteRealWorldPort,
@@ -401,17 +589,27 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
     let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
     let mut derives_default = false;
-    let self_aliases = SelfAliasTable::from_items(&parsed.items, entry.type_name, &CfgExpr::True)?;
-    collect_type_associated_api(
-        &parsed.items,
-        &[],
-        entry.type_name,
-        &self_aliases,
-        &CfgExpr::True,
-        &mut constructors,
-        &mut non_constructors,
-        &mut derives_default,
-    );
+    let crate_ident = entry.crate_name.replace('-', "_");
+    let base_mod_paths = discover_defining_file_mod_paths(repo_root, entry)?;
+    for base_mod_path in &base_mod_paths {
+        let self_aliases = SelfAliasTable::from_items(
+            &parsed.items,
+            base_mod_path,
+            &crate_ident,
+            entry.type_name,
+            &CfgExpr::True,
+        )?;
+        collect_type_associated_api(
+            &parsed.items,
+            base_mod_path,
+            entry.type_name,
+            &self_aliases,
+            &CfgExpr::True,
+            &mut constructors,
+            &mut non_constructors,
+            &mut derives_default,
+        );
+    }
     if derives_default {
         return Err(format!(
             "composition-root violation in `{}`: concrete real-world port `{}::{}` must not derive `Default` (enables non-root construction via `Default::default()` or `#[derive(Default)]`)",
@@ -518,13 +716,25 @@ fn collect_derived_trait_api_from_meta(
 
 #[derive(Debug, Default)]
 struct SelfAliasTable {
+    crate_ident: String,
     alias_paths: BTreeSet<Vec<String>>,
     mod_uses: BTreeMap<Vec<String>, Vec<SynUseBinding>>,
 }
 
 impl SelfAliasTable {
-    fn normalize_rel_path(mod_path: &[String], segs: &[String]) -> Option<Vec<String>> {
+    fn normalize_rel_path(
+        &self,
+        mod_path: &[String],
+        segs: &[String],
+        leading_colon: bool,
+    ) -> Option<Vec<String>> {
         let first = segs.first().map(String::as_str)?;
+        if leading_colon {
+            if first == self.crate_ident {
+                return Some(segs[1..].to_vec());
+            }
+            return Some(segs.to_vec());
+        }
         match first {
             "self" => {
                 let mut out = mod_path.to_vec();
@@ -541,6 +751,7 @@ impl SelfAliasTable {
                 Some(out)
             }
             "crate" => Some(segs[1..].to_vec()),
+            _ if first == self.crate_ident => Some(segs[1..].to_vec()),
             _ => {
                 let mut out = mod_path.to_vec();
                 out.extend(segs.iter().cloned());
@@ -554,25 +765,27 @@ impl SelfAliasTable {
         if segs.is_empty() {
             return Vec::new();
         }
-        if path.leading_colon.is_some() {
-            return vec![segs];
-        }
+        let leading_colon = path.leading_colon.is_some();
         let mut out = Vec::new();
-        if let Some(direct) = Self::normalize_rel_path(mod_path, &segs) {
+        if let Some(direct) = self.normalize_rel_path(mod_path, &segs, leading_colon) {
             out.push(direct);
+        }
+        if leading_colon {
+            return out;
         }
         if let Some((first, tail)) = segs.split_first()
             && let Some(bindings) = self.mod_uses.get(mod_path)
         {
             for binding in bindings {
-                if binding.leading_colon || binding.path.is_empty() {
+                if binding.path.is_empty() {
                     continue;
                 }
                 match &binding.local_name {
                     Some(local) if local == first => {
                         let mut expanded = binding.path.clone();
                         expanded.extend(tail.iter().cloned());
-                        if let Some(norm) = Self::normalize_rel_path(mod_path, &expanded)
+                        if let Some(norm) =
+                            self.normalize_rel_path(mod_path, &expanded, binding.leading_colon)
                             && !out.contains(&norm)
                         {
                             out.push(norm);
@@ -581,7 +794,8 @@ impl SelfAliasTable {
                     None => {
                         let mut expanded = binding.path.clone();
                         expanded.extend(segs.iter().cloned());
-                        if let Some(norm) = Self::normalize_rel_path(mod_path, &expanded)
+                        if let Some(norm) =
+                            self.normalize_rel_path(mod_path, &expanded, binding.leading_colon)
                             && !out.contains(&norm)
                         {
                             out.push(norm);
@@ -633,12 +847,20 @@ impl SelfAliasTable {
 
     fn from_items(
         items: &[syn::Item],
+        base_mod_path: &[String],
+        crate_ident: &str,
         type_name: &str,
         inherited_cfg: &CfgExpr,
     ) -> Result<Self, String> {
-        let mut table = Self::default();
+        let mut table = Self { crate_ident: crate_ident.to_owned(), ..Self::default() };
         let mut all_types = Vec::new();
-        Self::collect_decl_items(items, &[], inherited_cfg, &mut table.mod_uses, &mut all_types);
+        Self::collect_decl_items(
+            items,
+            base_mod_path,
+            inherited_cfg,
+            &mut table.mod_uses,
+            &mut all_types,
+        );
         if all_types.is_empty() {
             return Ok(table);
         }

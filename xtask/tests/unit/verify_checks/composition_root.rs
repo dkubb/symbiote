@@ -1347,3 +1347,86 @@ fn cargo_lib_and_bin_targets_isolate_concrete_port_export_graphs() -> Result<(),
 
     Ok(())
 }
+
+#[test]
+fn return_type_aliases_anchor_to_defining_file_actual_module_path() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("return-alias-mod-anchor")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    comp.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub mod aliases { pub type Clock = u64; }\npub mod clock;\npub use clock::SystemClock;\n",
+    )?;
+    comp.write(
+        "crates/demo-rt/src/clock.rs",
+        concat!(
+            "pub trait ClockPort { fn now(&self) -> u64; }\n",
+            "#[derive(Clone)]\n",
+            "pub struct SystemClock;\n",
+            "pub mod aliases {\n",
+            "    pub type Clock = crate::clock::SystemClock;\n",
+            "}\n",
+            "impl SystemClock {\n",
+            "    pub fn new() -> Self { SystemClock }\n",
+            "    pub fn build_crate() -> crate::clock::aliases::Clock { SystemClock }\n",
+            "    pub fn build_super() -> super::clock::aliases::Clock { SystemClock }\n",
+            "    pub fn build_pkg() -> demo_rt::clock::aliases::Clock { SystemClock }\n",
+            "    pub fn read_root_alias() -> crate::aliases::Clock { 0 }\n",
+            "}\n",
+            "impl ClockPort for SystemClock { fn now(&self) -> u64 { 0 } }\n",
+        ),
+    )?;
+
+    let info = super::verify_concrete_port_definition_exists(&comp.path, concrete[1])?;
+    assert_eq!(info.classify_assoc("build_crate"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("build_super"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("build_pkg"), super::AssocCallKind::KnownConstructor);
+    assert_eq!(info.classify_assoc("read_root_alias"), super::AssocCallKind::KnownNonConstructor);
+
+    // Calling `read_root_alias` (returning root `crate::aliases::Clock = u64`) stays allowed.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        "use demo_rt::SystemClock;\npub fn ok() { let _ = SystemClock::read_root_alias(); }\n",
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    for (label, call) in [
+        ("crate::clock::aliases::Clock", "SystemClock::build_crate()"),
+        ("super::clock::aliases::Clock", "SystemClock::build_super()"),
+        ("demo_rt::clock::aliases::Clock", "SystemClock::build_pkg()"),
+    ] {
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            &format!("use demo_rt::SystemClock;\npub fn bad() {{ let _ = {call}; }}\n"),
+        )?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` constructor to fail isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
