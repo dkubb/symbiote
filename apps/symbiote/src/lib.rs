@@ -185,21 +185,11 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
     }
 }
 
-fn execute_command_dyn<S, Clk, P, O>(
+fn execute_command_dyn(
     command: &CliCommand,
     runner: &mut dyn ProcessRunner,
-    spawner: S,
-    clock: Clk,
     env_get: &dyn Fn(&str) -> Option<String>,
-    sleep: P,
-    progress: O,
-) -> Result<String, AppError>
-where
-    S: ProcessSpawner,
-    Clk: ClockPort + Clone,
-    P: FnMut(Duration),
-    O: FnMut(&str),
-{
+) -> Result<String, AppError> {
     match command {
         CliCommand::Help(text) | CliCommand::Version(text) => {
             Ok(text.as_str().trim_end_matches('\n').to_owned())
@@ -267,11 +257,6 @@ where
             };
             Ok(format_session_summary(&summary, opts.format))
         }
-        CliCommand::RunPlan(opts) => {
-            let output =
-                execute_plan_with_spawner_and_clock(opts, spawner, clock, sleep, progress)?;
-            Ok(format_plan_execution_output(&output, opts.format))
-        }
         CliCommand::Status(opts) => {
             let status = inspect_session_status(&opts.state_dir)?;
             Ok(format_session_status(&status, opts.format))
@@ -280,6 +265,47 @@ where
             let summary = reconcile_session_jobs(opts)?;
             Ok(format_reconcile_summary(&summary, opts.format))
         }
+        CliCommand::RunPlan(opts) => {
+            let spawner = SyncRunnerSpawner(runner);
+            let output = execute_plan_with_spawner_and_clock(
+                opts,
+                spawner,
+                SystemClock::new(),
+                system_clock_sleep,
+                noop_progress,
+            )?;
+            Ok(format_plan_execution_output(&output, opts.format))
+        }
+    }
+}
+
+fn noop_progress(_line: &str) {}
+
+fn system_env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn system_clock_sleep(duration: Duration) {
+    SystemClock::new().sleep(duration);
+}
+
+fn execute_cli_command_with_system(
+    command: &CliCommand,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, AppError> {
+    let clock = SystemClock::new();
+    if let CliCommand::RunPlan(opts) = command {
+        let output = execute_plan_with_spawner_and_clock(
+            opts,
+            StdProcessRunner::with_clock(clock),
+            clock,
+            system_clock_sleep,
+            progress,
+        )?;
+        Ok(format_plan_execution_output(&output, opts.format))
+    } else {
+        let mut runner = StdProcessRunner::with_clock(clock);
+        execute_command_dyn(command, &mut runner, &system_env_var)
     }
 }
 
@@ -367,23 +393,7 @@ where
     R: ProcessRunner,
     F: Fn(&str) -> Option<String>,
 {
-    let clock = SystemClock::new();
-    match command {
-        CliCommand::RunPlan(opts) => {
-            let spawner = SyncRunnerSpawner(&mut runner);
-            let output = execute_plan_with_spawner_and_clock(opts, spawner, clock, |_| {}, |_| {})?;
-            Ok(format_plan_execution_output(&output, opts.format))
-        }
-        _ => execute_command_dyn(
-            command,
-            &mut runner,
-            StdProcessRunner::with_clock(clock),
-            clock,
-            &env_get,
-            |_| {},
-            |_| {},
-        ),
-    }
+    execute_command_dyn(command, &mut runner, &env_get)
 }
 
 /// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with
@@ -395,24 +405,14 @@ where
 ///
 /// Returns [`AppError`] if argument parsing, configuration validation,
 /// simulation, plan execution, or provider `Session` execution fails.
-pub fn run_cli_os_with_progress<I, S, O>(args: I, progress: O) -> Result<String, AppError>
+pub fn run_cli_os_with_progress<I, S, O>(args: I, mut progress: O) -> Result<String, AppError>
 where
     I: IntoIterator<Item = S>,
     S: Into<std::ffi::OsString>,
     O: FnMut(&str),
 {
     let command = parse_cli_args_os(args)?;
-    let clock = SystemClock::new();
-    let mut runner = StdProcessRunner::with_clock(clock);
-    execute_command_dyn(
-        &command,
-        &mut runner,
-        StdProcessRunner::with_clock(clock),
-        clock,
-        &|key| std::env::var(key).ok(),
-        |duration| clock.sleep(duration),
-        progress,
-    )
+    execute_cli_command_with_system(&command, &mut progress)
 }
 
 /// Parse CLI arguments and execute the selected [`AppCommand`] with production
@@ -447,7 +447,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    run_cli_with_progress(args, |_| {})
+    run_cli_with_progress(args, noop_progress)
 }
 
 #[cfg(test)]

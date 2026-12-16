@@ -587,37 +587,19 @@ pub fn build_cli_provider_config(
     config
 }
 
-fn non_empty_env<F>(env_get: &F, key: &str) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
+fn non_empty_env(env_get: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     env_get(key).map(|raw| raw.trim().to_owned()).filter(|val| !val.is_empty())
 }
 
-/// Resolve and validate an [`OpenResponsesConfig`] from [`RunOptions`] and an injectable
-/// environment lookup closure.
-///
-/// Lookup priority:
-/// - Base URL: `--base-url`, then `OPENRESPONSES_BASE_URL`, then `OPENAI_BASE_URL`.
-/// - Model: `--model`, then `OPENRESPONSES_MODEL`.
-/// - Optional bearer token: `OPENRESPONSES_API_KEY`, then `OPENAI_API_KEY` (never CLI flags).
-///
-/// # Errors
-///
-/// Returns [`AppError::MissingConfig`] if base URL or model cannot be resolved,
-/// or [`AppError::InvalidConfig`] if an environment variable fails domain validation.
-pub fn resolve_openresponses_config<F>(
+fn resolve_openresponses_config_dyn(
     options: &RunOptions,
-    env_get: F,
-) -> Result<OpenResponsesConfig, AppError>
-where
-    F: Fn(&str) -> Option<String>,
-{
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> Result<OpenResponsesConfig, AppError> {
     let base_url = if let Some(url) = options.base_url.clone() {
         url
     } else {
-        let raw_url = non_empty_env(&env_get, "OPENRESPONSES_BASE_URL")
-            .or_else(|| non_empty_env(&env_get, "OPENAI_BASE_URL"))
+        let raw_url = non_empty_env(env_get, "OPENRESPONSES_BASE_URL")
+            .or_else(|| non_empty_env(env_get, "OPENAI_BASE_URL"))
             .ok_or(AppError::MissingConfig(
                 "--base-url, OPENRESPONSES_BASE_URL, or OPENAI_BASE_URL",
             ))?;
@@ -628,14 +610,14 @@ where
     let model = if let Some(model) = options.model.clone() {
         model
     } else {
-        let raw_model = non_empty_env(&env_get, "OPENRESPONSES_MODEL")
+        let raw_model = non_empty_env(env_get, "OPENRESPONSES_MODEL")
             .ok_or(AppError::MissingConfig("--model or OPENRESPONSES_MODEL"))?;
         ModelName::try_new(raw_model)
             .map_err(|err| AppError::InvalidConfig { field: "model", detail: err.to_string() })?
     };
 
-    let token = non_empty_env(&env_get, "OPENRESPONSES_API_KEY")
-        .or_else(|| non_empty_env(&env_get, "OPENAI_API_KEY"));
+    let token = non_empty_env(env_get, "OPENRESPONSES_API_KEY")
+        .or_else(|| non_empty_env(env_get, "OPENAI_API_KEY"));
 
     let config = OpenResponsesConfig::new(base_url, model);
     drop(
@@ -657,6 +639,28 @@ where
         }
         None => Ok(config),
     }
+}
+
+/// Resolve and validate an [`OpenResponsesConfig`] from [`RunOptions`] and an injectable
+/// environment lookup closure.
+///
+/// Lookup priority:
+/// - Base URL: `--base-url`, then `OPENRESPONSES_BASE_URL`, then `OPENAI_BASE_URL`.
+/// - Model: `--model`, then `OPENRESPONSES_MODEL`.
+/// - Optional bearer token: `OPENRESPONSES_API_KEY`, then `OPENAI_API_KEY` (never CLI flags).
+///
+/// # Errors
+///
+/// Returns [`AppError::MissingConfig`] if base URL or model cannot be resolved,
+/// or [`AppError::InvalidConfig`] if an environment variable fails domain validation.
+pub fn resolve_openresponses_config<F>(
+    options: &RunOptions,
+    env_get: F,
+) -> Result<OpenResponsesConfig, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_openresponses_config_dyn(options, &env_get)
 }
 
 /// Compose the starter `WorkflowNet`, `PatternCatalog`, `InMemoryEventLogStore`,
@@ -745,6 +749,11 @@ pub(crate) fn checked_event_count(
         .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
 }
 
+pub(crate) fn checked_scope_rollup(rollup: Vec<ScopeRollup>) -> Result<ScopeRollupList, AppError> {
+    ScopeRollupList::try_new(rollup)
+        .map_err(|err| AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() })
+}
+
 fn summarize_completed_session(
     provider: ProviderChoice,
     ticks: MaxTicks,
@@ -763,9 +772,7 @@ fn summarize_completed_session(
     let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
     let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
     let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
-    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
-        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
-    })?;
+    let scope_rollup = checked_scope_rollup(view.scope_rollup())?;
 
     Ok(SessionSummary {
         provider,

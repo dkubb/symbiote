@@ -835,10 +835,12 @@ fn parse_catalog_mode_value(raw: &str) -> Result<CatalogMode, String> {
 
 fn parse_plan_capacity_clap(raw: &str) -> Result<Capacity, String> {
     let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
-    if parsed == 0 || parsed > MAX_PLAN_CAPACITY {
+    let cap = Capacity::try_new(parsed)
+        .map_err(|_| format!("expected integer in 1..={MAX_PLAN_CAPACITY}"))?;
+    if cap.into_inner() > MAX_PLAN_CAPACITY {
         return Err(format!("expected integer in 1..={MAX_PLAN_CAPACITY}"));
     }
-    Capacity::try_new(parsed).map_err(|err| err.to_string())
+    Ok(cap)
 }
 
 fn parse_max_ticks_clap(raw: &str) -> Result<MaxTicks, String> {
@@ -910,6 +912,10 @@ fn canonical_flag_name(raw: &str) -> &'static str {
     }
 }
 
+fn try_cli_info_text(raw: String) -> Result<CliInfoText, CliParseError> {
+    CliInfoText::try_new(raw).map_err(|err| CliParseError::UnexpectedArgument(err.to_string()))
+}
+
 fn bound_cli_info_text(raw: String) -> Result<CliInfoText, CliParseError> {
     let trimmed = if raw.len() > 16_384 {
         let cut = raw.floor_char_boundary(16_384);
@@ -919,7 +925,7 @@ fn bound_cli_info_text(raw: String) -> Result<CliInfoText, CliParseError> {
     } else {
         raw
     };
-    CliInfoText::try_new(trimmed).map_err(|err| CliParseError::UnexpectedArgument(err.to_string()))
+    try_cli_info_text(trimmed)
 }
 
 fn value_taking_flag_name(token: &str) -> Option<&'static str> {
@@ -1081,6 +1087,10 @@ where
     S: Into<OsString>,
 {
     let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    parse_cli_args_os_vec(raw_args)
+}
+
+fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParseError> {
     for raw in &raw_args {
         if let Some(flag) = matched_secret_flag_bytes(OsStr::as_encoded_bytes(raw.as_os_str())) {
             return Err(CliParseError::SecretFlagForbidden(flag));

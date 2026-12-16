@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use crate::{AppError, run_cli_os_with_progress};
 
-fn write_line_and_flush<W: io::Write>(writer: &mut W, text: &str) -> io::Result<()> {
+fn write_line_and_flush(writer: &mut dyn io::Write, text: &str) -> io::Result<()> {
     writeln!(writer, "{text}")?;
     writer.flush()
 }
@@ -22,10 +22,10 @@ fn write_line_and_flush<W: io::Write>(writer: &mut W, text: &str) -> io::Result<
 ///   stderr I/O errors) and returns `ExitCode::from(err.exit_code())` (`2` for CLI parse/usage
 ///   errors, `3` for resumable budget stops, `4` for stranded in-doubt sessions, `1` for all
 ///   other permanent failures).
-pub(crate) fn emit_cli_result<Out: io::Write, ErrOut: io::Write>(
+pub(crate) fn emit_cli_result(
     result: Result<String, AppError>,
-    stdout: &mut Out,
-    stderr: &mut ErrOut,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
 ) -> ExitCode {
     match result {
         Ok(output) => match write_line_and_flush(stdout, &output) {
