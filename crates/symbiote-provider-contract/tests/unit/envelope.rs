@@ -82,6 +82,21 @@ mod parse_error {
                 .redacted_summary(),
             "invalid inline workflow net: expected JSON object for WorkflowNet"
         );
+        assert_eq!(
+            ParseError::InvalidJson("json syntax error at line  column 1".to_owned())
+                .redacted_summary(),
+            "invalid provider response json"
+        );
+        assert_eq!(
+            ParseError::InvalidJson("json syntax error at line 1 column ".to_owned())
+                .redacted_summary(),
+            "invalid provider response json"
+        );
+        assert_eq!(
+            ParseError::InvalidInlineWorkflow("json data error at line 1 column 2".to_owned())
+                .redacted_summary(),
+            "invalid inline workflow net: json data error at line 1 column 2"
+        );
     }
 
     #[test]
@@ -938,6 +953,75 @@ mod parse_provider_response {
         assert!(strict_ok.is_ok());
         assert!(super::super::parse_strict_json_value(r#"{"k":1,"k":2}"#).is_err());
     }
+
+    #[test]
+    fn strict_json_and_inline_workflow_helpers_cover_malformed_and_composite_shapes() {
+        use serde::Deserialize as _;
+        use serde::de::value::{BytesDeserializer, Error as ValueError, F64Deserializer};
+
+        use crate::envelope::{
+            StrictJsonValue, parse_strict_json_value, strip_null_inline_workflow_guards,
+            validate_workflow_net_object_shapes,
+        };
+
+        let bytes_de: BytesDeserializer<'_, ValueError> = BytesDeserializer::new(b"raw");
+        assert!(
+            StrictJsonValue::deserialize(bytes_de)
+                .err()
+                .is_some_and(|e| e.to_string().contains("duplicate object keys"))
+        );
+        let nan_de: F64Deserializer<ValueError> = F64Deserializer::new(f64::NAN);
+        assert!(
+            StrictJsonValue::deserialize(nan_de)
+                .err()
+                .is_some_and(|e| e.to_string().contains("non-finite JSON number"))
+        );
+        assert!(parse_strict_json_value("{1: 2}").is_err());
+
+        let mut scalar = serde_json::json!(42);
+        strip_null_inline_workflow_guards(&mut scalar);
+        assert_eq!(scalar, serde_json::json!(42));
+
+        let mut no_transitions = serde_json::json!({"net": {}});
+        strip_null_inline_workflow_guards(&mut no_transitions);
+        assert_eq!(no_transitions, serde_json::json!({"net": {}}));
+
+        let mut mixed = serde_json::json!({
+            "net": {
+                "transitions": [
+                    123,
+                    {},
+                    {
+                        "inputs": [123, {"place": 1, "guard": null}],
+                        "body": {
+                            "Composite": {
+                                "net": {
+                                    "transitions": [{
+                                        "inputs": [{"place": 1, "guard": null}],
+                                        "body": {"Atomic": 1}
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        strip_null_inline_workflow_guards(&mut mixed);
+        assert_eq!(
+            mixed["net"]["transitions"][2]["body"]["Composite"]["net"]["transitions"][0]["inputs"]
+                [0]
+            .get("guard"),
+            None
+        );
+
+        assert!(validate_workflow_net_object_shapes(&serde_json::json!({})).is_ok());
+        assert!(validate_workflow_net_object_shapes(&serde_json::json!({"net": {}})).is_ok());
+        assert!(
+            validate_workflow_net_object_shapes(&serde_json::json!({"net": {"transitions": [{}]}}))
+                .is_ok()
+        );
+    }
 }
 
 mod render_job_prompt {
@@ -1032,6 +1116,21 @@ mod response_schema_profile {
             provider_response_openai_strict_schema()
         );
     }
+
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::ResponseSchemaProfile;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<ResponseSchemaProfile>("123").is_err());
+            }
+        }
+    }
 }
 
 mod render_job_prompt_for_profile {
@@ -1063,5 +1162,74 @@ mod render_job_prompt_for_profile {
             .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
         assert_eq!(standard_json, Some(provider_response_json_schema()));
         assert_eq!(strict_json, Some(provider_response_openai_strict_schema()));
+    }
+}
+
+mod provider_response_openai_strict_schema {
+    use crate::envelope::{normalize_openai_strict_node, schema_allows_null};
+
+    #[test]
+    fn schema_helpers_cover_non_null_and_malformed_defs_branches() {
+        assert!(!schema_allows_null(&serde_json::json!(42)));
+        assert!(!schema_allows_null(&serde_json::json!({"type": ["string", "integer"]})));
+        assert!(!schema_allows_null(&serde_json::json!({"anyOf": [{"type": "string"}]})));
+
+        let mut malformed_defs = serde_json::json!({"$defs": "not-an-object", "properties": 123});
+        normalize_openai_strict_node(&mut malformed_defs, true);
+        assert_eq!(malformed_defs.get("$defs"), Some(&serde_json::json!("not-an-object")));
+    }
+}
+
+mod provider_response_dto {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ProviderResponseDto;
+
+            #[test]
+            fn rejects_malformed_keys_and_non_sequence_context_delta() {
+                assert!(serde_json::from_str::<ProviderResponseDto>("{1: 2}").is_err());
+                assert!(
+                    serde_json::from_str::<ProviderResponseDto>(
+                        r#"{"outcome":1,"context_delta":"not-a-seq"}"#
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+}
+
+mod expansion_dto {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ExpansionDto;
+
+            #[test]
+            fn rejects_malformed_map_keys_and_pattern_ref_fields() {
+                assert!(serde_json::from_str::<ExpansionDto>("{1: 2}").is_err());
+                assert!(
+                    serde_json::from_str::<ExpansionDto>(r#"{"PatternRef":{"id":"a"}, 1: 2}"#)
+                        .is_err()
+                );
+                assert!(serde_json::from_str::<ExpansionDto>(r#"{"PatternRef":{1: 2}}"#).is_err());
+                assert!(
+                    serde_json::from_str::<ExpansionDto>(r#"{"PatternRef":{"id":123}}"#).is_err()
+                );
+                assert!(
+                    serde_json::from_str::<ExpansionDto>(
+                        r#"{"PatternRef":{"id":"a","version":"bad"}}"#
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 }
