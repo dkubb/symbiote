@@ -329,6 +329,7 @@ pub use crate::plan_runner::{
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, build_plan_router,
     execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
+    validate_concurrent_write_workdirs,
 };
 pub use crate::reconcile::{
     ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,

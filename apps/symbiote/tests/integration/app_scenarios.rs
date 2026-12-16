@@ -933,6 +933,8 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
                 "all",
                 "--worker-mode",
                 "workspace-write",
+                "--capacity",
+                "1",
                 "--dry-run",
                 "--json",
             ])
@@ -3983,6 +3985,167 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
 
         // 4. Other CLI JSON subcommands emit format_version 1; schema remains unversioned JSON Schema.
         verify_app_26_other_cli_json_subcommands(&plan_path, state_dir, expected_version)?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn assert_app_27_admitted_variants(tmp_dir: &Path, base_opts: &RunPlanOptions) -> Option<()> {
+    let mut ro_fake = FakeProcessRunner::new();
+    ro_fake.push_stdout(agy_success_stdout("ro-1"));
+    ro_fake.push_stdout(agy_success_stdout("ro-2"));
+    let ro_opts = RunPlanOptions { worker_mode: CliExecutionMode::ReadOnly, ..base_opts.clone() };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &ro_opts,
+            ThreadedProcessSpawner::new(ro_fake),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Ok(PlanExecutionOutput::Executed(_))
+    ));
+
+    let mut cap1_fake = FakeProcessRunner::new();
+    cap1_fake.push_stdout(agy_success_stdout("cap1-1"));
+    cap1_fake.push_stdout(agy_success_stdout("cap1-2"));
+    let cap1_opts = RunPlanOptions { capacity: Capacity::const_new::<1>(), ..base_opts.clone() };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &cap1_opts,
+            ThreadedProcessSpawner::new(cap1_fake),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Ok(PlanExecutionOutput::Executed(_))
+    ));
+
+    let ordered_file = tmp_dir.join("ordered.yaml");
+    fs::write(
+        &ordered_file,
+        "tasks:\n\
+- id: T-FIRST\n\
+\x20 title: First\n\
+\x20 status: pending\n\
+- id: T-MID\n\
+\x20 title: Middle\n\
+\x20 status: pending\n\
+\x20 git_worktree_path: wt-a\n\
+\x20 depends_on:\n\
+\x20 - T-FIRST\n\
+- id: T-LAST\n\
+\x20 title: Last\n\
+\x20 status: pending\n\
+\x20 depends_on:\n\
+\x20 - T-MID\n",
+    )
+    .ok()?;
+    let mut ord_fake = FakeProcessRunner::new();
+    for note in ["ord-1", "ord-2", "ord-3"] {
+        ord_fake.push_stdout(agy_success_stdout(note));
+    }
+    let ordered_opts = RunPlanOptions {
+        plan_path: PlanPath::from_str(ordered_file.to_str()?).ok()?,
+        ..base_opts.clone()
+    };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &ordered_opts,
+            ThreadedProcessSpawner::new(ord_fake),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Ok(PlanExecutionOutput::Executed(_))
+    ));
+
+    let isolated_file = tmp_dir.join("isolated.yaml");
+    fs::write(
+        &isolated_file,
+        "tasks:\n\
+- id: T-ISO-A\n\
+\x20 title: Isolated A\n\
+\x20 status: pending\n\
+\x20 git_worktree_path: wt-a\n\
+- id: T-ISO-B\n\
+\x20 title: Isolated B\n\
+\x20 status: pending\n\
+\x20 git_worktree_path: wt-b\n",
+    )
+    .ok()?;
+    let mut iso_fake = FakeProcessRunner::new();
+    iso_fake.push_stdout(agy_success_stdout("iso-1"));
+    iso_fake.push_stdout(agy_success_stdout("iso-2"));
+    let isolated_opts = RunPlanOptions {
+        plan_path: PlanPath::from_str(isolated_file.to_str()?).ok()?,
+        ..base_opts.clone()
+    };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &isolated_opts,
+            ThreadedProcessSpawner::new(iso_fake),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Ok(PlanExecutionOutput::Executed(_))
+    ));
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-27`).
+#[test]
+fn app_27_concurrent_writable_tasks_require_exclusive_working_directories() {
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app27-workdir-exclusivity").ok()?;
+        let wt_a = tmp.0.join("wt-a");
+        let wt_b = tmp.0.join("wt-b");
+        fs::create_dir(&wt_a).ok()?;
+        fs::create_dir(&wt_b).ok()?;
+        let canonical_parent = fs::canonicalize(&tmp.0).ok()?;
+        let canonical_parent_str = canonical_parent.to_str()?;
+
+        let colliding_file = tmp.0.join("colliding.yaml");
+        fs::write(
+            &colliding_file,
+            "tasks:\n\
+- id: T-LEFT\n\
+\x20 title: Parallel left\n\
+\x20 status: pending\n\
+- id: T-RIGHT\n\
+\x20 title: Parallel right\n\
+\x20 status: pending\n",
+        )
+        .ok()?;
+        let colliding_path = PlanPath::from_str(colliding_file.to_str()?).ok()?;
+        let base_opts = RunPlanOptions {
+            plan_path: colliding_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::WorkspaceWrite,
+            model: None,
+            capacity: Capacity::const_new::<2>(),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<64>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        let err = execute_plan_with_spawner(
+            &base_opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(
+            err,
+            Err(AppError::InvalidConfig { field: "working_dir", ref detail })
+                if detail.contains("T-LEFT")
+                    && detail.contains("T-RIGHT")
+                    && detail.contains(canonical_parent_str)
+        ));
+
+        assert_app_27_admitted_variants(&tmp.0, &base_opts)?;
         Some(())
     })();
     assert_eq!(checked, Some(()));

@@ -30,9 +30,9 @@ use crate::cli::{CatalogMode, ExecutionMode, ResumeMode, RunPlanOptions, StateDi
 use crate::session::{AppError, build_cli_provider_config, checked_event_count};
 
 pub use self::ndjson::{format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic};
-pub use self::routing::build_plan_router;
 #[cfg(test)]
 use self::routing::compiled_binding_for_job;
+pub use self::routing::{build_plan_router, validate_concurrent_write_workdirs};
 pub(crate) use self::types::BoundedList;
 pub use self::types::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
@@ -458,6 +458,7 @@ fn prepare_plan_execution(
     let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
     let (mut router, steps, base_dir) =
         build_plan_router_with_base(&options.plan_path, &compiled, options.execution_mode)?;
+    validate_concurrent_write_workdirs(steps.as_slice(), options.worker_mode, options.capacity)?;
 
     if options.execution_mode == ExecutionMode::DryRun {
         let dry_run = PlanDryRunSummary {

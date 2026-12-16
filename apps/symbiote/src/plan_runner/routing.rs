@@ -1,16 +1,19 @@
 //! Plan task routing, pinned worktree spawner, and working-directory resolution.
 
 use core::fmt::Write as _;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliTaskRoute, CliTimeoutSecs, CommandSpec, ProcessError, ProcessSpawner,
-    PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, CliTimeoutSecs, CommandSpec,
+    ProcessError, ProcessSpawner, PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    WorkingDir,
 };
 use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{BoundTask, CompiledPlan, TaskBinding, TaskBindingBody, TaskId};
+use symbiote_scheduler::Capacity;
 
 use crate::cli::{ExecutionMode, PlanPath};
 use crate::session::AppError;
@@ -499,4 +502,119 @@ pub fn compiled_binding_for_job(
     compiled
         .binding_for_transition(transition)
         .filter(|binding| capability.is_none_or(|cap| binding.capability_id() == cap))
+}
+
+verin::verus! {
+    /// Return `true` when `worker_mode` is writable (non-`ReadOnly`) and
+    /// scheduler `capacity` exceeds `1`, requiring exclusive working-directory
+    /// ownership across concurrently runnable tasks.
+    #[inline]
+    #[must_use]
+    pub(super) const fn requires_exclusive_write_workdir(
+        worker_mode: CliExecutionMode,
+        capacity: Capacity,
+    ) -> (out: bool)
+        ensures
+            out <==> (!matches!(worker_mode, CliExecutionMode::ReadOnly) && capacity@ > 1),
+    {
+        !matches!(worker_mode, CliExecutionMode::ReadOnly) && *capacity.as_inner() > 1
+    }
+}
+
+fn collect_task_ancestors(
+    idx: usize,
+    tasks: &[(&BoundTask, &WorkingDir)],
+    index_by_id: &BTreeMap<&str, usize>,
+    visit_state: &mut [u8],
+    ancestors: &mut [Vec<u64>],
+) {
+    if visit_state[idx] != 0 {
+        return;
+    }
+    visit_state[idx] = 1;
+    let words = ancestors[idx].len();
+    let mut bits = vec![0u64; words];
+    for dep in tasks[idx].0.depends_on() {
+        if let Some(&dep_idx) = index_by_id.get(dep.as_str()) {
+            collect_task_ancestors(dep_idx, tasks, index_by_id, visit_state, ancestors);
+            bits[dep_idx / 64] |= 1u64 << (dep_idx % 64);
+            for (dst, &src) in bits.iter_mut().zip(ancestors[dep_idx].iter()) {
+                *dst |= src;
+            }
+        }
+    }
+    ancestors[idx] = bits;
+    visit_state[idx] = 2;
+}
+
+fn has_ancestor(ancestors: &[Vec<u64>], ancestor: usize, descendant: usize) -> bool {
+    (ancestors[descendant][ancestor / 64] & (1u64 << (ancestor % 64))) != 0
+}
+
+/// Validate that concurrently runnable writable tasks do not share a resolved
+/// [`WorkingDir`].
+///
+/// When `worker_mode` is writable (non-`ReadOnly`) and `capacity > 1`, every
+/// pair of compiled tasks sharing a resolved working directory must be ordered
+/// by a transitive dependency path in the compiled task DAG. `ReadOnly` mode,
+/// `capacity == 1`, dependency-ordered tasks sharing a directory, and
+/// concurrent tasks assigned distinct worktrees are always admitted.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidConfig`] (`field: "working_dir"`) naming the
+/// colliding tasks and shared working directory when two concurrent writable
+/// tasks share a resolved directory.
+pub fn validate_concurrent_write_workdirs(
+    steps: &[CompiledStepSummary],
+    worker_mode: CliExecutionMode,
+    capacity: Capacity,
+) -> Result<(), AppError> {
+    if !requires_exclusive_write_workdir(worker_mode, capacity) {
+        return Ok(());
+    }
+    let mut tasks: Vec<(&BoundTask, &WorkingDir)> = Vec::new();
+    let mut by_dir: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for step in steps {
+        if let CompiledStepSummary::Task { task, working_dir, .. } = step {
+            let idx = tasks.len();
+            tasks.push((task, working_dir));
+            by_dir.entry(working_dir.as_str()).or_default().push(idx);
+        }
+    }
+    if by_dir.values().all(|group| group.len() < 2) {
+        return Ok(());
+    }
+    let index_by_id: BTreeMap<&str, usize> =
+        tasks.iter().enumerate().map(|(idx, (task, _))| (task.task_id().as_str(), idx)).collect();
+    let words = tasks.len().div_ceil(64);
+    let mut visit_state = vec![0u8; tasks.len()];
+    let mut ancestors = vec![vec![0u64; words]; tasks.len()];
+    for idx in 0..tasks.len() {
+        collect_task_ancestors(idx, &tasks, &index_by_id, &mut visit_state, &mut ancestors);
+    }
+    for (dir, group) in by_dir {
+        if group.len() < 2 {
+            continue;
+        }
+        for (pos, &first) in group.iter().enumerate() {
+            for &second in &group[pos + 1..] {
+                if !has_ancestor(&ancestors, first, second)
+                    && !has_ancestor(&ancestors, second, first)
+                {
+                    return Err(AppError::InvalidConfig {
+                        field: "working_dir",
+                        detail: format!(
+                            "concurrent writable tasks `{}` and `{}` share resolved working directory `{dir}` under worker_mode `{}` and capacity {}; assign distinct `git_worktree_path` directories, order them with `depends_on`, or run with `--capacity 1` or `--worker-mode read-only`",
+                            tasks[first].0.task_id().as_str(),
+                            tasks[second].0.task_id().as_str(),
+                            worker_mode.as_str(),
+                            capacity.into_inner(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }

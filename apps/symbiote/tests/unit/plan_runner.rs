@@ -20,7 +20,7 @@ use super::{
     execute_plan_with_spawner_and_clock, finalize_plan_summary, format_completed_ndjson,
     format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
     format_in_doubt_halted_ndjson, format_report_refused_ndjson, format_session_recovered_ndjson,
-    load_and_compile_plan,
+    load_and_compile_plan, validate_concurrent_write_workdirs,
 };
 
 fn execute_plan_with_spawner<S, P, O>(
@@ -5924,6 +5924,177 @@ mod load_persisted_plan_capacity {
             ));
 
             drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod validate_concurrent_write_workdirs {
+    use super::*;
+
+    #[test]
+    fn rejects_concurrent_writable_overlap_on_default_dot_side_and_filtered_plans() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("workdir-conflict").ok()?;
+            let wt_a = tmp.path.join("wt-a");
+            let wt_b = tmp.path.join("wt-b");
+            fs::create_dir(&wt_a).ok()?;
+            fs::create_dir(&wt_b).ok()?;
+            let canon_parent = fs::canonicalize(&tmp.path).ok()?;
+            let canon_parent_str = canon_parent.to_str()?;
+
+            let parallel_path = tmp.write_plan(
+                "parallel.yaml",
+                "tasks:\n- id: T-A\n  title: A\n  status: pending\n- id: T-B\n  title: B\n  status: pending\n",
+            )?;
+            let parallel_compiled =
+                load_and_compile_plan(&parallel_path, PlanFilterMode::Runnable).ok()?;
+            let (_, parallel_steps) =
+                build_plan_router(&parallel_path, &parallel_compiled, ExecutionMode::Execute)
+                    .ok()?;
+
+            let err = validate_concurrent_write_workdirs(
+                parallel_steps.as_slice(),
+                CliExecutionMode::WorkspaceWrite,
+                Capacity::const_new::<2>(),
+            );
+            assert!(matches!(
+                err,
+                Err(AppError::InvalidConfig { field: "working_dir", ref detail })
+                    if detail.contains("T-A")
+                        && detail.contains("T-B")
+                        && detail.contains(canon_parent_str)
+            ));
+            assert!(
+                validate_concurrent_write_workdirs(
+                    parallel_steps.as_slice(),
+                    CliExecutionMode::ReadOnly,
+                    Capacity::const_new::<2>(),
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_concurrent_write_workdirs(
+                    parallel_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<1>(),
+                )
+                .is_ok()
+            );
+
+            let dot_path = tmp.write_plan(
+                "dot-overlap.yaml",
+                "tasks:\n- id: T-OMIT\n  title: Omit\n  status: pending\n- id: T-DOT\n  title: Dot\n  status: pending\n  git_worktree_path: .\n",
+            )?;
+            let dot_compiled = load_and_compile_plan(&dot_path, PlanFilterMode::Runnable).ok()?;
+            let (_, dot_steps) =
+                build_plan_router(&dot_path, &dot_compiled, ExecutionMode::Execute).ok()?;
+            assert!(matches!(
+                validate_concurrent_write_workdirs(
+                    dot_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                ),
+                Err(AppError::InvalidConfig { field: "working_dir", ref detail })
+                    if detail.contains("T-OMIT") && detail.contains("T-DOT")
+            ));
+
+            let side_path = tmp.write_plan(
+                "side-collision.yaml",
+                "tasks:\n- id: T-A\n  title: A\n  status: pending\n  git_worktree_path: wt-a\n- id: T-B\n  title: B\n  status: pending\n  git_worktree_path: wt-b\n- id: T-C\n  title: C\n  status: pending\n  git_worktree_path: wt-b\n  depends_on:\n  - T-A\n",
+            )?;
+            let side_compiled = load_and_compile_plan(&side_path, PlanFilterMode::Runnable).ok()?;
+            let (_, side_steps) =
+                build_plan_router(&side_path, &side_compiled, ExecutionMode::Execute).ok()?;
+            assert!(matches!(
+                validate_concurrent_write_workdirs(
+                    side_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                ),
+                Err(AppError::InvalidConfig { field: "working_dir", ref detail })
+                    if detail.contains("T-B") && detail.contains("T-C")
+            ));
+
+            let filtered_path = tmp.write_plan(
+                "filtered-completed.yaml",
+                "tasks:\n- id: T-DONE\n  title: Done\n  status: completed\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n  depends_on:\n  - T-DONE\n",
+            )?;
+            let filtered_compiled =
+                load_and_compile_plan(&filtered_path, PlanFilterMode::Runnable).ok()?;
+            let (_, filtered_steps) =
+                build_plan_router(&filtered_path, &filtered_compiled, ExecutionMode::Execute)
+                    .ok()?;
+            assert!(matches!(
+                validate_concurrent_write_workdirs(
+                    filtered_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                ),
+                Err(AppError::InvalidConfig { field: "working_dir", ref detail })
+                    if detail.contains("T-1") && detail.contains("T-2")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn allows_transitive_ordered_and_isolated_worktrees_under_workspace_write() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("workdir-ordered").ok()?;
+            fs::create_dir(tmp.path.join("wt-a")).ok()?;
+            fs::create_dir(tmp.path.join("wt-b")).ok()?;
+
+            let ordered_path = tmp.write_plan(
+                "ordered.yaml",
+                "tasks:\n- id: T-LAST\n  title: Last\n  status: pending\n  depends_on:\n  - T-MID\n- id: T-MID\n  title: Mid\n  status: pending\n  git_worktree_path: wt-a\n  depends_on:\n  - T-FIRST\n- id: T-FIRST\n  title: First\n  status: pending\n",
+            )?;
+            let ordered_compiled =
+                load_and_compile_plan(&ordered_path, PlanFilterMode::Runnable).ok()?;
+            let (_, ordered_steps) =
+                build_plan_router(&ordered_path, &ordered_compiled, ExecutionMode::Execute).ok()?;
+            assert!(
+                validate_concurrent_write_workdirs(
+                    ordered_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<4>(),
+                )
+                .is_ok()
+            );
+
+            let fwd_path = tmp.write_plan(
+                "forward.yaml",
+                "tasks:\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n  depends_on:\n  - T-1\n",
+            )?;
+            let fwd_compiled = load_and_compile_plan(&fwd_path, PlanFilterMode::Runnable).ok()?;
+            let (_, fwd_steps) =
+                build_plan_router(&fwd_path, &fwd_compiled, ExecutionMode::Execute).ok()?;
+            assert!(
+                validate_concurrent_write_workdirs(
+                    fwd_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                )
+                .is_ok()
+            );
+
+            let iso_path = tmp.write_plan(
+                "isolated.yaml",
+                "tasks:\n- id: T-1\n  title: One\n  status: pending\n  git_worktree_path: wt-a\n- id: T-2\n  title: Two\n  status: pending\n  git_worktree_path: wt-b\n",
+            )?;
+            let iso_compiled = load_and_compile_plan(&iso_path, PlanFilterMode::Runnable).ok()?;
+            let (_, iso_steps) =
+                build_plan_router(&iso_path, &iso_compiled, ExecutionMode::Execute).ok()?;
+            assert!(
+                validate_concurrent_write_workdirs(
+                    iso_steps.as_slice(),
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                )
+                .is_ok()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

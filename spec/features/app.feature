@@ -130,7 +130,7 @@ Feature: Symbiote composition root and CLI/session policy binary
     Scenario: Resuming a crashed spliced child ScopeInstance Job fails closed without forging RetrySafetyEvidence
       Given a diamond plan.yaml with a root PlanFork Transition at TransitionId 1 and a PlanTask Transition at TransitionId 2
       When a PlanTask admits a composite inline WorkflowNet Splice whose child ScopeInstance interrupts an external Job at TransitionId 1 or 2 and resumes with --resume
-      Then Job-created NDJSON omits root PlanStepKind and TaskId metadata for child ScopeInstance Jobs
+      Then Job-created NDJSON emits null "step_kind" and "task_id" fields for child ScopeInstance Jobs
       And --resume halts fail-closed with in-doubt Jobs carrying their ScopeInstanceId without forging RetrySafetyEvidence or spawning subprocesses
 
   Rule: Live run-plan NDJSON progress surfaces structured Job-failed diagnostics
@@ -251,3 +251,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       And sym status JSON output matches the checked-in version 1 status golden fixture schema and canonical snapshot
       And every run-plan NDJSON event variant matches the checked-in version 1 NDJSON golden fixture schema and canonical snapshot
       And demo, dst, run, run-plan, and reconcile JSON outputs each emit "format_version" 1 while schema output remains an unversioned JSON Schema document
+
+  Rule: Concurrent writable run-plan Tasks require exclusive resolved working directories
+
+    @APP-27
+    Scenario: Writable plan admission rejects concurrent Tasks sharing a working directory while preserving read-only and dependency-ordered sharing
+      Given a plan.yaml containing concurrent Tasks with overlapping resolved working directories alongside dependency-ordered and isolated-worktree variants
+      When plan admission validates the compiled plan under workspace-write and read-only worker modes across capacity 1 and capacity 2
+      Then workspace-write with capacity 2 fails closed with a configuration error naming the colliding Tasks and working directory
+      And read-only with capacity 2, workspace-write with capacity 1, dependency-ordered Tasks sharing a directory, and concurrent Tasks with distinct worktrees are admitted cleanly

@@ -12,6 +12,7 @@ use super::{
     BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
     compiled_binding_for_job, execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
+    validate_concurrent_write_workdirs,
 };
 
 fn execute_plan_with_spawner<S, P, O>(
@@ -484,26 +485,26 @@ mod execute_plan_with_spawner_and_clock {
                         max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                         format: OutputFormat::Json,
                     };
-                    for (catalog, worker_mode, expect_conflict) in [
+                    for (catalog, worker_mode, expect_err_field) in [
                         (
                             crate::cli::CatalogMode::None,
                             symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-                            false,
+                            None,
                         ),
                         (
                             crate::cli::CatalogMode::None,
                             symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
-                            false,
+                            (count > 1 && cap > 1).then_some("working_dir"),
                         ),
                         (
                             crate::cli::CatalogMode::Starter,
                             symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-                            false,
+                            None,
                         ),
                         (
                             crate::cli::CatalogMode::Starter,
                             symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
-                            true,
+                            Some("catalog"),
                         ),
                     ] {
                         let case_opts =
@@ -514,12 +515,13 @@ mod execute_plan_with_spawner_and_clock {
                             |_| {},
                             |_| {},
                         );
-                        if expect_conflict {
-                            let is_catalog_err = matches!(
+                        if let Some(expected_field) = expect_err_field {
+                            let matches_err = matches!(
                                 out,
-                                Err(crate::AppError::InvalidConfig { field: "catalog", .. })
+                                Err(crate::AppError::InvalidConfig { field, .. })
+                                    if field == expected_field
                             );
-                            prop_assert!(is_catalog_err);
+                            prop_assert!(matches_err);
                         } else {
                             prop_assert!(out.is_ok());
                             if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
@@ -924,6 +926,119 @@ mod decode_plan_bindings_bytes {
                             && err.found() == future
                             && err.max_supported() == FormatVersion::CURRENT
                 )),
+            }
+        }
+    }
+}
+
+mod validate_concurrent_write_workdirs {
+    use symbiote_adapter_cli::CliExecutionMode;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn matches_exact_dag_order_and_mode_capacity_oracle(
+            n in 2usize..=5,
+            edge_mask in 0u16..1024,
+            dir_choices in prop::collection::vec(0usize..3, 5),
+            reverse_order in any::<bool>(),
+            writable in any::<bool>(),
+            cap in 1usize..=4,
+        ) {
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            // Build a random acyclic DAG on 0..n (edges only from smaller to larger index).
+            let mut adj = vec![vec![false; n]; n];
+            let mut bit = 0usize;
+            for (i, row) in adj.iter_mut().enumerate() {
+                for cell in row.iter_mut().skip(i + 1) {
+                    if ((edge_mask >> (bit % 10)) & 1) == 1 {
+                        *cell = true;
+                    }
+                    bit += 1;
+                }
+            }
+            // Floyd-Warshall transitive closure as independent oracle.
+            let mut reach = adj.clone();
+            for k in 0..n {
+                for i in 0..n {
+                    for j in 0..n {
+                        if reach[i][k] && reach[k][j] {
+                            reach[i][j] = true;
+                        }
+                    }
+                }
+            }
+            let dirs = ["wt-0", "wt-1", "wt-2"];
+            for d in dirs {
+                prop_assert!(fs::create_dir(tmp.0.join(d)).is_ok());
+            }
+            let mut yaml = String::from("tasks:\n");
+            let order: Vec<usize> = if reverse_order {
+                (0..n).rev().collect()
+            } else {
+                (0..n).collect()
+            };
+            for &i in &order {
+                let dir_idx = dir_choices[i];
+                let _ = writeln!(yaml, "- id: T-{i}\n  title: Task {i}\n  status: pending");
+                if dir_idx < 2 {
+                    let _ = writeln!(yaml, "  git_worktree_path: {}", dirs[dir_idx]);
+                }
+                let deps: Vec<usize> = (0..i).filter(|&u| adj[u][i]).collect();
+                if !deps.is_empty() {
+                    yaml.push_str("  depends_on:\n");
+                    for u in deps {
+                        let _ = writeln!(yaml, "  - T-{u}");
+                    }
+                }
+            }
+            let file_path = tmp.0.join("dag.yaml");
+            prop_assert!(fs::write(&file_path, yaml).is_ok());
+            let Some(raw) = file_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 path"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable) else {
+                return Err(TestCaseError::fail("failed to compile plan"));
+            };
+            let Ok((_, steps)) = build_plan_router(&plan_path, &compiled, ExecutionMode::Execute)
+            else {
+                return Err(TestCaseError::fail("failed to build plan router"));
+            };
+            let Ok(capacity) = Capacity::try_new(cap) else {
+                return Err(TestCaseError::fail("invalid Capacity"));
+            };
+            let worker_mode = if writable {
+                CliExecutionMode::WorkspaceWrite
+            } else {
+                CliExecutionMode::ReadOnly
+            };
+            let mut expected_conflict = false;
+            if writable && cap > 1 {
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        if dir_choices[i] == dir_choices[j] && !reach[i][j] && !reach[j][i] {
+                            expected_conflict = true;
+                        }
+                    }
+                }
+            }
+            let res = validate_concurrent_write_workdirs(steps.as_slice(), worker_mode, capacity);
+            if expected_conflict {
+                let is_workdir_err = matches!(
+                    res,
+                    Err(crate::session::AppError::InvalidConfig { field: "working_dir", .. })
+                );
+                prop_assert!(is_workdir_err);
+            } else {
+                prop_assert!(res.is_ok());
             }
         }
     }
