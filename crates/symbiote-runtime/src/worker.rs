@@ -626,12 +626,7 @@ impl<Item> PerJobReportOrderer<Item> {
             };
             ack_covers && next_covers
         });
-        if already_covered
-            && !self
-                .unacknowledged
-                .as_ref()
-                .is_some_and(|entry| entry.report.job_id() == job && cursor.is_consumed(entry.seq))
-        {
+        if already_covered {
             return;
         }
 

@@ -2046,9 +2046,7 @@ fn collect_cancel_observed_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
 fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, EventId> {
     let mut pending_cancels = BTreeMap::new();
     for accepted in view.event_log().accepted() {
-        if let Fact::CancelRequested { job, .. } = accepted.payload()
-            && view.job(*job).is_some()
-        {
+        if let Fact::CancelRequested { job, .. } = accepted.payload() {
             let _ = pending_cancels.insert(*job, accepted.id());
         }
     }
@@ -2065,17 +2063,7 @@ fn collect_retired_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
             Fact::JobRetried { superseded, .. } => Some(*superseded),
             _ => None,
         };
-        if let Some(job) = maybe_job
-            && view.job(job).is_some_and(|rec| {
-                matches!(
-                    rec.phase,
-                    JobPhase::Succeeded
-                        | JobPhase::Failed
-                        | JobPhase::Cancelled
-                        | JobPhase::Retried
-                )
-            })
-        {
+        if let Some(job) = maybe_job {
             let _ = retired.insert(job);
         }
     }
