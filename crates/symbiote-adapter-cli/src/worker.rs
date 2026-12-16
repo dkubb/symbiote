@@ -670,16 +670,13 @@ fn try_remove_stale_schema_dir(dir_path: &Path) -> bool {
     fs::remove_dir(dir_path).is_ok()
 }
 
-fn sweep_stale_schema_entries<I>(
-    entries: &mut I,
+fn sweep_stale_schema_entries(
+    entries: &mut dyn Iterator<Item = io::Result<(std::ffi::OsString, PathBuf)>>,
     current_pid: u32,
     scan_budget: usize,
     pid_dead_cache: &mut BTreeMap<crate::runner::PosixPid, bool>,
     stats: &mut SchemaSweepStats,
-) -> bool
-where
-    I: Iterator<Item = io::Result<(std::ffi::OsString, PathBuf)>>,
-{
+) -> bool {
     while stats.scanned < scan_budget {
         match entries.next() {
             None => return true,
