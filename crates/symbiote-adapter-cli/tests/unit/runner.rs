@@ -9448,6 +9448,65 @@ mod threaded_process_spawner {
     }
 
     #[test]
+    fn threaded_spawner_maps_reaper_and_worker_thread_spawn_failures_to_spawn_failed() {
+        use std::io;
+        use std::sync::mpsc;
+
+        let spec = sample_spec("codex", &["exec"], "");
+        assert!(spec.is_some());
+        if let Some(spec) = spec {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("ok");
+            fake.push_stdout("ok");
+            let mut spawner =
+                ThreadedProcessSpawner::with_clock(fake, Arc::new(ManualClock::new()));
+
+            let reaper_err = spawner.spawn_inner_with_thread_spawner(
+                &spec,
+                None,
+                None,
+                None,
+                None,
+                &mut |_task| Err(io::Error::new(io::ErrorKind::WouldBlock, "reaper-eagain")),
+            );
+            assert_eq!(
+                reaper_err.err(),
+                Some(ProcessError::SpawnFailed {
+                    program: "codex".to_owned(),
+                    detail: "reaper-eagain".to_owned(),
+                })
+            );
+
+            let (join_tx, join_rx) = mpsc::sync_channel::<()>(1);
+            let mut attempt = 0usize;
+            let worker_err = spawner.spawn_inner_with_thread_spawner(
+                &spec,
+                None,
+                None,
+                None,
+                Some(join_tx),
+                &mut |task| {
+                    attempt += 1;
+                    if attempt == 1 {
+                        thread::Builder::new().spawn(task)
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "worker-eagain"))
+                    }
+                },
+            );
+            assert_eq!(
+                worker_err.err(),
+                Some(ProcessError::SpawnFailed {
+                    program: "codex".to_owned(),
+                    detail: "worker-eagain".to_owned(),
+                })
+            );
+            // Dropping handle_tx lets the reaper thread exit cleanly and notify join_rx.
+            assert_eq!(join_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        }
+    }
+
+    #[test]
     fn covers_threaded_process_handle_matrix() {
         use std::collections::VecDeque;
         use std::sync::atomic::AtomicBool;

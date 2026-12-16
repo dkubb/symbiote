@@ -201,7 +201,7 @@ fn adopt_orphan_with_spawner(
 }
 
 fn adopt_orphan_stop_handle<H: OrphanStopHandle + 'static>(handle: H) {
-    adopt_orphan_with_spawner(&CLI_ORPHAN_REAPER, Box::new(handle), SystemClock::new(), |task| {
+    adopt_orphan_with_spawner(&CLI_ORPHAN_REAPER, Box::new(handle), thread::sleep, &mut |task| {
         thread::Builder::new().name("symbiote-cli-orphan-reaper".to_owned()).spawn(task).map(drop)
     });
 }
@@ -1431,6 +1431,28 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         budget_ms: Option<u64>,
         #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
+        self.spawn_inner_with_thread_spawner(
+            spec,
+            env_policy,
+            timeout,
+            budget_ms,
+            #[cfg(test)]
+            join_done_tx,
+            &mut |task| thread::Builder::new().spawn(task),
+        )
+    }
+
+    fn spawn_inner_with_thread_spawner(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: Option<&ChildEnvPolicy>,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
+        spawn_thread: &mut dyn FnMut(
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> io::Result<thread::JoinHandle<()>>,
+    ) -> Result<ThreadedProcessHandle, ProcessError> {
         let started_at = self.clock.now();
         let worker_clock = self.clock.clone();
         let effective_limit = shortest_cli_limit(timeout, self.runner.max_timeout(), budget_ms);
@@ -1444,67 +1466,63 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
-        let _reaper = thread::Builder::new()
-            .spawn(move || {
-                reap_joined_worker_with_signal(
-                    &handle_rx,
-                    &exited_tx,
-                    #[cfg(test)]
-                    join_done_tx,
-                );
-            })
-            .map_err(|err| ProcessError::SpawnFailed {
-                program: spec.program.as_str().to_owned(),
-                detail: err.to_string(),
-            })?;
+        let _reaper = spawn_thread(Box::new(move || {
+            reap_joined_worker_with_signal(
+                &handle_rx,
+                &exited_tx,
+                #[cfg(test)]
+                join_done_tx,
+            );
+        }))
+        .map_err(|err| ProcessError::SpawnFailed {
+            program: spec.program.as_str().to_owned(),
+            detail: err.to_string(),
+        })?;
 
-        let worker_handle = thread::Builder::new()
-            .spawn(move || {
-                let _retained_resources = resource_rx;
-                if cancelled_worker.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                let call_result = match effective_limit {
-                    Some((limit, limit_ms)) => {
-                        let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
-                        if remaining_ms == 0 {
-                            Err(ProcessFailure::from_error(ProcessError::TimedOut {
-                                timeout: limit,
-                            }))
-                        } else {
-                            dispatch_runner_with_optional_env_policy(
-                                &mut runner,
-                                &owned_spec,
-                                owned_env_policy.as_ref(),
-                                Some(limit),
-                                Some(remaining_ms),
-                                Some(&cancelled_worker),
-                            )
-                        }
+        let worker_handle = spawn_thread(Box::new(move || {
+            let _retained_resources = resource_rx;
+            if cancelled_worker.load(AtomicOrdering::Acquire) {
+                return;
+            }
+            let call_result = match effective_limit {
+                Some((limit, limit_ms)) => {
+                    let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
+                    if remaining_ms == 0 {
+                        Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }))
+                    } else {
+                        dispatch_runner_with_optional_env_policy(
+                            &mut runner,
+                            &owned_spec,
+                            owned_env_policy.as_ref(),
+                            Some(limit),
+                            Some(remaining_ms),
+                            Some(&cancelled_worker),
+                        )
                     }
-                    None => dispatch_runner_with_optional_env_policy(
-                        &mut runner,
-                        &owned_spec,
-                        owned_env_policy.as_ref(),
-                        None,
-                        None,
-                        Some(&cancelled_worker),
-                    ),
-                };
-                let outcome = match call_result {
-                    Ok(Some(output)) => Ok(output),
-                    Ok(None) => return,
-                    Err(failure) => Err(failure),
-                };
-                let must_deliver = matches!(outcome, Err(ProcessFailure::Unconfirmed { .. }));
-                if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(ThreadedProcessOutcome { result: outcome }));
                 }
-            })
-            .map_err(|err| ProcessError::SpawnFailed {
-                program: spec.program.as_str().to_owned(),
-                detail: err.to_string(),
-            })?;
+                None => dispatch_runner_with_optional_env_policy(
+                    &mut runner,
+                    &owned_spec,
+                    owned_env_policy.as_ref(),
+                    None,
+                    None,
+                    Some(&cancelled_worker),
+                ),
+            };
+            let outcome = match call_result {
+                Ok(Some(output)) => Ok(output),
+                Ok(None) => return,
+                Err(failure) => Err(failure),
+            };
+            let must_deliver = matches!(outcome, Err(ProcessFailure::Unconfirmed { .. }));
+            if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
+                drop(tx.send(ThreadedProcessOutcome { result: outcome }));
+            }
+        }))
+        .map_err(|err| ProcessError::SpawnFailed {
+            program: spec.program.as_str().to_owned(),
+            detail: err.to_string(),
+        })?;
         drop(handle_tx.send(worker_handle));
 
         Ok(ThreadedProcessHandle {
