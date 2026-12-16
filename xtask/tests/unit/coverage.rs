@@ -68,9 +68,9 @@ fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), expected_workspace.2);
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), expected_workspace.3);
 
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 3_300);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 3_210);
     assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 300);
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_405);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_285);
     assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 1_210);
 }
 
@@ -343,10 +343,10 @@ fn floor_gate_rejects_excess_slack_and_accepts_current_platform_baselines() -> R
     );
 
     let xtask_baseline = parse_llvm_cov_totals(&sample_json(
-        (15_200, 15_200 - 3_292, 3_292),
-        (1_300, 1_300 - 297),
-        (14_000, 14_000 - 2_394),
-        (4_000, 4_000 - 1_209, 1_209),
+        (16_000, 16_000 - 3_197, 3_197),
+        (1_350, 1_350 - 295),
+        (14_800, 14_800 - 2_272),
+        (4_200, 4_200 - 1_200, 1_200),
     ))?;
     assert_eq!(
         evaluate_gate_with_floor_and_slack(

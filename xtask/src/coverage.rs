@@ -37,12 +37,12 @@ pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(7
 pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(700, 28, 285, 59);
 
 /// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
-/// the Wave 8a baseline (3,292 regions, 297 functions, 2,394 lines, 1,209
+/// the Wave 8c baseline (3,197 regions, 295 functions, 2,272 lines, 1,200
 /// branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever `xtask` coverage improves.
 pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(3_300, 300, 2_405, 1_210);
+    CoverageFloor::from_limits(3_210, 300, 2_285, 1_210);
 
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
