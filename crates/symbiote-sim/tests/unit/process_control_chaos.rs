@@ -179,5 +179,11 @@ mod run_setsid_containment_chaos {
             assert_eq!(rep.cgroup_leaf_count_after_cleanup, 0);
             assert_eq!(rep.confluence_trials_passed, 8);
         }
+
+        assert!(!super::super::is_stdin_writer_failure(&Err(
+            symbiote_adapter_cli::ProcessFailure::Terminal(
+                symbiote_adapter_cli::ProcessError::IoFailed("other io error".to_owned()),
+            ),
+        )));
     }
 }

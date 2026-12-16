@@ -80,7 +80,7 @@ mod run_concurrent_cli_adapter_chaos {
                 super::super::ConcLoopConfig {
                     seed: crate::rng::SimSeed(1),
                     profile: FaultProfile::clean(),
-                    max_ticks: 0,
+                    max_ticks: 1,
                     threaded_spawner_verified: true,
                 },
                 wf.clone(),
@@ -88,18 +88,56 @@ mod run_concurrent_cli_adapter_chaos {
                 |_, _, _, _, _| {},
                 || 0,
             );
-            assert_eq!(res, Err(crate::scenario::SimError::TickBudgetExceeded { limit: 0 }));
+            assert_eq!(res, Err(crate::scenario::SimError::TickBudgetExceeded { limit: 1 }));
 
-            let simple_inner =
-                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
-            let timed_out = super::super::drive_simple_coord_to_context(
-                simple_inner,
-                wf,
-                symbiote_context::Context::default(),
-                0,
-                false,
-            );
-            assert_eq!(timed_out, None);
+            let mut proc_handle = super::super::ScriptedProcessHandle {
+                polls_remaining: 0,
+                cancel_errors_remaining: 0,
+                outcome: None,
+                killed: false,
+            };
+            assert_eq!(symbiote_adapter_cli::SpawnedProcess::kill(&mut proc_handle), Ok(()));
+            assert!(matches!(
+                symbiote_adapter_cli::SpawnedProcess::try_wait(&mut proc_handle),
+                Ok(Some(out)) if out.exit == symbiote_adapter_cli::ProcessExit::Signaled
+            ));
+
+            let mut http_handle = super::super::ScriptedHttpHandle {
+                polls_remaining: 0,
+                cancel_errors_remaining: 0,
+                outcome: None,
+                cancelled: false,
+            };
+            assert_eq!(symbiote_adapter_llm::SpawnedHttpRequest::cancel(&mut http_handle), Ok(()));
+            assert!(matches!(
+                symbiote_adapter_llm::SpawnedHttpRequest::try_poll(&mut http_handle),
+                Err(symbiote_adapter_llm::TransportError::IoFailed(_))
+            ));
+
+            if let Ok(single_wf) = symbiote_atlas::sequence(vec![super::super::CAP_CONC_WORK_A]) {
+                for yield_on_block in [false, true] {
+                    let mut spawner = super::super::ChaosProcessSpawner::default();
+                    spawner.push_handle(super::super::ScriptedProcessHandle {
+                        polls_remaining: 2,
+                        cancel_errors_remaining: 0,
+                        outcome: None,
+                        killed: false,
+                    });
+                    let blocking_port = symbiote_adapter_cli::ConcurrentCliWorkerPort::new(
+                        CliProviderConfig::agy(),
+                        spawner,
+                        Vec::new(),
+                    );
+                    let timed_out = super::super::drive_simple_coord_to_context(
+                        blocking_port,
+                        single_wf.clone(),
+                        symbiote_context::Context::default(),
+                        4,
+                        yield_on_block,
+                    );
+                    assert_eq!(timed_out, None);
+                }
+            }
         }
     }
 

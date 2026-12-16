@@ -211,6 +211,7 @@ fn run_disk_backed_demo(
     persistence: &SessionPersistence,
     seed: u64,
     profile: FaultProfile,
+    max_ticks: usize,
 ) -> Result<DiskRunResult, SimError> {
     let workflow =
         DemoScenario::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
@@ -246,7 +247,7 @@ fn run_disk_backed_demo(
     let mut disk_reopens = 0usize;
     let mut reports_refused = 0usize;
 
-    while ticks < MAX_FS_TICKS {
+    while ticks < max_ticks {
         let outcome = coord.tick().map_err(SimError::Runtime)?;
         ticks += 1;
         verify_coord_step_with_contexts_and_parity(&coord, capacity).map_err(SimError::Oracle)?;
@@ -295,7 +296,7 @@ fn run_disk_backed_demo(
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_FS_TICKS })
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 fn handle_disk_progressed(
@@ -781,7 +782,7 @@ fn run_file_store_chaos_in(
     let empty_snap = persistence.load_contexts::<String>().map_err(store_err_to_sim)?;
     ensure_oracle(empty_snap.is_empty(), "empty_contexts_json")?;
 
-    let disk = run_disk_backed_demo(&persistence, seed, profile)?;
+    let disk = run_disk_backed_demo(&persistence, seed, profile, MAX_FS_TICKS)?;
     let expected_ctx: Vec<String> = EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
     ensure_oracle(
         all_true(&[disk.final_context_items == expected_ctx, disk.splices_admitted == 2]),

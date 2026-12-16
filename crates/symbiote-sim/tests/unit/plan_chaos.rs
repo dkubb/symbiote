@@ -99,6 +99,7 @@ fn assert_plan_scales_across_capacities(
                 hostile_pct: Percent::ZERO,
                 clean: true,
                 task_outputs,
+                max_ticks: super::MAX_PLAN_TICKS,
             },
         );
         assert!(cap1.is_ok(), "capacity-1 run failed: {cap1:?}");
@@ -112,6 +113,7 @@ fn assert_plan_scales_across_capacities(
                 hostile_pct: Percent::ZERO,
                 clean: true,
                 task_outputs,
+                max_ticks: super::MAX_PLAN_TICKS,
             },
         );
         assert!(cap4.is_ok(), "capacity-4 run failed: {cap4:?}");
@@ -670,5 +672,32 @@ tasks:
             &mut lead_rng,
         );
         assert!(rendered_lead.contains("description: |2\n"));
+
+        let mut rendered_sep = String::new();
+        super::super::render_task_description(
+            &mut rendered_sep,
+            "line1\u{2028}line2",
+            0,
+            &mut lead_rng,
+        );
+        assert!(rendered_sep.contains("description: \"line1\\u2028line2\""));
+
+        if let Some(graph) = super::super::generate_random_task_graph(1)
+            && let Ok(compiled) = graph.compile(PlanFilter::All)
+        {
+            let opts = super::super::PlanRunOptions {
+                seed: 1,
+                capacity: Capacity::const_new::<1>(),
+                profile: FaultProfile::clean(),
+                hostile_pct: Percent::ZERO,
+                clean: true,
+                task_outputs: 1,
+                max_ticks: 1,
+            };
+            assert_eq!(
+                super::super::execute_compiled_plan(&compiled, &CausalFifoRanker, &opts).err(),
+                Some(crate::scenario::SimError::TickBudgetExceeded { limit: 1 })
+            );
+        }
     }
 }

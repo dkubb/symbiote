@@ -137,5 +137,19 @@ mod run_file_store_chaos {
 
         assert!(total_reopens > 0, "expected mid-flight disk reopens");
         assert!(total_refused > 0, "expected hostile reports persisted as rejected lines");
+
+        if let Ok(temp) = TempSessionDir::create_in(
+            &std::env::temp_dir(),
+            "fs-budget",
+            0,
+            &TEMP_DIR_SEQ,
+            MAX_TEMP_DIR_ATTEMPTS,
+        ) && let Ok(persistence) = SessionPersistence::open(temp.path().join("live"))
+        {
+            assert_eq!(
+                super::super::run_disk_backed_demo(&persistence, 1, FaultProfile::clean(), 1).err(),
+                Some(crate::scenario::SimError::TickBudgetExceeded { limit: 1 })
+            );
+        }
     }
 }

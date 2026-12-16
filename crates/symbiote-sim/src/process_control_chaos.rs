@@ -535,12 +535,23 @@ fn verify_sync_abort_exhaustion_and_confirmed_init_cleanup() -> (bool, bool) {
         Ok(_) | Err(ProcessFailure::Terminal(_) | ProcessFailure::Unconfirmed { .. }) => false,
     };
 
-    let init_ok = matches!(
-        runner.run_with_stop_handle(&spec, Some(CliTimeoutSecs::const_new::<1>()), None, None),
-        Err(ProcessFailure::Terminal(ProcessError::IoFailed(ref detail)))
-            if detail.contains("stdin writer thread failed")
-    );
+    let init_ok = is_stdin_writer_failure(&runner.run_with_stop_handle(
+        &spec,
+        Some(CliTimeoutSecs::const_new::<1>()),
+        None,
+        None,
+    ));
     (abort_ok, init_ok)
+}
+
+fn is_stdin_writer_failure(
+    result: &Result<Option<symbiote_adapter_cli::ProcessOutput>, ProcessFailure>,
+) -> bool {
+    matches!(
+        result,
+        Err(ProcessFailure::Terminal(ProcessError::IoFailed(detail)))
+            if detail.contains("stdin writer thread failed")
+    )
 }
 
 type ProcessControlCoordinator = Coordinator<

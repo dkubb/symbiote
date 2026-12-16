@@ -516,6 +516,15 @@ mod check_store_parity {
                 let base_snap = store.load_snapshot();
                 assert!(base_snap.is_ok());
                 if let Ok(base_snap) = base_snap {
+                    // Exact snapshot parity passes with StaticSnapshotStore too.
+                    assert_eq!(
+                        check_store_parity(
+                            &state.view(),
+                            &StaticSnapshotStore(Ok(base_snap.clone()))
+                        ),
+                        Ok(())
+                    );
+
                     let mut missing_accepted = base_snap.clone();
                     drop(missing_accepted.accepted.pop());
                     assert_eq!(
@@ -2873,7 +2882,15 @@ mod verify_producer_provenance {
             EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 3).ok()).map(|(ev1, ev3)| {
                 let j1 = JobId::const_new::<1>();
                 let j2 = JobId::const_new::<2>();
+                let j9 = JobId::const_new::<9>();
+                let j10 = JobId::const_new::<10>();
                 let violating = vec![
+                    Fact::JobRetried {
+                        superseded: j9,
+                        replacement: j10,
+                        evidence_event: ev3,
+                        causes: vec![ev1, ev3],
+                    },
                     Fact::CancelRequested { job: j1, causes: vec![ev1] },
                     Fact::JobRetried {
                         superseded: j1,
@@ -2923,28 +2940,36 @@ mod verify_producer_provenance {
     }
 
     #[cfg(feature = "file-store")]
+    struct MapArtifactStore(std::collections::BTreeMap<symbiote_kernel::ArtifactDigest, Vec<u8>>);
+
+    #[cfg(feature = "file-store")]
+    impl symbiote_runtime::ArtifactStore for MapArtifactStore {
+        fn put(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<symbiote_kernel::ArtifactDigest, ArtifactStoreError> {
+            let d = symbiote_kernel::ArtifactDigest::from_bytes(bytes)
+                .map_err(|_| ArtifactStoreError::Backend("oversized".to_owned()))?;
+            drop(self.0.insert(d.clone(), bytes.to_vec()));
+            Ok(d)
+        }
+        fn get(
+            &self,
+            digest: &symbiote_kernel::ArtifactDigest,
+        ) -> symbiote_runtime::ArtifactLookup {
+            self.0.get(digest).cloned().map_or(
+                symbiote_runtime::ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+                symbiote_runtime::ArtifactLookup::Available,
+            )
+        }
+    }
+
+    #[cfg(feature = "file-store")]
     #[test]
     fn negative_controls_cover_artifact_integrity_and_descriptor_decode_failures() {
         use std::collections::BTreeMap;
 
         use symbiote_kernel::ArtifactDigest;
-        use symbiote_runtime::{ArtifactLookup, ArtifactStore};
-
-        struct MapArtifactStore(BTreeMap<ArtifactDigest, Vec<u8>>);
-        impl ArtifactStore for MapArtifactStore {
-            fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
-                let d = ArtifactDigest::from_bytes(bytes)
-                    .map_err(|_| ArtifactStoreError::Backend("oversized".to_owned()))?;
-                drop(self.0.insert(d.clone(), bytes.to_vec()));
-                Ok(d)
-            }
-            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
-                self.0.get(digest).cloned().map_or(
-                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
-                    ArtifactLookup::Available,
-                )
-            }
-        }
 
         let job = JobId::const_new::<1>();
 
@@ -3003,8 +3028,27 @@ mod verify_producer_provenance {
         }
 
         if let Ok(instr_digest) = ArtifactDigest::from_bytes(b"real-instruction")
+            && let Ok(prompt_digest) = ArtifactDigest::from_bytes(b"real-prompt")
             && let Ok(provider) = symbiote_runtime::ProviderName::try_new("sim".to_owned())
         {
+            let full_desc = symbiote_runtime::ProducerDescriptor::new(
+                provider.clone(),
+                None,
+                Some(instr_digest.clone()),
+                Some(prompt_digest.clone()),
+            );
+            let full_bytes = full_desc.encode_canonical_json();
+            if let Ok(full_digest) = full_desc.content_digest() {
+                let mut valid_store = MapArtifactStore(BTreeMap::new());
+                drop(valid_store.0.insert(full_digest.clone(), full_bytes));
+                drop(valid_store.0.insert(instr_digest.clone(), b"real-instruction".to_vec()));
+                drop(valid_store.0.insert(prompt_digest, b"real-prompt".to_vec()));
+                assert_eq!(
+                    super::super::verify_producer_artifact(job, &full_digest, &valid_store),
+                    Ok(())
+                );
+            }
+
             let desc = symbiote_runtime::ProducerDescriptor::new(
                 provider,
                 None,

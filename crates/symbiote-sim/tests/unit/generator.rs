@@ -88,15 +88,114 @@ mod generate_world {
         st.place_budget_used = super::super::MAX_PLACE_BUDGET;
         let wf = st.gen_workflow(0, 1);
         assert!(wf.is_some());
+
+        for seed in 1u64..=32 {
+            let mut near_cap = super::super::WorldGenState::new(crate::rng::SimSeed(seed));
+            near_cap.place_budget_used = super::super::MAX_PLACE_BUDGET - 4;
+            assert!(near_cap.gen_stage(0, 2).is_some());
+        }
+
         if let Some(world) = generate_world(1) {
             let res = super::super::execute_generated_with_ranker(
                 &world,
                 world.capacity,
                 &symbiote_scheduler::CausalFifoRanker,
                 true,
-                0,
+                1,
             );
-            assert_eq!(res.err(), Some(crate::scenario::SimError::TickBudgetExceeded { limit: 0 }));
+            assert_eq!(res.err(), Some(crate::scenario::SimError::TickBudgetExceeded { limit: 1 }));
+        }
+    }
+
+    #[test]
+    fn petri_fire_semantics_and_mid_flight_check_cover_same_place_and_exited_root() {
+        // Exercise verify_petri_fire_semantics when the first transition is not on entry
+        // and two transitions are enabled on the same intermediate place.
+        let p1 = symbiote_petri::PlaceId::const_new::<1>();
+        let p2 = symbiote_petri::PlaceId::const_new::<2>();
+        let p3 = symbiote_petri::PlaceId::const_new::<3>();
+        let cap = symbiote_kernel::CapabilityId::const_new::<1>();
+        if let (Ok(t_exit_a), Ok(t_exit_b), Ok(t_entry)) = (
+            symbiote_petri::Transition::try_atomic(
+                symbiote_petri::TransitionId::const_new::<1>(),
+                vec![symbiote_petri::InputPort::new(
+                    p2,
+                    symbiote_petri::PortKind::Dependency,
+                    None,
+                )],
+                vec![p3],
+                cap,
+            ),
+            symbiote_petri::Transition::try_atomic(
+                symbiote_petri::TransitionId::const_new::<2>(),
+                vec![symbiote_petri::InputPort::new(
+                    p2,
+                    symbiote_petri::PortKind::Dependency,
+                    None,
+                )],
+                vec![p3],
+                cap,
+            ),
+            symbiote_petri::Transition::try_atomic(
+                symbiote_petri::TransitionId::const_new::<3>(),
+                vec![symbiote_petri::InputPort::new(
+                    p1,
+                    symbiote_petri::PortKind::Dependency,
+                    None,
+                )],
+                vec![p2],
+                cap,
+            ),
+        ) && let Ok(net) =
+            symbiote_petri::PetriNet::try_new(vec![p1, p2, p3], vec![t_exit_a, t_exit_b, t_entry])
+            && let Ok(same_place_wf) = symbiote_petri::WorkflowNet::try_new(net, p1, p3, Vec::new())
+        {
+            assert!(super::super::verify_petri_fire_semantics(&same_place_wf));
+        }
+
+        // Exercise maybe_check_mid_flight_confluence when the root scope has already exited.
+        if let Ok(single_wf) = symbiote_atlas::sequence(vec![cap]) {
+            let mut worker = crate::worker::SimWorker::new(
+                crate::rng::SimSeed(1),
+                crate::fault::FaultProfile::clean(),
+            );
+            let _ = worker.register_capability(cap, crate::worker::CapabilityBehavior::ok("done"));
+            let mut coord = symbiote_runtime::Coordinator::new(
+                crate::store::FaultyEventLogStore::new(
+                    crate::rng::SimSeed(1),
+                    crate::fault::Percent::ZERO,
+                ),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                worker,
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    symbiote_scheduler::Capacity::const_new::<1>(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::new(),
+            );
+            drop(coord.start_session(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                single_wf,
+                symbiote_context::Context::default(),
+                symbiote_petri::GuardTag::const_new::<1>(),
+            ));
+            for _ in 0..16 {
+                match coord.tick() {
+                    Ok(symbiote_runtime::TickOutcome::Completed(_)) => break,
+                    Ok(symbiote_runtime::TickOutcome::Blocked(_)) => {
+                        let _ = coord.worker_mut().step_delivery();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(coord.view().is_root_exited());
+            let mut counters = super::super::GenLoopCounters { ticks: 12, ..Default::default() };
+            assert_eq!(
+                super::super::maybe_check_mid_flight_confluence(&coord, 1, false, &mut counters),
+                Ok(())
+            );
+            assert!(!counters.mid_flight_checked);
         }
     }
 }

@@ -954,6 +954,51 @@ fn recover_generated_coord<R: Ranker + Clone>(
         .map(|()| recovered)
 }
 
+fn maybe_recover_generated_coord<R: Ranker + Clone>(
+    coord: GenCoordinator<R>,
+    world: &GeneratedWorld,
+    capacity: Capacity,
+    ranker: &R,
+    clean: bool,
+    counters: &mut GenLoopCounters,
+    rng: &mut SimRng,
+) -> Result<GenCoordinator<R>, SimError> {
+    if !clean
+        && counters.crashes_recovered < MAX_GEN_CRASHES
+        && rng.chance_percent(world.profile.crash_recover_pct.as_u8())
+    {
+        let recovered = recover_generated_coord(coord, world, capacity, ranker)?;
+        counters.crashes_recovered += 1;
+        return Ok(recovered);
+    }
+    Ok(coord)
+}
+
+fn maybe_check_mid_flight_confluence<R: Ranker>(
+    coord: &GenCoordinator<R>,
+    seed: u64,
+    clean: bool,
+    counters: &mut GenLoopCounters,
+) -> Result<(), SimError> {
+    if !clean
+        && !counters.mid_flight_checked
+        && counters.ticks >= 12
+        && !coord.view().is_root_exited()
+    {
+        counters.mid_flight_checked = true;
+        let mid_snap = load_snapshot_for_sim(coord.store())?;
+        let mid_conf = verify_replay_confluence_with_contexts(
+            &mid_snap,
+            coord.contexts(),
+            seed ^ 0x94d0_49bb_1331_11eb,
+            6,
+        )
+        .map_err(SimError::Oracle)?;
+        counters.confluence_trials_passed += mid_conf.trials_passed;
+    }
+    Ok(())
+}
+
 fn execute_generated_with_ranker<R: Ranker + Clone>(
     world: &GeneratedWorld,
     capacity: Capacity,
@@ -994,13 +1039,15 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
             &mut counters.store_faults_recovered,
         )?
         else {
-            if !clean
-                && counters.crashes_recovered < MAX_GEN_CRASHES
-                && rng.chance_percent(world.profile.crash_recover_pct.as_u8())
-            {
-                coord = recover_generated_coord(coord, world, capacity, ranker)?;
-                counters.crashes_recovered += 1;
-            }
+            coord = maybe_recover_generated_coord(
+                coord,
+                world,
+                capacity,
+                ranker,
+                clean,
+                &mut counters,
+                &mut rng,
+            )?;
             continue;
         };
 
@@ -1018,22 +1065,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
                     &mut rng,
                     &mut counters.store_faults_recovered,
                 )?;
-                if !clean
-                    && !counters.mid_flight_checked
-                    && counters.ticks >= 12
-                    && !coord.view().is_root_exited()
-                {
-                    counters.mid_flight_checked = true;
-                    let mid_snap = load_snapshot_for_sim(coord.store())?;
-                    let mid_conf = verify_replay_confluence_with_contexts(
-                        &mid_snap,
-                        coord.contexts(),
-                        seed ^ 0x94d0_49bb_1331_11eb,
-                        6,
-                    )
-                    .map_err(SimError::Oracle)?;
-                    counters.confluence_trials_passed += mid_conf.trials_passed;
-                }
+                maybe_check_mid_flight_confluence(&coord, seed, clean, &mut counters)?;
             }
             TickOutcome::ReportRefused { .. } => {
                 counters.reports_refused += 1;
@@ -1046,13 +1078,15 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
             }
         }
 
-        if !clean
-            && counters.crashes_recovered < MAX_GEN_CRASHES
-            && rng.chance_percent(world.profile.crash_recover_pct.as_u8())
-        {
-            coord = recover_generated_coord(coord, world, capacity, ranker)?;
-            counters.crashes_recovered += 1;
-        }
+        coord = maybe_recover_generated_coord(
+            coord,
+            world,
+            capacity,
+            ranker,
+            clean,
+            &mut counters,
+            &mut rng,
+        )?;
     }
 
     Err(SimError::TickBudgetExceeded { limit: max_ticks })

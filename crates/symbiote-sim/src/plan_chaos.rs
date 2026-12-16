@@ -855,6 +855,7 @@ struct PlanRunOptions {
     hostile_pct: Percent,
     clean: bool,
     task_outputs: usize,
+    max_ticks: usize,
 }
 
 fn handle_retry_evidence<R: Ranker>(
@@ -917,7 +918,7 @@ fn execute_compiled_plan<R: Ranker + Clone>(
     )?;
 
     let mut rng = SimRng::from_u64(opts.seed ^ 0x369d_ea0f_31a5_3f85);
-    while metrics.ticks < MAX_PLAN_TICKS {
+    while metrics.ticks < opts.max_ticks {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
             opts.capacity,
@@ -971,7 +972,7 @@ fn execute_compiled_plan<R: Ranker + Clone>(
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_PLAN_TICKS })
+    Err(SimError::TickBudgetExceeded { limit: opts.max_ticks })
 }
 
 fn compile_random_plan_subgraph(
@@ -1053,6 +1054,7 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         hostile_pct,
         clean: false,
         task_outputs: 1,
+        max_ticks: MAX_PLAN_TICKS,
     };
     let ref_opts = PlanRunOptions {
         seed,
@@ -1061,6 +1063,7 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         hostile_pct: Percent::ZERO,
         clean: true,
         task_outputs: 1,
+        max_ticks: MAX_PLAN_TICKS,
     };
     let (chaos_run, ref_run) = if seed.is_multiple_of(2) {
         (

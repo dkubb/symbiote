@@ -524,14 +524,14 @@ mod run_llm_adapter_chaos {
                     seed: SimSeed(1),
                     rng_seed: 1,
                     profile: FaultProfile::clean(),
-                    max_ticks: 0,
+                    max_ticks: 1,
                 },
                 wf,
                 &shared,
                 |_, _, _, _| {},
                 || 0,
             );
-            assert_eq!(res, Err(SimError::TickBudgetExceeded { limit: 0 }));
+            assert_eq!(res, Err(SimError::TickBudgetExceeded { limit: 1 }));
         }
     }
 }
