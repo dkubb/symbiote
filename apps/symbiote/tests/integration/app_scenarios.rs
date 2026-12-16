@@ -4954,3 +4954,93 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn app_32_make_non_monotonic_contexts(orig_ctx: &str) -> Option<Vec<u8>> {
+    let mut lines: Vec<String> = orig_ctx.lines().map(ToOwned::to_owned).collect();
+    let last_line = lines.last_mut()?;
+    let mut entry: Value = serde_json::from_str(last_line).ok()?;
+    entry["context"] = json!(["non-monotonic-tampered"]);
+    *last_line = serde_json::to_string(&entry).ok()?;
+    Some(format!("{}\n", lines.join("\n")).into_bytes())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-32`).
+#[test]
+fn app_32_shared_read_only_validation_aligns_status_corrupt_and_resume_refusal_without_mutation() {
+    let checked = (|| -> Option<()> {
+        let (_tmp, state_path, state_dir, fresh_opts) = setup_app_29_two_step_session()?;
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            capacity: PlanCapacity::Default,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..fresh_opts
+        };
+
+        let ctx_path = state_path.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        let ev_path = state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        let orig_ctx_bytes = fs::read(&ctx_path).ok()?;
+        let orig_ctx_str = String::from_utf8(orig_ctx_bytes.clone()).ok()?;
+        let first_line_end = orig_ctx_bytes.iter().position(|&b| b == b'\n')? + 1;
+        let truncated_bytes = orig_ctx_bytes[..first_line_end].to_vec();
+        let torn_bytes = orig_ctx_bytes[..orig_ctx_bytes.len().saturating_sub(4)].to_vec();
+        let non_monotonic_bytes = app_32_make_non_monotonic_contexts(&orig_ctx_str)?;
+
+        let cases: [(&str, Option<&[u8]>); 5] = [
+            ("deleted", None),
+            ("truncated", Some(truncated_bytes.as_slice())),
+            ("torn", Some(torn_bytes.as_slice())),
+            ("corrupt-json", Some(b"not-valid-json\n".as_slice())),
+            ("non-monotonic", Some(non_monotonic_bytes.as_slice())),
+        ];
+        for (label, replacement) in cases {
+            match replacement {
+                None => fs::remove_file(&ctx_path).ok()?,
+                Some(bytes) => fs::write(&ctx_path, bytes).ok()?,
+            }
+            let ev_before = fs::read(&ev_path).ok()?;
+            let ctx_before = fs::read(&ctx_path).ok();
+
+            let status = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(
+                status.disposition,
+                StatusDisposition::Corrupt,
+                "expected Corrupt for {label}"
+            );
+            assert_eq!(
+                status.context_status,
+                symbiote::ContextRecoveryStatus::Unavailable,
+                "expected Unavailable for {label}"
+            );
+            assert!(status.context_warning.is_some(), "expected warning for {label}");
+
+            let resumed = execute_plan_with_spawner(
+                &resume_opts,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            );
+            assert!(resumed.is_err(), "expected fail-closed resume for {label}, got {resumed:?}");
+            assert_eq!(fs::read(&ev_path).ok().as_deref(), Some(ev_before.as_slice()));
+            assert_eq!(fs::read(&ctx_path).ok(), ctx_before);
+        }
+
+        fs::write(&ctx_path, orig_ctx_bytes).ok()?;
+        assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Active);
+
+        let mut second_runner = FakeProcessRunner::new();
+        second_runner.push_stdout(agy_success_stdout("step-2-done"));
+        let completed = execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(second_runner),
+            std::thread::sleep,
+            |_| {},
+        );
+        assert!(matches!(completed, Ok(PlanExecutionOutput::Executed(_))));
+        assert_eq!(
+            inspect_session_status(&state_dir).ok()?.disposition,
+            StatusDisposition::Completed
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

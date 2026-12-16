@@ -303,3 +303,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan --resume, sym status, and sym reconcile all fail closed without accepting invalid configuration fields
       When plain run-plan --resume executes without an explicit capacity flag against the intact state directory
       Then run-plan --resume restores persisted capacity 3 and completes the Session to Completed
+
+  Rule: run-plan --resume and sym status share one read-only session pre-validation pass over persisted logs and Contexts
+
+    @APP-32
+    Scenario: Deleted, truncated, torn, corrupt, or non-monotonic contexts.jsonl reports corrupt in sym status and refuses run-plan --resume without mutating state
+      Given a durable run-plan Session paused after one succeeded PlanTask with a second pending PlanTask
+      When contexts.jsonl is deleted, truncated, torn at a referenced ContextId, corrupted with malformed JSON, or altered to a non-monotonic output Context
+      Then sym status classifies the Session disposition as "corrupt" with "context_status" "unavailable"
+      And run-plan --resume fails closed before opening writable logs and leaves the state directory byte-for-byte unchanged
+      When the intact contexts.jsonl is restored
+      Then sym status reports disposition "active" and run-plan --resume completes the Session to Completed
