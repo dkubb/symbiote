@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
+use serde::Deserialize;
 
 use crate::domain::{
     CrateEdge, CrateTier, PackageName, PublicTraitKind, StaticCrateEdge, TierDependencyKind,
@@ -15,7 +17,7 @@ use super::glossary::extract_backtick_tokens;
 use super::port_parity::{PUBLIC_TRAIT_MANIFEST, PublicTraitManifestEntry};
 use super::verin_pin::resolve_dep_package_from_spec;
 use super::workspace::discover_workspace_member_manifests;
-use super::xtask_docs::is_markdown_separator_cell;
+use super::xtask_docs::{is_closing_fence, is_markdown_separator_cell, parse_opening_fence};
 
 static SYMBIOTE_CRATE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
@@ -25,9 +27,69 @@ static SYMBIOTE_CRATE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^symbiote-[a-z0-9-]{1,64}$").expect("SYMBIOTE_CRATE_TOKEN_RE must compile")
 });
 
-/// Verify that `docs/architecture.md` stays synchronized with root `Cargo.toml`
-/// workspace members and `PUBLIC_TRAIT_MANIFEST` (every workspace package is
-/// documented, zero stale `symbiote-*` crate names appear, and the trait
+static MERMAID_NODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r#"^([A-Za-z0-9_]{1,64})\["([^"]{1,128})"\]$"#)
+        .expect("MERMAID_NODE_RE must compile")
+});
+
+static MERMAID_PAREN_PKG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"\(([a-z0-9-]{1,64})\)$").expect("MERMAID_PAREN_PKG_RE must compile")
+});
+
+static MERMAID_PLAIN_PKG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[a-z0-9-]{1,64}$").expect("MERMAID_PLAIN_PKG_RE must compile")
+});
+
+static MERMAID_EDGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(
+        r#"^([A-Za-z0-9_]{1,64})[ \t]+(?:-->|-\.[ \t]*"[^"]{1,128}"[ \t]*\.->|-\.->)[ \t]+([A-Za-z0-9_]{1,64})$"#,
+    )
+    .expect("MERMAID_EDGE_RE must compile")
+});
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadata {
+    packages: Vec<CargoMetadataPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadataPackage {
+    name: String,
+    dependencies: Vec<CargoMetadataDependency>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadataDependency {
+    name: String,
+    kind: Option<String>,
+}
+
+struct DependencyGraph {
+    packages: BTreeSet<String>,
+    edges: BTreeSet<(String, String)>,
+}
+
+/// Verify that `docs/architecture.md` stays synchronized with `cargo metadata`
+/// workspace members, internal normal dependency edges in section 2, and
+/// `PUBLIC_TRAIT_MANIFEST` (every workspace package is documented, zero stale
+/// `symbiote-*` crate names appear, the section 2 Mermaid diagram matches all
+/// internal normal dependency edges in both directions, and the trait
 /// inventory table matches `PUBLIC_TRAIT_MANIFEST` in both directions).
 pub(crate) fn check_architecture_doc_parity(repo_root: &Path) -> Result<(), String> {
     check_architecture_doc_parity_with(repo_root, PUBLIC_TRAIT_MANIFEST)
@@ -37,28 +99,7 @@ pub(super) fn check_architecture_doc_parity_with(
     repo_root: &Path,
     manifest: &[PublicTraitManifestEntry],
 ) -> Result<(), String> {
-    let root_manifest = repo_root.join("Cargo.toml");
-    let root_toml = fs::read_to_string(&root_manifest)
-        .map_err(|err| format!("failed to read `{}`: {err}", root_manifest.display()))?;
-    let root_table: toml::Table = toml::from_str(&root_toml)
-        .map_err(|err| format!("failed to parse `{}`: {err}", root_manifest.display()))?;
-    let manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
-
-    let mut workspace_packages: BTreeSet<String> = BTreeSet::new();
-    for manifest_path in manifest_paths {
-        let content = fs::read_to_string(&manifest_path)
-            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-        let parsed: toml::Table = toml::from_str(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
-        let pkg_name = parsed
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .and_then(|pkg| pkg.get("name"))
-            .and_then(toml::Value::as_str)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| format!("missing `[package] name` in `{}`", manifest_path.display()))?;
-        workspace_packages.insert(pkg_name.to_owned());
-    }
+    let metadata_graph = load_workspace_normal_edges_from_cargo_metadata(repo_root)?;
 
     let arch_path = repo_root.join("docs/architecture.md");
     let arch_md = fs::read_to_string(&arch_path)
@@ -71,7 +112,7 @@ pub(super) fn check_architecture_doc_parity_with(
         }
     }
 
-    for pkg in &workspace_packages {
+    for pkg in &metadata_graph.packages {
         if !backtick_tokens.contains(pkg) {
             return Err(format!(
                 "workspace package `{pkg}` is missing from `{}`",
@@ -81,7 +122,7 @@ pub(super) fn check_architecture_doc_parity_with(
     }
 
     for tok in &backtick_tokens {
-        if SYMBIOTE_CRATE_TOKEN_RE.is_match(tok) && !workspace_packages.contains(tok) {
+        if SYMBIOTE_CRATE_TOKEN_RE.is_match(tok) && !metadata_graph.packages.contains(tok) {
             return Err(format!(
                 "stale crate reference `{tok}` in `{}` does not match any workspace package",
                 arch_path.display(),
@@ -89,9 +130,228 @@ pub(super) fn check_architecture_doc_parity_with(
         }
     }
 
+    let diagram = parse_architecture_mermaid_graph(&arch_md)
+        .map_err(|err| format!("invalid dependency diagram in `{}`: {err}", arch_path.display()))?;
+    verify_mermaid_graph_parity(&arch_path, &metadata_graph, &diagram)?;
+
     let doc_traits = parse_architecture_trait_inventory(&arch_md)
         .map_err(|err| format!("invalid trait inventory in `{}`: {err}", arch_path.display()))?;
+    verify_trait_inventory_parity(&arch_path, &doc_traits, manifest)
+}
 
+fn load_workspace_normal_edges_from_cargo_metadata(
+    repo_root: &Path,
+) -> Result<DependencyGraph, String> {
+    let root_manifest = repo_root.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .arg(&root_manifest)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute `cargo metadata --no-deps --format-version 1` for `{}`: {err}",
+                root_manifest.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`cargo metadata --no-deps --format-version 1` failed for `{}` ({}): {}",
+            root_manifest.display(),
+            output.status,
+            stderr.trim(),
+        ));
+    }
+
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!("failed to parse `cargo metadata` JSON for `{}`: {err}", root_manifest.display())
+    })?;
+
+    let packages: BTreeSet<String> = metadata.packages.iter().map(|pkg| pkg.name.clone()).collect();
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    for pkg in &metadata.packages {
+        for dep in &pkg.dependencies {
+            if dep.kind.is_none() && packages.contains(&dep.name) {
+                edges.insert((pkg.name.clone(), dep.name.clone()));
+            }
+        }
+    }
+    Ok(DependencyGraph { packages, edges })
+}
+
+fn extract_section2_mermaid_lines(arch_md: &str) -> Result<Vec<(usize, &str)>, String> {
+    let mut in_section2 = false;
+    let mut found_section2 = false;
+    let mut active_fence: Option<(u8, usize, bool)> = None;
+    let mut mermaid_blocks = 0usize;
+    let mut mermaid_lines = Vec::new();
+
+    for (idx, line) in arch_md.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some((fence_byte, fence_len, is_mermaid)) = active_fence {
+            if is_closing_fence(line, fence_byte, fence_len) {
+                active_fence = None;
+            } else if is_mermaid {
+                mermaid_lines.push((line_no, line));
+            }
+            continue;
+        }
+        if let Some(trimmed) = line.strip_prefix("## ") {
+            if in_section2 {
+                break;
+            }
+            if trimmed.starts_with("2.") {
+                in_section2 = true;
+                found_section2 = true;
+            }
+            continue;
+        }
+        if !in_section2 {
+            continue;
+        }
+        if let Some((fence_byte, fence_len)) = parse_opening_fence(line) {
+            let info = line.trim_start()[fence_len..].trim();
+            let is_mermaid = info.eq_ignore_ascii_case("mermaid");
+            if is_mermaid {
+                mermaid_blocks += 1;
+                if mermaid_blocks > 1 {
+                    return Err(format!(
+                        "multiple `mermaid` blocks found in section 2 (second block at line {line_no})"
+                    ));
+                }
+            }
+            active_fence = Some((fence_byte, fence_len, is_mermaid));
+        }
+    }
+
+    if active_fence.is_some() {
+        return Err("unclosed fenced code block in section 2".to_owned());
+    }
+    if !found_section2 {
+        return Err("missing section `## 2.` heading".to_owned());
+    }
+    if mermaid_blocks == 0 {
+        return Err("missing `mermaid` dependency diagram block in section 2".to_owned());
+    }
+    Ok(mermaid_lines)
+}
+
+fn resolve_mermaid_node_package(label: &str, line_no: usize) -> Result<String, String> {
+    let trimmed = label.trim();
+    if let Some(caps) = MERMAID_PAREN_PKG_RE.captures(trimmed)
+        && let Some(pkg) = caps.get(1)
+    {
+        return Ok(pkg.as_str().to_owned());
+    }
+    if MERMAID_PLAIN_PKG_RE.is_match(trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    Err(format!(
+        "line {line_no}: cannot extract workspace package name from Mermaid node label `{trimmed}`"
+    ))
+}
+
+fn parse_architecture_mermaid_graph(arch_md: &str) -> Result<DependencyGraph, String> {
+    let lines = extract_section2_mermaid_lines(arch_md)?;
+    let mut node_to_pkg: BTreeMap<String, String> = BTreeMap::new();
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    let mut raw_edges: Vec<(usize, String, String)> = Vec::new();
+
+    for (line_no, line) in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("%%")
+            || trimmed.starts_with("flowchart ")
+            || trimmed.starts_with("graph ")
+            || trimmed.starts_with("subgraph ")
+            || trimmed == "end"
+        {
+            continue;
+        }
+        if let Some(caps) = MERMAID_NODE_RE.captures(trimmed) {
+            let node_id = caps.get(1).map_or("", |m| m.as_str());
+            let label = caps.get(2).map_or("", |m| m.as_str());
+            let pkg = resolve_mermaid_node_package(label, line_no)?;
+            if node_to_pkg.insert(node_id.to_owned(), pkg.clone()).is_some() {
+                return Err(format!("line {line_no}: duplicate Mermaid node ID `{node_id}`"));
+            }
+            if !packages.insert(pkg.clone()) {
+                return Err(format!("line {line_no}: duplicate Mermaid package node `{pkg}`"));
+            }
+            continue;
+        }
+        if let Some(caps) = MERMAID_EDGE_RE.captures(trimmed) {
+            let from_id = caps.get(1).map_or("", |m| m.as_str()).to_owned();
+            let to_id = caps.get(2).map_or("", |m| m.as_str()).to_owned();
+            raw_edges.push((line_no, from_id, to_id));
+            continue;
+        }
+        return Err(format!("line {line_no}: unrecognized Mermaid diagram statement `{trimmed}`"));
+    }
+
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    for (line_no, from_id, to_id) in raw_edges {
+        let Some(from_pkg) = node_to_pkg.get(&from_id) else {
+            return Err(format!("line {line_no}: edge references undeclared node ID `{from_id}`"));
+        };
+        let Some(to_pkg) = node_to_pkg.get(&to_id) else {
+            return Err(format!("line {line_no}: edge references undeclared node ID `{to_id}`"));
+        };
+        if !edges.insert((from_pkg.clone(), to_pkg.clone())) {
+            return Err(format!(
+                "line {line_no}: duplicate dependency edge `{from_pkg} -> {to_pkg}`"
+            ));
+        }
+    }
+
+    Ok(DependencyGraph { packages, edges })
+}
+
+fn verify_mermaid_graph_parity(
+    arch_path: &Path,
+    metadata: &DependencyGraph,
+    diagram: &DependencyGraph,
+) -> Result<(), String> {
+    for pkg in &metadata.packages {
+        if !diagram.packages.contains(pkg) {
+            return Err(format!(
+                "workspace package `{pkg}` is missing from section 2 Mermaid diagram in `{}`",
+                arch_path.display(),
+            ));
+        }
+    }
+    for pkg in &diagram.packages {
+        if !metadata.packages.contains(pkg) {
+            return Err(format!(
+                "stale package node `{pkg}` in section 2 Mermaid diagram of `{}` is not a workspace package",
+                arch_path.display(),
+            ));
+        }
+    }
+    for (from_pkg, to_pkg) in &metadata.edges {
+        if !diagram.edges.contains(&(from_pkg.clone(), to_pkg.clone())) {
+            return Err(format!(
+                "missing dependency edge `{from_pkg} -> {to_pkg}` in section 2 Mermaid diagram of `{}` (present in `cargo metadata`)",
+                arch_path.display(),
+            ));
+        }
+    }
+    for (from_pkg, to_pkg) in &diagram.edges {
+        if !metadata.edges.contains(&(from_pkg.clone(), to_pkg.clone())) {
+            return Err(format!(
+                "extra/stale dependency edge `{from_pkg} -> {to_pkg}` in section 2 Mermaid diagram of `{}` (absent from `cargo metadata` normal dependencies)",
+                arch_path.display(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_trait_inventory_parity(
+    arch_path: &Path,
+    doc_traits: &BTreeMap<(String, String), PublicTraitKind>,
+    manifest: &[PublicTraitManifestEntry],
+) -> Result<(), String> {
     let mut manifest_map: BTreeMap<(&str, &str), PublicTraitKind> = BTreeMap::new();
     for entry in manifest {
         if manifest_map.insert((entry.crate_name, entry.trait_name), entry.kind).is_some() {
