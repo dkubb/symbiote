@@ -18,21 +18,32 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
-/// Checked-in 4-axis workspace coverage regression floor ratcheted after
-/// Wave 7c (`516ceeac` production-only measurement: 711 regions, 26 functions,
-/// 293 lines, 58 branches missed, with modest headroom for Linux-only `cfg`
-/// branches on CI; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// Checked-in 4-axis workspace coverage regression floor calibrated to the
+/// authoritative Linux CI baseline (`b782db4a` run `49731639612`: 758 regions,
+/// 30 functions, 318 lines, 76 branches missed on Ubuntu 24.04 where 26
+/// `target_os = "linux"` containment sites compile) and tightly ratcheted on
+/// non-Linux hosts (`b782db4a` macOS: 718 regions, 27 functions, 292 lines,
+/// 60 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(740, 30, 310, 65);
+#[cfg(target_os = "linux")]
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(760, 32, 320, 78);
 
-/// Checked-in 4-axis standalone `xtask` coverage regression floor pinned to the
-/// `477308cd` baseline (3,361 regions, 304 functions, 2,470 lines, 1,202
-/// branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// Checked-in 4-axis workspace coverage regression floor on non-Linux hosts
+/// (`b782db4a` macOS measurement: 718 regions, 27 functions, 292 lines,
+/// 60 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward whenever coverage improves.
+#[cfg(not(target_os = "linux"))]
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(720, 29, 295, 62);
+
+/// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
+/// the `b782db4a` Linux & macOS baseline (3,368 regions, 305 functions, 2,472
+/// lines, 1,202 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever `xtask` coverage improves.
 pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(3_450, 315, 2_550, 1_240);
+    CoverageFloor::from_limits(3_375, 310, 2_480, 1_210);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSpec {

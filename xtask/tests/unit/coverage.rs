@@ -57,15 +57,20 @@ fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
 
 #[test]
 fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 740);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 30);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 310);
-    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 65);
+    #[cfg(target_os = "linux")]
+    let expected_workspace = (760, 32, 320, 78);
+    #[cfg(not(target_os = "linux"))]
+    let expected_workspace = (720, 29, 295, 62);
 
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 3_450);
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 315);
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_550);
-    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 1_240);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), expected_workspace.0);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), expected_workspace.1);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), expected_workspace.2);
+    assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), expected_workspace.3);
+
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), 3_375);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), 310);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines), 2_480);
+    assert_eq!(XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches), 1_210);
 }
 
 #[test]
@@ -345,8 +350,8 @@ mod subprocess_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use super::super::run_with_cargo;
-    use super::sample_json;
+    use super::super::{WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, run_with_cargo};
+    use super::{CoverageAxis, sample_json};
 
     static TEST_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -638,13 +643,23 @@ esac
             &mut floor_pass_out,
         );
         assert_eq!(floor_pass_res, Ok(()));
+        let floor_regions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions);
+        let floor_functions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions);
+        let floor_lines = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines);
+        let floor_branches = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
+
         let floor_pass_rendered = String::from_utf8_lossy(&floor_pass_out);
         assert!(floor_pass_rendered.contains("mode=floor"));
-        assert!(floor_pass_rendered.contains("<= 65"));
+        assert!(floor_pass_rendered.contains(&format!("<= {floor_branches}")));
         assert!(floor_pass_rendered.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
 
-        let over_floor_json =
-            sample_json((10_000, 9_259, 741), (1_000, 970), (8_000, 7_690), (2_000, 1_935, 65));
+        let over_regions = floor_regions + 1;
+        let over_floor_json = sample_json(
+            (10_000, 10_000 - over_regions, over_regions),
+            (1_000, 1_000 - floor_functions),
+            (8_000, 8_000 - floor_lines),
+            (2_000, 2_000 - floor_branches, floor_branches),
+        );
         let over_dir = TestTempDir::new("gate-floor-fail")?;
         let (over_repo, over_cargo, over_log, over_json) =
             install_fake_cargo(&over_dir, &over_floor_json)?;
@@ -658,10 +673,9 @@ esac
             &over_envs,
             &mut floor_fail_out,
         );
+        let expected_err = format!("regions: {over_regions} missed > floor {floor_regions}");
         assert!(
-            floor_fail_res
-                .as_ref()
-                .is_err_and(|msg| msg.contains("regions: 741 missed > floor 740")),
+            floor_fail_res.as_ref().is_err_and(|msg| msg.contains(&expected_err)),
             "expected --floor regression failure, got: {floor_fail_res:?}"
         );
 
@@ -686,7 +700,8 @@ esac
         let dual_rendered = String::from_utf8_lossy(&dual_out);
         assert!(dual_rendered.contains("=== WORKSPACE COVERAGE SUMMARY"));
         assert!(dual_rendered.contains("=== XTASK COVERAGE SUMMARY"));
-        assert!(dual_rendered.contains("<= 1240"));
+        let xtask_branches = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
+        assert!(dual_rendered.contains(&format!("<= {xtask_branches}")));
         let dual_log = fs::read_to_string(&xtask_log)
             .map_err(|err| format!("failed to read `{}`: {err}", xtask_log.display()))?;
         assert_eq!(dual_log.lines().count(), 6);
