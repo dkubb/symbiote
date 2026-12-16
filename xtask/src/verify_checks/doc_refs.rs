@@ -9,14 +9,35 @@ use regex_lite::Regex;
 
 use crate::collect_files;
 
-use super::xtask_docs::{is_closing_fence, parse_opening_fence};
+use super::skills::EXTERNAL_OR_FRAGMENT_LINK_RE;
+use super::xtask_docs::{extract_inline_backtick_spans, is_closing_fence, parse_opening_fence};
 
 static LINE_SPEC_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^[0-9][0-9:,-]{0,63}$").expect("LINE_SPEC_SUFFIX_RE must compile")
+    Regex::new(r"^[0-9]{1,8}(?:[:,-][0-9]{1,8}){0,8}$").expect("LINE_SPEC_SUFFIX_RE must compile")
+});
+
+// Intentionally unanchored inline extractor for Markdown `](target)` link destinations
+// evaluated strictly over text segments outside inline backtick spans.
+static MARKDOWN_LINK_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"\]\(([^)]{0,512})\)").expect("MARKDOWN_LINK_TARGET_RE must compile")
+});
+
+// Intentionally unanchored detector for glob, template placeholder, ellipsis,
+// or Rust symbol-path delimiters inside documentation path tokens.
+static GLOB_OR_PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"[*<>{}]|\.\.\.|::").expect("GLOB_OR_PLACEHOLDER_RE must compile")
 });
 
 /// Known repository-root path prefixes inspected by [`check_doc_repo_path_references`].
@@ -142,67 +163,33 @@ fn collect_missing_repo_path_refs(
 }
 
 fn extract_cited_repo_paths_from_line(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
     let mut paths = Vec::new();
-    let mut i = 0;
+    let mut cursor = 0usize;
 
-    while i < len {
-        if bytes[i] == b'`' {
-            let tick_start = i;
-            while i < len && bytes[i] == b'`' {
-                i += 1;
-            }
-            let tick_len = i - tick_start;
-            let content_start = i;
-
-            let mut j = content_start;
-            let mut found_close = None;
-            while j < len {
-                if bytes[j] != b'`' {
-                    j += 1;
-                    continue;
-                }
-                let close_start = j;
-                while j < len && bytes[j] == b'`' {
-                    j += 1;
-                }
-                if j - close_start == tick_len {
-                    found_close = Some((close_start, j));
-                    break;
-                }
-            }
-
-            if let Some((close_start, close_end)) = found_close {
-                let span = line[content_start..close_start].trim();
-                if !span.is_empty()
-                    && !span.bytes().any(|b| b.is_ascii_whitespace())
-                    && let Some(path) = normalize_repo_path_token(span)
-                {
-                    paths.push(path);
-                }
-                i = close_end;
-            }
-            continue;
-        }
-
-        if bytes[i] == b']'
-            && i + 1 < len
-            && bytes[i + 1] == b'('
-            && let Some(close_rel) = line[i + 2..].find(')')
+    for (span_start, span_end, span_text) in extract_inline_backtick_spans(line) {
+        collect_markdown_link_repo_paths(&line[cursor..span_start], &mut paths);
+        let span = span_text.trim();
+        if !span.is_empty()
+            && !span.bytes().any(|b| b.is_ascii_whitespace())
+            && let Some(path) = normalize_repo_path_token(span)
         {
-            let raw_target = &line[i + 2..i + 2 + close_rel];
-            if let Some(target) = normalize_markdown_link_repo_path(raw_target) {
-                paths.push(target);
-            }
-            i = i + 2 + close_rel + 1;
-            continue;
+            paths.push(path);
         }
-
-        i += 1;
+        cursor = span_end;
     }
 
+    collect_markdown_link_repo_paths(&line[cursor..], &mut paths);
     paths
+}
+
+fn collect_markdown_link_repo_paths<'a>(segment: &'a str, out: &mut Vec<&'a str>) {
+    for caps in MARKDOWN_LINK_TARGET_RE.captures_iter(segment) {
+        if let Some(raw_target) = caps.get(1).map(|m| m.as_str())
+            && let Some(target) = normalize_markdown_link_repo_path(raw_target)
+        {
+            out.push(target);
+        }
+    }
 }
 
 fn normalize_markdown_link_repo_path(raw: &str) -> Option<&str> {
@@ -213,13 +200,7 @@ fn normalize_markdown_link_repo_path(raw: &str) -> Option<&str> {
     } else {
         trimmed.split_once(char::is_whitespace).map_or(trimmed, |(head, _)| head)
     };
-    if without_title.is_empty()
-        || without_title.starts_with('#')
-        || without_title.starts_with("http://")
-        || without_title.starts_with("https://")
-        || without_title.starts_with("mailto:")
-        || without_title.starts_with("file://")
-    {
+    if without_title.is_empty() || EXTERNAL_OR_FRAGMENT_LINK_RE.is_match(without_title) {
         return None;
     }
     let without_query = without_title.split_once('?').map_or(without_title, |(head, _)| head);
@@ -240,13 +221,7 @@ fn starts_with_repo_root_prefix(token: &str) -> bool {
 }
 
 fn is_glob_or_placeholder(token: &str) -> bool {
-    token.contains('*')
-        || token.contains('<')
-        || token.contains('>')
-        || token.contains('{')
-        || token.contains('}')
-        || token.contains("...")
-        || token.contains("::")
+    GLOB_OR_PLACEHOLDER_RE.is_match(token)
 }
 
 fn strip_optional_line_suffix(token: &str) -> &str {

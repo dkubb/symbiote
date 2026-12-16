@@ -23,7 +23,8 @@ static PYTHON_PROGRAM_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"(?i)(?:^|[/\\])(?:python|pypy)[0-9.]*$").expect("PYTHON_PROGRAM_RE must compile")
+    Regex::new(r"(?i)(?:^|[/\\])(?:python|pypy)[0-9.]{0,16}$")
+        .expect("PYTHON_PROGRAM_RE must compile")
 });
 
 // Intentionally unanchored ASCII identifier-run extractor for Tier 0 vocabulary scans.

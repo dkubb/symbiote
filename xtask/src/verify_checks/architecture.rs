@@ -22,7 +22,7 @@ static SYMBIOTE_CRATE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^symbiote-[a-z0-9-]{0,64}$").expect("SYMBIOTE_CRATE_TOKEN_RE must compile")
+    Regex::new(r"^symbiote-[a-z0-9-]{1,64}$").expect("SYMBIOTE_CRATE_TOKEN_RE must compile")
 });
 
 /// Verify that `docs/architecture.md` stays synchronized with root `Cargo.toml`

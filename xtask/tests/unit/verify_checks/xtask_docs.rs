@@ -82,3 +82,20 @@ fn xtask_command_doc_parity_validates_commands_and_planned_annotations() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn markdown_separator_cell_requires_at_least_one_hyphen_and_valid_alignment_colons() {
+    for valid in ["-", "---", ":---", "---:", ":---:", "  :---:  ", "\t-\t"] {
+        assert!(
+            super::is_markdown_separator_cell(valid),
+            "expected valid separator cell `{valid}`"
+        );
+    }
+
+    for invalid in ["", "   ", "\t", ":", "::", ":::", " : ", "::---", "---::", "--:-", "abc"] {
+        assert!(
+            !super::is_markdown_separator_cell(invalid),
+            "expected invalid separator cell `{invalid}` to be rejected"
+        );
+    }
+}

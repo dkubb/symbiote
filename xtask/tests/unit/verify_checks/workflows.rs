@@ -598,3 +598,59 @@ runs:
         );
     }
 }
+
+#[test]
+fn workflow_pinning_ratchet_enforces_ascii_only_pin_keys_and_uses_segments() -> Result<(), String> {
+    for (label, bad_uses) in [
+        ("non-ASCII owner", "\u{00c4}ctions/checkout@v7.0.1"),
+        ("NBSP in owner", "actions\u{00a0}/checkout@v7.0.1"),
+        ("emoji in repo", "actions/check\u{1f680}out@v7.0.1"),
+        ("dot-dot subpath", "actions/checkout/../evil@v7.0.1"),
+        ("dot subpath", "actions/checkout/./sub@v7.0.1"),
+        ("dot repo", "actions/.@v7.0.1"),
+        ("dot-dot repo", "actions/..@v7.0.1"),
+        ("empty subpath segment", "actions/checkout//sub@v7.0.1"),
+    ] {
+        let yaml = format!(
+            "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: \"{bad_uses}\"\n"
+        );
+        let violation = super::find_workflow_pinning_violation(&yaml);
+        assert!(
+            violation.as_ref().is_some_and(|msg| msg.contains("valid `owner/repo[/path]@<ref>`")),
+            "case `{label}` expected invalid uses pin error, got: {violation:?}"
+        );
+    }
+
+    // Valid multi-segment subpath with leading dot (e.g. `.github/actions/helper`) passes.
+    let valid_dot_subpath = "\
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout/.github/helper@v7.0.1
+";
+    assert_eq!(super::find_workflow_pinning_violation(valid_dot_subpath), None);
+
+    // Lockfile pin keys must reject non-ASCII characters (Ä, NBSP, emoji) and uppercase ASCII.
+    for (label, bad_key) in [
+        ("non-ASCII Ä in owner", "\u{00c4}ctions/checkout@v7.0.1"),
+        ("NBSP in repo", "actions/check\u{00a0}out@v7.0.1"),
+        ("emoji in repo", "actions/check\u{1f680}out@v7.0.1"),
+        ("uppercase owner", "Actions/checkout@v7.0.1"),
+        ("dot owner", "./checkout@v7.0.1"),
+    ] {
+        let lock_yaml = format!(
+            "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - '{bad_key}'\ndependencies: {{}}\n"
+        );
+        let dir = TempDir::new("workflow-lock-ascii")?;
+        dir.write(".github/workflows/ci.yml", SAMPLE_WORKFLOW_YAML)?;
+        dir.write(".github/workflows/actions.lock", &lock_yaml)?;
+        let res = super::check_github_workflows_pinned(&dir.path);
+        assert!(
+            res.as_ref().is_err_and(|msg| msg.contains("lowercase `owner/repo@ref`")),
+            "case `{label}` expected lockfile ASCII pin key rejection, got: {res:?}"
+        );
+    }
+
+    Ok(())
+}

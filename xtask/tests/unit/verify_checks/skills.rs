@@ -44,7 +44,7 @@ description: |
   Line two
 ---
 
-See [first](a.md?raw=1 \"title\") and [second](<b.md#frag>) and [mail](mailto:a@b.c) and [file](file:///tmp/x) and [hash](#top).
+See [first](a.md?raw=1 \"title\") and [second](<b.md#frag>) and [mail](mailto:a@b.c) and [file](file:///tmp/x) and [hash](#top) and [up-http](HTTP://example.com) and [up-https](HTTPS://example.com) and [up-mail](MAILTO:dev@example.com) and [up-file](FILE:///tmp/y).
 Ignore unclosed `[still-code](ignored.md)
 ";
     let fm_quoted = parse_skill_frontmatter(quoted_and_literal)?;

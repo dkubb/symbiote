@@ -30,12 +30,14 @@ static MARKDOWN_LINK_OR_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"`[^`]*(?:`|$)|\]\(([^)]*)\)").expect("MARKDOWN_LINK_OR_CODE_RE must compile")
 });
 
-static EXTERNAL_OR_FRAGMENT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+// Anchored prefix matcher for external URI schemes (case-insensitive per RFC 3986)
+// and in-document fragment links.
+pub(super) static EXTERNAL_OR_FRAGMENT_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^(?:https?://|mailto:|file://|#)")
+    Regex::new(r"^(?i:https?://|mailto:|file://)|^#")
         .expect("EXTERNAL_OR_FRAGMENT_LINK_RE must compile")
 });
 

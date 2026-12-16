@@ -36,8 +36,32 @@ static LOCKFILE_PIN_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^((?:[^ \t\n\r\x0c/A-Z]+)/(?:[^ \t\n\r\x0c/A-Z]+))@([^ \t\n\r\x0c@]+)$")
-        .expect("LOCKFILE_PIN_KEY_RE must compile")
+    // Explicit ASCII classes: lowercase GitHub `owner/repo` + non-whitespace printable ASCII ref (excluding `@`).
+    Regex::new(
+        r"^([a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99})@([\x21-\x3f\x41-\x7e]{1,256})$",
+    )
+    .expect("LOCKFILE_PIN_KEY_RE must compile")
+});
+
+/// Anchored validator for external `uses: owner/repo[/subpath]@<ref>` values.
+/// Rejects empty, `.`, `..`, whitespace, and non-ASCII segments while capturing
+/// `(owner, repo, git_ref)`.
+static EXTERNAL_USES_PIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(concat!(
+        r"^",
+        r"([A-Za-z0-9_-][A-Za-z0-9._-]{0,99})",
+        r"/",
+        r"([A-Za-z0-9_-][A-Za-z0-9._-]{0,99})",
+        r"(?:/(?:\.{0,2}[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|\.{3,100}[A-Za-z0-9._-]{0,99})){0,16}",
+        r"@",
+        r"([\x21-\x3f\x41-\x7e]{1,256})",
+        r"$",
+    ))
+    .expect("EXTERNAL_USES_PIN_RE must compile")
 });
 
 /// Validates an explicit `SemVer` 2.0.0 `v<version>` tag (with optional slash-delimited
@@ -532,30 +556,31 @@ fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<Str
             "line {line_no}: `uses: {value}` uses a dynamic expression that cannot be locked in `{LOCKFILE_REL_PATH}`"
         ));
     }
-    let Some((action_path, git_ref)) = value.rsplit_once('@') else {
+    let Some((_, raw_ref)) = value.rsplit_once('@') else {
         return Err(format!(
             "line {line_no}: `uses: {value}` is missing `@<version-or-sha>` ref backed by `{LOCKFILE_REL_PATH}`"
         ));
     };
-    if git_ref.is_empty() || git_ref.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw_ref.is_empty() || raw_ref.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(format!(
             "line {line_no}: `uses: {value}` has an empty or whitespace-containing ref"
         ));
     }
 
-    let path_segments: Vec<&str> = action_path.split('/').collect();
-    if path_segments.len() < 2
-        || path_segments.iter().any(|seg| {
-            seg.is_empty()
-                || *seg == "."
-                || *seg == ".."
-                || seg.bytes().any(|b| b.is_ascii_whitespace())
-        })
-    {
+    let Some(caps) = EXTERNAL_USES_PIN_RE.captures(value) else {
         return Err(format!(
             "line {line_no}: `uses: {value}` must specify a valid `owner/repo[/path]@<ref>`"
         ));
-    }
+    };
+    let (Some(owner), Some(repo), Some(git_ref)) = (
+        caps.get(1).map(|m| m.as_str()),
+        caps.get(2).map(|m| m.as_str()),
+        caps.get(3).map(|m| m.as_str()),
+    ) else {
+        return Err(format!(
+            "line {line_no}: `uses: {value}` must specify a valid `owner/repo[/path]@<ref>`"
+        ));
+    };
 
     if is_floating_git_ref(git_ref) {
         return Err(format!(
@@ -573,11 +598,7 @@ fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<Str
         ));
     };
 
-    let nwo = format!(
-        "{}/{}",
-        path_segments[0].to_ascii_lowercase(),
-        path_segments[1].to_ascii_lowercase()
-    );
+    let nwo = format!("{}/{}", owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
     Ok(Some(format!("{nwo}@{canonical_ref}")))
 }
 

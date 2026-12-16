@@ -16,7 +16,7 @@ static SHORT_DIAGNOSTIC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^(.+?):([0-9]+):([0-9]+): ([A-Za-z]+)\[([^\]]+)\]: (.*)$")
+    Regex::new(r"^(.{1,4096}?):([0-9]{1,10}):([0-9]{1,10}): ([A-Za-z]{1,16})\[([^\]]{1,128})\]: (.{0,4096})$")
         .expect("SHORT_DIAGNOSTIC_LINE_RE must compile")
 });
 

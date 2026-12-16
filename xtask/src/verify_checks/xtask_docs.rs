@@ -43,7 +43,8 @@ static MARKDOWN_SEPARATOR_CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
         clippy::expect_used,
         reason = "compile-time static regex literal verified by unit tests"
     )]
-    Regex::new(r"^[-: \t]+$").expect("MARKDOWN_SEPARATOR_CELL_RE must compile")
+    Regex::new(r"^[ \t]{0,32}:?-{1,128}:?[ \t]{0,32}$")
+        .expect("MARKDOWN_SEPARATOR_CELL_RE must compile")
 });
 
 /// Return `true` when `cell` is a non-empty Markdown table alignment/separator cell.
@@ -147,7 +148,7 @@ pub(super) fn is_closing_fence(line: &str, fence_byte: u8, min_len: usize) -> bo
     count >= min_len && count == trimmed.len()
 }
 
-fn extract_inline_backtick_spans(line: &str) -> Vec<(usize, usize, &str)> {
+pub(super) fn extract_inline_backtick_spans(line: &str) -> Vec<(usize, usize, &str)> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut spans = Vec::new();
