@@ -5030,7 +5030,7 @@ tasks:
 
             let state_path = Path::new(state_dir.as_str());
             assert_eq!(
-                super::super::load_persisted_plan_capacity(state_path),
+                super::super::load_persisted_status_plan(state_path).map(|p| p.capacity()),
                 Ok(Capacity::const_new::<4>())
             );
             let bindings_path = state_path.join("plan_bindings.json");
@@ -5039,21 +5039,37 @@ tasks:
             assert_eq!(raw_val["format_version"], 2);
             assert_eq!(raw_val["capacity"], 4);
 
-            // Omitting capacity (legacy file) defaults to Capacity(1).
+            // Omitting capacity on format_version >= 1 fails closed.
             if let Some(obj) = raw_val.as_object_mut() {
                 drop(obj.remove("capacity"));
             }
             fs::write(&bindings_path, serde_json::to_vec(&raw_val).ok()?).ok()?;
+            assert!(matches!(
+                super::super::load_persisted_status_plan(state_path),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+
+            // Legitimate legacy v0 (omitting both format_version and capacity) defaults to Capacity(1).
+            let mut v0_val = raw_val.clone();
+            if let Some(obj) = v0_val.as_object_mut() {
+                drop(obj.remove("format_version"));
+            }
+            fs::write(&bindings_path, serde_json::to_vec(&v0_val).ok()?).ok()?;
             assert_eq!(
-                super::super::load_persisted_plan_capacity(state_path),
+                super::super::load_persisted_status_plan(state_path).map(|p| p.capacity()),
                 Ok(Capacity::const_new::<1>())
             );
 
-            // Invalid capacity values fail closed on --resume and fall back safely in status loader.
+            // Invalid capacity values fail closed on BOTH --resume and status/reconcile loader.
             let mut resume_opts = opts;
             resume_opts.resume = ResumeMode::Resume;
             resume_opts.max_ticks = MaxTicks::const_new::<32>();
-            for bad in [Value::Null, serde_json::json!(0), serde_json::json!(2048)] {
+            for (bad, expected_field) in [
+                (Value::Null, "state_dir"),
+                (serde_json::json!(0), "state_dir"),
+                (serde_json::json!(65), "capacity"),
+                (serde_json::json!(2048), "state_dir"),
+            ] {
                 let mut bad_val = raw_val.clone();
                 if let Some(obj) = bad_val.as_object_mut() {
                     drop(obj.insert("capacity".to_owned(), bad));
@@ -5066,12 +5082,12 @@ tasks:
                         |_| {},
                         |_| {},
                     ),
-                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                    Err(AppError::InvalidConfig { field, .. }) if field == expected_field
                 ));
-                assert_eq!(
-                    super::super::load_persisted_plan_capacity(state_path),
-                    Ok(Capacity::const_new::<1>())
-                );
+                assert!(matches!(
+                    super::super::load_persisted_status_plan(state_path),
+                    Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+                ));
             }
             Some(())
         })();
@@ -5815,38 +5831,40 @@ tasks:
         })();
         assert_eq!(checked, Some(()));
     }
-}
-
-mod decode_plan_bindings_bytes {
-    use std::path::Path;
-
-    use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
-
-    use super::super::decode_plan_bindings_bytes;
-    use crate::session::AppError;
 
     #[test]
-    fn decodes_v0_v1_and_v2_fixtures_and_fails_closed_on_future_and_invalid_versions() {
+    fn decodes_v0_v1_and_v2_fixtures_and_fails_closed_on_future_invalid_and_omitted_v1_capacity() {
+        use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
+
         let p = Path::new("plan_bindings.json");
-        let v0 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v0.json"), p);
+        let v0 = super::super::decode_plan_bindings_bytes(
+            include_bytes!("../fixtures/plan_bindings_v0.json"),
+            p,
+        );
         assert!(v0.is_ok());
         if let Ok(b) = v0 {
             assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
-            assert_eq!(b.capacity, symbiote_scheduler::Capacity::const_new::<1>());
+            assert_eq!(b.capacity, Capacity::const_new::<1>());
         }
 
-        let v1 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v1.json"), p);
+        let v1 = super::super::decode_plan_bindings_bytes(
+            include_bytes!("../fixtures/plan_bindings_v1.json"),
+            p,
+        );
         assert!(v1.is_ok());
         if let Ok(b) = v1 {
             assert_eq!(b.format_version, FormatVersion::V1);
-            assert_eq!(b.capacity, symbiote_scheduler::Capacity::const_new::<2>());
+            assert_eq!(b.capacity, Capacity::const_new::<2>());
         }
 
-        let v2 = decode_plan_bindings_bytes(include_bytes!("../fixtures/plan_bindings_v2.json"), p);
+        let v2 = super::super::decode_plan_bindings_bytes(
+            include_bytes!("../fixtures/plan_bindings_v2.json"),
+            p,
+        );
         assert!(v2.is_ok());
         if let Ok(b) = v2 {
             assert_eq!(b.format_version, FormatVersion::CURRENT);
-            assert_eq!(b.capacity, symbiote_scheduler::Capacity::const_new::<2>());
+            assert_eq!(b.capacity, Capacity::const_new::<2>());
         }
 
         for (raw, expected) in [
@@ -5854,7 +5872,7 @@ mod decode_plan_bindings_bytes {
             (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
         ] {
             assert!(matches!(
-                decode_plan_bindings_bytes(raw, p),
+                super::super::decode_plan_bindings_bytes(raw, p),
                 Err(AppError::UnsupportedFormatVersion(err))
                     if err.artifact() == PersistedArtifactKind::PlanBindings
                         && err.found() == expected
@@ -5870,60 +5888,73 @@ mod decode_plan_bindings_bytes {
                 .as_slice(),
         ] {
             assert!(matches!(
-                decode_plan_bindings_bytes(bad, p),
+                super::super::decode_plan_bindings_bytes(bad, p),
                 Err(AppError::InvalidConfig { field: "format_version", .. })
             ));
         }
 
+        for missing_or_high_cap in [
+            br#"{"format_version":1,"filter":"runnable","bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","bindings":[]}"#.as_slice(),
+            br#"{"format_version":2,"filter":"runnable","capacity":65,"bindings":[]}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                super::super::decode_plan_bindings_bytes(missing_or_high_cap, p),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+        }
+
         assert!(matches!(
-            decode_plan_bindings_bytes(b"{corrupt", p),
+            super::super::decode_plan_bindings_bytes(b"{corrupt", p),
             Err(AppError::InvalidConfig { field: "state_dir", .. })
         ));
     }
-}
-
-mod load_persisted_plan_capacity {
-    use std::fs;
-
-    use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
-
-    use super::super::load_persisted_plan_capacity;
-    use crate::session::AppError;
 
     #[test]
-    fn fails_closed_on_future_and_invalid_format_versions_instead_of_downgrading() {
-        let checked = (|| -> Option<()> {
-            let dir =
-                std::env::temp_dir().join(format!("symbiote-plan-cap-fv-{}", std::process::id()));
-            drop(fs::remove_dir_all(&dir));
-            fs::create_dir_all(&dir).ok()?;
+    fn load_persisted_status_plan_fails_closed_on_future_corrupt_and_unreadable_bindings() {
+        use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
 
-            // Missing file returns legacy default capacity 1.
-            assert_eq!(
-                load_persisted_plan_capacity(&dir),
-                Ok(symbiote_scheduler::Capacity::const_new::<1>())
-            );
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("status-plan-fv").ok()?;
+            let dir = &tmp.path;
+
+            // Missing file returns legacy default capacity 1 and zero synthetic steps.
+            let default_plan = super::super::load_persisted_status_plan(dir).ok()?;
+            assert_eq!(default_plan.capacity(), Capacity::const_new::<1>());
+            assert!(!default_plan.is_synthetic_step(
+                symbiote_kernel::ROOT_SCOPE_ID,
+                symbiote_petri::TransitionId::const_new::<1>(),
+                symbiote_kernel::CapabilityId::const_new::<1>(),
+            ));
 
             // Unsupported future versions fail closed instead of silently downgrading.
             let path = dir.join("plan_bindings.json");
             fs::write(&path, include_bytes!("../fixtures/plan_bindings_v3_unsupported.json"))
                 .ok()?;
             assert!(matches!(
-                load_persisted_plan_capacity(&dir),
+                super::super::load_persisted_status_plan(dir),
                 Err(AppError::UnsupportedFormatVersion(err))
                     if err.artifact() == PersistedArtifactKind::PlanBindings
                         && err.found() == 3
                         && err.max_supported() == FormatVersion::CURRENT
             ));
 
-            // Malformed format_version also fails closed instead of silently downgrading.
+            // Malformed format_version and truncated/corrupt JSON fail closed.
             fs::write(&path, br#"{"format_version":-1,"filter":"runnable","bindings":[]}"#).ok()?;
             assert!(matches!(
-                load_persisted_plan_capacity(&dir),
+                super::super::load_persisted_status_plan(dir),
                 Err(AppError::InvalidConfig { field: "format_version", .. })
             ));
-
-            drop(fs::remove_dir_all(&dir));
+            fs::write(&path, br#"{"format_version":2,"filter":"runnable""#).ok()?;
+            assert!(matches!(
+                super::super::load_persisted_status_plan(dir),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            fs::write(&path, br#"{"format_version":2,"filter":"runnable","bindings":[]}"#).ok()?;
+            assert!(matches!(
+                super::super::load_persisted_status_plan(dir),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));

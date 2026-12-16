@@ -19,7 +19,7 @@ use symbiote_scheduler::{
 };
 
 use crate::cli::StateDirPath;
-use crate::plan_runner::{BoundedList, BoundedListError};
+use crate::plan_runner::{BoundedList, BoundedListError, PersistedStatusPlan};
 use crate::session::{
     AppError, EventCount, ScopeRollupList, checked_event_count, derive_final_context,
 };
@@ -347,13 +347,13 @@ fn classify_status_disposition(
     view: ExecutionView<'_>,
     jobs: &[JobStatusSummary],
     writer_lock: WriterLockState,
-    capacity: Capacity,
+    plan: &PersistedStatusPlan,
     context_status: ContextRecoveryStatus,
 ) -> StatusDisposition {
     if context_status == ContextRecoveryStatus::Unavailable {
         return StatusDisposition::Corrupt;
     }
-    match classify_capacity_progress(view, capacity) {
+    match classify_capacity_progress(view, plan.capacity()) {
         CapacityProgressState::NotStarted => StatusDisposition::NotStarted,
         CapacityProgressState::CanProgress => StatusDisposition::Active,
         CapacityProgressState::BlockedByAdmitted => {
@@ -361,7 +361,16 @@ fn classify_status_disposition(
             let has_orphanable_in_flight =
                 jobs.iter().any(|job| matches!(job.phase, JobPhase::Submitted | JobPhase::Running));
             let has_cancel_observed = jobs.iter().any(|job| job.phase == JobPhase::CancelObserved);
+            let has_recoverable_synthetic = jobs.iter().any(|job| {
+                job.cancel_state == CancelRequestState::None
+                    && matches!(
+                        job.phase,
+                        JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running
+                    )
+                    && plan.is_synthetic_step(job.scope, job.transition, job.capability)
+            });
             let has_resumable_admitted = has_cancel_observed
+                || has_recoverable_synthetic
                 || (writer_lock == WriterLockState::Active && has_orphanable_in_flight);
             if (has_in_doubt || has_orphanable_in_flight) && !has_resumable_admitted {
                 StatusDisposition::InDoubt
@@ -377,14 +386,14 @@ fn classify_status_disposition(
 
 pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
-    capacity: Capacity,
+    plan: &PersistedStatusPlan,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
     let jobs = collect_job_summaries(view.event_log().accepted(), view, None)?;
     let disposition = classify_status_disposition(
         view,
         jobs.as_slice(),
         WriterLockState::Inactive,
-        capacity,
+        plan,
         ContextRecoveryStatus::Verified,
     );
     Ok((jobs, disposition))
@@ -471,16 +480,28 @@ enum LoadedContextLog {
     Unreadable(symbiote_runtime::StoreError),
 }
 
-fn load_readonly_context_log(persistence: &SessionPersistence) -> LoadedContextLog {
+fn load_readonly_context_log(
+    state_dir: &StateDirPath,
+    persistence: &SessionPersistence,
+) -> LoadedContextLog {
     let path = persistence.context_log_path();
-    if !path.exists() {
-        return LoadedContextLog::Missing;
-    }
-    match persistence.load_readonly_contexts_with_health::<String>() {
-        Ok((loaded_contexts, ctx_tail_health)) => {
-            LoadedContextLog::Present(loaded_contexts, ContextLogTailHealth::from(ctx_tail_health))
+    match std::fs::File::open(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadedContextLog::Missing,
+        Err(err) => LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
+            "open context log `{}`: {err}",
+            path.display()
+        ))),
+        Ok(_file) => {
+            match symbiote_runtime::FileContextLog::<String>::load_readonly_with_health(
+                state_dir.as_str(),
+            ) {
+                Ok((loaded_contexts, ctx_tail_health)) => LoadedContextLog::Present(
+                    loaded_contexts,
+                    ContextLogTailHealth::from(ctx_tail_health),
+                ),
+                Err(store_err) => LoadedContextLog::Unreadable(store_err),
+            }
         }
-        Err(store_err) => LoadedContextLog::Unreadable(store_err),
     }
 }
 
@@ -562,7 +583,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         context_status,
         context_warning,
         context_log_tail_health,
-    } = match load_readonly_context_log(&persistence) {
+    } = match load_readonly_context_log(state_dir, &persistence) {
         LoadedContextLog::Present(loaded_contexts, ctx_tail_health) => {
             replay_with_context_fallback(&snapshot.accepted, loaded_contexts, ctx_tail_health)?
         }
@@ -602,10 +623,10 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         load_with_store(&artifact_store, digest)
     };
     let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&load_descriptor))?;
-    let capacity =
-        crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()))?;
+    let plan =
+        crate::plan_runner::load_persisted_status_plan(std::path::Path::new(state_dir.as_str()))?;
     let disposition =
-        classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity, context_status);
+        classify_status_disposition(view, jobs.as_slice(), writer_lock, &plan, context_status);
     let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
     let final_context = if disposition == StatusDisposition::Completed {
         Some(derive_final_context(&contexts, &view.root_exit_tokens())?)

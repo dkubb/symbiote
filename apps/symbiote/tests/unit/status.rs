@@ -1101,6 +1101,7 @@ mod inspect_session_status {
             );
             drop(blocked_coord.tick().ok()?);
             drop(blocked_coord.tick().ok()?);
+            let default_plan = crate::plan_runner::PersistedStatusPlan::legacy_default();
             let cancel_obs_job = super::super::JobStatusSummary {
                 phase: JobPhase::CancelObserved,
                 ..dummy_job.clone()
@@ -1110,7 +1111,7 @@ mod inspect_session_status {
                     blocked_coord.view(),
                     &[cancel_obs_job],
                     super::super::WriterLockState::Inactive,
-                    Capacity::const_new::<1>(),
+                    &default_plan,
                     ContextRecoveryStatus::Verified,
                 ),
                 StatusDisposition::Active
@@ -1122,7 +1123,7 @@ mod inspect_session_status {
                     blocked_coord.view(),
                     core::slice::from_ref(&submitted_job),
                     super::super::WriterLockState::Active,
-                    Capacity::const_new::<1>(),
+                    &default_plan,
                     ContextRecoveryStatus::Verified,
                 ),
                 StatusDisposition::Active
@@ -1132,7 +1133,7 @@ mod inspect_session_status {
                     blocked_coord.view(),
                     &[submitted_job],
                     super::super::WriterLockState::Inactive,
-                    Capacity::const_new::<1>(),
+                    &default_plan,
                     ContextRecoveryStatus::Verified,
                 ),
                 StatusDisposition::InDoubt
@@ -1143,11 +1144,160 @@ mod inspect_session_status {
                     blocked_coord.view(),
                     &[],
                     super::super::WriterLockState::Inactive,
-                    Capacity::const_new::<1>(),
+                    &default_plan,
                     ContextRecoveryStatus::Verified,
                 ),
                 StatusDisposition::Active
             );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reports_active_for_non_cancelled_synthetic_in_doubt_and_in_doubt_when_cancelled() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("synthetic-in-doubt").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let store = persistence.open_event_log().ok()?;
+            let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+                context_log,
+            );
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            drop(
+                coord
+                    .start_session(SessionId::const_new::<1>(), one_step_workflow(None)?, init, tag)
+                    .ok()?,
+            );
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+            drop(coord.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            drop(coord);
+
+            // Job 1 (transition 1, capability 1001) persisted as synthetic plan_fork -> Active.
+            let bindings_path = tmp.path.join("plan_bindings.json");
+            fs::write(
+                &bindings_path,
+                r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[{"capability_id":1001,"transition_id":1,"kind":"plan_fork"}]}"#,
+            )
+            .ok()?;
+            let status = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(status.jobs.first().map(|job| job.phase), Some(JobPhase::InDoubt));
+            assert_eq!(status.disposition, StatusDisposition::Active);
+
+            // Persisted as synthetic plan_join also classifies Active.
+            fs::write(
+                &bindings_path,
+                r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[{"capability_id":1001,"transition_id":1,"kind":"plan_join"}]}"#,
+            )
+            .ok()?;
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.disposition,
+                StatusDisposition::Active
+            );
+
+            // Cancel-requested synthetic step is NOT auto-retried, so status must report InDoubt.
+            let cancel_tmp = TempStatusDir::new("synthetic-cancel-in-doubt").ok()?;
+            let cancel_dir = cancel_tmp.state_dir()?;
+            let cancel_persistence = SessionPersistence::open(cancel_dir.as_str()).ok()?;
+            let cancel_store = cancel_persistence.open_event_log().ok()?;
+            let (cancel_ctx_log, cancel_ctxs) =
+                cancel_persistence.open_context_log::<String>().ok()?;
+            let mut cancel_coord = Coordinator::with_context_sink(
+                cancel_store,
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                cancel_ctxs,
+                cancel_ctx_log,
+            );
+            drop(
+                cancel_coord
+                    .start_session(
+                        SessionId::const_new::<2>(),
+                        one_step_workflow(None)?,
+                        Context::try_new(vec!["goal".to_owned()]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            drop(cancel_coord.tick().ok()?);
+            drop(cancel_coord.tick().ok()?);
+            drop(cancel_coord.request_cancel(JobId::const_new::<1>()).ok()?);
+            drop(cancel_coord.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            drop(cancel_coord);
+            fs::write(
+                cancel_tmp.path.join("plan_bindings.json"),
+                r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[{"capability_id":1001,"transition_id":1,"kind":"plan_fork"}]}"#,
+            )
+            .ok()?;
+            assert_eq!(
+                inspect_session_status(&cancel_dir).ok()?.disposition,
+                StatusDisposition::InDoubt
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_corrupt_truncated_or_versioned_missing_capacity_plan_bindings() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("corrupt-bindings").ok()?;
+            let state_dir = tmp.state_dir()?;
+            build_two_in_doubt_one_created_session(&state_dir)?;
+            let bindings_path = tmp.path.join("plan_bindings.json");
+
+            for (payload, expected_field) in [
+                (r#"{"format_version":2,"filter":"runnable","bindings":[]}"#, "capacity"),
+                (r#"{"format_version":1,"filter":"runnable","bindings":[]}"#, "capacity"),
+                (
+                    r#"{"format_version":2,"filter":"runnable","capacity":65,"bindings":[]}"#,
+                    "capacity",
+                ),
+                (
+                    r#"{"format_version":2,"filter":"runnable","capacity":0,"bindings":[]}"#,
+                    "state_dir",
+                ),
+                (
+                    r#"{"format_version":2,"filter":"runnable","capacity":null,"bindings":[]}"#,
+                    "state_dir",
+                ),
+                (
+                    r#"{"format_version":2,"filter":"runnable","capacity":2,"unknown":1,"bindings":[]}"#,
+                    "state_dir",
+                ),
+                (r#"{"format_version":2,"filter":"runnable","capacity":2"#, "state_dir"),
+            ] {
+                fs::write(&bindings_path, payload).ok()?;
+                let err = inspect_session_status(&state_dir);
+                assert!(
+                    matches!(
+                        err,
+                        Err(crate::session::AppError::InvalidConfig { field, .. })
+                            if field == expected_field
+                    ),
+                    "expected InvalidConfig({expected_field}) for `{payload}`, got {err:?}"
+                );
+            }
+
+            // Directory replacing plan_bindings.json fails closed with Io error.
+            fs::remove_file(&bindings_path).ok()?;
+            fs::create_dir(&bindings_path).ok()?;
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(crate::session::AppError::Io { .. })
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));

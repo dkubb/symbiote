@@ -482,8 +482,7 @@ fn validate_reconcile_contexts_and_targets(
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
-    let _ =
-        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
+    drop(crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?);
     Ok(())
 }
 
@@ -593,14 +592,14 @@ fn reconcile_session_jobs_with_max_events(
             Ok(())
         })
         .map_err(|err| err.0)?;
-    let capacity =
-        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
+    let plan =
+        crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
         ReconcileWorker::default(),
         DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
+        SchedulerPolicy::new(plan.capacity(), CausalFifoRanker),
         contexts,
         context_log,
     )?;
@@ -640,7 +639,7 @@ fn reconcile_session_jobs_with_max_events(
         reconciled.push(ReconciledJobEntry { original_job: job_id, resolution });
     }
 
-    let (post_jobs, disposition) = classify_offline_status_disposition(coord.view(), capacity)?;
+    let (post_jobs, disposition) = classify_offline_status_disposition(coord.view(), &plan)?;
     let remaining_count = post_jobs.iter().filter(|job| is_reconcilable_phase(job.phase)).count();
     let reconciled_jobs = checked_reconciled_job_list(reconciled)?;
     let remaining_in_doubt = checked_event_count("remaining_in_doubt", remaining_count)?;

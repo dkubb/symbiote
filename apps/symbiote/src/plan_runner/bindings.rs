@@ -1,12 +1,14 @@
 //! Durable `plan_bindings.json` encoding, atomic link publication, rollback, and decoding.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::Deserialize as _;
 use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
-use symbiote_kernel::CapabilityId;
+use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
@@ -14,7 +16,7 @@ use symbiote_runtime::{
 };
 use symbiote_scheduler::Capacity;
 
-use crate::cli::{CatalogMode, RunPlanOptions};
+use crate::cli::{CatalogMode, MAX_PLAN_CAPACITY, RunPlanOptions};
 use crate::session::AppError;
 
 use super::platform::{
@@ -44,25 +46,135 @@ pub(super) const fn default_legacy_plan_capacity() -> Capacity {
     Capacity::const_new::<1>()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+verin::verus! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PersistedCapacityError {
+        MissingInVersionedBindings,
+        ExceedsPlanMax,
+    }
+
+    pub(super) const fn resolve_persisted_capacity(
+        format_version: FormatVersion,
+        raw_capacity: Option<Capacity>,
+    ) -> (out: Result<Capacity, PersistedCapacityError>)
+        ensures
+            match raw_capacity {
+                Some(cap) => {
+                    (cap@ <= MAX_PLAN_CAPACITY ==> out == Ok(cap))
+                        && (cap@ > MAX_PLAN_CAPACITY
+                            ==> out == Err(PersistedCapacityError::ExceedsPlanMax))
+                }
+                None => {
+                    (format_version@ == 0
+                        ==> match out {
+                            Ok(c) => c@ == 1,
+                            Err(_) => false,
+                        })
+                        && (format_version@ > 0
+                            ==> out == Err(PersistedCapacityError::MissingInVersionedBindings))
+                }
+            },
+    {
+        match raw_capacity {
+            Some(cap) => {
+                if *cap.as_inner() > MAX_PLAN_CAPACITY {
+                    Err(PersistedCapacityError::ExceedsPlanMax)
+                } else {
+                    Ok(cap)
+                }
+            }
+            None => {
+                if *format_version.as_inner() == 0 {
+                    Ok(Capacity::const_new::<1>())
+                } else {
+                    Err(PersistedCapacityError::MissingInVersionedBindings)
+                }
+            }
+        }
+    }
+}
+
+fn deserialize_present_capacity<'de, D>(deserializer: D) -> Result<Option<Capacity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Capacity::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PersistedPlanBindings {
+struct RawPersistedPlanBindings {
     #[serde(default = "FormatVersion::legacy_v0")]
+    format_version: FormatVersion,
+    filter: String,
+    #[serde(default)]
+    worker_mode: CliExecutionMode,
+    #[serde(default)]
+    catalog: CatalogMode,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    base_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_capacity")]
+    capacity: Option<Capacity>,
+    bindings: Vec<PersistedPlanBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PersistedPlanBindings {
     pub(super) format_version: FormatVersion,
     pub(super) filter: String,
-    #[serde(default)]
     pub(super) worker_mode: CliExecutionMode,
-    #[serde(default)]
     pub(super) catalog: CatalogMode,
-    #[serde(default)]
     pub(super) provider: Option<String>,
-    #[serde(default)]
     pub(super) model: Option<String>,
-    #[serde(default)]
     pub(super) base_dir: Option<String>,
-    #[serde(default = "default_legacy_plan_capacity")]
     pub(super) capacity: Capacity,
     pub(super) bindings: Vec<PersistedPlanBinding>,
+}
+
+/// Validated read-only status/reconcile view projected from `plan_bindings.json`.
+///
+/// Carries the persisted scheduler [`Capacity`] alongside the root-scope
+/// synthetic `(TransitionId, CapabilityId)` keys for `PlanFork` and `PlanJoin`
+/// so `sym status` and `sym reconcile` agree with `run-plan --resume`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PersistedStatusPlan {
+    capacity: Capacity,
+    synthetic_steps: BTreeSet<(TransitionId, CapabilityId)>,
+}
+
+impl PersistedStatusPlan {
+    pub(crate) fn legacy_default() -> Self {
+        Self { capacity: default_legacy_plan_capacity(), synthetic_steps: BTreeSet::new() }
+    }
+
+    #[must_use]
+    pub(crate) const fn capacity(&self) -> Capacity {
+        self.capacity
+    }
+
+    #[must_use]
+    pub(crate) fn is_synthetic_step(
+        &self,
+        scope: ScopeInstanceId,
+        transition: TransitionId,
+        capability: CapabilityId,
+    ) -> bool {
+        scope == ROOT_SCOPE_ID && self.synthetic_steps.contains(&(transition, capability))
+    }
+
+    fn from_bindings(bindings: &PersistedPlanBindings) -> Self {
+        let synthetic_steps = bindings
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.kind, PlanStepKind::PlanFork | PlanStepKind::PlanJoin))
+            .map(|b| (b.transition_id, b.capability_id))
+            .collect();
+        Self { capacity: bindings.capacity, synthetic_steps }
+    }
 }
 
 pub(super) fn build_persisted_plan_bindings(
@@ -636,7 +748,7 @@ pub(super) fn decode_plan_bindings_bytes(
     bytes: &[u8],
     path: &Path,
 ) -> Result<PersistedPlanBindings, AppError> {
-    let _format_version = probe_json_format_version(bytes, PersistedArtifactKind::PlanBindings)
+    let probed_version = probe_json_format_version(bytes, PersistedArtifactKind::PlanBindings)
         .map_err(|err| match err {
             FormatVersionProbeError::Unsupported(unsupported) => {
                 AppError::UnsupportedFormatVersion(unsupported)
@@ -656,24 +768,52 @@ pub(super) fn decode_plan_bindings_bytes(
                 ),
             },
         })?;
-    let bindings: PersistedPlanBindings =
+    let raw: RawPersistedPlanBindings =
         serde_json::from_slice(bytes).map_err(|err| AppError::InvalidConfig {
             field: "state_dir",
             detail: format!("corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}", path.display()),
         })?;
-    let _ = bindings.format_version;
-    Ok(bindings)
+    let capacity = resolve_persisted_capacity(probed_version, raw.capacity).map_err(|err| {
+        let detail = match err {
+            PersistedCapacityError::MissingInVersionedBindings => format!(
+                "missing required `capacity` field in format_version {} `{PLAN_BINDINGS_FILE_NAME}` at `{}`",
+                probed_version.as_u8(),
+                path.display()
+            ),
+            PersistedCapacityError::ExceedsPlanMax => format!(
+                "`capacity` in `{PLAN_BINDINGS_FILE_NAME}` at `{}` exceeds maximum {MAX_PLAN_CAPACITY}",
+                path.display()
+            ),
+        };
+        AppError::InvalidConfig { field: "capacity", detail }
+    })?;
+    Ok(PersistedPlanBindings {
+        format_version: raw.format_version,
+        filter: raw.filter,
+        worker_mode: raw.worker_mode,
+        catalog: raw.catalog,
+        provider: raw.provider,
+        model: raw.model,
+        base_dir: raw.base_dir,
+        capacity,
+        bindings: raw.bindings,
+    })
 }
 
-pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
+fn load_plan_bindings_optional(
+    state_dir: &Path,
+) -> Result<Option<PersistedPlanBindings>, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
-    let file = File::open(&path).map_err(|err| AppError::InvalidConfig {
-        field: "state_dir",
-        detail: format!(
-            "cannot resume without persisted `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}",
-            path.display()
-        ),
-    })?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(AppError::Io {
+                operation: "open plan bindings file",
+                detail: format!("`{}`: {err}", path.display()),
+            });
+        }
+    };
     let limit = u64::try_from(MAX_PLAN_BINDINGS_BYTES).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     let _ = file.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
@@ -688,16 +828,25 @@ pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindin
             ),
         });
     }
-    decode_plan_bindings_bytes(&bytes, &path)
+    decode_plan_bindings_bytes(&bytes, &path).map(Some)
 }
 
-pub(crate) fn load_persisted_plan_capacity(state_dir: &Path) -> Result<Capacity, AppError> {
-    match load_plan_bindings(state_dir) {
-        Ok(bindings) => Ok(bindings.capacity),
-        Err(
-            err @ (AppError::UnsupportedFormatVersion(_)
-            | AppError::InvalidConfig { field: "format_version", .. }),
-        ) => Err(err),
-        Err(_) => Ok(default_legacy_plan_capacity()),
+pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
+    let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
+    load_plan_bindings_optional(state_dir)?.ok_or_else(|| AppError::InvalidConfig {
+        field: "state_dir",
+        detail: format!(
+            "cannot resume without persisted `{PLAN_BINDINGS_FILE_NAME}` at `{}`",
+            path.display()
+        ),
+    })
+}
+
+pub(crate) fn load_persisted_status_plan(
+    state_dir: &Path,
+) -> Result<PersistedStatusPlan, AppError> {
+    match load_plan_bindings_optional(state_dir)? {
+        Some(bindings) => Ok(PersistedStatusPlan::from_bindings(&bindings)),
+        None => Ok(PersistedStatusPlan::legacy_default()),
     }
 }

@@ -1147,4 +1147,116 @@ mod reconcile_session_jobs {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn fails_closed_on_corrupt_or_missing_versioned_capacity_plan_bindings_without_mutation() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("corrupt-bindings").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let ev = ReconcileEvidence::from_str("confirmed worker dead").ok()?;
+            let bindings_path = tmp.path.join("plan_bindings.json");
+
+            for (payload, expected_field) in [
+                (r#"{"format_version":2,"filter":"runnable","bindings":[]}"#, "capacity"),
+                (r#"{"format_version":2,"filter":"runnable","capacity":2"#, "state_dir"),
+            ] {
+                fs::write(&bindings_path, payload).ok()?;
+                let before = snapshot_dir(&tmp.path)?;
+                let err = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                });
+                assert!(matches!(
+                    err,
+                    Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod reconciled_job_list {
+    use symbiote_event_log::EventId;
+
+    use super::*;
+
+    fn sample_entry(job_raw: u64) -> Option<super::super::ReconciledJobEntry> {
+        Some(super::super::ReconciledJobEntry {
+            original_job: JobId::try_new(job_raw).ok()?,
+            resolution: ReconcileResolution::Cancelled {
+                cancelled_event: EventId::try_new(1, job_raw).ok()?,
+            },
+        })
+    }
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_bounded_items_and_rejects_overflow() {
+            let checked = (|| -> Option<()> {
+                let entry = sample_entry(1)?;
+                let ok = ReconciledJobList::try_new(vec![entry]).ok()?;
+                assert_eq!(ok.len(), 1);
+                let err =
+                    ReconciledJobList::try_new(vec![entry; crate::status::MAX_STATUS_JOBS + 1]);
+                assert!(err.is_err());
+                if let Err(e) = err {
+                    assert_eq!(e.actual(), crate::status::MAX_STATUS_JOBS + 1);
+                    assert_eq!(e.max(), crate::status::MAX_STATUS_JOBS);
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn returns_exact_wrapped_entries() {
+            let checked = (|| -> Option<()> {
+                let e1 = sample_entry(1)?;
+                let e2 = sample_entry(2)?;
+                let list = ReconciledJobList::try_new(vec![e1, e2]).ok()?;
+                assert_eq!(list.as_slice(), &[e1, e2]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod deref {
+        use super::*;
+
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method module layout for Deref::deref"
+        )]
+        mod deref {
+            use super::*;
+
+            #[test]
+            fn derefs_to_underlying_slice() {
+                let checked = (|| -> Option<()> {
+                    let e1 = sample_entry(1)?;
+                    let list = ReconciledJobList::try_new(vec![e1]).ok()?;
+                    let slice: &[crate::reconcile::ReconciledJobEntry] = &list;
+                    assert_eq!(slice, &[e1]);
+                    let empty_list = ReconciledJobList::default();
+                    let empty_slice: &[crate::reconcile::ReconciledJobEntry] = &empty_list;
+                    assert_eq!(empty_slice, &[]);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }

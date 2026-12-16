@@ -645,25 +645,22 @@ mod execute_plan_with_spawner_and_clock {
                 |s| s != "none" && s != "starter"
             ),
         ) {
-            let omitted = r#"{"filter":"runnable","bindings":[]}"#;
-            let parsed_omitted: Result<super::super::PersistedPlanBindings, _> =
-                serde_json::from_str(omitted);
+            let path = Path::new("plan_bindings.json");
+            let omitted = br#"{"filter":"runnable","bindings":[]}"#;
+            let parsed_omitted = super::super::decode_plan_bindings_bytes(omitted, path);
             prop_assert!(parsed_omitted.is_ok());
             if let Ok(bindings) = parsed_omitted {
                 prop_assert_eq!(bindings.catalog, crate::cli::CatalogMode::None);
             }
 
-            let explicit_null = r#"{"filter":"runnable","catalog":null,"bindings":[]}"#;
-            prop_assert!(
-                serde_json::from_str::<super::super::PersistedPlanBindings>(explicit_null)
-                    .is_err()
-            );
+            let explicit_null = br#"{"filter":"runnable","catalog":null,"bindings":[]}"#;
+            prop_assert!(super::super::decode_plan_bindings_bytes(explicit_null, path).is_err());
 
             let bad_json = format!(
                 "{{\"filter\":\"runnable\",\"catalog\":\"{unknown}\",\"bindings\":[]}}"
             );
             prop_assert!(
-                serde_json::from_str::<super::super::PersistedPlanBindings>(&bad_json).is_err()
+                super::super::decode_plan_bindings_bytes(bad_json.as_bytes(), path).is_err()
             );
 
             for &mode in crate::cli::CatalogMode::members() {
@@ -671,8 +668,7 @@ mod execute_plan_with_spawner_and_clock {
                     "{{\"filter\":\"runnable\",\"catalog\":\"{}\",\"bindings\":[]}}",
                     mode.as_str()
                 );
-                let decoded: Result<super::super::PersistedPlanBindings, _> =
-                    serde_json::from_str(&valid_json);
+                let decoded = super::super::decode_plan_bindings_bytes(valid_json.as_bytes(), path);
                 prop_assert_eq!(decoded.ok().map(|b| b.catalog), Some(mode));
             }
         }
@@ -882,50 +878,84 @@ mod execute_plan_with_spawner_and_clock {
                 }
             }
         }
-    }
-}
 
-mod decode_plan_bindings_bytes {
-    use std::path::Path;
-
-    use proptest::prelude::*;
-    use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
-
-    use super::super::decode_plan_bindings_bytes;
-    use crate::session::AppError;
-
-    proptest! {
         #[test]
-        fn decodes_v0_v1_and_fails_closed_for_every_future_version(
-            raw in prop::option::of(any::<u64>()),
+        fn decodes_v0_v1_v2_and_fails_closed_for_omitted_v1_capacity_over_max_and_future_versions(
+            raw in prop::option::of(prop_oneof![
+                Just(0u64),
+                Just(1u64),
+                Just(2u64),
+                3u64..=100u64,
+                any::<u64>(),
+            ]),
+            cap in prop::option::of(1usize..=96),
         ) {
+            use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
+
             let p = Path::new("plan_bindings.json");
+            let cap_fragment = cap.map_or_else(String::new, |c| format!(r#","capacity":{c}"#));
             let json = match raw {
-                None => r#"{"filter":"runnable","bindings":[]}"#.to_owned(),
-                Some(v) if v <= 1 => format!(r#"{{"format_version":{v},"filter":"runnable","bindings":[]}}"#),
-                Some(future) => format!(r#"{{"format_version":{future},"future_only":true,"filter":"runnable","bindings":[]}}"#),
+                None => format!(r#"{{"filter":"runnable"{cap_fragment},"bindings":[]}}"#),
+                Some(v) if v <= 2 => format!(
+                    r#"{{"format_version":{v},"filter":"runnable"{cap_fragment},"bindings":[]}}"#
+                ),
+                Some(future) => format!(
+                    r#"{{"format_version":{future},"future_only":true,"filter":"runnable"{cap_fragment},"bindings":[]}}"#
+                ),
             };
-            let res = decode_plan_bindings_bytes(json.as_bytes(), p);
+            let res = super::super::decode_plan_bindings_bytes(json.as_bytes(), p);
             match raw {
-                None | Some(0) => {
-                    prop_assert!(res.is_ok());
-                    if let Ok(b) = res {
-                        prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
+                None | Some(0) => match cap {
+                    Some(c) if c > crate::cli::MAX_PLAN_CAPACITY => {
+                        let is_cap_err = matches!(
+                            res,
+                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
+                        );
+                        prop_assert!(is_cap_err);
                     }
-                }
-                Some(1) => {
-                    prop_assert!(res.is_ok());
-                    if let Ok(b) = res {
-                        prop_assert_eq!(b.format_version, FormatVersion::CURRENT);
+                    _ => {
+                        prop_assert!(res.is_ok());
+                        if let Ok(b) = res {
+                            prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
+                            prop_assert_eq!(b.capacity.into_inner(), cap.unwrap_or(1));
+                        }
                     }
+                },
+                Some(v @ (1 | 2)) => match cap {
+                    None => {
+                        let is_cap_err = matches!(
+                            res,
+                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
+                        );
+                        prop_assert!(is_cap_err);
+                    }
+                    Some(c) if c > crate::cli::MAX_PLAN_CAPACITY => {
+                        let is_cap_err = matches!(
+                            res,
+                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
+                        );
+                        prop_assert!(is_cap_err);
+                    }
+                    Some(c) => {
+                        prop_assert!(res.is_ok());
+                        if let Ok(b) = res {
+                            let expected_ver =
+                                if v == 1 { FormatVersion::V1 } else { FormatVersion::CURRENT };
+                            prop_assert_eq!(b.format_version, expected_ver);
+                            prop_assert_eq!(b.capacity.into_inner(), c);
+                        }
+                    }
+                },
+                Some(future) => {
+                    let is_unsupported = matches!(
+                        res,
+                        Err(crate::session::AppError::UnsupportedFormatVersion(err))
+                            if err.artifact() == PersistedArtifactKind::PlanBindings
+                                && err.found() == future
+                                && err.max_supported() == FormatVersion::CURRENT
+                    );
+                    prop_assert!(is_unsupported);
                 }
-                Some(future) => prop_assert!(matches!(
-                    res,
-                    Err(AppError::UnsupportedFormatVersion(err))
-                        if err.artifact() == PersistedArtifactKind::PlanBindings
-                            && err.found() == future
-                            && err.max_supported() == FormatVersion::CURRENT
-                )),
             }
         }
     }

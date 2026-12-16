@@ -40,7 +40,7 @@ pub use self::types::{
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, load_and_compile_plan,
 };
 
-pub(crate) use self::bindings::load_persisted_plan_capacity;
+pub(crate) use self::bindings::{PersistedStatusPlan, load_persisted_status_plan};
 
 #[cfg(test)]
 use self::bindings::{

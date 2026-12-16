@@ -156,3 +156,95 @@ mod reconcile_session_jobs {
         }
     }
 }
+
+mod reconciled_job_list {
+    use symbiote_event_log::EventId;
+
+    use super::*;
+    use crate::reconcile::{ReconciledJobEntry, ReconciledJobList};
+
+    fn make_entries(count: usize) -> Option<Vec<ReconciledJobEntry>> {
+        let mut out = Vec::with_capacity(count);
+        for idx in 1..=count {
+            let raw = u64::try_from(idx).ok()?;
+            out.push(ReconciledJobEntry {
+                original_job: JobId::try_new(raw).ok()?,
+                resolution: ReconcileResolution::Cancelled {
+                    cancelled_event: EventId::try_new(1, raw).ok()?,
+                },
+            });
+        }
+        Some(out)
+    }
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_any_small_length_and_rejects_above_max(len in 0usize..=16, overflow in 1usize..=8) {
+                let Some(items) = make_entries(len) else {
+                    return Err(TestCaseError::fail("failed to build entries"));
+                };
+                let ok = ReconciledJobList::try_new(items.clone());
+                prop_assert!(ok.is_ok());
+                if let Ok(list) = ok {
+                    prop_assert_eq!(list.as_slice(), items.as_slice());
+                }
+                let Some(unit) = make_entries(1).and_then(|v| v.into_iter().next()) else {
+                    return Err(TestCaseError::fail("failed to build unit entry"));
+                };
+                let over_len = crate::status::MAX_STATUS_JOBS + overflow;
+                let err = ReconciledJobList::try_new(vec![unit; over_len]);
+                prop_assert!(err.is_err());
+                if let Err(e) = err {
+                    prop_assert_eq!(e.actual(), over_len);
+                    prop_assert_eq!(e.max(), crate::status::MAX_STATUS_JOBS);
+                }
+            }
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_input_order_and_length(len in 0usize..=16) {
+                let Some(items) = make_entries(len) else {
+                    return Err(TestCaseError::fail("failed to build entries"));
+                };
+                let Ok(list) = ReconciledJobList::try_new(items.clone()) else {
+                    return Err(TestCaseError::fail("expected ReconciledJobList::try_new Ok"));
+                };
+                prop_assert_eq!(list.as_slice(), items.as_slice());
+            }
+        }
+    }
+
+    mod deref {
+        use super::*;
+
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method module layout for Deref::deref"
+        )]
+        mod deref {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_as_slice_for_every_list(len in 0usize..=16) {
+                    let Some(items) = make_entries(len) else {
+                        return Err(TestCaseError::fail("failed to build entries"));
+                    };
+                    let Ok(list) = ReconciledJobList::try_new(items) else {
+                        return Err(TestCaseError::fail("expected ReconciledJobList::try_new Ok"));
+                    };
+                    let slice: &[ReconciledJobEntry] = &list;
+                    prop_assert_eq!(slice, list.as_slice());
+                }
+            }
+        }
+    }
+}

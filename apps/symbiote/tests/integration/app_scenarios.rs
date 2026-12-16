@@ -2534,6 +2534,34 @@ fn app_19_mid_flight_budget_stops_drain_healthy_jobs_and_strand_hung_workers() {
     assert_eq!(assert_hung_worker_never_returns_resumable_rc3(), Some(()));
 }
 
+fn assert_app_20_mutated_capacity_dispositions(state_dir: &StateDirPath) -> Option<()> {
+    let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+    let mut bindings_val =
+        serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?).ok()?;
+    assert_eq!(bindings_val["capacity"], 3);
+    if let Some(obj) = bindings_val.as_object_mut() {
+        drop(obj.insert("capacity".to_owned(), json!(2)));
+    }
+    fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::InDoubt);
+
+    if let Some(obj) = bindings_val.as_object_mut() {
+        drop(obj.remove("capacity"));
+    }
+    fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
+    assert!(matches!(
+        inspect_session_status(state_dir),
+        Err(AppError::InvalidConfig { field: "capacity", .. })
+    ));
+
+    if let Some(obj) = bindings_val.as_object_mut() {
+        drop(obj.remove("format_version"));
+    }
+    fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::InDoubt);
+    Some(())
+}
+
 /// Bound to `spec/features/app.feature` (`@APP-20`).
 #[test]
 fn app_20_status_uses_persisted_plan_capacity_for_active_vs_in_doubt_disposition() {
@@ -2616,28 +2644,7 @@ tasks:
         assert_eq!(active.jobs.iter().filter(|j| j.phase == JobPhase::InDoubt).count(), 2);
         assert_eq!(active.jobs.iter().filter(|j| j.phase == JobPhase::Created).count(), 1);
 
-        // At capacity 2 (or legacy bindings omitting capacity), 2 InDoubt + 1 Created -> InDoubt!
-        let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
-        let mut bindings_val =
-            serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?).ok()?;
-        assert_eq!(bindings_val["capacity"], 3);
-        if let Some(obj) = bindings_val.as_object_mut() {
-            drop(obj.insert("capacity".to_owned(), json!(2)));
-        }
-        fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
-        assert_eq!(
-            inspect_session_status(&state_dir).ok()?.disposition,
-            StatusDisposition::InDoubt
-        );
-
-        if let Some(obj) = bindings_val.as_object_mut() {
-            drop(obj.remove("capacity"));
-        }
-        fs::write(&bindings_path, serde_json::to_vec(&bindings_val).ok()?).ok()?;
-        assert_eq!(
-            inspect_session_status(&state_dir).ok()?.disposition,
-            StatusDisposition::InDoubt
-        );
+        assert_app_20_mutated_capacity_dispositions(&state_dir)?;
         Some(())
     })();
     assert_eq!(checked, Some(()));
