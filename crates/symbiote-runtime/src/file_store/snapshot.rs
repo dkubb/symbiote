@@ -15,7 +15,7 @@ use super::locking::{
     attach_cleanup_error, ensure_dir_durable_with, io_backend_error, parent_dir_or_dot,
     remove_file_ignoring_not_found_with, remove_path,
 };
-use super::platform::sync_dir;
+use super::platform::{OpenReadOnlyRegularError, open_readonly_regular_file, sync_dir};
 use super::wire::{check_json_nesting_depth, probe_store_format_version};
 use super::{MAX_CONTEXTS_FILE_BYTES, MAX_JSON_NESTING_DEPTH};
 
@@ -211,10 +211,18 @@ pub(super) fn load_context_store_with_limit<
     path: &Path,
     max_bytes: usize,
 ) -> Result<ContextStore<Item>, StoreError> {
-    let file = match File::open(path) {
+    let file = match open_readonly_regular_file(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ContextStore::new()),
-        Err(err) => return Err(io_backend_error("open context store", path, &err)),
+        Err(OpenReadOnlyRegularError::NotFound) => return Ok(ContextStore::new()),
+        Err(OpenReadOnlyRegularError::NonRegular) => {
+            return Err(StoreError::Backend(format!(
+                "failed to open context store `{}`: path is not a regular file",
+                path.display()
+            )));
+        }
+        Err(OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err)) => {
+            return Err(io_backend_error("open context store", path, &err));
+        }
     };
 
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);

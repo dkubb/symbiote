@@ -303,3 +303,108 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
 pub(super) const fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0080;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0800;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0800;
+
+#[derive(Debug)]
+pub(super) enum OpenReadOnlyRegularError {
+    NotFound,
+    DanglingSymlink(io::Error),
+    NonRegular,
+    Io(io::Error),
+}
+
+pub(super) fn open_readonly_nonblocking_verified(
+    path: &Path,
+) -> Result<File, OpenReadOnlyRegularError> {
+    let mut opts = fs::OpenOptions::new();
+    let _ = opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.custom_flags(UNIX_O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenReadOnlyRegularError::NotFound);
+        }
+        Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+    };
+    let fmeta = file.metadata().map_err(OpenReadOnlyRegularError::Io)?;
+    if !fmeta.is_file() {
+        return Err(OpenReadOnlyRegularError::NonRegular);
+    }
+    Ok(file)
+}
+
+pub(super) fn open_readonly_regular_file(path: &Path) -> Result<File, OpenReadOnlyRegularError> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(OpenReadOnlyRegularError::NotFound);
+        }
+        Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+    };
+    if lmeta.file_type().is_symlink() {
+        let target_meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(OpenReadOnlyRegularError::DanglingSymlink(err));
+            }
+            Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+        };
+        if !target_meta.is_file() {
+            return Err(OpenReadOnlyRegularError::NonRegular);
+        }
+    } else if !lmeta.is_file() {
+        return Err(OpenReadOnlyRegularError::NonRegular);
+    }
+    open_readonly_nonblocking_verified(path)
+}

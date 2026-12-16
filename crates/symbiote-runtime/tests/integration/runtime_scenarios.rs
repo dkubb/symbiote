@@ -7164,3 +7164,94 @@ fn rt_33_writable_artifact_store_sweeps_dead_pid_temps_and_preserves_active_and_
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-34`).
+#[test]
+fn rt_34_readonly_file_openers_fail_closed_immediately_on_fifos_and_non_regular_files() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use symbiote_runtime::{
+        ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore as _, FileContextLog,
+        FileEventLogStore, SessionPersistence, StoreError, load_context_store,
+    };
+
+    let checked = (|| -> Option<()> {
+        let base = std::env::temp_dir()
+            .join(format!("symbiote-rt34-fifo-readonly-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+
+        // 1. Directory planted at each read-only state path fails closed cleanly on all OSes.
+        let dir_case = base.join("dir_case");
+        fs::create_dir_all(&dir_case).ok()?;
+        let persistence = SessionPersistence::open_readonly(&dir_case).ok()?;
+        fs::create_dir_all(persistence.event_log_path()).ok()?;
+        fs::create_dir_all(persistence.context_log_path()).ok()?;
+        fs::create_dir_all(persistence.contexts_path()).ok()?;
+        let digest = ArtifactDigest::from_bytes(b"dir-artifact").ok()?;
+        let ro_artifacts = persistence.open_readonly_artifact_store();
+        fs::create_dir_all(ro_artifacts.artifact_path(&digest)).ok()?;
+
+        let start = Instant::now();
+        assert!(matches!(
+            FileEventLogStore::load_snapshot_readonly(&dir_case),
+            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+        ));
+        assert!(matches!(
+            FileContextLog::<String>::load_readonly(&dir_case),
+            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+        ));
+        assert!(matches!(
+            load_context_store::<String>(persistence.contexts_path()),
+            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+        ));
+        assert_eq!(ro_artifacts.get(&digest), ArtifactLookup::Unavailable(ArtifactStatus::Invalid));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 2. Real POSIX FIFOs planted at all read-only runtime state paths return fail-closed immediately.
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+
+            let fifo_case = base.join("fifo_case");
+            fs::create_dir_all(&fifo_case).ok()?;
+            let fifo_p = SessionPersistence::open_readonly(&fifo_case).ok()?;
+            let fifo_ro_artifacts = fifo_p.open_readonly_artifact_store();
+            fs::create_dir_all(fifo_p.artifacts_dir()).ok()?;
+            let fifo_digest = ArtifactDigest::from_bytes(b"fifo-artifact").ok()?;
+            let paths = [
+                fifo_p.event_log_path(),
+                fifo_p.context_log_path(),
+                fifo_p.contexts_path(),
+                fifo_ro_artifacts.artifact_path(&fifo_digest),
+            ];
+            for path in &paths {
+                let status = Command::new("mkfifo").arg(path).status().ok()?;
+                assert!(status.success());
+            }
+
+            let fifo_start = Instant::now();
+            assert!(matches!(
+                FileEventLogStore::load_snapshot_readonly(&fifo_case),
+                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+            ));
+            assert!(matches!(
+                FileContextLog::<String>::load_readonly(&fifo_case),
+                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+            ));
+            assert!(matches!(
+                load_context_store::<String>(fifo_p.contexts_path()),
+                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
+            ));
+            assert_eq!(
+                fifo_ro_artifacts.get(&fifo_digest),
+                ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
+            );
+            assert!(fifo_start.elapsed() < Duration::from_secs(2));
+        }
+
+        drop(fs::remove_dir_all(&base));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

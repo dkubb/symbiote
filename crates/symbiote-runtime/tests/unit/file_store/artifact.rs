@@ -584,4 +584,59 @@ mod file_artifact_store {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_symlink_to_fifo_and_toctou_nonblocking_fifo_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        use crate::file_store::platform::{
+            OpenReadOnlyRegularError, open_readonly_nonblocking_verified,
+            open_readonly_regular_file,
+        };
+
+        let dir = TempDir::new("fifo-nonblocking");
+        let checked = (|| -> Option<()> {
+            let store = FileArtifactStore::open(&dir.path).ok()?;
+            let digest = ArtifactDigest::from_bytes(b"fifo-blob").ok()?;
+            let fifo_path = store.artifact_path(&digest);
+            let status = Command::new("mkfifo").arg(&fifo_path).status().ok()?;
+            assert!(status.success());
+
+            let start = Instant::now();
+            assert_eq!(store.get(&digest), ArtifactLookup::Unavailable(ArtifactStatus::Invalid));
+            assert!(matches!(
+                open_readonly_regular_file(&fifo_path),
+                Err(OpenReadOnlyRegularError::NonRegular)
+            ));
+            // Directly exercise the post-open O_NONBLOCK + fstat TOCTOU guard against the FIFO.
+            assert!(matches!(
+                open_readonly_nonblocking_verified(&fifo_path),
+                Err(OpenReadOnlyRegularError::NonRegular)
+            ));
+
+            // Symlink pointing to a FIFO must also fail closed immediately.
+            let link_digest = ArtifactDigest::from_bytes(b"symlink-to-fifo").ok()?;
+            let link_path = store.artifact_path(&link_digest);
+            symlink(&fifo_path, &link_path).ok()?;
+            assert_eq!(
+                store.get(&link_digest),
+                ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
+            );
+
+            // Dangling symlink maps cleanly to DurablyMissing on ArtifactStore.
+            let dangling_digest = ArtifactDigest::from_bytes(b"dangling-artifact").ok()?;
+            let dangling_path = store.artifact_path(&dangling_digest);
+            symlink(dir.path.join("no-such-target"), &dangling_path).ok()?;
+            assert_eq!(
+                store.get(&dangling_digest),
+                ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

@@ -15,7 +15,7 @@ use crate::domain::ArtifactStatus;
 use crate::event_store::StoreError;
 
 use super::locking::{ensure_session_dir, remove_path};
-use super::platform::sync_dir;
+use super::platform::{OpenReadOnlyRegularError, open_readonly_regular_file, sync_dir};
 
 /// Directory name holding content-addressed durable artifacts inside a `Session` directory.
 pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
@@ -366,17 +366,18 @@ impl FileArtifactStore {
     }
 
     fn read_bounded_file(&self, path: &Path) -> Result<Vec<u8>, ArtifactStatus> {
-        let file = match File::open(path) {
+        let file = match open_readonly_regular_file(path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(
+                OpenReadOnlyRegularError::NotFound | OpenReadOnlyRegularError::DanglingSymlink(_),
+            ) => {
                 return Err(ArtifactStatus::DurablyMissing);
             }
-            Err(_) => return Err(ArtifactStatus::TransientlyUnavailable),
+            Err(OpenReadOnlyRegularError::NonRegular) => return Err(ArtifactStatus::Invalid),
+            Err(OpenReadOnlyRegularError::Io(_)) => {
+                return Err(ArtifactStatus::TransientlyUnavailable);
+            }
         };
-        let meta = file.metadata().map_err(|_| ArtifactStatus::TransientlyUnavailable)?;
-        if !meta.is_file() {
-            return Err(ArtifactStatus::Invalid);
-        }
         let cap = u64::try_from(self.max_bytes).unwrap_or(u64::MAX).saturating_add(1);
         let mut buf = Vec::new();
         file.take(cap).read_to_end(&mut buf).map_err(|_| ArtifactStatus::TransientlyUnavailable)?;

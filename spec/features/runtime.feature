@@ -349,3 +349,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When opening the artifact directory writable
       Then only the stale dead-process regular temporary artifact file is removed before aggregate usage accounting
       And the valid artifact, live-process temporary file, link target, link entry, directory entry, and unrelated files remain intact
+
+  Rule: Read-only runtime file openers fail closed immediately on POSIX FIFOs and non-regular files
+
+    @RT-34
+    Scenario: Read-only durable loaders reject FIFOs and non-regular files at event log, context log, context snapshot, and artifact paths without blocking
+      Given a durable Session directory with POSIX FIFOs or directories planted at event_log.jsonl, contexts.jsonl, contexts.json, and an artifact digest path
+      When read-only durable loaders inspect each path
+      Then event_log.jsonl, contexts.jsonl, and contexts.json fail closed immediately with backend store errors within bounded time
+      And the artifact path reports an invalid availability classification immediately within bounded time without blocking

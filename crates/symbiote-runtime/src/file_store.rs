@@ -42,7 +42,10 @@ use self::locking::{
     remove_file_ignoring_not_found_with, remove_owned_locked_file_for_check,
     rollback_published_log_error, rollback_single_event_error,
 };
-use self::platform::{DirAnchor, ensure_locked_file_still_at_path, sync_dir};
+use self::platform::{
+    DirAnchor, OpenReadOnlyRegularError, ensure_locked_file_still_at_path,
+    open_readonly_regular_file, sync_dir,
+};
 #[cfg(test)]
 use self::platform::{PathIdentityCheck, finalize_published_locked_file_with};
 #[cfg(all(test, unix))]
@@ -257,8 +260,27 @@ impl FileEventLogStore {
     ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
-        let file = File::open(&path)
-            .map_err(|err| io_backend_error("open event log read-only", &path, &err))?;
+        let file = match open_readonly_regular_file(&path) {
+            Ok(file) => file,
+            Err(OpenReadOnlyRegularError::NotFound) => {
+                return Err(io_backend_error(
+                    "open event log read-only",
+                    &path,
+                    &io::Error::new(io::ErrorKind::NotFound, "event log does not exist"),
+                ));
+            }
+            Err(OpenReadOnlyRegularError::NonRegular) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to open event log read-only `{}`: path is not a regular file",
+                    path.display()
+                )));
+            }
+            Err(
+                OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err),
+            ) => {
+                return Err(io_backend_error("open event log read-only", &path, &err));
+            }
+        };
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(&file),
             &path,
@@ -648,12 +670,22 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
-        let file = match File::open(&path) {
+        let file = match open_readonly_regular_file(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(OpenReadOnlyRegularError::NotFound) => {
                 return Ok((ContextStore::new(), LogTailHealth::Clean));
             }
-            Err(err) => return Err(io_backend_error("open context log read-only", &path, &err)),
+            Err(OpenReadOnlyRegularError::NonRegular) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to open context log read-only `{}`: path is not a regular file",
+                    path.display()
+                )));
+            }
+            Err(
+                OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err),
+            ) => {
+                return Err(io_backend_error("open context log read-only", &path, &err));
+            }
         };
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(&file),
