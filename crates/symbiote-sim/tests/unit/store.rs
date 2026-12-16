@@ -44,9 +44,7 @@ mod faulty_event_log_store {
     use std::sync::Arc;
 
     use symbiote_atlas::fan_out_join;
-    use symbiote_kernel::CreatedJobSummary;
     use symbiote_runtime::EventLogSnapshot;
-    use symbiote_scheduler::Ranker;
 
     use super::*;
     use crate::oracle::OracleError;
@@ -498,16 +496,16 @@ mod faulty_event_log_store {
 
     struct DivergentLoadStore {
         inner: InMemoryEventLogStore,
-        fail_next_persist: Arc<AtomicBool>,
+        fail_next_persist: std::sync::Arc<core::sync::atomic::AtomicBool>,
     }
 
     impl EventLogStore for DivergentLoadStore {
-        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-            Ok(EventLogSnapshot::default())
+        fn load_snapshot(&self) -> Result<symbiote_runtime::EventLogSnapshot, StoreError> {
+            Ok(symbiote_runtime::EventLogSnapshot::default())
         }
 
         fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
-            if self.fail_next_persist.swap(false, Ordering::AcqRel) {
+            if self.fail_next_persist.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 return Err(StoreError::Backend("transient".to_owned()));
             }
             self.inner.persist_accepted(event)
@@ -520,16 +518,16 @@ mod faulty_event_log_store {
 
     struct ParityFailOnceStore {
         inner: InMemoryEventLogStore,
-        fail_next: Arc<AtomicBool>,
+        fail_next: std::sync::Arc<core::sync::atomic::AtomicBool>,
     }
 
     impl EventLogStore for ParityFailOnceStore {
-        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        fn load_snapshot(&self) -> Result<symbiote_runtime::EventLogSnapshot, StoreError> {
             self.inner.load_snapshot()
         }
 
         fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
-            if self.fail_next.swap(false, Ordering::AcqRel) {
+            if self.fail_next.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 return Err(StoreError::Backend("transient".to_owned()));
             }
             self.inner.persist_accepted(event)
@@ -541,14 +539,14 @@ mod faulty_event_log_store {
     }
 
     struct FlipRanker {
-        calls: AtomicUsize,
+        calls: core::sync::atomic::AtomicUsize,
     }
 
-    impl Ranker for FlipRanker {
+    impl symbiote_scheduler::Ranker for FlipRanker {
         type Key = u64;
 
-        fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
-            let phase = (self.calls.fetch_add(1, Ordering::AcqRel) / 2) % 2;
+        fn rank(&self, job: &symbiote_kernel::CreatedJobSummary) -> Self::Key {
+            let phase = (self.calls.fetch_add(1, core::sync::atomic::Ordering::AcqRel) / 2) % 2;
             if phase == 1 { u64::MAX - job.job_id.as_u64() } else { job.job_id.as_u64() }
         }
     }
@@ -943,5 +941,77 @@ mod faulty_event_log_store {
             assert!(saw_ranked_violation);
         });
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn shared_sim_helpers_surface_load_halt_and_recovery_errors() {
+        use crate::store::{
+            load_snapshot_for_sim, retry_coord_write, step_sim_worker_or_halt,
+            verify_recovered_coord,
+        };
+
+        type TestRecoverResult = Result<
+            Coordinator<
+                String,
+                InMemoryEventLogStore,
+                InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                SimWorker,
+                DeterministicEnv,
+                CausalFifoRanker,
+            >,
+            RuntimeError,
+        >;
+
+        struct FailingLoadStore;
+        impl EventLogStore for FailingLoadStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                Err(StoreError::Backend("offline".to_owned()))
+            }
+            fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        assert!(matches!(
+            load_snapshot_for_sim(&FailingLoadStore),
+            Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(_))))
+        ));
+
+        let mut idle_worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
+        assert_eq!(
+            step_sim_worker_or_halt(&mut idle_worker, TickKind::Idle),
+            Err(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+
+        let err_recover: TestRecoverResult =
+            Err(RuntimeError::Store(StoreError::Backend("corrupt".to_owned())));
+        assert!(matches!(
+            verify_recovered_coord(err_recover, Capacity::const_new::<2>()),
+            Err(SimError::Runtime(RuntimeError::Store(_)))
+        ));
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            SimWorker::new(SimSeed(2), FaultProfile::clean()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let mut recovered = 0usize;
+        assert!(matches!(
+            retry_coord_write(
+                &mut coord,
+                Capacity::const_new::<2>(),
+                |_| Err::<(), _>(RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::SessionNotStarted
+                )),
+                &mut recovered,
+            ),
+            Err(SimError::Runtime(_))
+        ));
     }
 }

@@ -7,20 +7,104 @@ use symbiote_kernel::{CapabilityId, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
     ArtifactStore, ContextStoreSink, Coordinator, EventLogSnapshot, EventLogStore,
-    InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, TickOutcome, WorkerPort,
+    InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, TickKind, TickOutcome, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, Ranker};
 
 use crate::fault::Percent;
 use crate::oracle::{
-    OracleError, check_last_submission_ranked_prefix, check_step_invariants_with_contexts,
-    check_store_parity,
+    OracleError, check_last_submission_ranked_prefix, check_step_invariants,
+    check_step_invariants_with_contexts, check_store_parity,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
+use crate::worker::SimWorker;
 
 /// Default upper bound on consecutive transient faults injected before forcing a write through.
 const DEFAULT_MAX_CONSECUTIVE_FAULTS: usize = 2;
+
+/// Verify both `check_step_invariants` and `check_store_parity` against `coord`.
+pub(crate) fn verify_coord_step_and_parity<Item, S, P, W, E, R, C, A>(
+    coord: &Coordinator<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+) -> Result<(), OracleError>
+where
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    check_step_invariants(&coord.view(), capacity)
+        .and_then(|()| check_store_parity(&coord.view(), coord.store()))
+}
+
+/// Retry a `Coordinator` write across transient `RuntimeError::Store` faults,
+/// enforcing step invariants and store parity both on retry and after success.
+pub(crate) fn retry_coord_write<Item, S, P, W, E, R, C, A, T>(
+    coord: &mut Coordinator<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+    op: impl FnMut(&mut Coordinator<Item, S, P, W, E, R, C, A>) -> Result<T, RuntimeError>,
+    store_faults_recovered: &mut usize,
+) -> Result<T, SimError>
+where
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    retry_store_write(
+        coord,
+        op,
+        |c| verify_coord_step_and_parity(c, capacity),
+        store_faults_recovered,
+    )
+    .and_then(|val| {
+        verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle).map(|()| val)
+    })
+}
+
+type RecoverResult<Item, S, P, W, E, R, C, A> =
+    Result<Coordinator<Item, S, P, W, E, R, C, A>, RuntimeError>;
+type SimCoordResult<Item, S, P, W, E, R, C, A> =
+    Result<Coordinator<Item, S, P, W, E, R, C, A>, SimError>;
+
+/// Validate a freshly recovered `Coordinator` against step invariants and store parity.
+pub(crate) fn verify_recovered_coord<Item, S, P, W, E, R, C, A>(
+    recovered: RecoverResult<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+) -> SimCoordResult<Item, S, P, W, E, R, C, A>
+where
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    recovered.map_err(SimError::Runtime).and_then(|coord| {
+        verify_coord_step_and_parity(&coord, capacity).map_err(SimError::Oracle).map(|()| coord)
+    })
+}
+
+/// Load an `EventLogSnapshot`, mapping backend failures into `SimError::Runtime`.
+pub(crate) fn load_snapshot_for_sim(
+    store: &impl EventLogStore,
+) -> Result<EventLogSnapshot, SimError> {
+    store.load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))
+}
+
+/// Advance `worker` delivery when work is pending, or fail closed with `SessionDidNotComplete`.
+pub(crate) fn step_sim_worker_or_halt(
+    worker: &mut SimWorker,
+    kind: TickKind,
+) -> Result<(), SimError> {
+    if !worker.has_pending_work() {
+        return Err(SimError::SessionDidNotComplete(kind));
+    }
+    let _ = worker.step_delivery();
+    Ok(())
+}
 
 /// Retry a `Coordinator` write operation across transient `RuntimeError::Store`
 /// faults, running `verify` on every failed attempt to enforce store parity.

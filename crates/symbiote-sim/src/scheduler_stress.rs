@@ -1,25 +1,22 @@
 //! Capacity saturation (`Blocked`) and multi-policy differential `Scheduler` DST scenario.
 
-use std::collections::BTreeSet;
-
 use symbiote_atlas::{InMemoryPatternCatalog, fan_out_join};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
-use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, RuntimeError, TickKind, TickOutcome,
-};
+use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind, TickOutcome};
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
 };
 
 use crate::fault::FaultProfile;
-use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
+use crate::oracle::verify_replay_confluence;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -201,7 +198,6 @@ impl SchedulerStressScenario {
                 )?;
 
                 let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xe703_7ed1_a0b4_28db);
-                let mut cancel_attempted = BTreeSet::new();
 
                 while stats.ticks < self.max_ticks {
                     let Some(outcome) = step_tick_with_store_parity(
@@ -238,7 +234,6 @@ impl SchedulerStressScenario {
                                 capacity,
                                 profile,
                                 &mut driver_rng,
-                                &mut cancel_attempted,
                                 &mut stats.store_faults_recovered,
                             )?;
                         }
@@ -253,10 +248,7 @@ impl SchedulerStressScenario {
                             if queued_count > stats.max_queued_observed {
                                 stats.max_queued_observed = queued_count;
                             }
-                            if !coord.worker().has_pending_work() {
-                                return Err(SimError::SessionDidNotComplete(TickKind::Blocked));
-                            }
-                            let _ = coord.worker_mut().step_delivery();
+                            step_sim_worker_or_halt(coord.worker_mut(), TickKind::Blocked)?;
                         }
                         TickOutcome::Idle | TickOutcome::Stuck(_) => {
                             return Err(SimError::SessionDidNotComplete(outcome.kind()));
@@ -289,20 +281,20 @@ impl SchedulerStressScenario {
     ) -> Result<DifferentialPolicyReport, SimError> {
         let mut runs = Vec::with_capacity(6);
         for capacity in STRESS_CAPACITIES {
-            runs.push(self.run_policy(
-                seed,
-                profile,
-                capacity,
-                CausalFifoRanker,
-                RankerKind::CausalFifo,
-            )?);
-            runs.push(self.run_policy(
-                seed,
-                profile,
-                capacity,
-                CapabilityPriorityRanker,
-                RankerKind::CapabilityPriority,
-            )?);
+            let pair = self
+                .run_policy(seed, profile, capacity, CausalFifoRanker, RankerKind::CausalFifo)
+                .and_then(|fifo| {
+                    self.run_policy(
+                        seed,
+                        profile,
+                        capacity,
+                        CapabilityPriorityRanker,
+                        RankerKind::CapabilityPriority,
+                    )
+                    .map(|prio| (fifo, prio))
+                })?;
+            runs.push(pair.0);
+            runs.push(pair.1);
         }
         Ok(DifferentialPolicyReport { seed, runs })
     }
@@ -323,35 +315,33 @@ impl SchedulerStressScenario {
         >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<PolicyRunReport, SimError> {
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-        verify_replay_confluence(
-            &snapshot,
-            seed.as_u64() ^ 0x8ebc_6af0_9c88_c6e3,
-            self.confluence_trials,
-        )
-        .map_err(SimError::Oracle)
-        .map(|conf| {
-            let final_context_items = exit_tokens
-                .first()
-                .and_then(|tok| coord.contexts().get(*tok.data()))
-                .map_or_default(|ctx| ctx.items().to_vec());
-            PolicyRunReport {
-                capacity,
-                ranker,
-                ticks: stats.ticks,
-                blocked_ticks: stats.blocked_ticks,
-                saturated_blocked_ticks: stats.saturated_blocked_ticks,
-                max_admitted_observed: stats.max_admitted_observed,
-                max_queued_observed: stats.max_queued_observed,
-                crashes_recovered: stats.crashes_recovered,
-                store_faults_recovered: stats.store_faults_recovered,
-                confluence_trials_passed: conf.trials_passed,
-                submitted_capabilities: stats.submitted_capabilities.clone(),
-                final_context_items,
-            }
+        load_snapshot_for_sim(coord.store()).and_then(|snapshot| {
+            verify_replay_confluence(
+                &snapshot,
+                seed.as_u64() ^ 0x8ebc_6af0_9c88_c6e3,
+                self.confluence_trials,
+            )
+            .map_err(SimError::Oracle)
+            .map(|conf| {
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
+                PolicyRunReport {
+                    capacity,
+                    ranker,
+                    ticks: stats.ticks,
+                    blocked_ticks: stats.blocked_ticks,
+                    saturated_blocked_ticks: stats.saturated_blocked_ticks,
+                    max_admitted_observed: stats.max_admitted_observed,
+                    max_queued_observed: stats.max_queued_observed,
+                    crashes_recovered: stats.crashes_recovered,
+                    store_faults_recovered: stats.store_faults_recovered,
+                    confluence_trials_passed: conf.trials_passed,
+                    submitted_capabilities: stats.submitted_capabilities.clone(),
+                    final_context_items,
+                }
+            })
         })
     }
 }
@@ -378,10 +368,8 @@ struct PolicyStats {
 }
 
 fn record_submitted_capability(fact: &Fact, view: ExecutionView<'_>, stats: &mut PolicyStats) {
-    if let Fact::JobSubmitted { job, .. } = fact
-        && let Some(rec) = view.job(*job)
-    {
-        stats.submitted_capabilities.push(rec.capability);
+    if let Fact::JobSubmitted { job, .. } = fact {
+        stats.submitted_capabilities.extend(view.job(*job).map(|rec| rec.capability));
     }
 }
 
@@ -391,38 +379,26 @@ fn handle_progressed<R: Ranker>(
     capacity: Capacity,
     profile: FaultProfile,
     driver_rng: &mut SimRng,
-    cancel_attempted: &mut BTreeSet<JobId>,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
     if let Fact::JobRunning { job, .. } = fact
-        && cancel_attempted.insert(*job)
         && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
     {
-        drop(retry_store_write(
+        drop(retry_coord_write(
             coord,
+            capacity,
             |c| c.request_cancel(*job),
-            |c| {
-                check_step_invariants(&c.view(), capacity)?;
-                check_store_parity(&c.view(), c.store())
-            },
             store_faults_recovered,
         )?);
-        check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
     }
     while let Some((superseded, evid)) = find_pending_retry(coord.view()) {
-        drop(retry_store_write(
+        drop(retry_coord_write(
             coord,
+            capacity,
             |c| c.retry_job(superseded, evid),
-            |c| {
-                check_step_invariants(&c.view(), capacity)?;
-                check_store_parity(&c.view(), c.store())
-            },
             store_faults_recovered,
         )?);
         coord.worker_mut().notify_job_retried(superseded);
-        check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
     }
     Ok(())
 }
@@ -437,18 +413,17 @@ fn crash_and_recover<R: Ranker + Copy>(
     let durable_contexts = coord.contexts().clone();
     let surviving_worker = coord.worker().clone();
     drop(coord);
-    let recovered = Coordinator::recover(
-        durable_store,
-        catalog,
-        surviving_worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, ranker),
-        durable_contexts,
+    verify_recovered_coord(
+        Coordinator::recover(
+            durable_store,
+            catalog,
+            surviving_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, ranker),
+            durable_contexts,
+        ),
+        capacity,
     )
-    .map_err(SimError::Runtime)?;
-    check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
-    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-    Ok(recovered)
 }
 
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {

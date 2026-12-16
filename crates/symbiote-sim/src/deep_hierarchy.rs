@@ -6,15 +6,13 @@ use symbiote_atlas::{
 };
 use symbiote_context::Context;
 use symbiote_kernel::CapabilityId;
-use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::ExpansionProposal;
 use symbiote_scheduler::Capacity;
 
 use crate::fault::FaultProfile;
 use crate::rng::SimSeed;
-use crate::scenario::{DemoScenario, SimError, SimReport};
+use crate::scenario::{DemoScenario, SimError, SimReport, build_workflow_net};
 use crate::worker::{CapabilityBehavior, SimWorker};
 
 /// Capability identifier for the root fan-out `Transition`.
@@ -135,91 +133,83 @@ impl DeepHierarchyScenario {
     /// Build the three-level nested `WorkflowNet` (`Root -> Level1 -> Level2`).
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let level1 = build_level1_workflow()?;
+        build_level1_workflow().and_then(|level1| {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let p7 = PlaceId::const_new::<7>();
+            let p8 = PlaceId::const_new::<8>();
+            let p9 = PlaceId::const_new::<9>();
+            let p10 = PlaceId::const_new::<10>();
 
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let p3 = PlaceId::const_new::<3>();
-        let p4 = PlaceId::const_new::<4>();
-        let p5 = PlaceId::const_new::<5>();
-        let p6 = PlaceId::const_new::<6>();
-        let p7 = PlaceId::const_new::<7>();
-        let p8 = PlaceId::const_new::<8>();
-        let p9 = PlaceId::const_new::<9>();
-        let p10 = PlaceId::const_new::<10>();
-
-        let t_split = Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p1, None)],
-            vec![p2, p3, p9],
-            CAP_DEEP_SPLIT,
-        )
-        .ok()?;
-        let t_branch_a = Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p2, None)],
-            vec![p4],
-            CAP_DEEP_BRANCH_A,
-        )
-        .ok()?;
-        let t_branch_b = Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p3, None)],
-            vec![p4],
-            CAP_DEEP_BRANCH_B,
-        )
-        .ok()?;
-        let t_comp_l1 = Transition::try_composite(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p4, None)],
-            vec![p5],
-            level1,
-        )
-        .ok()?;
-        let t_collect_a = Transition::try_atomic(
-            TransitionId::const_new::<5>(),
-            vec![InputPort::dependency(p5, Some(TAG_DEEP_BRANCH_A))],
-            vec![p6],
-            CAP_DEEP_COLLECT_A,
-        )
-        .ok()?;
-        let t_collect_b = Transition::try_atomic(
-            TransitionId::const_new::<6>(),
-            vec![InputPort::dependency(p5, Some(TAG_DEEP_BRANCH_B))],
-            vec![p7],
-            CAP_DEEP_COLLECT_B,
-        )
-        .ok()?;
-        let t_join = Transition::try_atomic(
-            TransitionId::const_new::<7>(),
-            vec![InputPort::dependency(p6, None), InputPort::dependency(p7, None)],
-            vec![p8],
-            CAP_DEEP_JOIN,
-        )
-        .ok()?;
-        let t_audit = Transition::try_atomic(
-            TransitionId::const_new::<8>(),
-            vec![InputPort::dependency(p9, None)],
-            vec![p10],
-            CAP_DEEP_AUDIT,
-        )
-        .ok()?;
-
-        let root_net = PetriNet::try_new(
-            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10],
-            vec![
-                t_split,
-                t_branch_a,
-                t_branch_b,
-                t_comp_l1,
-                t_collect_a,
-                t_collect_b,
-                t_join,
-                t_audit,
-            ],
-        )
-        .ok()?;
-        WorkflowNet::try_new(root_net, p1, p8, vec![p10]).ok()
+            build_workflow_net(
+                vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3, p9],
+                        CAP_DEEP_SPLIT,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CAP_DEEP_BRANCH_A,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p4],
+                        CAP_DEEP_BRANCH_B,
+                    )
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p5],
+                        level1,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p5, Some(TAG_DEEP_BRANCH_A))],
+                        vec![p6],
+                        CAP_DEEP_COLLECT_A,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<6>(),
+                        vec![InputPort::dependency(p5, Some(TAG_DEEP_BRANCH_B))],
+                        vec![p7],
+                        CAP_DEEP_COLLECT_B,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<7>(),
+                        vec![InputPort::dependency(p6, None), InputPort::dependency(p7, None)],
+                        vec![p8],
+                        CAP_DEEP_JOIN,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<8>(),
+                        vec![InputPort::dependency(p9, None)],
+                        vec![p10],
+                        CAP_DEEP_AUDIT,
+                    )
+                    .ok(),
+                ],
+                p1,
+                p8,
+                vec![p10],
+            )
+        })
     }
 
     /// Build the `InMemoryPatternCatalog` holding the Level 2 child-scope `Splice` `Pattern`.
@@ -303,36 +293,43 @@ pub fn run_deep_hierarchy_scenario(
 }
 
 fn build_level1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    let level2 = fan_out_join(CAP_L2_START, vec![CAP_L2_LEFT, CAP_L2_RIGHT], CAP_L2_JOIN).ok()?;
-    let l1_p1 = PlaceId::const_new::<1>();
-    let l1_p2 = PlaceId::const_new::<2>();
-    let l1_p3 = PlaceId::const_new::<3>();
-    let l1_p4 = PlaceId::const_new::<4>();
-    let l1_start = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(l1_p1, None)],
-        vec![l1_p2],
-        CAP_L1_START,
+    fan_out_join(CAP_L2_START, vec![CAP_L2_LEFT, CAP_L2_RIGHT], CAP_L2_JOIN).ok().and_then(
+        |level2| {
+            let l1_p1 = PlaceId::const_new::<1>();
+            let l1_p2 = PlaceId::const_new::<2>();
+            let l1_p3 = PlaceId::const_new::<3>();
+            let l1_p4 = PlaceId::const_new::<4>();
+            build_workflow_net(
+                vec![l1_p1, l1_p2, l1_p3, l1_p4],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(l1_p1, None)],
+                        vec![l1_p2],
+                        CAP_L1_START,
+                    )
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(l1_p2, None)],
+                        vec![l1_p3],
+                        level2,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(l1_p3, None)],
+                        vec![l1_p4],
+                        CAP_L1_FINISH,
+                    )
+                    .ok(),
+                ],
+                l1_p1,
+                l1_p4,
+                Vec::new(),
+            )
+        },
     )
-    .ok()?;
-    let l1_nested = Transition::try_composite(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(l1_p2, None)],
-        vec![l1_p3],
-        level2,
-    )
-    .ok()?;
-    let l1_finish = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(l1_p3, None)],
-        vec![l1_p4],
-        CAP_L1_FINISH,
-    )
-    .ok()?;
-    let level1_net =
-        PetriNet::try_new(vec![l1_p1, l1_p2, l1_p3, l1_p4], vec![l1_start, l1_nested, l1_finish])
-            .ok()?;
-    WorkflowNet::try_new(level1_net, l1_p1, l1_p4, Vec::new()).ok()
 }
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ mod scheduler_stress_scenario {
             Ok(())
         );
 
-        // Tick budget enforcement.
+        // Tick budget enforcement (both single-policy and differential).
         let budget = scenario.with_max_ticks(2).run_policy(
             SimSeed(1),
             FaultProfile::clean(),
@@ -71,6 +71,10 @@ mod scheduler_stress_scenario {
             RankerKind::CausalFifo,
         );
         assert_eq!(budget, Err(SimError::TickBudgetExceeded { limit: 2 }));
+        assert_eq!(
+            scenario.with_max_ticks(2).run_differential(SimSeed(1), FaultProfile::clean()),
+            Err(SimError::TickBudgetExceeded { limit: 2 })
+        );
     }
 
     #[test]

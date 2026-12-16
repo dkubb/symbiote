@@ -1,7 +1,6 @@
 //! Hierarchical `WorkflowNet` `DemoScenario`, crash-recovery driver, and multi-seed sweeps.
 
 use core::fmt;
-use std::collections::BTreeSet;
 
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -20,16 +19,30 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{
-    OracleError, check_step_invariants, check_store_parity, verify_producer_provenance,
-    verify_replay_confluence,
-};
+use crate::oracle::{OracleError, verify_producer_provenance, verify_replay_confluence};
 use crate::ports::SimArtifactStore;
 use crate::rng::{SimRng, SimSeed};
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
+
+/// Build a validated `WorkflowNet` from `Option<Transition>` entries without
+/// per-transition `?` branches.
+pub(crate) fn build_workflow_net(
+    places: Vec<PlaceId>,
+    transitions: Vec<Option<Transition<CapabilityId, GuardTag>>>,
+    entry: PlaceId,
+    exit: PlaceId,
+    terminals: Vec<PlaceId>,
+) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    transitions
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|trs| PetriNet::try_new(places, trs).ok())
+        .and_then(|net| WorkflowNet::try_new(net, entry, exit, terminals).ok())
+}
 
 /// Capability identifier for the root `Plan` transition.
 pub const CAP_PLAN: CapabilityId = CapabilityId::const_new::<1>();
@@ -193,67 +206,69 @@ impl DemoScenario {
     /// Build the hierarchical demo `WorkflowNet`.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let implement_net =
-            fan_out_join(CAP_DRAFT, vec![CAP_CODE, CAP_TESTS], CAP_INTEGRATE).ok()?;
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let p3 = PlaceId::const_new::<3>();
-        let p4 = PlaceId::const_new::<4>();
-        let p5 = PlaceId::const_new::<5>();
-        let p6 = PlaceId::const_new::<6>();
-        let p7 = PlaceId::const_new::<7>();
-        let p8 = PlaceId::const_new::<8>();
-        let p9 = PlaceId::const_new::<9>();
-
-        let t_plan = Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p1, None)],
-            vec![p2, p6],
-            CAP_PLAN,
+        fan_out_join(CAP_DRAFT, vec![CAP_CODE, CAP_TESTS], CAP_INTEGRATE).ok().and_then(
+            |implement_net| {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let p7 = PlaceId::const_new::<7>();
+                let p8 = PlaceId::const_new::<8>();
+                let p9 = PlaceId::const_new::<9>();
+                build_workflow_net(
+                    vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+                    vec![
+                        Transition::try_atomic(
+                            TransitionId::const_new::<1>(),
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2, p6],
+                            CAP_PLAN,
+                        )
+                        .ok(),
+                        Transition::try_composite(
+                            TransitionId::const_new::<2>(),
+                            vec![InputPort::dependency(p2, None)],
+                            vec![p3],
+                            implement_net,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<3>(),
+                            vec![InputPort::dependency(p3, None)],
+                            vec![p4, p8],
+                            CAP_VERIFY,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<4>(),
+                            vec![InputPort::dependency(p4, None)],
+                            vec![p5],
+                            CAP_SHIP,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<5>(),
+                            vec![InputPort::dependency(p6, None)],
+                            vec![p7],
+                            CAP_AUDIT,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<6>(),
+                            vec![InputPort::dependency(p8, None)],
+                            vec![p9],
+                            CAP_TELEMETRY,
+                        )
+                        .ok(),
+                    ],
+                    p1,
+                    p5,
+                    vec![p7, p9],
+                )
+            },
         )
-        .ok()?;
-        let t_impl = Transition::try_composite(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p2, None)],
-            vec![p3],
-            implement_net,
-        )
-        .ok()?;
-        let t_verify = Transition::try_atomic(
-            TransitionId::const_new::<3>(),
-            vec![InputPort::dependency(p3, None)],
-            vec![p4, p8],
-            CAP_VERIFY,
-        )
-        .ok()?;
-        let t_ship = Transition::try_atomic(
-            TransitionId::const_new::<4>(),
-            vec![InputPort::dependency(p4, None)],
-            vec![p5],
-            CAP_SHIP,
-        )
-        .ok()?;
-        let t_audit = Transition::try_atomic(
-            TransitionId::const_new::<5>(),
-            vec![InputPort::dependency(p6, None)],
-            vec![p7],
-            CAP_AUDIT,
-        )
-        .ok()?;
-        let t_telemetry = Transition::try_atomic(
-            TransitionId::const_new::<6>(),
-            vec![InputPort::dependency(p8, None)],
-            vec![p9],
-            CAP_TELEMETRY,
-        )
-        .ok()?;
-
-        let net = PetriNet::try_new(
-            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
-            vec![t_plan, t_impl, t_verify, t_ship, t_audit, t_telemetry],
-        )
-        .ok()?;
-        WorkflowNet::try_new(net, p1, p5, vec![p7, p9]).ok()
     }
 
     /// Build the demo `InMemoryPatternCatalog` containing the distilled remediation `Pattern`.
@@ -364,7 +379,6 @@ impl DemoScenario {
         )?;
 
         let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x9e37_79b9_7f4a_7c15);
-        let mut cancel_attempted: BTreeSet<JobId> = BTreeSet::new();
         let mut ticks = 0usize;
         let mut crashes_recovered = 0usize;
 
@@ -396,16 +410,12 @@ impl DemoScenario {
                         &accepted.payload().clone(),
                         profile,
                         &mut driver_rng,
-                        &mut cancel_attempted,
                         &mut store_faults_recovered,
                     )?;
                 }
                 TickOutcome::ReportRefused { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    if !coord.worker().has_pending_work() {
-                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                    }
-                    let _ = coord.worker_mut().step_delivery();
+                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
                     return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
@@ -429,40 +439,27 @@ impl DemoScenario {
         fact: &Fact,
         profile: FaultProfile,
         driver_rng: &mut SimRng,
-        cancel_attempted: &mut BTreeSet<JobId>,
         store_faults_recovered: &mut usize,
     ) -> Result<(), SimError> {
-        let capacity = self.capacity;
         if let Fact::JobRunning { job, .. } = fact
-            && cancel_attempted.insert(*job)
             && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
         {
-            drop(retry_store_write(
+            drop(retry_coord_write(
                 coord,
+                self.capacity,
                 |c| c.request_cancel(*job),
-                |c| {
-                    check_step_invariants(&c.view(), capacity)?;
-                    check_store_parity(&c.view(), c.store())
-                },
                 store_faults_recovered,
             )?);
-            check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-            drop(retry_store_write(
+            drop(retry_coord_write(
                 coord,
+                self.capacity,
                 |c| c.retry_job(superseded, evidence_event),
-                |c| {
-                    check_step_invariants(&c.view(), capacity)?;
-                    check_store_parity(&c.view(), c.store())
-                },
                 store_faults_recovered,
             )?);
             coord.worker_mut().notify_job_retried(superseded);
-            check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
         Ok(())
     }
@@ -486,11 +483,8 @@ impl DemoScenario {
             SchedulerPolicy::new(self.capacity, CausalFifoRanker),
             durable_contexts,
         )
-        .map_err(SimError::Runtime)?
-        .with_artifact_store(durable_artifacts);
-        check_step_invariants(&recovered.view(), self.capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-        Ok(recovered)
+        .map(|c| c.with_artifact_store(durable_artifacts));
+        verify_recovered_coord(recovered, self.capacity)
     }
 
     fn finalize_report<S: EventLogStore, A: ArtifactStore>(
@@ -511,54 +505,53 @@ impl DemoScenario {
         >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SimReport, SimError> {
-        let _resolved_provenance = verify_producer_provenance(&coord.view(), coord.artifacts())
-            .map_err(SimError::Oracle)?;
-        let snapshot = coord
-            .store()
-            .load_snapshot()
-            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-        verify_replay_confluence(
-            &snapshot,
-            seed.as_u64() ^ 0x51a7_c0de_cafe_beef,
-            self.confluence_trials,
-        )
-        .map_err(SimError::Oracle)
-        .map(|confluence| {
-            let mut splices_admitted = 0usize;
-            let mut splices_rejected = 0usize;
-            let mut retries_executed = 0usize;
-            let mut cancel_races_tested = 0usize;
-            for accepted in &snapshot.accepted {
-                match accepted.payload() {
-                    Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                    Fact::SpliceRejected { .. } => splices_rejected += 1,
-                    Fact::JobRetried { .. } => retries_executed += 1,
-                    Fact::CancelRequested { .. } => cancel_races_tested += 1,
-                    _ => {}
-                }
-            }
+        verify_producer_provenance(&coord.view(), coord.artifacts())
+            .map_err(SimError::Oracle)
+            .and_then(|_| load_snapshot_for_sim(coord.store()))
+            .and_then(|snapshot| {
+                verify_replay_confluence(
+                    &snapshot,
+                    seed.as_u64() ^ 0x51a7_c0de_cafe_beef,
+                    self.confluence_trials,
+                )
+                .map_err(SimError::Oracle)
+                .map(|confluence| {
+                    let mut splices_admitted = 0usize;
+                    let mut splices_rejected = 0usize;
+                    let mut retries_executed = 0usize;
+                    let mut cancel_races_tested = 0usize;
+                    for accepted in &snapshot.accepted {
+                        match accepted.payload() {
+                            Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                            Fact::SpliceRejected { .. } => splices_rejected += 1,
+                            Fact::JobRetried { .. } => retries_executed += 1,
+                            Fact::CancelRequested { .. } => cancel_races_tested += 1,
+                            _ => {}
+                        }
+                    }
 
-            let final_context_items = exit_tokens
-                .first()
-                .and_then(|tok| coord.contexts().get(*tok.data()))
-                .map_or_default(|ctx| ctx.items().to_vec());
+                    let final_context_items = exit_tokens
+                        .first()
+                        .and_then(|tok| coord.contexts().get(*tok.data()))
+                        .map_or_default(|ctx| ctx.items().to_vec());
 
-            SimReport {
-                seed,
-                ticks,
-                accepted_events: snapshot.accepted.len(),
-                rejected_events: snapshot.rejected.len(),
-                crashes_recovered,
-                store_faults_recovered,
-                splices_admitted,
-                splices_rejected,
-                retries_executed,
-                cancel_races_tested,
-                confluence_trials_passed: confluence.trials_passed,
-                final_context_items,
-                scope_rollup: coord.view().scope_rollup(),
-            }
-        })
+                    SimReport {
+                        seed,
+                        ticks,
+                        accepted_events: snapshot.accepted.len(),
+                        rejected_events: snapshot.rejected.len(),
+                        crashes_recovered,
+                        store_faults_recovered,
+                        splices_admitted,
+                        splices_rejected,
+                        retries_executed,
+                        cancel_races_tested,
+                        confluence_trials_passed: confluence.trials_passed,
+                        final_context_items,
+                        scope_rollup: coord.view().scope_rollup(),
+                    }
+                })
+            })
     }
 }
 
@@ -608,11 +601,9 @@ pub fn run_seed_sweep(
     count: u64,
     profile: FaultProfile,
 ) -> Result<Vec<SimReport>, SimError> {
-    let mut reports = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-    for offset in 0..count {
-        reports.push(run_hierarchical_splice_demo(start_seed.wrapping_add(offset), profile)?);
-    }
-    Ok(reports)
+    (0..count)
+        .map(|offset| run_hierarchical_splice_demo(start_seed.wrapping_add(offset), profile))
+        .collect()
 }
 
 /// Build a valid inline `WorkflowNet` with `(MAX_PLACES / 2) + 3` places that
@@ -622,66 +613,71 @@ pub fn run_seed_sweep(
 fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     const TOTAL_PLACES_USIZE: usize = (MAX_PLACES / 2) + 3;
     const PAD_FANOUT: usize = 64;
-    let total_places = u16::try_from(TOTAL_PLACES_USIZE).ok()?;
+    let total_places = u16::try_from(TOTAL_PLACES_USIZE).ok();
     let pad_places = TOTAL_PLACES_USIZE - 3;
     let pad_transitions = pad_places.div_ceil(PAD_FANOUT);
     let p_entry = PlaceId::const_new::<1>();
     let p_decision = PlaceId::const_new::<2>();
     let p_exit = PlaceId::const_new::<3>();
 
-    let mut places = Vec::with_capacity(TOTAL_PLACES_USIZE);
-    places.push(p_entry);
-    places.push(p_decision);
-    places.push(p_exit);
+    total_places.and_then(|total_places| {
+        let mut places = Vec::with_capacity(TOTAL_PLACES_USIZE);
+        places.push(p_entry);
+        places.push(p_decision);
+        places.push(p_exit);
 
-    let mut transitions = Vec::with_capacity(2 + pad_transitions);
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<1>(),
-            vec![InputPort::dependency(p_entry, None)],
-            vec![p_decision],
-            CAP_INLINE_CHECK,
-        )
-        .ok()?,
-    );
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<2>(),
-            vec![InputPort::dependency(p_decision, Some(GuardTag::const_new::<1>()))],
-            vec![p_exit],
-            CAP_REMEDIATE,
-        )
-        .ok()?,
-    );
-
-    let mut terminals = Vec::with_capacity(pad_places);
-    let mut next_place_raw = 4u16;
-    for chunk_idx in 0..pad_transitions {
-        let remaining = usize::from(total_places - next_place_raw + 1);
-        let chunk_len = remaining.min(PAD_FANOUT);
-        let mut outs = Vec::with_capacity(chunk_len);
-        for _ in 0..chunk_len {
-            let place = PlaceId::try_new(next_place_raw).ok()?;
-            next_place_raw += 1;
-            places.push(place);
-            terminals.push(place);
-            outs.push(place);
-        }
-        let tr_id = TransitionId::try_new(3 + u16::try_from(chunk_idx).ok()?).ok()?;
-        let guard = GuardTag::try_new(2 + u16::try_from(chunk_idx).ok()?).ok()?;
+        let mut transitions = Vec::with_capacity(2 + pad_transitions);
         transitions.push(
             Transition::try_atomic(
-                tr_id,
-                vec![InputPort::dependency(p_decision, Some(guard))],
-                outs,
-                CAP_AUDIT,
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p_entry, None)],
+                vec![p_decision],
+                CAP_INLINE_CHECK,
             )
-            .ok()?,
+            .ok(),
         );
-    }
+        transitions.push(
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p_decision, Some(GuardTag::const_new::<1>()))],
+                vec![p_exit],
+                CAP_REMEDIATE,
+            )
+            .ok(),
+        );
 
-    let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, terminals).ok()
+        let mut terminals = Vec::with_capacity(pad_places);
+        let mut next_place_raw = 4u16;
+        for chunk_idx in 0..pad_transitions {
+            let remaining = usize::from(total_places - next_place_raw + 1);
+            let chunk_len = remaining.min(PAD_FANOUT);
+            let chunk_places: Option<Vec<PlaceId>> = (0..chunk_len)
+                .map(|offset| {
+                    PlaceId::try_new(next_place_raw + u16::try_from(offset).unwrap_or(0)).ok()
+                })
+                .collect();
+            next_place_raw += u16::try_from(chunk_len).unwrap_or(0);
+            let idx_u16 = u16::try_from(chunk_idx).ok();
+            let tr = chunk_places.zip(idx_u16).and_then(|(outs, idx)| {
+                places.extend_from_slice(&outs);
+                terminals.extend_from_slice(&outs);
+                TransitionId::try_new(3 + idx).ok().zip(GuardTag::try_new(2 + idx).ok()).and_then(
+                    |(tr_id, guard)| {
+                        Transition::try_atomic(
+                            tr_id,
+                            vec![InputPort::dependency(p_decision, Some(guard))],
+                            outs,
+                            CAP_AUDIT,
+                        )
+                        .ok()
+                    },
+                )
+            });
+            transitions.push(tr);
+        }
+
+        build_workflow_net(places, transitions, p_entry, p_exit, terminals)
+    })
 }
 
 /// Run a two-branch concurrent inline `Splice` overflow scenario under `seed`
@@ -710,48 +706,49 @@ fn build_concurrent_overflow_workflow() -> Option<WorkflowNet<CapabilityId, Guar
     let p7 = PlaceId::const_new::<7>();
     let p8 = PlaceId::const_new::<8>();
 
-    let t_plan = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p5, p7],
-        CAP_PLAN,
-    )
-    .ok()?;
-    let t_verify = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
-        vec![p3],
-        CAP_VERIFY,
-    )
-    .ok()?;
-    let t_ship = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p3, None)],
-        vec![p4],
-        CAP_SHIP,
-    )
-    .ok()?;
-    let t_branch_a = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(p5, None)],
-        vec![p6],
-        CAP_CODE,
-    )
-    .ok()?;
-    let t_branch_b = Transition::try_atomic(
-        TransitionId::const_new::<5>(),
-        vec![InputPort::dependency(p7, None)],
-        vec![p8],
-        CAP_TESTS,
-    )
-    .ok()?;
-
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![p1, p2, p3, p4, p5, p6, p7, p8],
-        vec![t_plan, t_verify, t_ship, t_branch_a, t_branch_b],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p5, p7],
+                CAP_PLAN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p3],
+                CAP_VERIFY,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CAP_SHIP,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p5, None)],
+                vec![p6],
+                CAP_CODE,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<5>(),
+                vec![InputPort::dependency(p7, None)],
+                vec![p8],
+                CAP_TESTS,
+            )
+            .ok(),
+        ],
+        p1,
+        p4,
+        vec![p6, p8],
     )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p4, vec![p6, p8]).ok()
 }
 
 pub(crate) fn run_concurrent_splice_overflow_with_trials(
@@ -759,37 +756,38 @@ pub(crate) fn run_concurrent_splice_overflow_with_trials(
     profile: FaultProfile,
     confluence_trials: usize,
 ) -> Result<SimReport, SimError> {
-    let workflow = build_concurrent_overflow_workflow()
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let half_wf = build_half_capacity_inline_workflow()
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let mut worker = SimWorker::new(SimSeed(seed), profile);
-    let _ = worker
-        .register_capability(CAP_PLAN, CapabilityBehavior::ok("plan"))
-        .register_capability(CAP_VERIFY, CapabilityBehavior::ok("verify"))
-        .register_capability(CAP_SHIP, CapabilityBehavior::ok("ship"))
-        .register_capability(
-            CAP_CODE,
-            CapabilityBehavior::ok("code")
-                .with_expansion(ExpansionProposal::Inline(half_wf.clone()), true),
-        )
-        .register_capability(
-            CAP_TESTS,
-            CapabilityBehavior::ok("tests")
-                .with_expansion(ExpansionProposal::Inline(half_wf), true),
-        )
-        .register_capability(CAP_INLINE_CHECK, CapabilityBehavior::ok("splice-router"))
-        .register_capability(CAP_REMEDIATE, CapabilityBehavior::ok("splice-take"));
+    build_concurrent_overflow_workflow()
+        .zip(build_half_capacity_inline_workflow())
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|(workflow, half_wf)| {
+            let mut worker = SimWorker::new(SimSeed(seed), profile);
+            let _ = worker
+                .register_capability(CAP_PLAN, CapabilityBehavior::ok("plan"))
+                .register_capability(CAP_VERIFY, CapabilityBehavior::ok("verify"))
+                .register_capability(CAP_SHIP, CapabilityBehavior::ok("ship"))
+                .register_capability(
+                    CAP_CODE,
+                    CapabilityBehavior::ok("code")
+                        .with_expansion(ExpansionProposal::Inline(half_wf.clone()), true),
+                )
+                .register_capability(
+                    CAP_TESTS,
+                    CapabilityBehavior::ok("tests")
+                        .with_expansion(ExpansionProposal::Inline(half_wf), true),
+                )
+                .register_capability(CAP_INLINE_CHECK, CapabilityBehavior::ok("splice-router"))
+                .register_capability(CAP_REMEDIATE, CapabilityBehavior::ok("splice-take"));
 
-    let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
-    DemoScenario::new().with_confluence_trials(confluence_trials).run_custom(
-        SimSeed(seed),
-        profile,
-        workflow,
-        &InMemoryPatternCatalog::new(),
-        worker,
-        initial_context,
-    )
+            let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+            DemoScenario::new().with_confluence_trials(confluence_trials).run_custom(
+                SimSeed(seed),
+                profile,
+                workflow,
+                &InMemoryPatternCatalog::new(),
+                worker,
+                initial_context,
+            )
+        })
 }
 
 #[cfg(test)]

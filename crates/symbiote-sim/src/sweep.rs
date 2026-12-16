@@ -120,6 +120,270 @@ impl ContinuousSweepMetrics {
     }
 }
 
+fn ensure_sweep_state(condition: bool, field: &'static str) -> Result<(), SimError> {
+    if condition { Ok(()) } else { Err(SimError::Oracle(OracleError::StateMismatch { field })) }
+}
+
+fn check_and_record_demo(
+    rep: &crate::scenario::SimReport,
+    expected_demo: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.final_context_items == expected_demo && rep.splices_admitted == 2,
+        "demo_context",
+    )
+    .map(|()| record_sim_report(rep, metrics))
+}
+
+fn check_and_record_deep(
+    rep: &crate::scenario::SimReport,
+    expected_deep: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.final_context_items == expected_deep
+            && rep.splices_admitted == 2
+            && rep.scope_rollup.len() == 5,
+        "deep_hierarchy",
+    )
+    .map(|()| record_sim_report(rep, metrics))
+}
+
+fn check_and_record_overflow(
+    rep: &crate::scenario::SimReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.splices_admitted == 1 && rep.splices_rejected == 1,
+        "concurrent_splice_overflow",
+    )
+    .map(|()| record_sim_report(rep, metrics))
+}
+
+fn check_and_record_guarded(
+    rep: &crate::guarded_branching::GuardedBranchReport,
+    expected_guarded: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    verify_guarded_report(rep, expected_guarded).map(|()| {
+        metrics.total_sessions += 1;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+        if matches!(rep.outcome, GuardedOutcome::Stuck { .. }) {
+            metrics.total_stuck_diagnosed += 1;
+        }
+    })
+}
+
+fn check_and_record_scheduler(
+    runs: &[crate::scheduler_stress::PolicyRunReport],
+    expected_sched: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    runs.iter().try_for_each(|run| {
+        ensure_sweep_state(
+            run.final_context_items == expected_sched
+                && run.max_admitted_observed <= run.capacity.as_usize(),
+            "scheduler_stress",
+        )
+        .map(|()| {
+            metrics.total_sessions += 1;
+            metrics.total_ticks += run.ticks;
+            metrics.total_blocked_ticks += run.blocked_ticks;
+            metrics.total_crashes_recovered += run.crashes_recovered;
+            metrics.total_store_faults_recovered += run.store_faults_recovered;
+            metrics.total_confluence_trials_passed += run.confluence_trials_passed;
+        })
+    })
+}
+
+fn check_and_record_nested_terminal(
+    rep: &crate::nested_terminal_chaos::NestedTerminalReport,
+    expected_nt: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.final_context_items == expected_nt
+            && rep.splices_admitted == 4
+            && rep.scope_rollup.len() == 6,
+        "nested_terminal_chaos",
+    )
+    .map(|()| {
+        metrics.total_sessions += 1;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_splices_rejected += rep.splices_rejected;
+        metrics.total_retries_executed += rep.retries_executed;
+        metrics.total_cancel_races += rep.cancel_races_tested;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+fn check_and_record_splice_race(
+    ceiling: SpliceCeilingKind,
+    rep: &crate::boundary_chaos::SpliceRaceReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    let transition_ok = ceiling != SpliceCeilingKind::MaxTransitions
+        || rep.final_transition_count == MAX_TRANSITIONS;
+    ensure_sweep_state(
+        rep.splices_admitted == 2 && rep.splices_rejected == 1 && transition_ok,
+        "boundary_splice_race",
+    )
+    .map(|()| {
+        metrics.total_sessions += 1;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_splices_rejected += rep.splices_rejected;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+fn check_and_record_loop_retry(
+    rep: &crate::boundary_chaos::LoopRetryChaosReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.loop_iterations == 4
+            && rep.splices_admitted == 4
+            && rep.cancel_observed_timeout_verified,
+        "boundary_loop_retry",
+    )
+    .map(|()| {
+        metrics.total_sessions += 1;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_retries_executed += rep.retries_executed;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+fn check_and_record_context_join(
+    rep: &crate::boundary_chaos::ContextJoinBoundaryReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(rep.final_context_len == MAX_CONTEXT_ITEMS, "boundary_context_join").map(
+        |()| {
+            metrics.total_sessions += 1;
+            metrics.total_ticks += rep.ticks;
+            metrics.total_crashes_recovered += rep.crashes_recovered;
+            metrics.total_store_faults_recovered += rep.store_faults_recovered;
+            metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+        },
+    )
+}
+
+fn check_and_record_composite_overflow(
+    rep: &crate::boundary_chaos::CompositeOverflowReport,
+    expected_ovf: &[String],
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.composite_entry_rejections == 2
+            && rep.atomic_join_overflow_rejections == 1
+            && rep.splices_admitted == 2
+            && rep.final_context_items == expected_ovf,
+        "boundary_composite_overflow",
+    )
+    .map(|()| {
+        metrics.total_sessions += 1;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_composite_entry_rejections += rep.composite_entry_rejections;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+fn check_and_record_generated(
+    rep: &crate::generator::GeneratedChaosReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(rep.differential_policy_verified, "generated_workflow_chaos").map(|()| {
+        // Counts both the chaos session and the clean differential reference session.
+        metrics.total_sessions += 2;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_splices_rejected += rep.splices_rejected;
+        metrics.total_composite_entry_rejections += rep.composite_entry_rejections;
+        metrics.total_reports_refused += rep.reports_refused;
+        metrics.total_generated_differential_verified += 1;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+fn check_and_record_plan(
+    rep: &crate::plan_chaos::PlanChaosReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(rep.differential_capacity_verified, "plan_to_petri_chaos").map(|()| {
+        metrics.total_sessions += 2;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.crashes_recovered;
+        metrics.total_store_faults_recovered += rep.store_faults_recovered;
+        metrics.total_reports_refused += rep.reports_refused;
+        metrics.total_plans_verified += 1;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+#[cfg(feature = "file-store")]
+fn check_and_record_file_store(
+    rep: &crate::file_store_chaos::FileStoreChaosReport,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.in_memory_parity_verified && rep.contexts_snapshot_round_trip_verified,
+        "file_store_chaos",
+    )
+    .map(|()| {
+        metrics.total_sessions += 2;
+        metrics.total_ticks += rep.ticks;
+        metrics.total_crashes_recovered += rep.disk_reopens;
+        metrics.total_splices_admitted += rep.splices_admitted;
+        metrics.total_reports_refused += rep.reports_refused;
+        metrics.total_file_store_runs_verified += 1;
+        metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+    })
+}
+
+#[cfg(feature = "adapters")]
+fn check_and_record_adapter(
+    rep: &crate::adapter_chaos::AdapterChaosReport,
+    expected_adapter: &[String],
+    field: &'static str,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(
+        rep.final_context_items == expected_adapter && rep.splices_admitted == 1,
+        field,
+    )
+    .map(|()| record_adapter_metrics(rep, metrics))
+}
+
+#[cfg(feature = "adapters")]
+fn check_and_record_concurrent(
+    rep: &crate::concurrent_adapter_chaos::ConcurrentAdapterChaosReport,
+    expected_conc: &[String],
+    field: &'static str,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    ensure_sweep_state(rep.final_context_items == expected_conc, field)
+        .map(|()| record_concurrent_metrics(rep, metrics))
+}
+
 /// Execute every DST scenario across `seed_count` consecutive seeds starting at `start_seed`.
 ///
 /// Covers `DemoScenario`, `DeepHierarchyScenario`, concurrent splice overflow,
@@ -156,74 +420,47 @@ pub fn run_continuous_sweep(
     let mut metrics =
         ContinuousSweepMetrics::empty(SimSeed(start_seed), seed_count, confluence_trials);
 
-    for offset in 0..seed_count {
-        let raw_seed = start_seed.wrapping_add(offset);
-        let seed = SimSeed(raw_seed);
+    (0..seed_count)
+        .try_for_each(|offset| {
+            let raw_seed = start_seed.wrapping_add(offset);
+            let seed = SimSeed(raw_seed);
 
-        let demo_rep = demo.run(seed, profile)?;
-        if demo_rep.final_context_items != expected_demo || demo_rep.splices_admitted != 2 {
-            return Err(SimError::Oracle(OracleError::StateMismatch { field: "demo_context" }));
-        }
-        record_sim_report(&demo_rep, &mut metrics);
-
-        let deep_rep = deep.run(seed, profile)?;
-        if deep_rep.final_context_items != expected_deep
-            || deep_rep.splices_admitted != 2
-            || deep_rep.scope_rollup.len() != 5
-        {
-            return Err(SimError::Oracle(OracleError::StateMismatch { field: "deep_hierarchy" }));
-        }
-        record_sim_report(&deep_rep, &mut metrics);
-
-        let overflow_rep =
-            run_concurrent_splice_overflow_with_trials(raw_seed, profile, confluence_trials)?;
-        if overflow_rep.splices_admitted != 1 || overflow_rep.splices_rejected != 1 {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "concurrent_splice_overflow",
-            }));
-        }
-        record_sim_report(&overflow_rep, &mut metrics);
-
-        let guard_rep = guarded.run(seed, profile)?;
-        verify_guarded_report(&guard_rep, &expected_guarded)?;
-        metrics.total_sessions += 1;
-        metrics.total_ticks += guard_rep.ticks;
-        metrics.total_crashes_recovered += guard_rep.crashes_recovered;
-        metrics.total_store_faults_recovered += guard_rep.store_faults_recovered;
-        metrics.total_confluence_trials_passed += guard_rep.confluence_trials_passed;
-        if matches!(guard_rep.outcome, GuardedOutcome::Stuck { .. }) {
-            metrics.total_stuck_diagnosed += 1;
-        }
-
-        let diff_rep = sched.run_differential(seed, profile)?;
-        for run in &diff_rep.runs {
-            if run.final_context_items != expected_sched
-                || run.max_admitted_observed > run.capacity.as_usize()
-            {
-                return Err(SimError::Oracle(OracleError::StateMismatch {
-                    field: "scheduler_stress",
-                }));
-            }
-            metrics.total_sessions += 1;
-            metrics.total_ticks += run.ticks;
-            metrics.total_blocked_ticks += run.blocked_ticks;
-            metrics.total_crashes_recovered += run.crashes_recovered;
-            metrics.total_store_faults_recovered += run.store_faults_recovered;
-            metrics.total_confluence_trials_passed += run.confluence_trials_passed;
-        }
-
-        run_expanded_chaos_tracks(seed, confluence_trials, profile, &mut metrics)?;
-
-        #[cfg(feature = "file-store")]
-        if offset.is_multiple_of(10) {
-            run_file_store_track(raw_seed, profile, &mut metrics)?;
-        }
-
-        #[cfg(feature = "adapters")]
-        run_adapter_tracks(raw_seed, profile, &mut metrics)?;
-    }
-
-    Ok(metrics)
+            demo.run(seed, profile)
+                .and_then(|rep| check_and_record_demo(&rep, &expected_demo, &mut metrics))
+                .and_then(|()| deep.run(seed, profile))
+                .and_then(|rep| check_and_record_deep(&rep, &expected_deep, &mut metrics))
+                .and_then(|()| {
+                    run_concurrent_splice_overflow_with_trials(raw_seed, profile, confluence_trials)
+                })
+                .and_then(|rep| check_and_record_overflow(&rep, &mut metrics))
+                .and_then(|()| guarded.run(seed, profile))
+                .and_then(|rep| check_and_record_guarded(&rep, &expected_guarded, &mut metrics))
+                .and_then(|()| sched.run_differential(seed, profile))
+                .and_then(|diff| {
+                    check_and_record_scheduler(&diff.runs, &expected_sched, &mut metrics)
+                })
+                .and_then(|()| {
+                    run_expanded_chaos_tracks(seed, confluence_trials, profile, &mut metrics)
+                })
+                .and_then(|()| {
+                    #[cfg(feature = "file-store")]
+                    if offset.is_multiple_of(10) {
+                        return run_file_store_track(raw_seed, profile, &mut metrics);
+                    }
+                    Ok(())
+                })
+                .and_then(|()| {
+                    #[cfg(feature = "adapters")]
+                    {
+                        run_adapter_tracks(raw_seed, profile, &mut metrics)
+                    }
+                    #[cfg(not(feature = "adapters"))]
+                    {
+                        Ok(())
+                    }
+                })
+        })
+        .map(|()| metrics)
 }
 
 const fn record_sim_report(rep: &crate::scenario::SimReport, metrics: &mut ContinuousSweepMetrics) {
@@ -249,135 +486,50 @@ fn run_expanded_chaos_tracks(
     let expected_ovf: Vec<String> =
         EXPECTED_COMPOSITE_OVERFLOW_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
 
-    let nt_rep = NestedTerminalChaosScenario::new()
+    NestedTerminalChaosScenario::new()
         .with_confluence_trials(confluence_trials)
-        .run(seed, profile)?;
-    if nt_rep.final_context_items != expected_nt
-        || nt_rep.splices_admitted != 4
-        || nt_rep.scope_rollup.len() != 6
-    {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "nested_terminal_chaos",
-        }));
-    }
-    metrics.total_sessions += 1;
-    metrics.total_ticks += nt_rep.ticks;
-    metrics.total_crashes_recovered += nt_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += nt_rep.store_faults_recovered;
-    metrics.total_splices_admitted += nt_rep.splices_admitted;
-    metrics.total_splices_rejected += nt_rep.splices_rejected;
-    metrics.total_retries_executed += nt_rep.retries_executed;
-    metrics.total_cancel_races += nt_rep.cancel_races_tested;
-    metrics.total_confluence_trials_passed += nt_rep.confluence_trials_passed;
-
-    let splice = BoundarySpliceRaceScenario::new().with_confluence_trials(confluence_trials);
-    for ceiling in [SpliceCeilingKind::MaxPlaces, SpliceCeilingKind::MaxTransitions] {
-        let sp_rep = splice.run(ceiling, seed, profile)?;
-        if sp_rep.splices_admitted != 2
-            || sp_rep.splices_rejected != 1
-            || (ceiling == SpliceCeilingKind::MaxTransitions
-                && sp_rep.final_transition_count != MAX_TRANSITIONS)
-        {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "boundary_splice_race",
-            }));
-        }
-        metrics.total_sessions += 1;
-        metrics.total_ticks += sp_rep.ticks;
-        metrics.total_crashes_recovered += sp_rep.crashes_recovered;
-        metrics.total_store_faults_recovered += sp_rep.store_faults_recovered;
-        metrics.total_splices_admitted += sp_rep.splices_admitted;
-        metrics.total_splices_rejected += sp_rep.splices_rejected;
-        metrics.total_confluence_trials_passed += sp_rep.confluence_trials_passed;
-    }
-
-    let loop_rep = BoundaryLoopAndRetryChaosScenario::new()
-        .with_confluence_trials(confluence_trials)
-        .run(seed, profile)?;
-    if loop_rep.loop_iterations != 4
-        || loop_rep.splices_admitted != 4
-        || !loop_rep.cancel_observed_timeout_verified
-    {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "boundary_loop_retry" }));
-    }
-    metrics.total_sessions += 1;
-    metrics.total_ticks += loop_rep.ticks;
-    metrics.total_crashes_recovered += loop_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += loop_rep.store_faults_recovered;
-    metrics.total_splices_admitted += loop_rep.splices_admitted;
-    metrics.total_retries_executed += loop_rep.retries_executed;
-    metrics.total_confluence_trials_passed += loop_rep.confluence_trials_passed;
-
-    let ctx_rep = BoundaryContextJoinScenario::new()
-        .with_confluence_trials(confluence_trials)
-        .run(seed, profile)?;
-    if ctx_rep.final_context_len != MAX_CONTEXT_ITEMS {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "boundary_context_join",
-        }));
-    }
-    metrics.total_sessions += 1;
-    metrics.total_ticks += ctx_rep.ticks;
-    metrics.total_crashes_recovered += ctx_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += ctx_rep.store_faults_recovered;
-    metrics.total_confluence_trials_passed += ctx_rep.confluence_trials_passed;
-
-    let ovf_rep = BoundaryCompositeOverflowScenario::new()
-        .with_confluence_trials(confluence_trials)
-        .run(seed, profile)?;
-    if ovf_rep.composite_entry_rejections != 2
-        || ovf_rep.atomic_join_overflow_rejections != 1
-        || ovf_rep.splices_admitted != 2
-        || ovf_rep.final_context_items != expected_ovf
-    {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "boundary_composite_overflow",
-        }));
-    }
-    metrics.total_sessions += 1;
-    metrics.total_ticks += ovf_rep.ticks;
-    metrics.total_crashes_recovered += ovf_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += ovf_rep.store_faults_recovered;
-    metrics.total_splices_admitted += ovf_rep.splices_admitted;
-    metrics.total_composite_entry_rejections += ovf_rep.composite_entry_rejections;
-    metrics.total_confluence_trials_passed += ovf_rep.confluence_trials_passed;
-    run_generated_chaos_track(seed, metrics)
+        .run(seed, profile)
+        .and_then(|rep| check_and_record_nested_terminal(&rep, &expected_nt, metrics))
+        .and_then(|()| {
+            let splice =
+                BoundarySpliceRaceScenario::new().with_confluence_trials(confluence_trials);
+            [SpliceCeilingKind::MaxPlaces, SpliceCeilingKind::MaxTransitions]
+                .into_iter()
+                .try_for_each(|ceiling| {
+                    splice
+                        .run(ceiling, seed, profile)
+                        .and_then(|rep| check_and_record_splice_race(ceiling, &rep, metrics))
+                })
+        })
+        .and_then(|()| {
+            BoundaryLoopAndRetryChaosScenario::new()
+                .with_confluence_trials(confluence_trials)
+                .run(seed, profile)
+        })
+        .and_then(|rep| check_and_record_loop_retry(&rep, metrics))
+        .and_then(|()| {
+            BoundaryContextJoinScenario::new()
+                .with_confluence_trials(confluence_trials)
+                .run(seed, profile)
+        })
+        .and_then(|rep| check_and_record_context_join(&rep, metrics))
+        .and_then(|()| {
+            BoundaryCompositeOverflowScenario::new()
+                .with_confluence_trials(confluence_trials)
+                .run(seed, profile)
+        })
+        .and_then(|rep| check_and_record_composite_overflow(&rep, &expected_ovf, metrics))
+        .and_then(|()| run_generated_chaos_track(seed, metrics))
 }
 
 fn run_generated_chaos_track(
     seed: SimSeed,
     metrics: &mut ContinuousSweepMetrics,
 ) -> Result<(), SimError> {
-    let gen_rep = run_generated_workflow_chaos(seed.as_u64())?;
-    if !gen_rep.differential_policy_verified {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "generated_workflow_chaos",
-        }));
-    }
-    // Counts both the chaos session and the clean differential reference session.
-    metrics.total_sessions += 2;
-    metrics.total_ticks += gen_rep.ticks;
-    metrics.total_crashes_recovered += gen_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += gen_rep.store_faults_recovered;
-    metrics.total_splices_admitted += gen_rep.splices_admitted;
-    metrics.total_splices_rejected += gen_rep.splices_rejected;
-    metrics.total_composite_entry_rejections += gen_rep.composite_entry_rejections;
-    metrics.total_reports_refused += gen_rep.reports_refused;
-    metrics.total_generated_differential_verified += 1;
-    metrics.total_confluence_trials_passed += gen_rep.confluence_trials_passed;
-
-    let plan_rep = run_plan_to_petri_chaos(seed.as_u64())?;
-    if !plan_rep.differential_capacity_verified {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_to_petri_chaos" }));
-    }
-    metrics.total_sessions += 2;
-    metrics.total_ticks += plan_rep.ticks;
-    metrics.total_crashes_recovered += plan_rep.crashes_recovered;
-    metrics.total_store_faults_recovered += plan_rep.store_faults_recovered;
-    metrics.total_reports_refused += plan_rep.reports_refused;
-    metrics.total_plans_verified += 1;
-    metrics.total_confluence_trials_passed += plan_rep.confluence_trials_passed;
-    Ok(())
+    run_generated_workflow_chaos(seed.as_u64())
+        .and_then(|rep| check_and_record_generated(&rep, metrics))
+        .and_then(|()| run_plan_to_petri_chaos(seed.as_u64()))
+        .and_then(|rep| check_and_record_plan(&rep, metrics))
 }
 
 #[cfg(feature = "file-store")]
@@ -386,48 +538,34 @@ fn run_file_store_track(
     profile: FaultProfile,
     metrics: &mut ContinuousSweepMetrics,
 ) -> Result<(), SimError> {
-    let fs_rep = run_file_store_chaos(raw_seed, profile)?;
-    if !fs_rep.in_memory_parity_verified || !fs_rep.contexts_snapshot_round_trip_verified {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "file_store_chaos" }));
-    }
-    metrics.total_sessions += 2;
-    metrics.total_ticks += fs_rep.ticks;
-    metrics.total_crashes_recovered += fs_rep.disk_reopens;
-    metrics.total_splices_admitted += fs_rep.splices_admitted;
-    metrics.total_reports_refused += fs_rep.reports_refused;
-    metrics.total_file_store_runs_verified += 1;
-    metrics.total_confluence_trials_passed += fs_rep.confluence_trials_passed;
-    Ok(())
+    run_file_store_chaos(raw_seed, profile)
+        .and_then(|rep| check_and_record_file_store(&rep, metrics))
 }
 
 fn verify_guarded_report(
     rep: &crate::guarded_branching::GuardedBranchReport,
     expected_context: &[String],
 ) -> Result<(), SimError> {
-    match (&rep.selection, &rep.outcome) {
+    let valid = match (&rep.selection, &rep.outcome) {
         (
             BranchSelection::Alpha | BranchSelection::Beta | BranchSelection::Gamma,
             GuardedOutcome::Completed { executed_branches, final_context_items },
-        ) if final_context_items == expected_context
-            && rep
-                .selection
-                .expected_branch_capability()
-                .is_some_and(|c| executed_branches == &[c]) =>
-        {
-            Ok(())
+        ) => {
+            final_context_items == expected_context
+                && rep
+                    .selection
+                    .expected_branch_capability()
+                    .is_some_and(|c| executed_branches == &[c])
         }
-        (BranchSelection::UnmatchedRouter, GuardedOutcome::Stuck { unmatched })
-            if unmatched.len() == 1 && *unmatched[0].token.tag() == TAG_PATH_UNMATCHED =>
-        {
-            Ok(())
+        (BranchSelection::UnmatchedRouter, GuardedOutcome::Stuck { unmatched }) => {
+            unmatched.len() == 1 && *unmatched[0].token.tag() == TAG_PATH_UNMATCHED
         }
-        (BranchSelection::UnmatchedControl, GuardedOutcome::Stuck { unmatched })
-            if unmatched.len() == 1 && *unmatched[0].token.tag() == TAG_CONTROL_DENY =>
-        {
-            Ok(())
+        (BranchSelection::UnmatchedControl, GuardedOutcome::Stuck { unmatched }) => {
+            unmatched.len() == 1 && *unmatched[0].token.tag() == TAG_CONTROL_DENY
         }
-        _ => Err(SimError::Oracle(OracleError::StateMismatch { field: "guarded_branching" })),
-    }
+        _ => false,
+    };
+    ensure_sweep_state(valid, "guarded_branching")
 }
 
 #[cfg(feature = "adapters")]
@@ -440,48 +578,43 @@ fn run_adapter_tracks(
 
     let expected_adapter: Vec<String> =
         EXPECTED_ADAPTER_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-
-    let art = run_artifact_store_chaos(raw_seed)?;
-    metrics.total_artifact_faults_verified += art.available_hits
-        + art.transient_faults
-        + art.missing_faults
-        + art.invalid_faults
-        + art.redacted_faults
-        + art.oversized_rejections;
-
-    for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
-        let cli_rep = run_cli_adapter_chaos(raw_seed, provider, profile)?;
-        if cli_rep.final_context_items != expected_adapter || cli_rep.splices_admitted != 1 {
-            return Err(SimError::Oracle(OracleError::StateMismatch { field: "cli_adapter" }));
-        }
-        record_adapter_metrics(&cli_rep, metrics);
-    }
-
-    let llm_rep = run_llm_adapter_chaos(raw_seed, profile)?;
-    if llm_rep.final_context_items != expected_adapter || llm_rep.splices_admitted != 1 {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "llm_adapter" }));
-    }
-    record_adapter_metrics(&llm_rep, metrics);
-
     let expected_conc: Vec<String> =
         EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
-        let conc_cli = run_concurrent_cli_adapter_chaos(raw_seed, provider, profile)?;
-        if conc_cli.final_context_items != expected_conc {
-            return Err(SimError::Oracle(OracleError::StateMismatch {
-                field: "concurrent_cli_adapter",
-            }));
-        }
-        record_concurrent_metrics(&conc_cli, metrics);
-    }
-    let conc_llm = run_concurrent_llm_adapter_chaos(raw_seed, profile)?;
-    if conc_llm.final_context_items != expected_conc {
-        return Err(SimError::Oracle(OracleError::StateMismatch {
-            field: "concurrent_llm_adapter",
-        }));
-    }
-    record_concurrent_metrics(&conc_llm, metrics);
-    Ok(())
+
+    run_artifact_store_chaos(raw_seed)
+        .map(|art| {
+            metrics.total_artifact_faults_verified += art.available_hits
+                + art.transient_faults
+                + art.missing_faults
+                + art.invalid_faults
+                + art.redacted_faults
+                + art.oversized_rejections;
+        })
+        .and_then(|()| {
+            [CliProviderKind::Agy, CliProviderKind::Codex].into_iter().try_for_each(|provider| {
+                run_cli_adapter_chaos(raw_seed, provider, profile).and_then(|rep| {
+                    check_and_record_adapter(&rep, &expected_adapter, "cli_adapter", metrics)
+                })
+            })
+        })
+        .and_then(|()| run_llm_adapter_chaos(raw_seed, profile))
+        .and_then(|rep| check_and_record_adapter(&rep, &expected_adapter, "llm_adapter", metrics))
+        .and_then(|()| {
+            [CliProviderKind::Agy, CliProviderKind::Codex].into_iter().try_for_each(|provider| {
+                run_concurrent_cli_adapter_chaos(raw_seed, provider, profile).and_then(|rep| {
+                    check_and_record_concurrent(
+                        &rep,
+                        &expected_conc,
+                        "concurrent_cli_adapter",
+                        metrics,
+                    )
+                })
+            })
+        })
+        .and_then(|()| run_concurrent_llm_adapter_chaos(raw_seed, profile))
+        .and_then(|rep| {
+            check_and_record_concurrent(&rep, &expected_conc, "concurrent_llm_adapter", metrics)
+        })
 }
 
 #[cfg(feature = "adapters")]
