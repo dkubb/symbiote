@@ -473,6 +473,12 @@ fn prepare_plan_execution(
     >,
     AppError,
 > {
+    if options.resume == ResumeMode::Resume && options.execution_mode == ExecutionMode::DryRun {
+        return Err(AppError::InvalidConfig {
+            field: "resume",
+            detail: "--resume cannot be combined with --dry-run".to_owned(),
+        });
+    }
     if options.catalog == CatalogMode::Starter
         && options.worker_mode == CliExecutionMode::WorkspaceWrite
     {

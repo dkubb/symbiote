@@ -759,6 +759,27 @@ mod execute_plan_with_spawner_and_clock {
         assert!(non_string.is_err());
     }
 
+    #[test]
+    fn rejects_resume_combined_with_dry_run_before_workdir_or_dry_run_return() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-dry-run-reject").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n",
+            )?;
+            let mut opts = base_options(plan_path);
+            opts.execution_mode = ExecutionMode::DryRun;
+            opts.resume = ResumeMode::Resume;
+            opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<2>());
+            let spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+            let err = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {});
+            assert!(matches!(err, Err(AppError::InvalidConfig { field: "resume", .. })));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_directory_path_when_loading_plan() {
