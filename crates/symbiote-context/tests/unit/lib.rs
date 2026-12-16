@@ -542,6 +542,24 @@ mod context {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn covers_all_error_and_success_paths_on_single_item_type() {
+            let ok_item = MeasuredItem { tag: 1, bytes: 4 };
+            let huge_item = MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 };
+
+            let full = Context::try_new(vec![ok_item; MAX_CONTEXT_ITEMS]);
+            let small = Context::try_new(vec![ok_item]);
+            let checked = full.ok().zip(small.ok()).map(|(full, small)| {
+                assert_eq!(full.extend_checked_bytes(&[ok_item]), Err(ContextError::LimitExceeded));
+                assert_eq!(
+                    small.extend_checked_bytes(&[huge_item]),
+                    Err(ContextError::ByteLimitExceeded)
+                );
+                assert_eq!(small.extend_checked_bytes(&[ok_item]).map(|c| c.len()), Ok(2));
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod join_checked_bytes {
@@ -600,6 +618,60 @@ mod context {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn covers_all_error_and_success_paths_on_single_item_type() {
+            let ok_item = MeasuredItem { tag: 1, bytes: 4 };
+            let huge_item = MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 };
+
+            let full = Context::try_new(vec![ok_item; MAX_CONTEXT_ITEMS]);
+            let small = Context::try_new(vec![ok_item]);
+            let huge = Context::try_new(vec![huge_item]);
+            let checked = full.ok().zip(small.ok()).zip(huge.ok()).map(|((full, small), huge)| {
+                assert_eq!(
+                    Context::<MeasuredItem>::join_checked_bytes(&[]),
+                    Err(ContextError::EmptyJoin)
+                );
+                let full_b =
+                    Context::try_new(vec![MeasuredItem { tag: 9, bytes: 4 }; MAX_CONTEXT_ITEMS]);
+                if let Ok(full_b) = full_b {
+                    assert_eq!(
+                        Context::join_checked_bytes(&[&full, &full_b]),
+                        Err(ContextError::LimitExceeded)
+                    );
+                }
+                assert_eq!(
+                    Context::join_checked_bytes(&[&small, &huge]),
+                    Err(ContextError::ByteLimitExceeded)
+                );
+                assert_eq!(Context::join_checked_bytes(&[&small, &small]).map(|c| c.len()), Ok(1));
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::*;
+
+            #[test]
+            fn rejects_non_sequence_bad_item_and_oversized_wire_shapes() {
+                assert!(serde_json::from_str::<Context<u8>>("123").is_err());
+                assert_eq!(
+                    serde_json::from_str::<Context<u8>>("[1,2]").ok().map(|c| c.len()),
+                    Some(2)
+                );
+                assert!(serde_json::from_str::<Context<u8>>(r#"["not-a-u8"]"#).is_err());
+                let oversized =
+                    serde_json::to_string(&vec![0u8; MAX_CONTEXT_ITEMS + 1]).unwrap_or_default();
+                assert!(serde_json::from_str::<Context<u8>>(&oversized).is_err());
+            }
         }
     }
 }
@@ -750,6 +822,63 @@ mod context_store {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn covers_byte_limit_persist_duplicate_range_and_capacity_on_single_monomorphization() {
+            fn intern_once(
+                store: &mut ContextStore<MeasuredItem>,
+                ctx: Context<MeasuredItem>,
+                fail_persist: bool,
+            ) -> Result<Result<ContextId, ContextError>, &'static str> {
+                store.intern_with_persist(
+                    ctx,
+                    |_, _| if fail_persist { Err("persist") } else { Ok(()) },
+                )
+            }
+
+            let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]);
+            let huge_ctx =
+                Context::try_new(vec![MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 }]);
+            let checked = ok_ctx.ok().zip(huge_ctx.ok()).map(|(ok_ctx, huge_ctx)| {
+                let mut store: ContextStore<MeasuredItem> = ContextStore::new();
+                assert_eq!(
+                    intern_once(&mut store, huge_ctx, false),
+                    Ok(Err(ContextError::ByteLimitExceeded))
+                );
+                assert_eq!(intern_once(&mut store, ok_ctx.clone(), true), Err("persist"));
+                assert_eq!(
+                    intern_once(&mut store, ok_ctx.clone(), false),
+                    Ok(Ok(ContextId::const_new::<1>()))
+                );
+                assert_eq!(
+                    intern_once(&mut store, ok_ctx.clone(), true),
+                    Ok(Ok(ContextId::const_new::<1>()))
+                );
+
+                let mut max_store: ContextStore<MeasuredItem> = ContextStore::with_start_id(
+                    ContextId::const_new::<9_223_372_036_854_775_807>(),
+                );
+                assert!(matches!(intern_once(&mut max_store, ok_ctx, false), Ok(Ok(_))));
+                if let Ok(next_ctx) = Context::try_new(vec![MeasuredItem { tag: 3, bytes: 1 }]) {
+                    assert_eq!(
+                        intern_once(&mut max_store, next_ctx, false),
+                        Ok(Err(ContextError::LimitExceeded))
+                    );
+                }
+
+                let entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                if let Ok(mut full_store) = ContextStore::from_entries(entries)
+                    && let Ok(extra_ctx) =
+                        Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }])
+                {
+                    assert_eq!(
+                        intern_once(&mut full_store, extra_ctx, false),
+                        Ok(Err(ContextError::StoreCapacityExceeded))
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod from_entries {
@@ -790,6 +919,54 @@ mod context_store {
                 );
                 Some(())
             })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn covers_all_validation_and_capacity_errors_on_single_vec_monomorphization() {
+            let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]);
+            let huge_ctx =
+                Context::try_new(vec![MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 }]);
+            let checked = ok_ctx.ok().zip(huge_ctx.ok()).map(|(ok_ctx, huge_ctx)| {
+                let dup_id_vec = vec![
+                    (ContextId::const_new::<1>(), ok_ctx.clone()),
+                    (ContextId::const_new::<1>(), ok_ctx.clone()),
+                ];
+                assert!(matches!(
+                    ContextStore::from_entries(dup_id_vec),
+                    Err(ContextStoreError::DuplicateId(_))
+                ));
+
+                let byte_err_vec = vec![(ContextId::const_new::<1>(), huge_ctx)];
+                assert!(matches!(
+                    ContextStore::from_entries(byte_err_vec),
+                    Err(ContextStoreError::ByteLimitExceeded { .. })
+                ));
+
+                let dup_ctx_vec = vec![
+                    (ContextId::const_new::<1>(), ok_ctx.clone()),
+                    (ContextId::const_new::<2>(), ok_ctx),
+                ];
+                assert!(matches!(
+                    ContextStore::from_entries(dup_ctx_vec),
+                    Err(ContextStoreError::DuplicateContext { .. })
+                ));
+
+                let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                assert!(ContextStore::from_entries(entries.clone()).is_ok());
+                if let Ok(extra_ctx) =
+                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }])
+                    && let Ok(extra_id) = ContextId::try_new(
+                        u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).unwrap_or(1),
+                    )
+                {
+                    entries.push((extra_id, extra_ctx));
+                    assert!(matches!(
+                        ContextStore::from_entries(entries),
+                        Err(ContextStoreError::CapacityExceeded { .. })
+                    ));
+                }
+            });
             assert_eq!(checked, Some(()));
         }
     }
@@ -903,6 +1080,101 @@ mod context_store {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod partial_eq {
+        mod eq {
+            use super::super::*;
+
+            #[test]
+            fn distinguishes_same_next_id_with_different_entry_counts() {
+                let mut populated: ContextStore<u32> = ContextStore::new();
+                let inserted = Context::try_new(vec![1]).and_then(|ctx| populated.intern(ctx));
+                assert!(inserted.is_ok());
+
+                let empty_same_next: ContextStore<u32> =
+                    ContextStore::with_start_id(ContextId::const_new::<2>());
+                assert_eq!(populated, populated.clone());
+                assert_ne!(populated, empty_same_next);
+                assert_ne!(populated, ContextStore::new());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeasuredItem {
+    tag: u32,
+    bytes: usize,
+}
+
+impl ContextItemBytes for MeasuredItem {
+    fn context_item_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+fn measured_entries(count: usize) -> Vec<(ContextId, Context<MeasuredItem>)> {
+    let mut entries = Vec::with_capacity(count + 1);
+    for i in 0..count {
+        let id = ContextId::try_new(u64::try_from(i + 1).unwrap_or(1));
+        let ctx =
+            Context::try_new(vec![MeasuredItem { tag: u32::try_from(i).unwrap_or(0), bytes: 1 }]);
+        if let (Ok(id), Ok(ctx)) = (id, ctx) {
+            entries.push((id, ctx));
+        }
+    }
+    assert_eq!(entries.len(), count);
+    entries
+}
+
+mod context_item_bytes {
+    use super::ContextItemBytes;
+
+    #[test]
+    fn byte_slice_returns_slice_length() {
+        let slice: &[u8] = b"hello";
+        assert_eq!(slice.context_item_bytes(), 5);
+    }
+}
+
+mod context_store_error {
+    mod display {
+        mod fmt {
+            use super::super::super::{ContextId, ContextStoreError, MAX_CONTEXT_TOTAL_BYTES};
+            use alloc::string::ToString;
+
+            #[test]
+            fn formats_capacity_and_byte_limit_exceeded_variants() {
+                let cap_err = ContextStoreError::CapacityExceeded { count: 65_538, max: 65_537 };
+                assert!(cap_err.to_string().contains("exceeds maximum 65537"));
+
+                let byte_err = ContextStoreError::ByteLimitExceeded {
+                    id: ContextId::const_new::<7>(),
+                    actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                    max: MAX_CONTEXT_TOTAL_BYTES,
+                };
+                assert!(byte_err.to_string().contains("context 7 payload size"));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod context_error {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ContextError;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<ContextError>("123").is_err());
+            }
         }
     }
 }
