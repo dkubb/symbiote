@@ -1303,6 +1303,10 @@ pub(in crate::coordinator) mod coordinator {
             fn context_item_bytes(&self) -> usize {
                 4
             }
+
+            fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                sink(&[0u8]);
+            }
         }
 
         #[derive(Default, Clone)]
@@ -3085,6 +3089,65 @@ pub(in crate::coordinator) mod coordinator {
                         prop_assert_eq!(outcome.map(|o| o.kind()), Ok(TickKind::Blocked));
                         prop_assert_eq!(coord.view().admission_count(), 0);
                     }
+                }
+            }
+        }
+    }
+}
+
+mod canonical_digest_encoder {
+    use proptest::prelude::*;
+    use symbiote_kernel::{FailureKind, RetrySafetyEvidence, RetryWitnessId};
+
+    use super::super::CanonicalDigestEncoder;
+
+    proptest! {
+        #[test]
+        fn length_prefix_framing_prevents_boundary_collisions(
+            left in "[a-z0-9]{1,16}",
+            right in "[a-z0-9]{1,16}",
+        ) {
+            let mut split_enc = CanonicalDigestEncoder::new();
+            split_enc.write_context_item(&left);
+            split_enc.write_context_item(&right);
+
+            let joined = format!("{left}{right}");
+            let mut joined_enc = CanonicalDigestEncoder::new();
+            joined_enc.write_context_item(&joined);
+            joined_enc.write_context_item("");
+
+            prop_assert_ne!(split_enc.finish_u128(), joined_enc.finish_u128());
+        }
+
+        #[test]
+        fn distinct_retry_evidence_and_failure_kinds_encode_distinctly(
+            witness_raw in 1u64..=9_223_372_036_854_775_807u64,
+        ) {
+            if let Ok(witness) = RetryWitnessId::try_new(witness_raw) {
+                let mut enc_typed = CanonicalDigestEncoder::new();
+                enc_typed.write_retry_safety_evidence(RetrySafetyEvidence::typed_semantics(witness));
+                let mut enc_policy = CanonicalDigestEncoder::new();
+                enc_policy.write_retry_safety_evidence(RetrySafetyEvidence::explicit_policy(witness));
+                prop_assert_ne!(enc_typed.finish_u128(), enc_policy.finish_u128());
+            }
+
+            let kinds = [
+                FailureKind::CapabilityError,
+                FailureKind::ValidationRejected,
+                FailureKind::TimedOut,
+                FailureKind::Cancelled,
+            ];
+            let digests: Vec<u128> = kinds
+                .iter()
+                .map(|kind| {
+                    let mut enc = CanonicalDigestEncoder::new();
+                    enc.write_failure_kind(*kind);
+                    enc.finish_u128()
+                })
+                .collect();
+            for i in 0..digests.len() {
+                for j in (i + 1)..digests.len() {
+                    prop_assert_ne!(digests[i], digests[j]);
                 }
             }
         }

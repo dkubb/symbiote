@@ -131,6 +131,10 @@ impl symbiote_context::ContextItemBytes for FailingSerialize {
     fn context_item_bytes(&self) -> usize {
         1
     }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&[0u8]);
+    }
 }
 
 impl serde::Serialize for FailingSerialize {
@@ -3906,6 +3910,8 @@ mod file_context_log {
         fn context_item_bytes(&self) -> usize {
             0
         }
+
+        fn feed_canonical_bytes(&self, _sink: &mut dyn FnMut(&[u8])) {}
     }
 
     impl serde::Serialize for FailSerializeItem {
@@ -4014,6 +4020,10 @@ mod file_context_log {
         fn context_item_bytes(&self) -> usize {
             self.0.to_string().len()
         }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.0.to_string().feed_canonical_bytes(sink);
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -4023,6 +4033,10 @@ mod file_context_log {
     impl symbiote_context::ContextItemBytes for TestMarking {
         fn context_item_bytes(&self) -> usize {
             self.0.total_tokens()
+        }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.0.total_tokens().feed_canonical_bytes(sink);
         }
     }
 
@@ -4112,6 +4126,10 @@ mod file_context_log {
     impl symbiote_context::ContextItemBytes for CollidingLogItem {
         fn context_item_bytes(&self) -> usize {
             1
+        }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.0.feed_canonical_bytes(sink);
         }
     }
 
@@ -4367,6 +4385,10 @@ mod file_context_log {
             impl symbiote_context::ContextItemBytes for UnreadableContextItem {
                 fn context_item_bytes(&self) -> usize {
                     self.0.len()
+                }
+
+                fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                    self.0.feed_canonical_bytes(sink);
                 }
             }
 

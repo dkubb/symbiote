@@ -255,6 +255,10 @@ fn ctx_018_context_store_enforces_entry_cap_and_resolves_hash_collisions() {
         fn context_item_bytes(&self) -> usize {
             core::mem::size_of::<u64>()
         }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            sink(&self.0.to_le_bytes());
+        }
     }
 
     // 1. Hash collisions in one bucket disambiguate cleanly by exact Eq.

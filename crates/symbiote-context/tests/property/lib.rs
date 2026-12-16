@@ -15,6 +15,10 @@ impl ContextItemBytes for PropSyntheticBytes {
     fn context_item_bytes(&self) -> usize {
         self.0
     }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.0.feed_canonical_bytes(sink);
+    }
 }
 
 mod check_slices_byte_limit {

@@ -1,7 +1,7 @@
 //! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and injectable effect ports.
 
 use core::fmt;
-use core::hash::{Hash, Hasher};
+use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_atlas::PatternCatalog;
@@ -9,8 +9,8 @@ use symbiote_context::{Context, ContextError, ContextId, ContextItemBytes, Conte
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId,
-    UnmatchedDataToken,
+    JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RetrySafetyKind,
+    SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
@@ -2093,7 +2093,7 @@ fn persist_consumed_cursor<Item, S: EventLogStore>(
     Ok(())
 }
 
-fn build_accepted_report_metadata<Item: Hash>(
+fn build_accepted_report_metadata<Item: ContextItemBytes>(
     report: &WorkerReport<Item>,
     seq: Option<JobReportSeq>,
 ) -> AcceptedReportMetadata {
@@ -2376,185 +2376,248 @@ fn reconcile_persisted_unacknowledged_report<
     Ok(outcome)
 }
 
-fn compute_worker_report_digest<Item: Hash>(report: &WorkerReport<Item>) -> WorkerReportDigest {
-    let mut hasher = Fnv1a128Hasher::new();
-    hasher.feed_bytes(b"symbiote:worker-report:v1");
-    match report {
-        WorkerReport::Started { job } => {
-            hasher.feed_u8(0);
-            hasher.feed_u64(job.as_u64());
-        }
-        WorkerReport::InDoubt { job } => {
-            hasher.feed_u8(1);
-            hasher.feed_u64(job.as_u64());
-        }
-        WorkerReport::Reconciled { job } => {
-            hasher.feed_u8(2);
-            hasher.feed_u64(job.as_u64());
-        }
-        WorkerReport::RetryEvidence { job, evidence } => {
-            hasher.feed_u8(3);
-            hasher.feed_u64(job.as_u64());
-            evidence.hash(&mut hasher);
-        }
-        WorkerReport::CancelAcknowledged { job } => {
-            hasher.feed_u8(4);
-            hasher.feed_u64(job.as_u64());
-        }
-        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
-            hasher.feed_u8(5);
-            hasher.feed_u64(job.as_u64());
-            hasher.feed_u16(*cancel_event.producer());
-            hasher.feed_u64(*cancel_event.seq());
-        }
-        WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
-            hasher.feed_u8(6);
-            hasher.feed_u64(job.as_u64());
-            hasher.feed_u16(*outcome.as_inner());
-            hasher.feed_len(context_delta.len());
-            for (idx, item) in context_delta.iter().enumerate() {
-                hasher.feed_len(idx);
-                item.hash(&mut hasher);
-                hasher.feed_u8(0xff);
-            }
-            match expansion {
-                None => hasher.feed_u8(0),
-                Some(ExpansionProposal::Inline(workflow)) => {
-                    hasher.feed_u8(1);
-                    hash_workflow_net(&mut hasher, workflow);
-                }
-                Some(ExpansionProposal::PatternRef { id, version }) => {
-                    hasher.feed_u8(2);
-                    let raw = id.as_str().as_bytes();
-                    hasher.feed_len(raw.len());
-                    hasher.feed_bytes(raw);
-                    match version {
-                        None => hasher.feed_u8(0),
-                        Some(ver) => {
-                            hasher.feed_u8(1);
-                            hasher.feed_u16(*ver.as_inner());
-                        }
-                    }
-                }
-            }
-        }
-        WorkerReport::Failed { job, reason } => {
-            hasher.feed_u8(7);
-            hasher.feed_u64(job.as_u64());
-            reason.hash(&mut hasher);
-        }
-        WorkerReport::LateNotification { job, detail } => {
-            hasher.feed_u8(8);
-            hasher.feed_u64(job.as_u64());
-            hasher.feed_len(detail.len());
-            hasher.feed_bytes(detail.as_bytes());
-        }
-    }
-    WorkerReportDigest::from_u128(hasher.state)
-}
-
-struct Fnv1a128Hasher {
+/// Deterministic byte sink for canonical domain-separated FNV-1a-128 digests.
+///
+/// Intentionally does **not** implement [`core::hash::Hasher`] so durable
+/// runtime digests can never silently depend on unstable Rust `std::hash::Hash`
+/// representations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalDigestEncoder {
     state: u128,
 }
 
-impl Fnv1a128Hasher {
+impl Default for CanonicalDigestEncoder {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanonicalDigestEncoder {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
-    const fn new() -> Self {
+    /// Construct a fresh encoder initialized to the FNV-1a-128 offset basis.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
         Self { state: Self::OFFSET_BASIS }
     }
 
-    fn feed_bytes(&mut self, bytes: &[u8]) {
+    /// Feed raw bytes directly into the FNV-1a-128 state.
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.state ^= u128::from(byte);
             self.state = self.state.wrapping_mul(Self::PRIME);
         }
     }
 
-    fn feed_u8(&mut self, value: u8) {
-        self.feed_bytes(&[value]);
+    /// Feed a single `u8` tag or byte.
+    #[inline]
+    pub fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
     }
 
-    fn feed_u16(&mut self, value: u16) {
-        self.feed_bytes(&value.to_le_bytes());
+    /// Feed a little-endian `u16`.
+    #[inline]
+    pub fn write_u16(&mut self, value: u16) {
+        self.write_bytes(&value.to_le_bytes());
     }
 
-    fn feed_u64(&mut self, value: u64) {
-        self.feed_bytes(&value.to_le_bytes());
+    /// Feed a little-endian `u64`.
+    #[inline]
+    pub fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
     }
 
-    fn feed_len(&mut self, len: usize) {
-        self.feed_u64(u64::try_from(len).unwrap_or(u64::MAX));
+    /// Feed a platform-independent `u64` length prefix.
+    #[inline]
+    pub fn write_len(&mut self, len: usize) {
+        self.write_u64(u64::try_from(len).unwrap_or(u64::MAX));
     }
 
-    const fn finish_digest(&self) -> SessionOriginDigest {
+    /// Feed a length-prefixed byte slice.
+    #[inline]
+    pub fn write_len_prefixed_bytes(&mut self, bytes: &[u8]) {
+        self.write_len(bytes.len());
+        self.write_bytes(bytes);
+    }
+
+    /// Feed a length-prefixed UTF-8 string slice.
+    #[inline]
+    pub fn write_str(&mut self, value: &str) {
+        self.write_len_prefixed_bytes(value.as_bytes());
+    }
+
+    /// Feed a context item's deterministic canonical bytes via [`ContextItemBytes`].
+    #[inline]
+    pub fn write_context_item<Item: ContextItemBytes + ?Sized>(&mut self, item: &Item) {
+        item.feed_canonical_bytes(&mut |bytes| self.write_bytes(bytes));
+    }
+
+    /// Feed a [`RetrySafetyEvidence`] value using its closed canonical tag and witness ID.
+    #[inline]
+    pub fn write_retry_safety_evidence(&mut self, evidence: RetrySafetyEvidence) {
+        let kind_tag = match evidence.kind() {
+            RetrySafetyKind::TypedSemantics => 0u8,
+            RetrySafetyKind::ExplicitPolicy => 1u8,
+        };
+        self.write_u8(kind_tag);
+        self.write_u64(evidence.witness_id().as_u64());
+    }
+
+    /// Feed a [`FailureKind`] value using its closed canonical discriminant tag.
+    #[inline]
+    pub fn write_failure_kind(&mut self, reason: FailureKind) {
+        let kind_tag = match reason {
+            FailureKind::CapabilityError => 0u8,
+            FailureKind::ValidationRejected => 1u8,
+            FailureKind::TimedOut => 2u8,
+            FailureKind::Cancelled => 3u8,
+        };
+        self.write_u8(kind_tag);
+    }
+
+    /// Finalize the 128-bit digest state as a raw `u128`.
+    #[inline]
+    #[must_use]
+    pub const fn finish_u128(&self) -> u128 {
+        self.state
+    }
+
+    const fn finish_session_origin_digest(&self) -> SessionOriginDigest {
         SessionOriginDigest::from_u128(self.state)
     }
 }
 
-impl Hasher for Fnv1a128Hasher {
-    fn finish(&self) -> u64 {
-        self.finish_digest().low()
+fn compute_worker_report_digest<Item: ContextItemBytes>(
+    report: &WorkerReport<Item>,
+) -> WorkerReportDigest {
+    let mut encoder = CanonicalDigestEncoder::new();
+    encoder.write_bytes(b"symbiote:worker-report:v2");
+    match report {
+        WorkerReport::Started { job } => {
+            encoder.write_u8(0);
+            encoder.write_u64(job.as_u64());
+        }
+        WorkerReport::InDoubt { job } => {
+            encoder.write_u8(1);
+            encoder.write_u64(job.as_u64());
+        }
+        WorkerReport::Reconciled { job } => {
+            encoder.write_u8(2);
+            encoder.write_u64(job.as_u64());
+        }
+        WorkerReport::RetryEvidence { job, evidence } => {
+            encoder.write_u8(3);
+            encoder.write_u64(job.as_u64());
+            encoder.write_retry_safety_evidence(*evidence);
+        }
+        WorkerReport::CancelAcknowledged { job } => {
+            encoder.write_u8(4);
+            encoder.write_u64(job.as_u64());
+        }
+        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+            encoder.write_u8(5);
+            encoder.write_u64(job.as_u64());
+            encoder.write_u16(*cancel_event.producer());
+            encoder.write_u64(*cancel_event.seq());
+        }
+        WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
+            encoder.write_u8(6);
+            encoder.write_u64(job.as_u64());
+            encoder.write_u16(*outcome.as_inner());
+            encoder.write_len(context_delta.len());
+            for (idx, item) in context_delta.iter().enumerate() {
+                encoder.write_len(idx);
+                encoder.write_context_item(item);
+                encoder.write_u8(0xff);
+            }
+            match expansion {
+                None => encoder.write_u8(0),
+                Some(ExpansionProposal::Inline(workflow)) => {
+                    encoder.write_u8(1);
+                    encode_workflow_net(&mut encoder, workflow);
+                }
+                Some(ExpansionProposal::PatternRef { id, version }) => {
+                    encoder.write_u8(2);
+                    encoder.write_str(id.as_str());
+                    match version {
+                        None => encoder.write_u8(0),
+                        Some(ver) => {
+                            encoder.write_u8(1);
+                            encoder.write_u16(*ver.as_inner());
+                        }
+                    }
+                }
+            }
+        }
+        WorkerReport::Failed { job, reason } => {
+            encoder.write_u8(7);
+            encoder.write_u64(job.as_u64());
+            encoder.write_failure_kind(*reason);
+        }
+        WorkerReport::LateNotification { job, detail } => {
+            encoder.write_u8(8);
+            encoder.write_u64(job.as_u64());
+            encoder.write_str(detail);
+        }
     }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.feed_bytes(bytes);
-    }
-
-    fn write_usize(&mut self, i: usize) {
-        self.feed_len(i);
-    }
+    WorkerReportDigest::from_u128(encoder.finish_u128())
 }
 
-fn hash_workflow_net(hasher: &mut Fnv1a128Hasher, workflow: &WorkflowNet<CapabilityId, GuardTag>) {
-    hasher.feed_u16(*workflow.entry().as_inner());
-    hasher.feed_u16(*workflow.exit().as_inner());
-    hasher.feed_len(workflow.terminals().len());
+fn encode_workflow_net(
+    encoder: &mut CanonicalDigestEncoder,
+    workflow: &WorkflowNet<CapabilityId, GuardTag>,
+) {
+    encoder.write_u16(*workflow.entry().as_inner());
+    encoder.write_u16(*workflow.exit().as_inner());
+    encoder.write_len(workflow.terminals().len());
     for place in workflow.terminals() {
-        hasher.feed_u16(*place.as_inner());
+        encoder.write_u16(*place.as_inner());
     }
-    hasher.feed_len(workflow.net().places().len());
+    encoder.write_len(workflow.net().places().len());
     for place in workflow.net().places() {
-        hasher.feed_u16(*place.as_inner());
+        encoder.write_u16(*place.as_inner());
     }
-    hasher.feed_len(workflow.net().transitions().len());
+    encoder.write_len(workflow.net().transitions().len());
     for transition in workflow.net().transitions() {
-        hasher.feed_u16(*transition.id().as_inner());
-        hasher.feed_len(transition.inputs().len());
+        encoder.write_u16(*transition.id().as_inner());
+        encoder.write_len(transition.inputs().len());
         for port in transition.inputs() {
-            hasher.feed_u16(*port.place().as_inner());
+            encoder.write_u16(*port.place().as_inner());
             let kind_tag = match port.kind() {
                 PortKind::Dependency => 0u8,
                 PortKind::Control => 1u8,
             };
-            hasher.feed_u8(kind_tag);
+            encoder.write_u8(kind_tag);
             match port.guard() {
-                None => hasher.feed_u8(0),
+                None => encoder.write_u8(0),
                 Some(tag) => {
-                    hasher.feed_u8(1);
-                    hasher.feed_u16(*tag.as_inner());
+                    encoder.write_u8(1);
+                    encoder.write_u16(*tag.as_inner());
                 }
             }
         }
-        hasher.feed_len(transition.outputs().len());
+        encoder.write_len(transition.outputs().len());
         for place in transition.outputs() {
-            hasher.feed_u16(*place.as_inner());
+            encoder.write_u16(*place.as_inner());
         }
         match transition.body() {
             TransitionBody::Atomic(cap) => {
-                hasher.feed_u8(0);
-                hasher.feed_u16(cap.as_u16());
+                encoder.write_u8(0);
+                encoder.write_u16(cap.as_u16());
             }
             TransitionBody::Composite(child) => {
-                hasher.feed_u8(1);
-                hash_workflow_net(hasher, child);
+                encoder.write_u8(1);
+                encode_workflow_net(encoder, child);
             }
         }
     }
 }
 
-fn derive_session_binding<Item: Hash>(
+fn derive_session_binding<Item: ContextItemBytes>(
     view: ExecutionView<'_>,
     contexts: &ContextStore<Item>,
 ) -> Option<SessionBinding> {
@@ -2569,21 +2632,21 @@ fn derive_session_binding<Item: Hash>(
         } = accepted.payload()
         {
             let initial_context = contexts.get(*initial_context_id)?;
-            let mut hasher = Fnv1a128Hasher::new();
-            hasher.feed_bytes(b"symbiote:session-binding:v1");
-            hasher.feed_u16(*accepted.id().producer());
-            hasher.feed_u64(*accepted.id().seq());
-            hasher.feed_u64(session.as_u64());
-            hasher.feed_u16(*entry_outcome.as_inner());
-            hasher.feed_u64(*initial_context_id.as_inner());
-            hasher.feed_len(initial_context.items().len());
+            let mut encoder = CanonicalDigestEncoder::new();
+            encoder.write_bytes(b"symbiote:session-binding:v2");
+            encoder.write_u16(*accepted.id().producer());
+            encoder.write_u64(*accepted.id().seq());
+            encoder.write_u64(session.as_u64());
+            encoder.write_u16(*entry_outcome.as_inner());
+            encoder.write_u64(*initial_context_id.as_inner());
+            encoder.write_len(initial_context.items().len());
             for (idx, item) in initial_context.items().iter().enumerate() {
-                hasher.feed_len(idx);
-                item.hash(&mut hasher);
-                hasher.feed_u8(0xff);
+                encoder.write_len(idx);
+                encoder.write_context_item(item);
+                encoder.write_u8(0xff);
             }
-            hash_workflow_net(&mut hasher, workflow);
-            let base_digest = hasher.finish_digest();
+            encode_workflow_net(&mut encoder, workflow);
+            let base_digest = encoder.finish_session_origin_digest();
             let digest = match run_salt {
                 Some(salt) => base_digest.with_run_salt(*salt),
                 None => base_digest,

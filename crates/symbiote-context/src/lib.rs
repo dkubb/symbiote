@@ -211,20 +211,34 @@ impl<Item: Clone> Context<Item> {
     }
 }
 
-/// Payload byte-accounting contract for items stored inside a [`Context`].
+/// Payload byte-accounting and canonical byte-encoding contract for items stored
+/// inside a [`Context`].
 ///
 /// Implementations report the logical raw byte size of one item so both
 /// in-memory and durable stores enforce the exact same
-/// [`MAX_CONTEXT_TOTAL_BYTES`] cap deterministically.
+/// [`MAX_CONTEXT_TOTAL_BYTES`] cap deterministically, and feed a deterministic,
+/// platform-independent canonical byte stream for durable content digests
+/// without depending on Rust's `std::hash::Hash`.
 pub trait ContextItemBytes {
     /// Return the logical raw payload byte count of this context item.
     fn context_item_bytes(&self) -> usize;
+
+    /// Feed a deterministic, platform-independent canonical byte encoding of
+    /// this context item into `sink`.
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8]));
 }
 
 impl ContextItemBytes for str {
     #[inline]
     fn context_item_bytes(&self) -> usize {
         self.len()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        let len = u64::try_from(self.len()).unwrap_or(u64::MAX);
+        sink(&len.to_le_bytes());
+        sink(self.as_bytes());
     }
 }
 
@@ -233,12 +247,24 @@ impl ContextItemBytes for [u8] {
     fn context_item_bytes(&self) -> usize {
         self.len()
     }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        let len = u64::try_from(self.len()).unwrap_or(u64::MAX);
+        sink(&len.to_le_bytes());
+        sink(self);
+    }
 }
 
 impl ContextItemBytes for alloc::string::String {
     #[inline]
     fn context_item_bytes(&self) -> usize {
         self.len()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.as_str().feed_canonical_bytes(sink);
     }
 }
 
@@ -247,6 +273,11 @@ impl ContextItemBytes for Vec<u8> {
     fn context_item_bytes(&self) -> usize {
         self.len()
     }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.as_slice().feed_canonical_bytes(sink);
+    }
 }
 
 impl<T: ContextItemBytes + ?Sized> ContextItemBytes for &T {
@@ -254,12 +285,22 @@ impl<T: ContextItemBytes + ?Sized> ContextItemBytes for &T {
     fn context_item_bytes(&self) -> usize {
         (**self).context_item_bytes()
     }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        (**self).feed_canonical_bytes(sink);
+    }
 }
 
 impl<T: ContextItemBytes + ?Sized> ContextItemBytes for alloc::boxed::Box<T> {
     #[inline]
     fn context_item_bytes(&self) -> usize {
         (**self).context_item_bytes()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        (**self).feed_canonical_bytes(sink);
     }
 }
 
@@ -270,6 +311,11 @@ impl<T: ContextItemBytes + alloc::borrow::ToOwned + ?Sized> ContextItemBytes
     fn context_item_bytes(&self) -> usize {
         (**self).context_item_bytes()
     }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        (**self).feed_canonical_bytes(sink);
+    }
 }
 
 impl<T: ContextItemBytes> ContextItemBytes for Option<T> {
@@ -277,9 +323,20 @@ impl<T: ContextItemBytes> ContextItemBytes for Option<T> {
     fn context_item_bytes(&self) -> usize {
         self.as_ref().map_or(0, ContextItemBytes::context_item_bytes)
     }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        match self {
+            None => sink(&[0u8]),
+            Some(value) => {
+                sink(&[1u8]);
+                value.feed_canonical_bytes(sink);
+            }
+        }
+    }
 }
 
-macro_rules! impl_fixed_size_context_item_bytes {
+macro_rules! impl_le_int_context_item_bytes {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl ContextItemBytes for $ty {
@@ -287,28 +344,75 @@ macro_rules! impl_fixed_size_context_item_bytes {
                 fn context_item_bytes(&self) -> usize {
                     core::mem::size_of::<Self>()
                 }
+
+                #[inline]
+                fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                    sink(&self.to_le_bytes());
+                }
             }
         )+
     };
 }
 
-impl_fixed_size_context_item_bytes!(
-    u8,
-    u16,
-    u32,
-    u64,
-    u128,
-    usize,
-    i8,
-    i16,
-    i32,
-    i64,
-    i128,
-    isize,
-    bool,
-    char,
-    ()
-);
+impl_le_int_context_item_bytes!(u8, u16, u32, u64, u128, i8, i16, i32, i64, i128);
+
+impl ContextItemBytes for usize {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&u64::try_from(*self).unwrap_or(u64::MAX).to_le_bytes());
+    }
+}
+
+impl ContextItemBytes for isize {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&i64::try_from(*self).unwrap_or(i64::MAX).to_le_bytes());
+    }
+}
+
+impl ContextItemBytes for bool {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&[u8::from(*self)]);
+    }
+}
+
+impl ContextItemBytes for char {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&u32::from(*self).to_le_bytes());
+    }
+}
+
+impl ContextItemBytes for () {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn feed_canonical_bytes(&self, _sink: &mut dyn FnMut(&[u8])) {}
+}
 
 verin::verus! {
     /// Checks store entry capacity before admitting one new distinct entry,

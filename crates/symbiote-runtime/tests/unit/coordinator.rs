@@ -4743,6 +4743,10 @@ pub(in crate::coordinator) mod coordinator {
             fn context_item_bytes(&self) -> usize {
                 core::mem::size_of::<u32>()
             }
+
+            fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                self.value.feed_canonical_bytes(sink);
+            }
         }
 
         #[derive(Debug, Default)]
@@ -5418,13 +5422,200 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
-        #[test]
-        fn fnv1a128_hasher_finish_returns_low_64_bits_of_digest() {
-            use core::hash::Hasher;
+        fn ref_fnv1a_128(bytes: &[u8]) -> u128 {
+            let mut state: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+            for &b in bytes {
+                state ^= u128::from(b);
+                state = state.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+            }
+            state
+        }
 
-            let mut hasher = crate::coordinator::Fnv1a128Hasher::new();
-            hasher.write(b"symbiote-session");
-            assert_eq!(hasher.finish(), hasher.finish_digest().low());
+        #[test]
+        fn canonical_digest_encoder_and_feed_match_reference_fnv1a128_bytes() {
+            use symbiote_kernel::{FailureKind, RetrySafetyEvidence, RetryWitnessId};
+
+            use crate::CanonicalDigestEncoder;
+
+            let mut enc = CanonicalDigestEncoder::default();
+            enc.write_bytes(b"hdr");
+            enc.write_u8(0x2a);
+            enc.write_u16(0x1234);
+            enc.write_u64(0x0102_0304_0506_0708);
+            enc.write_len(3);
+            enc.write_len_prefixed_bytes(b"ab");
+            enc.write_str("xy");
+
+            let mut expected_bytes = Vec::new();
+            expected_bytes.extend_from_slice(b"hdr");
+            expected_bytes.push(0x2a);
+            expected_bytes.extend_from_slice(&0x1234u16.to_le_bytes());
+            expected_bytes.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+            expected_bytes.extend_from_slice(&3u64.to_le_bytes());
+            expected_bytes.extend_from_slice(&2u64.to_le_bytes());
+            expected_bytes.extend_from_slice(b"ab");
+            expected_bytes.extend_from_slice(&2u64.to_le_bytes());
+            expected_bytes.extend_from_slice(b"xy");
+            assert_eq!(enc.finish_u128(), ref_fnv1a_128(&expected_bytes));
+
+            let mut feed_enc = CanonicalDigestEncoder::new();
+            feed_enc.write_context_item("alpha");
+            feed_enc.write_context_item(&"beta".to_owned());
+            feed_enc.write_context_item(b"raw".as_slice());
+            feed_enc.write_context_item(&b"vec".to_vec());
+            feed_enc.write_context_item(&"ref-str");
+            feed_enc.write_context_item(&7u8);
+            feed_enc.write_context_item(&513u16);
+            feed_enc.write_context_item(&99_001u64);
+            feed_enc.write_retry_safety_evidence(RetrySafetyEvidence::typed_semantics(
+                RetryWitnessId::const_new::<11>(),
+            ));
+            feed_enc.write_retry_safety_evidence(RetrySafetyEvidence::explicit_policy(
+                RetryWitnessId::const_new::<22>(),
+            ));
+            for kind in [
+                FailureKind::CapabilityError,
+                FailureKind::ValidationRejected,
+                FailureKind::TimedOut,
+                FailureKind::Cancelled,
+            ] {
+                feed_enc.write_failure_kind(kind);
+            }
+
+            let mut feed_bytes = Vec::new();
+            feed_bytes.extend_from_slice(&5u64.to_le_bytes());
+            feed_bytes.extend_from_slice(b"alpha");
+            feed_bytes.extend_from_slice(&4u64.to_le_bytes());
+            feed_bytes.extend_from_slice(b"beta");
+            feed_bytes.extend_from_slice(&3u64.to_le_bytes());
+            feed_bytes.extend_from_slice(b"raw");
+            feed_bytes.extend_from_slice(&3u64.to_le_bytes());
+            feed_bytes.extend_from_slice(b"vec");
+            feed_bytes.extend_from_slice(&7u64.to_le_bytes());
+            feed_bytes.extend_from_slice(b"ref-str");
+            feed_bytes.push(7u8);
+            feed_bytes.extend_from_slice(&513u16.to_le_bytes());
+            feed_bytes.extend_from_slice(&99_001u64.to_le_bytes());
+            feed_bytes.push(0u8);
+            feed_bytes.extend_from_slice(&11u64.to_le_bytes());
+            feed_bytes.push(1u8);
+            feed_bytes.extend_from_slice(&22u64.to_le_bytes());
+            feed_bytes.extend_from_slice(&[0u8, 1u8, 2u8, 3u8]);
+            assert_eq!(feed_enc.finish_u128(), ref_fnv1a_128(&feed_bytes));
+        }
+
+        fn expected_succeeded_report_prefix() -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"symbiote:worker-report:v2");
+            bytes.push(6u8);
+            bytes.extend_from_slice(&7u64.to_le_bytes());
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(&2u64.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&6u64.to_le_bytes());
+            bytes.extend_from_slice(b"step-a");
+            bytes.push(0xff);
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+            bytes.extend_from_slice(&6u64.to_le_bytes());
+            bytes.extend_from_slice(b"step-b");
+            bytes.push(0xff);
+            bytes
+        }
+
+        #[test]
+        fn worker_report_digest_matches_checked_in_golden_vectors() {
+            use symbiote_atlas::{PatternId, PatternVersion, sequence};
+            use symbiote_kernel::{FailureKind, RetrySafetyEvidence, RetryWitnessId};
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let pat = PatternId::try_new("remediation".to_owned()).ok()?;
+
+                let succeeded_inline = WorkerReport::Succeeded {
+                    job: JobId::const_new::<7>(),
+                    outcome: GuardTag::const_new::<2>(),
+                    context_delta: vec!["step-a".to_owned(), "step-b".to_owned()],
+                    expansion: Some(ExpansionProposal::Inline(wf)),
+                };
+                let succeeded_pat_ref = WorkerReport::Succeeded {
+                    job: JobId::const_new::<7>(),
+                    outcome: GuardTag::const_new::<2>(),
+                    context_delta: vec!["step-a".to_owned(), "step-b".to_owned()],
+                    expansion: Some(ExpansionProposal::PatternRef {
+                        id: pat,
+                        version: Some(PatternVersion::const_new::<3>()),
+                    }),
+                };
+                let failed = WorkerReport::<String>::Failed {
+                    job: JobId::const_new::<7>(),
+                    reason: FailureKind::ValidationRejected,
+                };
+                let retry_ev = WorkerReport::<String>::RetryEvidence {
+                    job: JobId::const_new::<7>(),
+                    evidence: RetrySafetyEvidence::explicit_policy(
+                        RetryWitnessId::const_new::<42>(),
+                    ),
+                };
+
+                let mut failed_bytes = b"symbiote:worker-report:v2".to_vec();
+                failed_bytes.push(7u8);
+                failed_bytes.extend_from_slice(&7u64.to_le_bytes());
+                failed_bytes.push(1u8);
+
+                let mut retry_bytes = b"symbiote:worker-report:v2".to_vec();
+                retry_bytes.push(3u8);
+                retry_bytes.extend_from_slice(&7u64.to_le_bytes());
+                retry_bytes.push(1u8);
+                retry_bytes.extend_from_slice(&42u64.to_le_bytes());
+
+                let mut pat_bytes = expected_succeeded_report_prefix();
+                pat_bytes.push(2u8);
+                pat_bytes.extend_from_slice(&11u64.to_le_bytes());
+                pat_bytes.extend_from_slice(b"remediation");
+                pat_bytes.push(1u8);
+                pat_bytes.extend_from_slice(&3u16.to_le_bytes());
+
+                let mut inline_bytes = expected_succeeded_report_prefix();
+                inline_bytes.push(1u8);
+                inline_bytes.extend_from_slice(&1u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&2u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&0u64.to_le_bytes());
+                inline_bytes.extend_from_slice(&2u64.to_le_bytes());
+                inline_bytes.extend_from_slice(&1u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&2u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&1u64.to_le_bytes());
+                inline_bytes.extend_from_slice(&1u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&1u64.to_le_bytes());
+                inline_bytes.extend_from_slice(&1u16.to_le_bytes());
+                inline_bytes.extend_from_slice(&[0u8, 0u8]);
+                inline_bytes.extend_from_slice(&1u64.to_le_bytes());
+                inline_bytes.extend_from_slice(&2u16.to_le_bytes());
+                inline_bytes.push(0u8);
+                inline_bytes.extend_from_slice(&1u16.to_le_bytes());
+
+                let d_inline =
+                    super::super::super::compute_worker_report_digest(&succeeded_inline).as_u128();
+                let d_pat =
+                    super::super::super::compute_worker_report_digest(&succeeded_pat_ref).as_u128();
+                let d_failed = super::super::super::compute_worker_report_digest(&failed).as_u128();
+                let d_retry =
+                    super::super::super::compute_worker_report_digest(&retry_ev).as_u128();
+
+                assert_eq!(d_inline, ref_fnv1a_128(&inline_bytes));
+                assert_eq!(d_pat, ref_fnv1a_128(&pat_bytes));
+                assert_eq!(d_failed, ref_fnv1a_128(&failed_bytes));
+                assert_eq!(d_retry, ref_fnv1a_128(&retry_bytes));
+
+                // Checked-in golden digest locks for canonical stability.
+                assert_eq!(format!("{d_inline:032x}"), "c20ccd3266d54f956a0f247c9cf17986");
+                assert_eq!(format!("{d_pat:032x}"), "00037710d2c3da095e3ed08701990079");
+                assert_eq!(format!("{d_failed:032x}"), "61f168cec1b7f8e9e3b990030e5f210b");
+                assert_eq!(format!("{d_retry:032x}"), "8d320d2ffb6c5f40bb02c81a95068735");
+                assert_ne!(d_inline, d_pat);
+                assert_ne!(d_failed, d_retry);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
@@ -6200,6 +6391,10 @@ pub(in crate::coordinator) mod coordinator {
         impl symbiote_context::ContextItemBytes for CollidingItem {
             fn context_item_bytes(&self) -> usize {
                 4
+            }
+
+            fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                sink(&[0u8]);
             }
         }
 
@@ -9497,6 +9692,11 @@ pub(in crate::coordinator) mod coordinator {
         impl symbiote_context::ContextItemBytes for SizedBytesItem {
             fn context_item_bytes(&self) -> usize {
                 self.bytes
+            }
+
+            fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                self.tag.feed_canonical_bytes(sink);
+                self.bytes.feed_canonical_bytes(sink);
             }
         }
 

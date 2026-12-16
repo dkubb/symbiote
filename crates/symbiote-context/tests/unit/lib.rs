@@ -50,6 +50,10 @@ fn context_item_bytes_and_check_byte_limit_enforce_bound() {
         fn context_item_bytes(&self) -> usize {
             self.0
         }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.0.feed_canonical_bytes(sink);
+        }
     }
 
     let checked = (|| -> Option<()> {
@@ -163,6 +167,10 @@ fn context_store_hash_mixing_spreads_uniform_byte_family_without_spurious_eq() {
     impl ContextItemBytes for EqCountedByte {
         fn context_item_bytes(&self) -> usize {
             1
+        }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.byte.feed_canonical_bytes(sink);
         }
     }
 
@@ -444,6 +452,10 @@ mod check_slices_byte_limit {
         fn context_item_bytes(&self) -> usize {
             self.bytes
         }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.bytes.feed_canonical_bytes(sink);
+        }
     }
 
     #[test]
@@ -514,6 +526,10 @@ mod context {
     impl ContextItemBytes for CountedItem {
         fn context_item_bytes(&self) -> usize {
             self.bytes
+        }
+
+        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+            self.bytes.feed_canonical_bytes(sink);
         }
     }
 
@@ -708,6 +724,10 @@ mod context_store {
             impl ContextItemBytes for FixedHash {
                 fn context_item_bytes(&self) -> usize {
                     1
+                }
+
+                fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                    self.0.feed_canonical_bytes(sink);
                 }
             }
 
@@ -1125,6 +1145,11 @@ impl ContextItemBytes for MeasuredItem {
     fn context_item_bytes(&self) -> usize {
         self.bytes
     }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.tag.feed_canonical_bytes(sink);
+        self.bytes.feed_canonical_bytes(sink);
+    }
 }
 
 fn measured_entries(count: usize) -> Vec<(ContextId, Context<MeasuredItem>)> {
@@ -1142,12 +1167,53 @@ fn measured_entries(count: usize) -> Vec<(ContextId, Context<MeasuredItem>)> {
 }
 
 mod context_item_bytes {
+    use alloc::borrow::Cow;
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+
     use super::ContextItemBytes;
 
+    fn collect_bytes<T: ContextItemBytes + ?Sized>(value: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        value.feed_canonical_bytes(&mut |chunk| out.extend_from_slice(chunk));
+        out
+    }
+
     #[test]
-    fn byte_slice_returns_slice_length() {
+    fn byte_slice_returns_slice_length_and_feeds_canonical_bytes_for_all_builtin_impls() {
         let slice: &[u8] = b"hello";
         assert_eq!(slice.context_item_bytes(), 5);
+        assert_eq!(collect_bytes(slice), [5u64.to_le_bytes().as_slice(), b"hello"].concat());
+        assert_eq!(collect_bytes(&b"hi".to_vec()), [2u64.to_le_bytes().as_slice(), b"hi"].concat());
+        assert_eq!(collect_bytes("ab"), [2u64.to_le_bytes().as_slice(), b"ab"].concat());
+        assert_eq!(
+            collect_bytes(&"ab".to_string()),
+            [2u64.to_le_bytes().as_slice(), b"ab"].concat()
+        );
+        let r: &&str = &"x";
+        assert_eq!(collect_bytes(r), [1u64.to_le_bytes().as_slice(), b"x"].concat());
+        assert_eq!(collect_bytes(&Box::new(7u8)), [7u8]);
+        let cow: Cow<'_, str> = Cow::Borrowed("c");
+        assert_eq!(collect_bytes(&cow), [1u64.to_le_bytes().as_slice(), b"c"].concat());
+        assert_eq!(collect_bytes(&Option::<u8>::None), [0u8]);
+        assert_eq!(collect_bytes(&Some(9u8)), [1u8, 9u8]);
+        assert_eq!(collect_bytes(&1u8), [1u8]);
+        assert_eq!(collect_bytes(&2u16), 2u16.to_le_bytes());
+        assert_eq!(collect_bytes(&3u32), 3u32.to_le_bytes());
+        assert_eq!(collect_bytes(&4u64), 4u64.to_le_bytes());
+        assert_eq!(collect_bytes(&5u128), 5u128.to_le_bytes());
+        assert_eq!(collect_bytes(&(-1i8)), (-1i8).to_le_bytes());
+        assert_eq!(collect_bytes(&(-2i16)), (-2i16).to_le_bytes());
+        assert_eq!(collect_bytes(&(-3i32)), (-3i32).to_le_bytes());
+        assert_eq!(collect_bytes(&(-4i64)), (-4i64).to_le_bytes());
+        assert_eq!(collect_bytes(&(-5i128)), (-5i128).to_le_bytes());
+        assert_eq!(collect_bytes(&6usize), 6u64.to_le_bytes());
+        assert_eq!(collect_bytes(&(-6isize)), (-6i64).to_le_bytes());
+        assert_eq!(collect_bytes(&true), [1u8]);
+        assert_eq!(collect_bytes(&'A'), u32::from('A').to_le_bytes());
+        assert_eq!(collect_bytes(&()), b"");
+        assert_eq!(().context_item_bytes(), 0);
     }
 }
 

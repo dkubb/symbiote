@@ -791,6 +791,10 @@ pub(super) mod execution_state {
                     fn context_item_bytes(&self) -> usize {
                         self.bytes
                     }
+
+                    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                        self.bytes.feed_canonical_bytes(sink);
+                    }
                 }
 
                 let clones = Arc::new(AtomicUsize::new(0));
