@@ -269,7 +269,15 @@ impl FileEventLogStore {
     fn append_with_op(
         &mut self,
         expected_len: usize,
-        write_op: impl FnOnce(&mut File) -> io::Result<()>,
+        mut write_op: impl FnMut(&mut File) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
+        self.append_with_op_dyn(expected_len, &mut write_op)
+    }
+
+    fn append_with_op_dyn(
+        &mut self,
+        expected_len: usize,
+        write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> Result<(), StoreError> {
         match append_with_rollback(
             self.file.as_file_mut(),
@@ -653,7 +661,15 @@ impl<Item> FileContextLog<Item> {
     fn append_with_op(
         &mut self,
         expected_len: usize,
-        write_op: impl FnOnce(&mut File) -> io::Result<()>,
+        mut write_op: impl FnMut(&mut File) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
+        self.append_with_op_dyn(expected_len, &mut write_op)
+    }
+
+    fn append_with_op_dyn(
+        &mut self,
+        expected_len: usize,
+        write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
     ) -> Result<(), StoreError> {
         match append_with_rollback(
             self.file.as_file_mut(),
@@ -1177,13 +1193,19 @@ impl SessionPersistence {
         )
     }
 
-    fn open_session_logs_with_commit_ops<Item, E, G, C, RB, T, S, TR, R, CR>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper coordinates commit/rollback closures and injectable durability ops"
+    )]
+    fn open_session_logs_with_commit_ops_dyn<Item, E, G, C, RB, T>(
         &self,
         guard: G,
         commit: C,
         rollback_commit: RB,
-        mut ops: PairMaterializeOps<S, TR, R>,
-        commit_remove: CR,
+        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+        commit_remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
@@ -1191,12 +1213,14 @@ impl SessionPersistence {
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
         RB: FnOnce(T) -> Result<(), E>,
-        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        TR: FnMut(&mut File, u64) -> io::Result<()>,
-        R: FnMut(&Path) -> io::Result<()>,
-        CR: FnMut(&Path) -> io::Result<()>,
     {
-        let prepared = self.prepare_session_logs_with_ops(guard, &mut ops)?;
+        let prepared = self.prepare_session_logs_with_hook_and_ops_dyn(
+            guard,
+            &mut |_| {},
+            sync_dir,
+            truncate,
+            remove,
+        )?;
         let verify_logs = || prepared.verify_identities();
         let commit_res = match commit(&prepared.canonical_dir, &verify_logs) {
             Ok(committed) => match prepared.verify_identities().map_err(E::from) {
@@ -1221,7 +1245,7 @@ impl SessionPersistence {
                     &prepared.event_path,
                     &prepared.context_path,
                     commit_remove,
-                    &mut ops.sync_dir,
+                    sync_dir,
                 ) {
                     Ok(()) => err,
                     Err(cleanup_err) => E::from(StoreError::Backend(format!(
@@ -1233,24 +1257,60 @@ impl SessionPersistence {
         Ok(prepared.into_stores())
     }
 
+    fn open_session_logs_with_commit_ops<Item, E, G, C, RB, T, S, TR, R, CR>(
+        &self,
+        guard: G,
+        commit: C,
+        rollback_commit: RB,
+        mut ops: PairMaterializeOps<S, TR, R>,
+        mut commit_remove: CR,
+    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+    where
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+        E: From<StoreError> + core::fmt::Display,
+        G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
+        RB: FnOnce(T) -> Result<(), E>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        TR: FnMut(&mut File, u64) -> io::Result<()>,
+        R: FnMut(&Path) -> io::Result<()>,
+        CR: FnMut(&Path) -> io::Result<()>,
+    {
+        self.open_session_logs_with_commit_ops_dyn(
+            guard,
+            commit,
+            rollback_commit,
+            &mut ops.sync_dir,
+            &mut ops.truncate,
+            &mut ops.remove,
+            &mut commit_remove,
+        )
+    }
+
     #[cfg(test)]
     fn open_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
         &self,
         guard: F,
-        before_context_create: B,
+        mut before_context_create: B,
         mut ops: PairMaterializeOps<S, T, R>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        B: FnOnce(&Path),
+        B: FnMut(&Path),
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
-        self.prepare_session_logs_with_hook_and_ops(guard, before_context_create, &mut ops)
-            .map(PreparedSessionLogs::into_stores)
+        self.prepare_session_logs_with_hook_and_ops_dyn(
+            guard,
+            &mut before_context_create,
+            &mut ops.sync_dir,
+            &mut ops.truncate,
+            &mut ops.remove,
+        )
+        .map(PreparedSessionLogs::into_stores)
     }
 
     fn open_session_logs_with_ops<Item, E, F, S, T, R>(
@@ -1266,39 +1326,28 @@ impl SessionPersistence {
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
-        self.prepare_session_logs_with_ops(guard, &mut ops).map(PreparedSessionLogs::into_stores)
+        self.prepare_session_logs_with_hook_and_ops_dyn(
+            guard,
+            &mut |_| {},
+            &mut ops.sync_dir,
+            &mut ops.truncate,
+            &mut ops.remove,
+        )
+        .map(PreparedSessionLogs::into_stores)
     }
 
-    fn prepare_session_logs_with_ops<Item, E, F, S, T, R>(
+    fn prepare_session_logs_with_hook_and_ops_dyn<Item, E, F>(
         &self,
         guard: F,
-        ops: &mut PairMaterializeOps<S, T, R>,
+        before_context_create: &mut dyn FnMut(&Path),
+        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<PreparedSessionLogs<Item>, E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<()>,
-        R: FnMut(&Path) -> io::Result<()>,
-    {
-        self.prepare_session_logs_with_hook_and_ops(guard, |_| {}, ops)
-    }
-
-    fn prepare_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
-        &self,
-        guard: F,
-        before_context_create: B,
-        ops: &mut PairMaterializeOps<S, T, R>,
-    ) -> Result<PreparedSessionLogs<Item>, E>
-    where
-        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
-        E: From<StoreError>,
-        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        B: FnOnce(&Path),
-        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<()>,
-        R: FnMut(&Path) -> io::Result<()>,
     {
         ensure_session_dir(&self.dir).map_err(E::from)?;
         let (canonical_dir, dir_anchor) =
@@ -1311,7 +1360,7 @@ impl SessionPersistence {
             &canonical_dir,
             &event_path,
             "open event log",
-            || {},
+            &mut || {},
         )
         .map_err(E::from)?;
         let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
@@ -1319,7 +1368,7 @@ impl SessionPersistence {
             &canonical_dir,
             &context_path,
             "open context log",
-            || {},
+            &mut || {},
         )
         .map_err(E::from)?;
 
@@ -1376,13 +1425,15 @@ impl SessionPersistence {
                 .is_torn()
                 .then_some(replayed_contexts.committed_len),
         };
-        let pair = LockedFile::materialize_and_repair_pair_with_ops(
+        let pair = LockedFile::materialize_and_repair_pair_with_ops_dyn(
             &spec,
             &dir_anchor,
             event_existing,
             context_existing,
             before_context_create,
-            ops,
+            sync_dir,
+            truncate,
+            remove,
         )
         .map_err(E::from)?;
 

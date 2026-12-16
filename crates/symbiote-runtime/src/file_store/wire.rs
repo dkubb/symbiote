@@ -165,8 +165,8 @@ pub(super) enum BoundedLine {
     IncompleteTrailing,
 }
 
-pub(super) fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
+pub(super) fn read_bounded_line(
+    reader: &mut dyn BufRead,
     path: &Path,
     max_line_bytes: usize,
     line_num: usize,
@@ -210,15 +210,29 @@ pub(super) struct EventLogReplayLimits {
 
 #[cfg(test)]
 pub(super) fn parse_event_log_reader<R: BufRead>(
-    reader: R,
+    mut reader: R,
     path: &Path,
     limits: EventLogReplayLimits,
 ) -> Result<ReplayedLog, StoreError> {
-    parse_event_log_reader_with_policy(reader, path, limits, TrailingLinePolicy::FailClosed)
+    parse_event_log_reader_with_policy_dyn(
+        &mut reader,
+        path,
+        limits,
+        TrailingLinePolicy::FailClosed,
+    )
 }
 
 pub(super) fn parse_event_log_reader_with_policy<R: BufRead>(
     mut reader: R,
+    path: &Path,
+    limits: EventLogReplayLimits,
+    trailing_policy: TrailingLinePolicy,
+) -> Result<ReplayedLog, StoreError> {
+    parse_event_log_reader_with_policy_dyn(&mut reader, path, limits, trailing_policy)
+}
+
+fn parse_event_log_reader_with_policy_dyn(
+    reader: &mut dyn BufRead,
     path: &Path,
     limits: EventLogReplayLimits,
     trailing_policy: TrailingLinePolicy,
@@ -228,7 +242,7 @@ pub(super) fn parse_event_log_reader_with_policy<R: BufRead>(
 
     loop {
         let line = match read_bounded_line(
-            &mut reader,
+            reader,
             path,
             limits.line_bytes,
             line_num + 1,
@@ -388,11 +402,11 @@ pub(super) fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result
     Ok(())
 }
 
-pub(super) fn encode_jsonl_line<T: serde::Serialize>(
-    value: &T,
+fn finalize_jsonl_line(
+    encoded: Result<Vec<u8>, serde_json::Error>,
     max_line_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec(value).map_err(|err| {
+    let mut bytes = encoded.map_err(|err| {
         StoreError::InvalidRecord(format!("failed to serialize event log line: {err}"))
     })?;
     bytes.push(b'\n');
@@ -401,6 +415,13 @@ pub(super) fn encode_jsonl_line<T: serde::Serialize>(
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
+}
+
+pub(super) fn encode_jsonl_line<T: serde::Serialize>(
+    value: &T,
+    max_line_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    finalize_jsonl_line(serde_json::to_vec(value), max_line_bytes)
 }
 
 pub(super) fn encode_rejected_line_bounded(
@@ -666,6 +687,26 @@ pub(super) fn parse_context_log_reader_with_policy<
     max_lines: usize,
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedContextLog<Item>, StoreError> {
+    parse_context_log_reader_with_policy_dyn(
+        &mut reader,
+        path,
+        max_line_bytes,
+        max_entries,
+        max_lines,
+        trailing_policy,
+    )
+}
+
+fn parse_context_log_reader_with_policy_dyn<
+    Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+>(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    max_line_bytes: usize,
+    max_entries: usize,
+    max_lines: usize,
+    trailing_policy: TrailingLinePolicy,
+) -> Result<ReplayedContextLog<Item>, StoreError> {
     let mut entries = Vec::new();
     let mut watermark: Option<Option<ContextId>> = None;
     let mut committed_len = 0u64;
@@ -673,20 +714,15 @@ pub(super) fn parse_context_log_reader_with_policy<
     let mut tail_health = LogTailHealth::Clean;
 
     loop {
-        let line = match read_bounded_line(
-            &mut reader,
-            path,
-            max_line_bytes,
-            line_num + 1,
-            trailing_policy,
-        )? {
-            BoundedLine::Eof => break,
-            BoundedLine::IncompleteTrailing => {
-                tail_health = LogTailHealth::TornTrailingLine;
-                break;
-            }
-            BoundedLine::Complete(line) => line,
-        };
+        let line =
+            match read_bounded_line(reader, path, max_line_bytes, line_num + 1, trailing_policy)? {
+                BoundedLine::Eof => break,
+                BoundedLine::IncompleteTrailing => {
+                    tail_health = LogTailHealth::TornTrailingLine;
+                    break;
+                }
+                BoundedLine::Complete(line) => line,
+            };
         if line_num >= max_lines {
             return Err(StoreError::Backend(format!(
                 "context log `{}` line count exceeds maximum {max_lines}",

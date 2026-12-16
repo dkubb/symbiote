@@ -104,11 +104,11 @@ pub fn load_context_store<Item: serde::de::DeserializeOwned + Eq + Hash + Contex
     load_context_store_with_limit(path.as_ref(), MAX_CONTEXTS_FILE_BYTES)
 }
 
-pub(super) fn encode_context_snapshot<T: serde::Serialize>(
-    snapshot: &T,
+fn finalize_context_snapshot_bytes(
+    encoded: Result<Vec<u8>, serde_json::Error>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let bytes = serde_json::to_vec(snapshot).map_err(|err| {
+    let bytes = encoded.map_err(|err| {
         StoreError::InvalidRecord(format!("failed to serialize context store: {err}"))
     })?;
     if bytes.len() > max_bytes {
@@ -116,6 +116,13 @@ pub(super) fn encode_context_snapshot<T: serde::Serialize>(
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
+}
+
+pub(super) fn encode_context_snapshot<T: serde::Serialize>(
+    snapshot: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    finalize_context_snapshot_bytes(serde_json::to_vec(snapshot), max_bytes)
 }
 
 pub(super) fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
@@ -141,11 +148,12 @@ pub(super) fn write_sync_and_rename(
     target_path: &Path,
     bytes: &[u8],
 ) -> Result<(), StoreError> {
-    write_sync_and_rename_with_remove(tmp_file, tmp_path, target_path, bytes, remove_path)
+    write_sync_and_rename_with_remove_dyn(tmp_file, tmp_path, target_path, bytes, &mut remove_path)
 }
 
+#[cfg(test)]
 pub(super) fn write_sync_and_rename_with_remove<R>(
-    mut tmp_file: File,
+    tmp_file: File,
     tmp_path: &Path,
     target_path: &Path,
     bytes: &[u8],
@@ -154,6 +162,16 @@ pub(super) fn write_sync_and_rename_with_remove<R>(
 where
     R: FnMut(&Path) -> io::Result<()>,
 {
+    write_sync_and_rename_with_remove_dyn(tmp_file, tmp_path, target_path, bytes, &mut remove_fn)
+}
+
+fn write_sync_and_rename_with_remove_dyn(
+    mut tmp_file: File,
+    tmp_path: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), StoreError> {
     let write_res = tmp_file
         .write_all(bytes)
         .and_then(|()| tmp_file.sync_all())
@@ -161,7 +179,7 @@ where
     drop(tmp_file);
 
     if let Err(err) = write_res {
-        return Err(match remove_file_ignoring_not_found_with(tmp_path, &mut remove_fn) {
+        return Err(match remove_file_ignoring_not_found_with(tmp_path, remove_fn) {
             Ok(()) => err,
             Err(cleanup_err) => attach_cleanup_error(
                 &err,
@@ -174,7 +192,7 @@ where
 
     if let Err(err) = fs::rename(tmp_path, target_path) {
         let primary = io_backend_error("atomically rename context store", target_path, &err);
-        return Err(match remove_file_ignoring_not_found_with(tmp_path, &mut remove_fn) {
+        return Err(match remove_file_ignoring_not_found_with(tmp_path, remove_fn) {
             Ok(()) => primary,
             Err(cleanup_err) => attach_cleanup_error(
                 &primary,

@@ -64,7 +64,7 @@ pub(super) fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool,
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
 )]
-pub(super) fn finalize_published_locked_file_with<R, S>(
+pub(super) fn finalize_published_locked_file_with(
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
@@ -72,13 +72,9 @@ pub(super) fn finalize_published_locked_file_with<R, S>(
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
     op: &str,
-    remove_fn: &mut R,
-    sync_dir_fn: &mut S,
-) -> Result<LockedFile, StoreError>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+) -> Result<LockedFile, StoreError> {
     if let Err(err) = dir_check {
         return Err(rollback_published_log_error(
             dir_anchor,
@@ -115,7 +111,7 @@ where
     clippy::too_many_arguments,
     reason = "matches Unix helper signature for cross-platform callers"
 )]
-pub(super) fn finalize_published_locked_file_with<R, S>(
+pub(super) fn finalize_published_locked_file_with(
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
@@ -123,13 +119,9 @@ pub(super) fn finalize_published_locked_file_with<R, S>(
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
     _op: &str,
-    remove_fn: &mut R,
-    sync_dir_fn: &mut S,
-) -> Result<LockedFile, StoreError>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+) -> Result<LockedFile, StoreError> {
     if let Err(err) = dir_check {
         return Err(rollback_published_log_error(
             dir_anchor,
@@ -222,15 +214,11 @@ pub(super) struct DirAnchor {
 
 #[cfg(unix)]
 impl DirAnchor {
-    pub(super) fn open_with<'a, O, M>(
+    fn open_with_dyn<'a>(
         dir: &'a Path,
-        open_fn: O,
-        meta_fn: M,
-    ) -> Result<Self, StoreError>
-    where
-        O: FnOnce(&'a Path) -> io::Result<File>,
-        M: FnOnce(&File) -> io::Result<fs::Metadata>,
-    {
+        open_fn: &mut dyn FnMut(&'a Path) -> io::Result<File>,
+        meta_fn: &mut dyn FnMut(&File) -> io::Result<fs::Metadata>,
+    ) -> Result<Self, StoreError> {
         use std::os::unix::fs::MetadataExt as _;
 
         let handle =
@@ -240,8 +228,21 @@ impl DirAnchor {
         Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
     }
 
+    #[cfg(test)]
+    pub(super) fn open_with<'a, O, M>(
+        dir: &'a Path,
+        mut open_fn: O,
+        mut meta_fn: M,
+    ) -> Result<Self, StoreError>
+    where
+        O: FnMut(&'a Path) -> io::Result<File>,
+        M: FnMut(&File) -> io::Result<fs::Metadata>,
+    {
+        Self::open_with_dyn(dir, &mut open_fn, &mut meta_fn)
+    }
+
     pub(super) fn open(dir: &Path) -> Result<Self, StoreError> {
-        Self::open_with(dir, File::open, File::metadata)
+        Self::open_with_dyn(dir, &mut |p| File::open(p), &mut File::metadata)
     }
 
     pub(super) fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
@@ -251,15 +252,24 @@ impl DirAnchor {
         )
     }
 
-    pub(super) fn sync_all_with<F>(&self, dir: &Path, sync_fn: F) -> Result<(), StoreError>
-    where
-        F: FnOnce(&File) -> io::Result<()>,
-    {
+    fn sync_all_with_dyn(
+        &self,
+        dir: &Path,
+        sync_fn: &mut dyn FnMut(&File) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
         sync_fn(&self.handle).map_err(|err| io_backend_error("sync directory", dir, &err))
     }
 
+    #[cfg(test)]
+    pub(super) fn sync_all_with<F>(&self, dir: &Path, mut sync_fn: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&File) -> io::Result<()>,
+    {
+        self.sync_all_with_dyn(dir, &mut sync_fn)
+    }
+
     pub(super) fn sync_all(&self, dir: &Path) -> Result<(), StoreError> {
-        self.sync_all_with(dir, File::sync_all)
+        self.sync_all_with_dyn(dir, &mut File::sync_all)
     }
 }
 
