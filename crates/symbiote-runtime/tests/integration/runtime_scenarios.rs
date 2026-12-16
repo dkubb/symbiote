@@ -6785,6 +6785,7 @@ fn verify_rt_30_v1_and_v2_durable_resolution(
     let persistence_v1 = SessionPersistence::open(&v1_dir).ok()?;
     fs::write(persistence_v1.event_log_path(), EVENT_LOG_V1_PROV).ok()?;
     let mut artifact_store_v1 = persistence_v1.open_artifact_store().ok()?;
+    let stored_v1_instr = artifact_store_v1.put(b"foobar").ok()?;
     let stored_v1_digest = artifact_store_v1.put(PRODUCER_V1.as_bytes()).ok()?;
 
     let v1_snap = persistence_v1.load_readonly_event_log_snapshot().ok()?;
@@ -6797,6 +6798,12 @@ fn verify_rt_30_v1_and_v2_durable_resolution(
     assert_eq!(
         ProducerDescriptor::load_from(&ro_artifacts_v1, &replayed_v1_digest),
         ProducerDescriptorLookup::Available(expected_v1.clone())
+    );
+    assert_eq!(expected_v1.instruction_digest(), Some(&stored_v1_instr));
+    assert_eq!(expected_v1.prompt_digest(), None);
+    assert_eq!(
+        ro_artifacts_v1.get(&stored_v1_instr),
+        ArtifactLookup::Available(b"foobar".to_vec())
     );
 
     // v2 EventLog with producer_descriptor_id resolves descriptor + instruction + prompt artifacts.
