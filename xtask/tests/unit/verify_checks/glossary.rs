@@ -311,3 +311,80 @@ impl FormatVersion {
 
     Ok(())
 }
+
+#[test]
+fn glossary_parser_and_format_version_edge_cases() -> Result<(), String> {
+    let dir = TempDir::new("glossary-format-version-edges")?;
+
+    // Positional literal initializer (`Self::new(4)`) is supported, while non-call,
+    // non-literal, and overflowing initializers fail closed.
+    dir.write(
+        "spec/GLOSSARY.md",
+        "\
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `FormatVersion` | Noun | `runtime` | A discriminator (`0..=4`: `0`, `4`). | `schema_ver` |
+",
+    )?;
+    dir.write(
+        "crates/symbiote-runtime/src/domain.rs",
+        "impl FormatVersion { pub const CURRENT: Self = Self::new(4); }\n",
+    )?;
+    assert_eq!(super::super::glossary::check_glossary_format_version_parity(&dir.path), Ok(()));
+
+    for bad_domain in [
+        "impl FormatVersion { pub const CURRENT: Self = OTHER; }\n",
+        "impl FormatVersion { pub const CURRENT: Self = Self::new(OTHER); }\n",
+        "impl FormatVersion { pub const CURRENT: Self = Self::const_new::<99999>(); }\n",
+        "impl FormatVersion { pub const CURRENT: Self = Self::new(99999); }\n",
+        "impl FormatVersion { pub const CURRENT: Self = Self::new(1, 2); }\n",
+    ] {
+        dir.write("crates/symbiote-runtime/src/domain.rs", bad_domain)?;
+        assert!(
+            super::super::glossary::check_glossary_format_version_parity(&dir.path).is_err(),
+            "expected error for `{bad_domain}`"
+        );
+    }
+
+    // Malformed glossary table (< 5 columns) fails closed in both parity and synonym parsers.
+    dir.write(
+        "crates/symbiote-runtime/src/domain.rs",
+        "impl FormatVersion { pub const CURRENT: Self = Self::const_new::<4>(); }\n",
+    )?;
+    dir.write(
+        "spec/GLOSSARY.md",
+        "\
+| pre | header |
+| Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- | --- |
+| `FormatVersion` | Noun | `runtime` |
+",
+    )?;
+    assert!(super::super::glossary::check_glossary_format_version_parity(&dir.path).is_err());
+
+    // Malformed rows in `parse_glossary_forbidden_synonyms` fail closed across all error arms.
+    for bad_md in [
+        "| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+        "| Term | Role | Scope | Definition | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `Short` | Noun |\n",
+        "| Term | Role | Scope | Definition | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `` | Noun | `core` | Empty term. | `x` |\n",
+        "no table at all\n",
+    ] {
+        assert!(
+            parse_glossary_forbidden_synonyms(bad_md).is_err(),
+            "expected error for `{bad_md}`"
+        );
+    }
+
+    // Empty backtick token is skipped cleanly when parsing valid rows.
+    let parsed = parse_glossary_forbidden_synonyms(
+        "| Term | Role | Scope | Definition | Forbidden Synonyms |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | `EventLog` | Noun | `core` | History. | ``, `ledger`, `ledger` |\n",
+    )?;
+    assert_eq!(
+        parsed.get(&GlossaryScope::Core).and_then(|m| m.get("ledger")).map(Vec::as_slice),
+        Some(&["EventLog".to_owned()][..])
+    );
+
+    Ok(())
+}

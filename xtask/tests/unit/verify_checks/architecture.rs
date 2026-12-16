@@ -415,3 +415,34 @@ rt_alias = { package = \"symbiote-rt\", path = \"../symbiote-rt\" }
 
     Ok(())
 }
+
+#[test]
+fn crate_tier_dependencies_validates_real_repo_and_rejects_malformed_manifests()
+-> Result<(), String> {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or("failed to resolve repo root")?;
+    assert_eq!(super::check_crate_tier_dependencies(&repo_root), Ok(()));
+
+    let dir = TempDir::new("tier-malformed-manifests")?;
+    dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/bad\"]\n")?;
+
+    // Missing member manifest fails closed.
+    assert!(super::check_crate_tier_dependencies_with(&dir.path, &[], &[]).is_err());
+
+    for bad_manifest in [
+        "not valid toml = = =",
+        "[package]\n",
+        "[package]\nname = \"BAD NAME\"\n",
+        "[package]\nname = \"symbiote-bad\"\n[package.metadata.symbiote]\ntier = \"one\"\n",
+    ] {
+        dir.write("crates/bad/Cargo.toml", bad_manifest)?;
+        assert!(
+            super::check_crate_tier_dependencies_with(&dir.path, &[], &[]).is_err(),
+            "expected failure for `{bad_manifest}`"
+        );
+    }
+
+    Ok(())
+}
