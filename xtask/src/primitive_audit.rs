@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -279,12 +280,12 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
     };
 
     let raw_line_num = line_raw
-        .parse::<usize>()
+        .parse::<NonZeroU32>()
         .map_err(|err| format!("invalid line number `{line_raw}` in `{line}`: {err}"))?;
     let line_num = SourceLineNumber::try_new(raw_line_num)
         .map_err(|err| format!("out-of-range line number `{line_raw}` in `{line}`: {err}"))?;
     let raw_col_num = col_raw
-        .parse::<usize>()
+        .parse::<NonZeroU32>()
         .map_err(|err| format!("invalid column number `{col_raw}` in `{line}`: {err}"))?;
     let col_num = SourceColumnNumber::try_new(raw_col_num)
         .map_err(|err| format!("out-of-range column number `{col_raw}` in `{line}`: {err}"))?;

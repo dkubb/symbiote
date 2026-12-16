@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use super::{
     AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain,
     CoverageTotals, CrateEdge, CrateTier, DepSection, FullGitSha, GherkinStepKeyword, GitOid,
@@ -287,10 +289,20 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
     }
     assert!(NonEmptyProvenanceField::try_new("   ".to_owned()).is_err());
 
-    assert!(SourceLineNumber::try_new(0).is_err());
-    assert!(SourceLineNumber::try_new(1).is_ok());
-    assert!(SourceColumnNumber::try_new(0).is_err());
-    assert!(SourceColumnNumber::try_new(1).is_ok());
+    let one = NonZeroU32::MIN;
+    let line = SourceLineNumber::try_new(one).map_err(|e| e.to_string())?;
+    assert_eq!(line.as_u32(), 1);
+    assert_eq!(line.as_usize(), 1);
+    assert_eq!(std::mem::size_of::<Option<SourceLineNumber>>(), std::mem::size_of::<u32>());
+    let over_line = NonZeroU32::new(10_000_001).ok_or("nonzero literal")?;
+    assert!(SourceLineNumber::try_new(over_line).is_err());
+
+    let col = SourceColumnNumber::try_new(one).map_err(|e| e.to_string())?;
+    assert_eq!(col.as_u32(), 1);
+    assert_eq!(col.as_usize(), 1);
+    assert_eq!(std::mem::size_of::<Option<SourceColumnNumber>>(), std::mem::size_of::<u32>());
+    let over_col = NonZeroU32::new(1_000_001).ok_or("nonzero literal")?;
+    assert!(SourceColumnNumber::try_new(over_col).is_err());
     assert!(AuditRuleId::try_new("pub-struct-bare-int-field".to_owned()).is_ok());
     assert!(AuditRuleId::try_new(String::new()).is_err());
     assert!(AuditRuleId::try_new("bad rule".to_owned()).is_err());

@@ -1,9 +1,10 @@
 //! Verus-verified `verin` domain types, closed sets, and models for `xtask`.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{View, int, use_type_invariant};
+use vstd::prelude::{Seq, View, int, use_type_invariant};
 
 /// Closed four-axis LLVM-cov coverage metric taxonomy.
 #[verin::closed_set]
@@ -408,24 +409,27 @@ pub enum ProvenanceKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NonEmptyProvenanceField(String);
 
-impl NonEmptyProvenanceField {
-    /// Return `true` when this field is a forbidden placeholder (`tbd`, `todo`, `none`, `n/a`).
-    #[must_use]
-    pub fn is_placeholder(&self) -> bool {
-        let normalized = self.as_str().trim_matches(['`', '.', ' ']).to_ascii_lowercase();
-        matches!(normalized.as_str(), "tbd" | "todo" | "none" | "n/a")
-    }
-}
-
-/// One-based source line number (`1..=10_000_000`).
+/// One-based source line number (`1..=10_000_000`) backed by [`NonZeroU32`].
+///
+/// Zero is unrepresentable in layout and `Option<SourceLineNumber>` uses niche
+/// optimization (`size_of::<Option<SourceLineNumber>>() == size_of::<u32>()`).
 #[verin::domain(1..=10_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceLineNumber(usize);
+pub struct SourceLineNumber(NonZeroU32);
 
-/// One-based source column number (`1..=1_000_000`).
+const _: () =
+    assert!(std::mem::size_of::<Option<SourceLineNumber>>() == std::mem::size_of::<u32>());
+
+/// One-based source column number (`1..=1_000_000`) backed by [`NonZeroU32`].
+///
+/// Zero is unrepresentable in layout and `Option<SourceColumnNumber>` uses niche
+/// optimization (`size_of::<Option<SourceColumnNumber>>() == size_of::<u32>()`).
 #[verin::domain(1..=1_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceColumnNumber(usize);
+pub struct SourceColumnNumber(NonZeroU32);
+
+const _: () =
+    assert!(std::mem::size_of::<Option<SourceColumnNumber>>() == std::mem::size_of::<u32>());
 
 /// Validated `ast-grep` diagnostic rule identifier (`1..=128` ASCII alphanumeric, `-`, or `_`).
 #[verin::domain(bytes(1..=128), each_char(ascii_alphanumeric | '-' | '_'))]
@@ -1038,6 +1042,193 @@ verin::verus! {
                 i += 1;
             }
             true
+        }
+    }
+
+    impl NonEmptyProvenanceField {
+        /// Specification helper: `true` for punctuation/space bytes trimmed around placeholder tokens.
+        pub open spec fn spec_is_trim_byte(b: u8) -> bool {
+            b == b'`' || b == b'.' || b == b' '
+        }
+
+        /// Specification helper: ASCII lowercase fold for a single byte.
+        pub open spec fn spec_ascii_lower(b: u8) -> u8 {
+            if b'A' <= b && b <= b'Z' {
+                (b + 32) as u8
+            } else {
+                b
+            }
+        }
+
+        /// Specification helper: first index at or after `lo` that is not a trim byte.
+        pub open spec fn spec_trim_start(bytes: Seq<u8>, lo: int) -> int
+            decreases bytes.len() - lo,
+        {
+            if 0 <= lo && lo < bytes.len() && Self::spec_is_trim_byte(bytes[lo]) {
+                Self::spec_trim_start(bytes, lo + 1)
+            } else {
+                lo
+            }
+        }
+
+        /// Specification helper: exclusive end index at or before `hi` after trimming trailing trim bytes.
+        pub open spec fn spec_trim_end(bytes: Seq<u8>, start: int, hi: int) -> int
+            decreases hi - start,
+        {
+            if start < hi && hi <= bytes.len() && Self::spec_is_trim_byte(bytes[hi - 1]) {
+                Self::spec_trim_end(bytes, start, hi - 1)
+            } else {
+                hi
+            }
+        }
+
+        /// Specification helper: `true` when `bytes[start..end]` case-insensitively matches
+        /// one of the forbidden placeholder words (`tbd`, `todo`, `none`, `n/a`).
+        pub open spec fn spec_is_placeholder_slice(bytes: Seq<u8>, start: int, end: int) -> bool {
+            let len = end - start;
+            if len == 3 && 0 <= start && end <= bytes.len() {
+                let b0 = Self::spec_ascii_lower(bytes[start]);
+                let b1 = Self::spec_ascii_lower(bytes[start + 1]);
+                let b2 = Self::spec_ascii_lower(bytes[start + 2]);
+                (b0 == b't' && b1 == b'b' && b2 == b'd')
+                    || (b0 == b'n' && b1 == b'/' && b2 == b'a')
+            } else if len == 4 && 0 <= start && end <= bytes.len() {
+                let b0 = Self::spec_ascii_lower(bytes[start]);
+                let b1 = Self::spec_ascii_lower(bytes[start + 1]);
+                let b2 = Self::spec_ascii_lower(bytes[start + 2]);
+                let b3 = Self::spec_ascii_lower(bytes[start + 3]);
+                (b0 == b't' && b1 == b'o' && b2 == b'd' && b3 == b'o')
+                    || (b0 == b'n' && b1 == b'o' && b2 == b'n' && b3 == b'e')
+            } else {
+                false
+            }
+        }
+
+        /// Specification predicate: `true` when this provenance field is a forbidden placeholder
+        /// (`tbd`, `todo`, `none`, `n/a`) after trimming `` ` ``, `.`, and ASCII spaces.
+        pub open spec fn spec_is_placeholder(self) -> bool {
+            let start = Self::spec_trim_start(self@, 0);
+            let end = Self::spec_trim_end(self@, start, self@.len() as int);
+            Self::spec_is_placeholder_slice(self@, start, end)
+        }
+
+        #[inline]
+        const fn is_trim_byte(b: u8) -> (out: bool)
+            ensures
+                out == Self::spec_is_trim_byte(b),
+        {
+            b == b'`' || b == b'.' || b == b' '
+        }
+
+        #[inline]
+        const fn ascii_lower(b: u8) -> (out: u8)
+            ensures
+                out == Self::spec_ascii_lower(b),
+        {
+            if b'A' <= b && b <= b'Z' {
+                b + 32
+            } else {
+                b
+            }
+        }
+
+        /// Return `true` when this field is a forbidden placeholder (`tbd`, `todo`, `none`, `n/a`).
+        #[must_use]
+        pub fn is_placeholder(&self) -> (out: bool)
+            ensures
+                out == self.spec_is_placeholder(),
+        {
+            let bytes = self.as_str().as_bytes();
+            let total = bytes.len();
+            let mut start: usize = 0;
+            while start < total && Self::is_trim_byte(bytes[start])
+                invariant
+                    bytes@ == self@,
+                    total == bytes.len(),
+                    start <= total,
+                    Self::spec_trim_start(bytes@, start as int) == Self::spec_trim_start(bytes@, 0),
+                decreases total - start,
+            {
+                start += 1;
+            }
+            let mut end: usize = total;
+            while end > start && Self::is_trim_byte(bytes[end - 1])
+                invariant
+                    bytes@ == self@,
+                    total == bytes.len(),
+                    start <= end <= total,
+                    start as int == Self::spec_trim_start(bytes@, 0),
+                    Self::spec_trim_end(bytes@, start as int, end as int)
+                        == Self::spec_trim_end(bytes@, start as int, total as int),
+                decreases end - start,
+            {
+                end -= 1;
+            }
+            let len = end - start;
+            if len == 3 {
+                let b0 = Self::ascii_lower(bytes[start]);
+                let b1 = Self::ascii_lower(bytes[start + 1]);
+                let b2 = Self::ascii_lower(bytes[start + 2]);
+                (b0 == b't' && b1 == b'b' && b2 == b'd')
+                    || (b0 == b'n' && b1 == b'/' && b2 == b'a')
+            } else if len == 4 {
+                let b0 = Self::ascii_lower(bytes[start]);
+                let b1 = Self::ascii_lower(bytes[start + 1]);
+                let b2 = Self::ascii_lower(bytes[start + 2]);
+                let b3 = Self::ascii_lower(bytes[start + 3]);
+                (b0 == b't' && b1 == b'o' && b2 == b'd' && b3 == b'o')
+                    || (b0 == b'n' && b1 == b'o' && b2 == b'n' && b3 == b'e')
+            } else {
+                false
+            }
+        }
+    }
+
+    impl SourceLineNumber {
+        /// Return the underlying one-based source line number (`1..=10_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= 10_000_000,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying one-based source line number as `usize` (`1..=10_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@ as usize,
+                1 <= out && out <= 10_000_000,
+        {
+            self.as_inner().get() as usize
+        }
+    }
+
+    impl SourceColumnNumber {
+        /// Return the underlying one-based source column number (`1..=1_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= 1_000_000,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying one-based source column number as `usize` (`1..=1_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@ as usize,
+                1 <= out && out <= 1_000_000,
+        {
+            self.as_inner().get() as usize
         }
     }
 }

@@ -172,7 +172,7 @@ fn parses_short_report_summarizes_and_enforces_strict_gate() {
     if let Ok(findings) = parsed {
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].file, "apps/symbiote/src/format.rs");
-        assert_eq!(*findings[0].line.as_inner(), 63);
+        assert_eq!(findings[0].line.as_u32(), 63);
         assert_eq!(findings[0].severity, DiagnosticSeverity::Warning);
         assert_eq!(findings[2].file, "crates/symbiote-adapter-llm/src/config.rs");
         assert_eq!(findings[2].severity, DiagnosticSeverity::Error);
@@ -216,8 +216,8 @@ fn parses_short_report_summarizes_and_enforces_strict_gate() {
     if let Ok(findings) = parsed_edge {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "C:\\repo\\crates\\symbiote-kernel\\src\\lib.rs");
-        assert_eq!(*findings[0].line.as_inner(), 10);
-        assert_eq!(*findings[0].column.as_inner(), 5);
+        assert_eq!(findings[0].line.as_u32(), 10);
+        assert_eq!(findings[0].column.as_u32(), 5);
         assert_eq!(findings[0].message, "see other.rs:20:3: error[rule-b]: nested");
     }
 }
