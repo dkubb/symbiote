@@ -84,15 +84,17 @@ fn mint_reaped_group_absent_witness<C: ManagedChildPort>(child: &C) -> Confirmed
 }
 
 fn finalize_and_confirm_group<C: ManagedChildPort>(child: &mut C) -> ProcessStopStatus {
+    let witness = mint_reaped_group_witness(child);
     match child.finalize_containment() {
-        Ok(()) => ProcessStopStatus::ConfirmedStopped(mint_reaped_group_witness(child)),
+        Ok(()) => ProcessStopStatus::ConfirmedStopped(witness),
         Err(_) => ProcessStopStatus::Inconclusive,
     }
 }
 
 fn finalize_and_confirm_absent<C: ManagedChildPort>(child: &mut C) -> ProcessStopStatus {
+    let witness = mint_reaped_group_absent_witness(child);
     match child.finalize_containment() {
-        Ok(()) => ProcessStopStatus::ConfirmedStopped(mint_reaped_group_absent_witness(child)),
+        Ok(()) => ProcessStopStatus::ConfirmedStopped(witness),
         Err(_) => ProcessStopStatus::Inconclusive,
     }
 }
@@ -240,8 +242,8 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         };
         let child = active.child_mut();
         if matches!(reap_state, ChildReapState::FullyReaped(_)) {
-            child.finalize_containment().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
             let witness = mint_reaped_group_witness(child);
+            child.finalize_containment().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
             self.lifecycle = ManagedLifecycle::Confirmed(witness);
             self.streams.clear();
             return Ok(());
@@ -400,10 +402,13 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
         let reap_result = match reap_state {
-            ChildReapState::FullyReaped(already_reaped) => child
-                .finalize_containment()
-                .map(|()| (already_reaped, mint_reaped_group_witness(&child)))
-                .map_err(|err| ProcessError::IoFailed(err.to_string())),
+            ChildReapState::FullyReaped(already_reaped) => {
+                let witness = mint_reaped_group_witness(&child);
+                child
+                    .finalize_containment()
+                    .map(|()| (already_reaped, witness))
+                    .map_err(|err| ProcessError::IoFailed(err.to_string()))
+            }
             ChildReapState::Unreaped
             | ChildReapState::GroupKillSentUnreaped
             | ChildReapState::LeaderReapedUnkilled(_)
@@ -578,10 +583,11 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
             ChildReapState::LeaderReapedAfterGroupKill(exit) => match child.probe_group_stopped() {
                 Ok(GroupProbeStatus::NoLiveMembers) => {
                     *reap_state = ChildReapState::FullyReaped(exit);
+                    let witness = mint_reaped_group_witness(child);
                     child
                         .finalize_containment()
                         .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                    return Ok((exit, mint_reaped_group_witness(child)));
+                    return Ok((exit, witness));
                 }
                 Ok(GroupProbeStatus::LiveMembersRemain) => {
                     pause_reap_attempt(attempt, clock);
@@ -623,10 +629,11 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
         if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
             match child.probe_reaped_group_absent() {
                 Ok(true) => {
+                    let witness = mint_reaped_group_absent_witness(child);
                     child
                         .finalize_containment()
                         .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                    return Ok((exit, mint_reaped_group_absent_witness(child)));
+                    return Ok((exit, witness));
                 }
                 Ok(false) => {
                     pause_reap_attempt(attempt, clock);
@@ -638,10 +645,11 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
         match child.try_wait_exit() {
             Ok(Some(exit)) => {
                 *reap_state = ChildReapState::FullyReaped(exit);
+                let witness = mint_reaped_group_witness(child);
                 child
                     .finalize_containment()
                     .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                return Ok((exit, mint_reaped_group_witness(child)));
+                return Ok((exit, witness));
             }
             Ok(None) => pause_reap_attempt(attempt, clock),
             Err(err) => return Err(ProcessError::IoFailed(err.to_string())),

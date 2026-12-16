@@ -176,20 +176,27 @@ impl Drop for TempCgroupDir {
 mod cgroup_control_file {
     use super::*;
 
-    #[test]
-    fn round_trips_closed_wire_names_and_schema() {
-        assert_eq!(CgroupControlFile::COUNT, 2);
-        assert_eq!(
-            CgroupControlFile::members(),
-            &[CgroupControlFile::Procs, CgroupControlFile::Kill]
-        );
-        assert_eq!(CgroupControlFile::Procs.as_str(), "cgroup.procs");
-        assert_eq!(CgroupControlFile::Kill.as_str(), "cgroup.kill");
-        for (idx, &file) in CgroupControlFile::members().iter().enumerate() {
-            assert_eq!(file.index(), idx);
-            assert_eq!(CgroupControlFile::parse(file.as_str()), Ok(file));
+    mod file_name {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_wire_names_and_schema() {
+            assert_eq!(CgroupControlFile::COUNT, 2);
+            assert_eq!(
+                CgroupControlFile::members(),
+                &[CgroupControlFile::Procs, CgroupControlFile::Kill]
+            );
+            assert_eq!(CgroupControlFile::Procs.as_str(), "cgroup.procs");
+            assert_eq!(CgroupControlFile::Kill.as_str(), "cgroup.kill");
+            assert_eq!(CgroupControlFile::Procs.file_name(), "cgroup.procs");
+            assert_eq!(CgroupControlFile::Kill.file_name(), "cgroup.kill");
+            for (idx, &file) in CgroupControlFile::members().iter().enumerate() {
+                assert_eq!(file.index(), idx);
+                assert_eq!(file.file_name(), file.as_str());
+                assert_eq!(CgroupControlFile::parse(file.as_str()), Ok(file));
+            }
+            assert!(schemars::schema_for!(CgroupControlFile).as_object().is_some());
         }
-        assert!(schemars::schema_for!(CgroupControlFile).as_object().is_some());
     }
 }
 
@@ -460,6 +467,7 @@ mod is_delegated_cgroup_v2_root_ready {
 }
 
 mod cgroup_v2_leaf {
+    use super::super::CgroupAttachmentTiming;
     use super::*;
 
     fn sample_root_and_leaf() -> Option<(CgroupV2Root, CgroupLeafName)> {
@@ -518,7 +526,7 @@ mod cgroup_v2_leaf {
         use super::*;
 
         #[test]
-        fn attaches_once_rejects_reattach_and_cleans_up_on_write_failure() {
+        fn attaches_post_spawn_once_rejects_reattach_and_stays_process_group_only() {
             let Some((root, name)) = sample_root_and_leaf() else {
                 return;
             };
@@ -532,7 +540,8 @@ mod cgroup_v2_leaf {
             };
             assert_eq!(leaf.attach_pid(pid), Ok(()));
             assert_eq!(leaf.state(), CgroupLeafState::Attached);
-            assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+            assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert!(matches!(leaf.attach_pid(pid), Err(CgroupV2Error::AttachFailed { .. })));
             drop(leaf);
             assert_eq!(fs.with_state(|s| s.kill_writes), Some(1));
@@ -544,6 +553,49 @@ mod cgroup_v2_leaf {
                 return;
             };
             assert!(matches!(failed_leaf.attach_pid(pid), Err(CgroupV2Error::AttachFailed { .. })));
+            assert_eq!(failed_leaf.state(), CgroupLeafState::CleanedUp);
+            assert_eq!(failed_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(fs_err.with_state(|s| s.remove_calls), Some(1));
+        }
+    }
+
+    mod attach_pre_exec_pid {
+        use super::*;
+
+        #[test]
+        fn establishes_full_containment_only_for_atomic_pre_exec_attachment() {
+            let Some((root, name)) = sample_root_and_leaf() else {
+                return;
+            };
+            let Some(pid) = NonZeroU32::new(4243) else {
+                return;
+            };
+
+            let fs = MockCgroupV2Fs::new_ready();
+            let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
+                return;
+            };
+            assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+            assert_eq!(leaf.state(), CgroupLeafState::Attached);
+            assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PreExecAtomic);
+            assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+            assert!(matches!(
+                leaf.attach_pre_exec_pid(pid),
+                Err(CgroupV2Error::AttachFailed { .. })
+            ));
+            drop(leaf);
+            assert_eq!(fs.with_state(|s| s.kill_writes), Some(1));
+            assert_eq!(fs.with_state(|s| s.remove_calls), Some(1));
+
+            let fs_err = MockCgroupV2Fs::new_ready();
+            let _ = fs_err.with_state(|s| s.attach_err = Some("eperm".to_owned()));
+            let Ok(mut failed_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_err.clone()) else {
+                return;
+            };
+            assert!(matches!(
+                failed_leaf.attach_pre_exec_pid(pid),
+                Err(CgroupV2Error::AttachFailed { .. })
+            ));
             assert_eq!(failed_leaf.state(), CgroupLeafState::CleanedUp);
             assert_eq!(failed_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert_eq!(fs_err.with_state(|s| s.remove_calls), Some(1));
@@ -566,7 +618,7 @@ mod cgroup_v2_leaf {
             let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
                 return;
             };
-            assert_eq!(leaf.attach_pid(pid), Ok(()));
+            assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
             let _ = fs.with_state(|s| s.kill_err = Some("transient eio".to_owned()));
             assert!(matches!(leaf.kill_cgroup(), Err(CgroupV2Error::KillFailed { .. })));
             assert_eq!(leaf.state(), CgroupLeafState::Attached);
@@ -581,6 +633,7 @@ mod cgroup_v2_leaf {
             };
             assert_eq!(kill_sent_drop.attach_pid(pid), Ok(()));
             assert_eq!(kill_sent_drop.kill_cgroup(), Ok(()));
+            assert_eq!(kill_sent_drop.containment_tier(), ContainmentTier::ProcessGroupOnly);
             drop(kill_sent_drop);
 
             assert_eq!(leaf.cleanup_leaf(), Ok(()));
@@ -721,28 +774,114 @@ mod cgroup_v2_leaf {
         }
     }
 
+    mod attachment_timing {
+        use super::*;
+
+        #[test]
+        fn records_post_spawn_by_default_and_pre_exec_only_for_atomic_attach() {
+            assert_eq!(CgroupAttachmentTiming::default(), CgroupAttachmentTiming::PostSpawn);
+            assert!(CgroupAttachmentTiming::PreExecAtomic.proves_lifetime_containment());
+            assert!(!CgroupAttachmentTiming::PostSpawn.proves_lifetime_containment());
+            for (idx, &variant) in CgroupAttachmentTiming::members().iter().enumerate() {
+                assert_eq!(variant.index(), idx);
+                assert_eq!(CgroupAttachmentTiming::parse(variant.as_str()), Ok(variant));
+                let json = serde_json::to_string(&variant);
+                assert!(json.is_ok());
+                if let Ok(encoded) = json {
+                    assert_eq!(
+                        serde_json::from_str::<CgroupAttachmentTiming>(&encoded).ok(),
+                        Some(variant)
+                    );
+                }
+            }
+            assert!(CgroupAttachmentTiming::parse("unknown").is_err());
+            assert!(schemars::schema_for!(CgroupAttachmentTiming).as_object().is_some());
+
+            let Some((root, name)) = sample_root_and_leaf() else {
+                return;
+            };
+            let Some(pid) = NonZeroU32::new(87) else {
+                return;
+            };
+
+            let fs_post = MockCgroupV2Fs::new_ready();
+            if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs_post) {
+                assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                assert_eq!(leaf.attach_pid(pid), Ok(()));
+                assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+            }
+
+            let fs_pre = MockCgroupV2Fs::new_ready();
+            if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs_pre) {
+                assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PreExecAtomic);
+            }
+        }
+    }
+
     mod containment_tier {
         use super::*;
 
         #[test]
-        fn reports_full_containment_only_while_actively_attached() {
+        fn reports_full_containment_only_for_active_pre_exec_attachment() {
+            for &state in CgroupLeafState::members() {
+                assert_eq!(
+                    CgroupAttachmentTiming::PostSpawn.containment_tier_for_state(state),
+                    ContainmentTier::ProcessGroupOnly
+                );
+            }
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::Prepared),
+                ContainmentTier::ProcessGroupOnly
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::Attached),
+                ContainmentTier::FullContainment
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::KillSent),
+                ContainmentTier::FullContainment
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::CleanedUp),
+                ContainmentTier::ProcessGroupOnly
+            );
+
             let Some((root, name)) = sample_root_and_leaf() else {
                 return;
             };
             let Some(pid) = NonZeroU32::new(88) else {
                 return;
             };
-            let fs = MockCgroupV2Fs::new_ready();
-            let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) else {
+
+            let fs_pre = MockCgroupV2Fs::new_ready();
+            let Ok(mut pre_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_pre) else {
                 return;
             };
-            assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
-            assert_eq!(leaf.attach_pid(pid), Ok(()));
-            assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
-            assert_eq!(leaf.kill_cgroup(), Ok(()));
-            assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
-            assert_eq!(leaf.cleanup_leaf(), Ok(()));
-            assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(pre_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(pre_leaf.attach_pre_exec_pid(pid), Ok(()));
+            assert_eq!(pre_leaf.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(pre_leaf.kill_cgroup(), Ok(()));
+            assert_eq!(pre_leaf.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(pre_leaf.cleanup_leaf(), Ok(()));
+            assert_eq!(pre_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+            let fs_post = MockCgroupV2Fs::new_ready();
+            let Ok(mut post_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_post) else {
+                return;
+            };
+            assert_eq!(post_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(post_leaf.attach_pid(pid), Ok(()));
+            assert_eq!(post_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(post_leaf.kill_cgroup(), Ok(()));
+            assert_eq!(post_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(post_leaf.cleanup_leaf(), Ok(()));
+            assert_eq!(post_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
         }
     }
 
@@ -759,18 +898,89 @@ mod cgroup_v2_leaf {
         assert!(serde_json::from_str::<CgroupControlFile>("123").is_err());
         assert!(serde_json::from_str::<CgroupProcsState>("123").is_err());
         assert!(serde_json::from_str::<CgroupLeafState>("123").is_err());
+        assert!(serde_json::from_str::<CgroupAttachmentTiming>("123").is_err());
 
         let checked = sample_root_and_leaf().zip(NonZeroU32::new(42)).map(|((root, name), pid)| {
             let fs1 = MockCgroupV2Fs::new_ready();
             let fs2 = MockCgroupV2Fs::new_ready();
-            if let (Ok(leaf_prepared), Ok(mut leaf_attached)) =
-                (CgroupV2Leaf::prepare(&root, &name, fs1), CgroupV2Leaf::prepare(&root, &name, fs2))
-            {
-                assert_eq!(leaf_attached.attach_pid(pid), Ok(()));
-                assert_eq!(leaf_prepared.leaf_dir(), leaf_attached.leaf_dir());
-                assert!(leaf_prepared < leaf_attached);
+            let fs3 = MockCgroupV2Fs::new_ready();
+            if let (Ok(leaf_prepared), Ok(mut leaf_post), Ok(mut leaf_pre)) = (
+                CgroupV2Leaf::prepare(&root, &name, fs1),
+                CgroupV2Leaf::prepare(&root, &name, fs2),
+                CgroupV2Leaf::prepare(&root, &name, fs3),
+            ) {
+                assert_eq!(leaf_post.attach_pid(pid), Ok(()));
+                assert_eq!(leaf_pre.attach_pre_exec_pid(pid), Ok(()));
+                assert_eq!(leaf_prepared.leaf_dir(), leaf_post.leaf_dir());
+                assert!(leaf_prepared < leaf_post);
+                assert_ne!(leaf_pre, leaf_post);
+                assert!(leaf_pre < leaf_post);
             }
         });
         assert_eq!(checked, Some(()));
+    }
+}
+
+mod cgroup_attachment_timing {
+    use super::super::CgroupAttachmentTiming;
+    use super::*;
+
+    mod proves_lifetime_containment {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_pre_exec_atomic_and_round_trips_closed_set() {
+            assert_eq!(CgroupAttachmentTiming::default(), CgroupAttachmentTiming::PostSpawn);
+            assert!(CgroupAttachmentTiming::PreExecAtomic.proves_lifetime_containment());
+            assert!(!CgroupAttachmentTiming::PostSpawn.proves_lifetime_containment());
+            for (idx, &variant) in CgroupAttachmentTiming::members().iter().enumerate() {
+                assert_eq!(variant.index(), idx);
+                assert_eq!(CgroupAttachmentTiming::parse(variant.as_str()), Ok(variant));
+                let json = serde_json::to_string(&variant);
+                assert!(json.is_ok());
+                if let Ok(encoded) = json {
+                    assert_eq!(
+                        serde_json::from_str::<CgroupAttachmentTiming>(&encoded).ok(),
+                        Some(variant)
+                    );
+                }
+            }
+            assert!(CgroupAttachmentTiming::parse("unknown").is_err());
+            assert!(schemars::schema_for!(CgroupAttachmentTiming).as_object().is_some());
+        }
+    }
+
+    mod containment_tier_for_state {
+        use super::*;
+
+        #[test]
+        fn maps_pre_exec_active_states_to_full_and_post_spawn_always_to_process_group_only() {
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::Prepared),
+                ContainmentTier::ProcessGroupOnly
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::Attached),
+                ContainmentTier::FullContainment
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::KillSent),
+                ContainmentTier::FullContainment
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::CleanedUp),
+                ContainmentTier::ProcessGroupOnly
+            );
+            for &state in CgroupLeafState::members() {
+                assert_eq!(
+                    CgroupAttachmentTiming::PostSpawn.containment_tier_for_state(state),
+                    ContainmentTier::ProcessGroupOnly
+                );
+            }
+        }
     }
 }

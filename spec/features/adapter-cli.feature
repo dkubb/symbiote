@@ -192,8 +192,8 @@ Feature: Local CLI provider adapter for agy and codex
   Rule: Termination witnesses and outputs report ContainmentTier honestly
 
     @ACLI-21
-    Scenario: Delegated cgroup v2 proves FullContainment while fallback stays honest
-      Given a standard process runner with ProcessControlPort and a delegated cgroup v2 leaf
+    Scenario: Pre-exec delegated cgroup v2 proves FullContainment while fallback stays honest
+      Given a standard process runner with ProcessControlPort and a pre-exec delegated cgroup v2 leaf
       When delegated cgroup.kill terminates a subtree and removes its leaf
       Then ConfirmedTermination records cgroup-v2-empty evidence, FullContainment, and Contained SessionEscapeStatus
       And process output records FullContainment while ProcessGroupOnly never claims Contained
@@ -205,3 +205,10 @@ Feature: Local CLI provider adapter for agy and codex
       Then child termination stops the same-group grandchild cleanly
       And ConfirmedTermination reports ProcessGroupOnly and UnverifiedProcessGroupOnly SessionEscapeStatus
       And the test stops the escaped grandchild through its PID file without leaks
+
+    @ACLI-23
+    Scenario: Post-spawn cgroup attachment race stays ProcessGroupOnly and never claims FullContainment
+      Given a standard process runner with ProcessControlPort whose child is migrated into a cgroup v2 leaf via post-spawn CgroupAttachmentTiming after spawning
+      When the child forks a setsid descendant during the spawn-to-attach window before post-spawn attachment completes
+      Then delegated cgroup.kill terminates attached members and cleans up the leaf directory
+      And ConfirmedTermination reports ProcessGroupOnly and never claims FullContainment or Contained SessionEscapeStatus

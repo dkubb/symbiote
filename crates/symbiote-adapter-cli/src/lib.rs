@@ -21,9 +21,10 @@ pub use symbiote_provider_contract::{
 };
 
 pub use crate::cgroup::{
-    CgroupControlFile, CgroupLeafName, CgroupLeafNameError, CgroupLeafState, CgroupProcsState,
-    CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root, CgroupV2RootError,
-    MAX_CGROUP_LEAF_NAME_BYTES, MAX_CGROUP_V2_ROOT_BYTES, is_delegated_cgroup_v2_root_ready,
+    CgroupAttachmentTiming, CgroupControlFile, CgroupLeafName, CgroupLeafNameError,
+    CgroupLeafState, CgroupProcsState, CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root,
+    CgroupV2RootError, MAX_CGROUP_LEAF_NAME_BYTES, MAX_CGROUP_V2_ROOT_BYTES,
+    is_delegated_cgroup_v2_root_ready,
 };
 
 pub use crate::env_policy::{

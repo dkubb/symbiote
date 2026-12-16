@@ -25,10 +25,7 @@ use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
 use crate::cgroup::CgroupV2Root;
 #[cfg(target_os = "linux")]
-use crate::cgroup::{
-    CgroupProcsState, CgroupV2Leaf, OsCgroupV2Fs, is_os_cgroup_v2_root_ready,
-    prepare_os_cgroup_leaf,
-};
+use crate::cgroup::{CgroupProcsState, CgroupV2Leaf, OsCgroupV2Fs, prepare_os_cgroup_leaf};
 use crate::env_policy::ChildEnvPolicy;
 
 pub use self::containment::{
@@ -188,7 +185,6 @@ impl ManagedChildPort for OsManagedChild {
         #[cfg(target_os = "linux")]
         if let Some(leaf) = self.cgroup.as_mut() {
             leaf.kill_cgroup().map_err(crate::cgroup::CgroupV2Error::into_io_error)?;
-            return Ok(GroupKillOutcome::Signaled);
         }
         #[cfg(unix)]
         {
@@ -217,11 +213,13 @@ impl ManagedChildPort for OsManagedChild {
 
     fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
         #[cfg(target_os = "linux")]
-        if let Some(leaf) = self.cgroup.as_ref() {
-            return match leaf.probe_empty().map_err(crate::cgroup::CgroupV2Error::into_io_error)? {
-                CgroupProcsState::Empty => Ok(GroupProbeStatus::NoLiveMembers),
-                CgroupProcsState::Populated => Ok(GroupProbeStatus::LiveMembersRemain),
-            };
+        if let Some(leaf) = self.cgroup.as_ref()
+            && matches!(
+                leaf.probe_empty().map_err(crate::cgroup::CgroupV2Error::into_io_error)?,
+                CgroupProcsState::Populated
+            )
+        {
+            return Ok(GroupProbeStatus::LiveMembersRemain);
         }
         #[cfg(unix)]
         {
@@ -247,8 +245,8 @@ impl ManagedChildPort for OsManagedChild {
     fn containment_tier(&self) -> ContainmentTier {
         #[cfg(target_os = "linux")]
         {
-            if self.cgroup.is_some() {
-                return ContainmentTier::FullContainment;
+            if let Some(leaf) = self.cgroup.as_ref() {
+                return leaf.containment_tier();
             }
         }
         ContainmentTier::ProcessGroupOnly
@@ -272,15 +270,21 @@ impl ManagedChildPort for OsManagedChild {
 /// - **Linux with delegated cgroup v2 (`cgroup.kill` + writable `cgroup.procs`)**:
 ///   When constructed via [`Self::with_cgroup_v2_root`] on a Linux host whose
 ///   delegated cgroup v2 root exposes `cgroup.kill` (Linux 5.14+), each spawned
-///   child is attached to a dedicated leaf cgroup directory. Termination writes
-///   `1` to `<leaf>/cgroup.kill`, confirms `<leaf>/cgroup.procs` is empty,
-///   removes the leaf directory, and reports
-///   [`ContainmentTier::FullContainment`] with
-///   [`SessionEscapeStatus::Contained`] — terminating descendants even after
-///   `setsid()` without racy PID-tree walking. If delegated cgroup preparation
-///   or PID attachment fails, spawning falls back honestly to
-///   [`ContainmentTier::ProcessGroupOnly`] rather than fabricating full
-///   containment.
+///   child is migrated post-spawn into a dedicated leaf cgroup directory via
+///   [`crate::cgroup::CgroupV2Leaf::attach_pid`] as best-effort defense-in-depth
+///   alongside POSIX process-group isolation. Termination triggers both
+///   `<leaf>/cgroup.kill` and `kill(-pgid, SIGKILL)`, verifies both
+///   `<leaf>/cgroup.procs` and the POSIX process group are empty, and removes
+///   the leaf directory. Because `#![forbid(unsafe_code)]` forbids pre-exec
+///   hooks (`CommandExt::pre_exec` / `clone3(CLONE_INTO_CGROUP)`), a child can
+///   still fork or call `setsid()` during the spawn-to-attach window before
+///   `attach_pid` completes; therefore [`OsProcessControl`] and
+///   [`OsManagedChild`] honestly report [`ContainmentTier::ProcessGroupOnly`]
+///   and [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] rather than
+///   fabricating lifetime-complete [`ContainmentTier::FullContainment`].
+///   [`ContainmentTier::FullContainment`] is reserved strictly for ports that
+///   establish cgroup membership atomically before child execution begins
+///   ([`crate::cgroup::CgroupAttachmentTiming::PreExecAtomic`]).
 /// - **Linux without delegated cgroup v2, and macOS**:
 ///   Spawns each child in its own POSIX process group (`process_group(0)`) and
 ///   terminates via `kill(-pgid, SIGKILL)` plus direct leader termination.
@@ -314,10 +318,11 @@ impl OsProcessControl {
     /// cgroup v2 root directory ([`CgroupV2Root`]).
     ///
     /// On Linux hosts where `cgroup_v2_root` exposes `cgroup.procs` and
-    /// `cgroup.kill` and accepts leaf creation plus PID attachment, spawned
-    /// children run under [`ContainmentTier::FullContainment`]. On macOS or on
-    /// Linux hosts lacking writable delegated cgroup v2 `cgroup.kill`, this
-    /// port honestly reports [`ContainmentTier::ProcessGroupOnly`].
+    /// `cgroup.kill`, spawned children are migrated post-spawn into dedicated
+    /// leaf directories as defense-in-depth alongside POSIX process-group
+    /// isolation. Because post-spawn attachment leaves a spawn-to-attach race
+    /// window under `#![forbid(unsafe_code)]`, this port honestly reports
+    /// [`ContainmentTier::ProcessGroupOnly`] on all platforms.
     #[inline]
     #[must_use]
     pub const fn with_cgroup_v2_root(cgroup_v2_root: CgroupV2Root) -> Self {
@@ -336,12 +341,6 @@ impl ProcessControlPort for OsProcessControl {
     type Child = OsManagedChild;
 
     fn containment_tier(&self) -> ContainmentTier {
-        #[cfg(target_os = "linux")]
-        if let Some(root) = &self.cgroup_v2_root
-            && is_os_cgroup_v2_root_ready(root)
-        {
-            return ContainmentTier::FullContainment;
-        }
         ContainmentTier::ProcessGroupOnly
     }
 

@@ -3095,11 +3095,7 @@ impl ManagedChildPort for Acli21CgroupChild {
     }
 
     fn containment_tier(&self) -> ContainmentTier {
-        if self.leaf.is_some() {
-            ContainmentTier::FullContainment
-        } else {
-            ContainmentTier::ProcessGroupOnly
-        }
+        self.leaf.as_ref().map_or(ContainmentTier::ProcessGroupOnly, CgroupV2Leaf::containment_tier)
     }
 
     fn finalize_containment(&mut self) -> std::io::Result<()> {
@@ -3140,7 +3136,8 @@ impl ProcessControlPort for Acli21Control {
         self.seq += 1;
         let mut leaf = CgroupV2Leaf::prepare(&self.root, &name, self.fs.clone())
             .map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
-        leaf.attach_pid(pid).map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        leaf.attach_pre_exec_pid(pid)
+            .map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
         if let Ok(mut guard) = self.fs.state.lock()
             && let Some(pids) = guard.leaves.get_mut(leaf.leaf_dir())
             && let Some(setsid_pid) = core::num::NonZeroU32::new(4001)
@@ -3440,4 +3437,221 @@ sleep 15;
     );
     kill_pid_and_wait_gone(esc_pid);
     assert!(!process_is_alive(esc_pid), "escaped grandchild must be cleaned up deterministically");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnAttachEvent {
+    ChildSpawned,
+    PreAttachSetsidEscaped,
+    PostSpawnAttached,
+    CgroupKilled,
+    LeafCleanedUp,
+}
+
+struct Acli23PostSpawnChild {
+    leaf: CgroupV2Leaf<Acli21CgroupFs>,
+    events: Arc<Mutex<Vec<SpawnAttachEvent>>>,
+    escaped_outside_leaf: bool,
+}
+
+impl ManagedChildPort for Acli23PostSpawnChild {
+    fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+        Ok(LeaderPollStatus::Running)
+    }
+
+    fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+        Ok(Some(ProcessExit::Signaled))
+    }
+
+    fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+        self.leaf.kill_cgroup().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        if let Ok(mut log) = self.events.lock() {
+            log.push(SpawnAttachEvent::CgroupKilled);
+        }
+        Ok(GroupKillOutcome::Signaled)
+    }
+
+    fn kill_direct_child(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+        match self.leaf.probe_empty().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)? {
+            CgroupProcsState::Empty => Ok(GroupProbeStatus::NoLiveMembers),
+            CgroupProcsState::Populated => Ok(GroupProbeStatus::LiveMembersRemain),
+        }
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        false
+    }
+
+    fn containment_tier(&self) -> ContainmentTier {
+        self.leaf.containment_tier()
+    }
+
+    fn session_escape_status(&self) -> SessionEscapeStatus {
+        if self.escaped_outside_leaf {
+            SessionEscapeStatus::EscapeDetected
+        } else {
+            SessionEscapeStatus::UnverifiedProcessGroupOnly
+        }
+    }
+
+    fn finalize_containment(&mut self) -> std::io::Result<()> {
+        self.leaf.cleanup_leaf().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        if let Ok(mut log) = self.events.lock() {
+            log.push(SpawnAttachEvent::LeafCleanedUp);
+        }
+        Ok(())
+    }
+}
+
+struct Acli23PostSpawnControl {
+    root: CgroupV2Root,
+    fs: Acli21CgroupFs,
+    events: Arc<Mutex<Vec<SpawnAttachEvent>>>,
+    seq: u64,
+}
+
+impl ProcessControlPort for Acli23PostSpawnControl {
+    type Child = Acli23PostSpawnChild;
+
+    fn containment_tier(&self) -> ContainmentTier {
+        ContainmentTier::ProcessGroupOnly
+    }
+
+    fn spawn_child(
+        &mut self,
+        _spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+    ) -> std::io::Result<Self::Child> {
+        let Some(pid) = core::num::NonZeroU32::new(5000) else {
+            return Err(std::io::Error::other("invalid pid"));
+        };
+        let name = CgroupLeafName::for_spawn(pid, self.seq);
+        self.seq += 1;
+        let mut leaf = CgroupV2Leaf::prepare(&self.root, &name, self.fs.clone())
+            .map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+
+        // Deterministic spawn-to-attach ordering race:
+        // 1. Child spawns before cgroup attachment.
+        // 2. Child forks a setsid() descendant outside the leaf before attach_pid runs.
+        // 3. Parent migrates only the leader PID via post-spawn attach_pid.
+        if let Ok(mut log) = self.events.lock() {
+            log.push(SpawnAttachEvent::ChildSpawned);
+            log.push(SpawnAttachEvent::PreAttachSetsidEscaped);
+        }
+        leaf.attach_pid(pid).map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        if let Ok(mut log) = self.events.lock() {
+            log.push(SpawnAttachEvent::PostSpawnAttached);
+        }
+
+        assert_eq!(
+            leaf.attachment_timing(),
+            symbiote_adapter_cli::CgroupAttachmentTiming::PostSpawn
+        );
+        assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+        Ok(Acli23PostSpawnChild {
+            leaf,
+            events: Arc::clone(&self.events),
+            escaped_outside_leaf: true,
+        })
+    }
+
+    fn start_stdin(
+        &mut self,
+        _child: &mut Self::Child,
+        _stdin: &CommandStdin,
+    ) -> std::io::Result<Option<ChildStdinStream>> {
+        Ok(None)
+    }
+
+    fn start_stdout(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        Ok(Some(ChildOutputStream::ready(Vec::new())))
+    }
+
+    fn start_stderr(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        Ok(Some(ChildOutputStream::ready(Vec::new())))
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-23`).
+#[test]
+fn acli_23_post_spawn_cgroup_attachment_never_claims_full_containment() {
+    let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+        return;
+    };
+    let Ok(program) = ProgramName::from_str("post-spawn-cli") else {
+        return;
+    };
+    let spec = CommandSpec {
+        program,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+
+    // OsProcessControl configured with a cgroup root also reports ProcessGroupOnly honestly.
+    let os_with_root = OsProcessControl::with_cgroup_v2_root(root.clone());
+    assert_eq!(os_with_root.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+    let fs = Acli21CgroupFs::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let control =
+        Acli23PostSpawnControl { root, fs: fs.clone(), events: Arc::clone(&events), seq: 0 };
+    let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::new(ManualClock::new()),
+        control,
+        CliTimeoutSecs::const_new::<5>(),
+    );
+    assert_eq!(runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut handle) = spawned {
+        assert_eq!(handle.kill(), Ok(()));
+        let status = handle.poll_stop_status();
+        let witness = status.termination();
+        assert_eq!(
+            witness.map(ConfirmedTermination::basis),
+            Some(TerminationProofBasis::LeaderAndGroupReaped)
+        );
+        assert_eq!(
+            witness.map(ConfirmedTermination::containment_tier),
+            Some(ContainmentTier::ProcessGroupOnly)
+        );
+        assert_eq!(
+            witness.map(ConfirmedTermination::escape_status),
+            Some(SessionEscapeStatus::EscapeDetected)
+        );
+        assert_eq!(
+            witness.map(ConfirmedTermination::guarantees_full_tree_containment),
+            Some(false)
+        );
+    }
+
+    if let Ok(guard) = fs.state.lock() {
+        assert_eq!(guard.kill_writes, 1);
+        assert!(guard.leaves.is_empty());
+    }
+    if let Ok(log) = events.lock() {
+        assert_eq!(
+            *log,
+            vec![
+                SpawnAttachEvent::ChildSpawned,
+                SpawnAttachEvent::PreAttachSetsidEscaped,
+                SpawnAttachEvent::PostSpawnAttached,
+                SpawnAttachEvent::CgroupKilled,
+                SpawnAttachEvent::LeafCleanedUp,
+            ]
+        );
+    }
 }

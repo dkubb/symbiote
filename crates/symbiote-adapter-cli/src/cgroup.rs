@@ -1,17 +1,26 @@
-//! Race-free Linux delegated cgroup v2 process-tree containment.
+//! Linux delegated cgroup v2 process-tree containment.
 //!
 //! Provides validated domain types ([`CgroupV2Root`], [`CgroupLeafName`]),
-//! closed control-file and lifecycle classifications ([`CgroupControlFile`],
-//! [`CgroupProcsState`], [`CgroupLeafState`]), an injectable filesystem seam
-//! ([`CgroupV2Fs`]), and a portable leaf containment driver
-//! ([`CgroupV2Leaf`]) with zero `unsafe` code.
+//! closed control-file, attachment-timing, and lifecycle classifications
+//! ([`CgroupControlFile`], [`CgroupProcsState`], [`CgroupLeafState`],
+//! [`CgroupAttachmentTiming`]), an injectable filesystem seam ([`CgroupV2Fs`]),
+//! and a portable leaf containment driver ([`CgroupV2Leaf`]) with zero `unsafe`
+//! code.
 //!
 //! On Linux kernels exposing `cgroup.kill` (Linux 5.14+) under a writable
-//! delegated cgroup v2 root, placing a child process into a dedicated leaf
-//! directory and writing `1` to `<leaf>/cgroup.kill` terminates every process
-//! in the subtree atomically — including descendants that called `setsid()` —
-//! without racy `/proc` or `ps` PID-tree walking. Confirming
-//! `<leaf>/cgroup.procs` empty and removing the leaf directory establishes
+//! delegated cgroup v2 root, placing a child process atomically into a
+//! dedicated leaf directory before it executes its first instruction
+//! ([`CgroupAttachmentTiming::PreExecAtomic`]) and writing `1` to
+//! `<leaf>/cgroup.kill` terminates every process in the subtree atomically —
+//! including descendants that called `setsid()` — without racy `/proc` or `ps`
+//! PID-tree walking. Confirming `<leaf>/cgroup.procs` empty and removing the
+//! leaf directory establishes [`ContainmentTier::FullContainment`].
+//!
+//! When a child is spawned first and migrated afterward via
+//! [`CgroupV2Leaf::attach_pid`] ([`CgroupAttachmentTiming::PostSpawn`]), a
+//! child can fork or call `setsid()` in the spawn-to-attach window before
+//! membership takes effect; therefore post-spawn attachment fails closed to
+//! [`ContainmentTier::ProcessGroupOnly`] rather than fabricating lifetime-complete
 //! [`ContainmentTier::FullContainment`].
 
 use core::cmp::Ordering;
@@ -28,6 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use vstd::prelude::{Seq, View, int};
 
 use crate::runner::ContainmentTier;
+#[cfg(verus_keep_ghost)]
+use crate::runner::SessionEscapeStatus;
 
 #[verin::domain(normalize(trim_ascii), bytes(1..=4_096), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +115,27 @@ pub enum CgroupLeafState {
     CleanedUp,
 }
 
+/// Closed classification recording whether a child process entered a leaf
+/// cgroup atomically before executing any instructions or via post-spawn
+/// `cgroup.procs` migration.
+#[verin::closed_set]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CgroupAttachmentTiming {
+    /// Child entered the leaf cgroup atomically before its first instruction
+    /// (for example via pre-exec kernel/launcher placement or an injected
+    /// atomic simulator seam), closing the spawn-to-attach fork/`setsid`
+    /// escape window.
+    #[verin(wire = "pre_exec_atomic")]
+    PreExecAtomic,
+    /// Child was spawned first and migrated into `<leaf>/cgroup.procs`
+    /// afterward; because the child can fork or call `setsid()` before
+    /// attachment completes, lifetime-complete [`ContainmentTier::FullContainment`]
+    /// cannot be claimed.
+    #[default]
+    #[verin(wire = "post_spawn")]
+    PostSpawn,
+}
+
 verin::verus! {
     /// Maximum UTF-8 byte length permitted in [`CgroupV2Root`] (`4_096` bytes).
     pub const MAX_CGROUP_V2_ROOT_BYTES: usize = 4_096;
@@ -139,10 +171,9 @@ verin::verus! {
             self == CgroupProcsState::Empty
         }
 
-        /// Return `true` if and only if zero live PIDs remain in `cgroup.procs`.
+        /// Verus-verified implementation of [`Self::is_empty`].
         #[inline]
-        #[must_use]
-        pub const fn is_empty(self) -> (out: bool)
+        const fn is_empty_verified(self) -> (out: bool)
             ensures
                 out == self.spec_is_empty(),
         {
@@ -170,20 +201,18 @@ verin::verus! {
             self == CgroupLeafState::CleanedUp
         }
 
-        /// Return `true` when a child PID is actively contained in this leaf.
+        /// Verus-verified implementation of [`Self::is_active_containment`].
         #[inline]
-        #[must_use]
-        pub const fn is_active_containment(self) -> (out: bool)
+        const fn is_active_containment_verified(self) -> (out: bool)
             ensures
                 out == self.spec_is_active_containment(),
         {
             matches!(self, Self::Attached | Self::KillSent)
         }
 
-        /// Return `true` when the leaf directory has been removed.
+        /// Verus-verified implementation of [`Self::is_cleaned_up`].
         #[inline]
-        #[must_use]
-        pub const fn is_cleaned_up(self) -> (out: bool)
+        const fn is_cleaned_up_verified(self) -> (out: bool)
             ensures
                 out == self.spec_is_cleaned_up(),
         {
@@ -196,6 +225,77 @@ verin::verus! {
     pub proof fn lemma_cgroup_leaf_state_disjoint(state: CgroupLeafState)
         ensures
             !(state.spec_is_active_containment() && state.spec_is_cleaned_up()),
+    {
+    }
+
+    impl CgroupAttachmentTiming {
+        /// Spec predicate for [`Self::proves_lifetime_containment`].
+        pub open spec fn spec_proves_lifetime_containment(self) -> bool {
+            self == CgroupAttachmentTiming::PreExecAtomic
+        }
+
+        /// Spec function mapping `(self, state)` to its honest [`ContainmentTier`].
+        ///
+        /// Only [`Self::PreExecAtomic`] paired with an active containment leaf
+        /// state establishes [`ContainmentTier::FullContainment`]; post-spawn
+        /// attachment and inactive leaf states always fail closed to
+        /// [`ContainmentTier::ProcessGroupOnly`].
+        pub open spec fn spec_containment_tier(self, state: CgroupLeafState) -> ContainmentTier {
+            if self.spec_proves_lifetime_containment() && state.spec_is_active_containment() {
+                ContainmentTier::FullContainment
+            } else {
+                ContainmentTier::ProcessGroupOnly
+            }
+        }
+
+        /// Verus-verified implementation of [`Self::proves_lifetime_containment`].
+        #[inline]
+        const fn proves_lifetime_containment_verified(self) -> (out: bool)
+            ensures
+                out == self.spec_proves_lifetime_containment(),
+        {
+            matches!(self, Self::PreExecAtomic)
+        }
+
+        /// Verus-verified implementation of [`Self::containment_tier_for_state`].
+        #[inline]
+        const fn containment_tier_for_state_verified(self, state: CgroupLeafState) -> (out: ContainmentTier)
+            ensures
+                out == self.spec_containment_tier(state),
+        {
+            if self.proves_lifetime_containment_verified() && state.is_active_containment_verified() {
+                ContainmentTier::FullContainment
+            } else {
+                ContainmentTier::ProcessGroupOnly
+            }
+        }
+    }
+
+    /// Formal proof that [`CgroupAttachmentTiming::PreExecAtomic`] and
+    /// [`CgroupAttachmentTiming::PostSpawn`] cleanly partition lifetime-complete
+    /// containment claims.
+    pub proof fn lemma_cgroup_attachment_timing_partition(timing: CgroupAttachmentTiming)
+        ensures
+            timing.spec_proves_lifetime_containment()
+                <==> timing == CgroupAttachmentTiming::PreExecAtomic,
+            !timing.spec_proves_lifetime_containment()
+                <==> timing == CgroupAttachmentTiming::PostSpawn,
+    {
+    }
+
+    /// Formal proof that post-spawn cgroup attachment can never claim
+    /// [`ContainmentTier::FullContainment`] or [`SessionEscapeStatus::Contained`]
+    /// in any [`CgroupLeafState`].
+    pub proof fn lemma_post_spawn_cgroup_never_full_containment(state: CgroupLeafState)
+        ensures
+            CgroupAttachmentTiming::PostSpawn.spec_containment_tier(state)
+                == ContainmentTier::ProcessGroupOnly,
+            !CgroupAttachmentTiming::PostSpawn
+                .spec_containment_tier(state)
+                .spec_guarantees_full_tree_containment(),
+            !CgroupAttachmentTiming::PostSpawn
+                .spec_containment_tier(state)
+                .spec_permits_escape_status(SessionEscapeStatus::Contained),
     {
     }
 
@@ -247,10 +347,9 @@ verin::verus! {
             }
         }
 
-        /// Borrow the validated cgroup v2 root path as `&str`.
+        /// Verus-verified implementation of [`Self::as_str`].
         #[inline]
-        #[must_use]
-        pub fn as_str(&self) -> (out: &str)
+        fn as_str_verified(&self) -> (out: &str)
             ensures
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len(),
@@ -334,10 +433,9 @@ verin::verus! {
             Some(Self { inner })
         }
 
-        /// Borrow the validated cgroup leaf name as `&str`.
+        /// Verus-verified implementation of [`Self::as_str`].
         #[inline]
-        #[must_use]
-        pub fn as_str(&self) -> (out: &str)
+        fn as_str_verified(&self) -> (out: &str)
             ensures
                 vstd::utf8::encode_utf8(out@) == self@,
                 1 <= vstd::utf8::encode_utf8(out@).len(),
@@ -351,6 +449,62 @@ verin::verus! {
             }
             self.inner.as_str()
         }
+    }
+}
+
+impl CgroupControlFile {
+    /// Return the canonical cgroup v2 control filename (`"cgroup.procs"` or
+    /// `"cgroup.kill"`).
+    #[inline]
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Procs => "cgroup.procs",
+            Self::Kill => "cgroup.kill",
+        }
+    }
+}
+
+impl CgroupProcsState {
+    /// Return `true` if and only if zero live PIDs remain in `cgroup.procs`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.is_empty_verified()
+    }
+}
+
+impl CgroupLeafState {
+    /// Return `true` when a child PID is actively contained in this leaf.
+    #[inline]
+    #[must_use]
+    pub const fn is_active_containment(self) -> bool {
+        self.is_active_containment_verified()
+    }
+
+    /// Return `true` when the leaf directory has been removed.
+    #[inline]
+    #[must_use]
+    pub const fn is_cleaned_up(self) -> bool {
+        self.is_cleaned_up_verified()
+    }
+}
+
+impl CgroupAttachmentTiming {
+    /// Return `true` if and only if child membership was established
+    /// atomically before child execution began.
+    #[inline]
+    #[must_use]
+    pub const fn proves_lifetime_containment(self) -> bool {
+        self.proves_lifetime_containment_verified()
+    }
+
+    /// Compute the honest [`ContainmentTier`] for this attachment timing
+    /// and leaf lifecycle `state`.
+    #[inline]
+    #[must_use]
+    pub fn containment_tier_for_state(self, state: CgroupLeafState) -> ContainmentTier {
+        self.containment_tier_for_state_verified(state)
     }
 }
 
@@ -385,6 +539,13 @@ impl CgroupV2Root {
                 "cgroup v2 root path must be an absolute path starting with `/`".to_owned(),
             )
         })
+    }
+
+    /// Borrow the validated cgroup v2 root path as `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.as_str_verified()
     }
 
     /// Borrow the validated cgroup v2 root as a [`Path`].
@@ -477,6 +638,13 @@ impl CgroupLeafName {
                 "cgroup leaf name may contain only ASCII `[A-Za-z0-9._-]` bytes".to_owned(),
             )
         })
+    }
+
+    /// Borrow the validated cgroup leaf name as `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.as_str_verified()
     }
 
     /// Construct a unique, guaranteed-valid [`CgroupLeafName`] for one spawned
@@ -750,6 +918,7 @@ pub struct CgroupV2Leaf<F: CgroupV2Fs> {
     fs: F,
     leaf_dir: PathBuf,
     state: CgroupLeafState,
+    attachment_timing: CgroupAttachmentTiming,
 }
 
 impl<F: CgroupV2Fs> fmt::Debug for CgroupV2Leaf<F> {
@@ -757,13 +926,16 @@ impl<F: CgroupV2Fs> fmt::Debug for CgroupV2Leaf<F> {
         f.debug_struct("CgroupV2Leaf")
             .field("leaf_dir", &self.leaf_dir)
             .field("state", &self.state)
+            .field("attachment_timing", &self.attachment_timing)
             .finish_non_exhaustive()
     }
 }
 
 impl<F: CgroupV2Fs> PartialEq for CgroupV2Leaf<F> {
     fn eq(&self, other: &Self) -> bool {
-        self.leaf_dir == other.leaf_dir && self.state == other.state
+        self.leaf_dir == other.leaf_dir
+            && self.state == other.state
+            && self.attachment_timing == other.attachment_timing
     }
 }
 
@@ -777,7 +949,10 @@ impl<F: CgroupV2Fs> PartialOrd for CgroupV2Leaf<F> {
 
 impl<F: CgroupV2Fs> Ord for CgroupV2Leaf<F> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.leaf_dir.cmp(&other.leaf_dir).then_with(|| self.state.cmp(&other.state))
+        self.leaf_dir
+            .cmp(&other.leaf_dir)
+            .then_with(|| self.state.cmp(&other.state))
+            .then_with(|| self.attachment_timing.cmp(&other.attachment_timing))
     }
 }
 
@@ -785,6 +960,7 @@ impl<F: CgroupV2Fs> Hash for CgroupV2Leaf<F> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.leaf_dir.hash(state);
         self.state.hash(state);
+        self.attachment_timing.hash(state);
     }
 }
 
@@ -816,19 +992,19 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
                 detail: "leaf cgroup missing cgroup.procs or cgroup.kill".to_owned(),
             });
         }
-        Ok(Self { fs, leaf_dir, state: CgroupLeafState::Prepared })
+        Ok(Self {
+            fs,
+            leaf_dir,
+            state: CgroupLeafState::Prepared,
+            attachment_timing: CgroupAttachmentTiming::PostSpawn,
+        })
     }
 
-    /// Attach `pid` into `<leaf>/cgroup.procs`.
-    ///
-    /// On write failure, removes the leaf directory and transitions to
-    /// [`CgroupLeafState::CleanedUp`] so no orphaned directory remains.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CgroupV2Error::AttachFailed`] if the leaf is not in
-    /// [`CgroupLeafState::Prepared`] or writing `cgroup.procs` fails.
-    pub fn attach_pid(&mut self, pid: NonZeroU32) -> Result<(), CgroupV2Error> {
+    fn attach_pid_with_timing(
+        &mut self,
+        pid: NonZeroU32,
+        timing: CgroupAttachmentTiming,
+    ) -> Result<(), CgroupV2Error> {
         if self.state != CgroupLeafState::Prepared {
             return Err(CgroupV2Error::AttachFailed {
                 detail: format!("cannot attach PID in state `{}`", self.state.as_str()),
@@ -842,8 +1018,47 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
             self.state = CgroupLeafState::CleanedUp;
             return Err(CgroupV2Error::AttachFailed { detail: err.to_string() });
         }
+        self.attachment_timing = timing;
         self.state = CgroupLeafState::Attached;
         Ok(())
+    }
+
+    /// Migrate an already-spawned child `pid` into `<leaf>/cgroup.procs`
+    /// ([`CgroupAttachmentTiming::PostSpawn`]).
+    ///
+    /// Because the child was already executing before attachment completed, it
+    /// could have forked or invoked `setsid()` outside this leaf; therefore
+    /// [`Self::containment_tier`] honestly remains
+    /// [`ContainmentTier::ProcessGroupOnly`] even while attached.
+    ///
+    /// On write failure, removes the leaf directory and transitions to
+    /// [`CgroupLeafState::CleanedUp`] so no orphaned directory remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgroupV2Error::AttachFailed`] if the leaf is not in
+    /// [`CgroupLeafState::Prepared`] or writing `cgroup.procs` fails.
+    pub fn attach_pid(&mut self, pid: NonZeroU32) -> Result<(), CgroupV2Error> {
+        self.attach_pid_with_timing(pid, CgroupAttachmentTiming::PostSpawn)
+    }
+
+    /// Attach a child `pid` that entered this leaf atomically before executing
+    /// its first instruction ([`CgroupAttachmentTiming::PreExecAtomic`]).
+    ///
+    /// Callers must invoke this method ONLY when kernel/launcher placement (or
+    /// an injected deterministic simulator seam) guarantees that zero child
+    /// instructions ran before cgroup membership took effect. While active,
+    /// [`Self::containment_tier`] reports [`ContainmentTier::FullContainment`].
+    ///
+    /// On write failure, removes the leaf directory and transitions to
+    /// [`CgroupLeafState::CleanedUp`] so no orphaned directory remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgroupV2Error::AttachFailed`] if the leaf is not in
+    /// [`CgroupLeafState::Prepared`] or writing `cgroup.procs` fails.
+    pub fn attach_pre_exec_pid(&mut self, pid: NonZeroU32) -> Result<(), CgroupV2Error> {
+        self.attach_pid_with_timing(pid, CgroupAttachmentTiming::PreExecAtomic)
     }
 
     /// Atomically terminate every process in the leaf cgroup (including
@@ -923,17 +1138,21 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         &self.leaf_dir
     }
 
-    /// Return [`ContainmentTier::FullContainment`] while a child PID is
-    /// actively attached to this leaf, or [`ContainmentTier::ProcessGroupOnly`]
-    /// before attachment or after teardown.
+    /// Return the recorded [`CgroupAttachmentTiming`] for this leaf.
     #[inline]
     #[must_use]
-    pub const fn containment_tier(&self) -> ContainmentTier {
-        if self.state.is_active_containment() {
-            ContainmentTier::FullContainment
-        } else {
-            ContainmentTier::ProcessGroupOnly
-        }
+    pub fn attachment_timing(&self) -> CgroupAttachmentTiming {
+        self.attachment_timing
+    }
+
+    /// Return [`ContainmentTier::FullContainment`] if and only if a child PID
+    /// entered this leaf atomically before execution
+    /// ([`CgroupAttachmentTiming::PreExecAtomic`]) and remains actively
+    /// contained; otherwise return [`ContainmentTier::ProcessGroupOnly`].
+    #[inline]
+    #[must_use]
+    pub fn containment_tier(&self) -> ContainmentTier {
+        self.attachment_timing.containment_tier_for_state_verified(self.state)
     }
 }
 
@@ -964,6 +1183,9 @@ pub(crate) fn is_os_cgroup_v2_root_ready(root: &CgroupV2Root) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_os_cgroup_leaf(root: &CgroupV2Root) -> Option<CgroupV2Leaf<OsCgroupV2Fs>> {
+    if !is_os_cgroup_v2_root_ready(root) {
+        return None;
+    }
     let parent_pid = NonZeroU32::new(std::process::id())?;
     let seq = OS_CGROUP_LEAF_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let leaf_name = CgroupLeafName::for_spawn(parent_pid, seq);

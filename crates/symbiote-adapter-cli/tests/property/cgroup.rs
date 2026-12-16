@@ -70,6 +70,25 @@ impl CgroupV2Fs for PropCgroupFs {
     }
 }
 
+mod cgroup_control_file {
+    use verin::ClosedSet as _;
+
+    use super::*;
+
+    mod file_name {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_wire_name_for_every_member(idx in 0usize..CgroupControlFile::COUNT) {
+                let file = CgroupControlFile::members()[idx];
+                prop_assert_eq!(file.file_name(), file.as_str());
+                prop_assert_eq!(CgroupControlFile::parse(file.file_name()), Ok(file));
+            }
+        }
+    }
+}
+
 mod cgroup_procs_state {
     use super::*;
 
@@ -97,6 +116,10 @@ mod cgroup_leaf_state {
             #[test]
             fn active_and_cleaned_up_are_always_disjoint(idx in 0usize..4) {
                 let state = CgroupLeafState::members()[idx];
+                prop_assert_eq!(
+                    state.is_active_containment(),
+                    matches!(state, CgroupLeafState::Attached | CgroupLeafState::KillSent)
+                );
                 prop_assert!(!(state.is_active_containment() && state.is_cleaned_up()));
             }
         }
@@ -136,6 +159,21 @@ mod cgroup_v2_root {
             }
         }
     }
+
+    mod as_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_normalized_root_path(seg in "[a-zA-Z0-9._-]{1,16}") {
+                prop_assume!(seg != "." && seg != "..");
+                let abs = format!("/sys/fs/cgroup/{seg}");
+                if let Ok(root) = CgroupV2Root::try_new(abs.clone()) {
+                    prop_assert_eq!(root.as_str(), abs.as_str());
+                }
+            }
+        }
+    }
 }
 
 mod cgroup_leaf_name {
@@ -154,6 +192,19 @@ mod cgroup_leaf_name {
                 }
                 let with_slash = format!("{seg}/child");
                 prop_assert!(CgroupLeafName::try_new(with_slash).is_err());
+            }
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_validated_leaf_name(seg in "[a-zA-Z0-9_-]{1,24}") {
+                if let Ok(name) = CgroupLeafName::try_new(seg.clone()) {
+                    prop_assert_eq!(name.as_str(), seg.as_str());
+                }
             }
         }
     }
@@ -190,6 +241,7 @@ mod is_delegated_cgroup_v2_root_ready {
 }
 
 mod cgroup_v2_leaf {
+    use super::super::CgroupAttachmentTiming;
     use super::*;
 
     mod prepare {
@@ -201,6 +253,7 @@ mod cgroup_v2_leaf {
                 raw_pid in 1u32..50_000,
                 seq in 0u64..1_000,
                 has_kill in any::<bool>(),
+                pre_exec in any::<bool>(),
             ) {
                 let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
                     return Ok(());
@@ -220,15 +273,214 @@ mod cgroup_v2_leaf {
                 prop_assert!(res.is_ok());
                 if let Ok(mut leaf) = res {
                     prop_assert_eq!(leaf.state(), CgroupLeafState::Prepared);
+                    prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
                     prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
-                    prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
-                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                    if pre_exec {
+                        prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                        prop_assert_eq!(
+                            leaf.attachment_timing(),
+                            CgroupAttachmentTiming::PreExecAtomic
+                        );
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                    } else {
+                        prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    }
                     prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
                     prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
                     prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
                     prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
                     prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
                 }
+            }
+        }
+    }
+
+    mod attach_pid {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn post_spawn_attach_always_stays_process_group_only(raw_pid in 1u32..50_000) {
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, 1);
+                let fs = PropCgroupFs::new(true, true);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
+                    prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                    prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                    prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
+            }
+        }
+    }
+
+    mod attach_pre_exec_pid {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn pre_exec_attach_establishes_full_containment_while_active(raw_pid in 1u32..50_000) {
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, 2);
+                let fs = PropCgroupFs::new(true, true);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
+                    prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                    prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                    prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PreExecAtomic);
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                }
+            }
+        }
+    }
+
+    mod attachment_timing {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn reflects_chosen_attachment_path(
+                raw_pid in 1u32..50_000,
+                pre_exec in any::<bool>(),
+                timing_idx in 0usize..CgroupAttachmentTiming::COUNT,
+            ) {
+                let timing = CgroupAttachmentTiming::members()[timing_idx];
+                prop_assert_eq!(
+                    timing.proves_lifetime_containment(),
+                    timing == CgroupAttachmentTiming::PreExecAtomic
+                );
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, 3);
+                let fs = PropCgroupFs::new(true, true);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
+                    if pre_exec {
+                        prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                        prop_assert_eq!(
+                            leaf.attachment_timing(),
+                            CgroupAttachmentTiming::PreExecAtomic
+                        );
+                    } else {
+                        prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                    }
+                }
+            }
+        }
+    }
+
+    mod containment_tier {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_attachment_timing_and_state(
+                raw_pid in 1u32..50_000,
+                pre_exec in any::<bool>(),
+                timing_idx in 0usize..CgroupAttachmentTiming::COUNT,
+                state_idx in 0usize..CgroupLeafState::COUNT,
+            ) {
+                let timing = CgroupAttachmentTiming::members()[timing_idx];
+                let state = CgroupLeafState::members()[state_idx];
+                let expected = if timing == CgroupAttachmentTiming::PreExecAtomic
+                    && state.is_active_containment()
+                {
+                    ContainmentTier::FullContainment
+                } else {
+                    ContainmentTier::ProcessGroupOnly
+                };
+                prop_assert_eq!(timing.containment_tier_for_state(state), expected);
+
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, 4);
+                let fs = PropCgroupFs::new(true, true);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    if pre_exec {
+                        prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                    } else {
+                        prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    }
+                    prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
+            }
+        }
+    }
+}
+
+mod cgroup_attachment_timing {
+    use super::super::CgroupAttachmentTiming;
+    use super::*;
+
+    mod proves_lifetime_containment {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn partitions_all_variants(idx in 0usize..CgroupAttachmentTiming::COUNT) {
+                let timing = CgroupAttachmentTiming::members()[idx];
+                prop_assert_eq!(
+                    timing.proves_lifetime_containment(),
+                    timing == CgroupAttachmentTiming::PreExecAtomic
+                );
+                prop_assert_eq!(CgroupAttachmentTiming::default(), CgroupAttachmentTiming::PostSpawn);
+            }
+        }
+    }
+
+    mod containment_tier_for_state {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn post_spawn_never_claims_full_containment_in_any_state(
+                timing_idx in 0usize..CgroupAttachmentTiming::COUNT,
+                state_idx in 0usize..CgroupLeafState::COUNT,
+            ) {
+                let timing = CgroupAttachmentTiming::members()[timing_idx];
+                let state = CgroupLeafState::members()[state_idx];
+                let expected = if timing == CgroupAttachmentTiming::PreExecAtomic
+                    && state.is_active_containment()
+                {
+                    ContainmentTier::FullContainment
+                } else {
+                    ContainmentTier::ProcessGroupOnly
+                };
+                prop_assert_eq!(timing.containment_tier_for_state(state), expected);
             }
         }
     }
