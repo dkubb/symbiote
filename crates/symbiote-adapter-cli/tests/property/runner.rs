@@ -3254,6 +3254,50 @@ mod shared_process_runner {
         }
     }
 
+    struct PropRecordingBudgetRunner {
+        ceiling: Option<CliTimeoutSecs>,
+        payload: String,
+        recorded_timeout: Option<CliTimeoutSecs>,
+        recorded_budget_ms: Option<u64>,
+        calls: usize,
+    }
+
+    impl ProcessRunner for PropRecordingBudgetRunner {
+        fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+            self.ceiling
+        }
+
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, self.payload.clone(), String::new()))
+        }
+
+        fn run_with_budget(
+            &mut self,
+            _spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+            budget_ms: u64,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            self.recorded_timeout = Some(timeout);
+            self.recorded_budget_ms = Some(budget_ms);
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, self.payload.clone(), String::new()))
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+            self.calls += 1;
+            self.recorded_timeout = timeout;
+            self.recorded_budget_ms = budget_ms;
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, self.payload.clone(), String::new())))
+        }
+    }
+
     mod process_runner {
         use super::*;
 
@@ -3314,24 +3358,48 @@ mod shared_process_runner {
         }
 
         mod run_with_budget {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn rejects_zero_budget_and_forwards_positive_budget(
+                fn rejects_zero_budget_and_forwards_clamped_budget_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in 0u64..=5_000,
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    limit_secs in 1u16..=6,
+                    budget_ms in 0u64..=7_000,
                 ) {
-                    if let Some(spec) = prop_spec("budget") {
-                        let mut fake = FakeProcessRunner::new();
-                        fake.push_stdout(payload.clone());
-                        let mut shared = SharedProcessRunner::new(fake);
-                        let limit = CliTimeoutSecs::const_new::<5>();
+                    if let (Some(spec), Some(limit)) = (
+                        prop_spec("budget"),
+                        NonZeroU16::new(limit_secs).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()),
+                    ) {
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
+                            ceiling,
+                            payload: payload.clone(),
+                            recorded_timeout: None,
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
+                        let expected_budget = expected_limit.as_millis().min(budget_ms);
                         let out = shared.run_with_budget(&spec, limit, budget_ms);
                         if budget_ms == 0 {
-                            prop_assert_eq!(out, Err(ProcessError::TimedOut { timeout: limit }));
+                            prop_assert_eq!(out, Err(ProcessError::TimedOut { timeout: expected_limit }));
+                            prop_assert_eq!(shared.inspect(|r| r.calls), Ok(0));
                         } else {
                             prop_assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok(payload.as_str()));
+                            prop_assert_eq!(
+                                shared.inspect(|r| (r.calls, r.recorded_timeout, r.recorded_budget_ms)),
+                                Ok((1, Some(expected_limit), Some(expected_budget)))
+                            );
                         }
                     }
                 }
@@ -3398,20 +3466,39 @@ mod shared_process_runner {
         }
 
         mod run_cancellable_with_budget {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn enforces_zero_budget_and_cancellation(
+                fn enforces_zero_budget_and_cancellation_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in 0u64..=5_000,
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    limit_secs in 1u16..=6,
+                    budget_ms in 0u64..=7_000,
                     is_cancelled in any::<bool>(),
                 ) {
-                    if let Some(spec) = prop_spec("cancel-budget") {
-                        let mut fake = FakeProcessRunner::new();
-                        fake.push_stdout(payload.clone());
-                        let mut shared = SharedProcessRunner::new(fake);
-                        let limit = CliTimeoutSecs::const_new::<5>();
+                    if let (Some(spec), Some(limit)) = (
+                        prop_spec("cancel-budget"),
+                        NonZeroU16::new(limit_secs).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()),
+                    ) {
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
+                            ceiling,
+                            payload: payload.clone(),
+                            recorded_timeout: None,
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
+                        let expected_budget = expected_limit.as_millis().min(budget_ms);
                         let out = shared.run_cancellable_with_budget(
                             &spec,
                             limit,
@@ -3420,12 +3507,18 @@ mod shared_process_runner {
                         );
                         if is_cancelled {
                             prop_assert_eq!(out, Ok(None));
+                            prop_assert_eq!(shared.inspect(|r| r.calls), Ok(0));
                         } else if budget_ms == 0 {
-                            prop_assert_eq!(out, Err(ProcessError::TimedOut { timeout: limit }));
+                            prop_assert_eq!(out, Err(ProcessError::TimedOut { timeout: expected_limit }));
+                            prop_assert_eq!(shared.inspect(|r| r.calls), Ok(0));
                         } else {
                             prop_assert_eq!(
                                 out.as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
                                 Ok(Some(payload.as_str()))
+                            );
+                            prop_assert_eq!(
+                                shared.inspect(|r| (r.calls, r.recorded_timeout, r.recorded_budget_ms)),
+                                Ok((1, Some(expected_limit), Some(expected_budget)))
                             );
                         }
                     }
@@ -3434,20 +3527,40 @@ mod shared_process_runner {
         }
 
         mod run_with_stop_handle {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn enforces_zero_budget_and_cancellation(
+                fn enforces_zero_budget_and_cancellation_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in prop::option::of(0u64..=5_000),
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    limit_secs in 1u16..=6,
+                    budget_ms in prop::option::of(0u64..=7_000),
                     is_cancelled in any::<bool>(),
                 ) {
-                    if let Some(spec) = prop_spec("stop-handle") {
-                        let mut fake = FakeProcessRunner::new();
-                        fake.push_stdout(payload.clone());
-                        let mut shared = SharedProcessRunner::new(fake);
-                        let limit = CliTimeoutSecs::const_new::<5>();
+                    if let (Some(spec), Some(limit)) = (
+                        prop_spec("stop-handle"),
+                        NonZeroU16::new(limit_secs).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()),
+                    ) {
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
+                            ceiling,
+                            payload: payload.clone(),
+                            recorded_timeout: None,
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
+                        let expected_budget = budget_ms
+                            .map_or_else(|| expected_limit.as_millis(), |ms| expected_limit.as_millis().min(ms));
                         let flag = AtomicBool::new(is_cancelled);
                         let out = shared.run_with_stop_handle(
                             &spec,
@@ -3457,18 +3570,24 @@ mod shared_process_runner {
                         );
                         if is_cancelled {
                             prop_assert!(matches!(out, Ok(None)));
+                            prop_assert_eq!(shared.inspect(|r| r.calls), Ok(0));
                         } else if budget_ms == Some(0) {
                             let timed_out = matches!(
                                 out,
                                 Err(crate::runner::ProcessFailure::Terminal(
-                                    ProcessError::TimedOut { .. }
-                                ))
+                                    ProcessError::TimedOut { timeout }
+                                )) if timeout == expected_limit
                             );
                             prop_assert!(timed_out);
+                            prop_assert_eq!(shared.inspect(|r| r.calls), Ok(0));
                         } else {
                             prop_assert_eq!(
                                 out.as_ref().ok().and_then(|o| o.as_ref()).map(|p| p.stdout.as_str()),
                                 Some(payload.as_str())
+                            );
+                            prop_assert_eq!(
+                                shared.inspect(|r| (r.calls, r.recorded_timeout, r.recorded_budget_ms)),
+                                Ok((1, Some(expected_limit), Some(expected_budget)))
                             );
                         }
                     }

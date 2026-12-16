@@ -2226,6 +2226,18 @@ fn reap_joined_http_worker(
     }
 }
 
+fn reap_joined_http_worker_with_signal(
+    handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
+    exited_tx: &mpsc::SyncSender<()>,
+    #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
+) {
+    reap_joined_http_worker(handle_rx, exited_tx);
+    #[cfg(test)]
+    if let Some(tx) = join_done_tx {
+        let _ = tx.send(());
+    }
+}
+
 enum ThreadedHttpStopState {
     Running,
     ConfirmedStopped,
@@ -2467,10 +2479,34 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
 }
 
 impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> {
+    #[cfg(test)]
+    pub(crate) fn spawn_post_json_with_join_signal(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        join_done_tx: mpsc::SyncSender<()>,
+    ) -> Result<ThreadedHttpHandle, TransportError> {
+        self.spawn_inner_with_join_signal(request, budget_ms, Some(join_done_tx))
+    }
+
     fn spawn_inner(
         &mut self,
         request: &HttpRequest,
         budget_ms: Option<u64>,
+    ) -> Result<ThreadedHttpHandle, TransportError> {
+        self.spawn_inner_with_join_signal(
+            request,
+            budget_ms,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn spawn_inner_with_join_signal(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
     ) -> Result<ThreadedHttpHandle, TransportError> {
         let started_at = std::time::Instant::now();
         let limit_ms = shortest_http_budget_ms(
@@ -2487,7 +2523,14 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
         let _reaper = thread::Builder::new()
-            .spawn(move || reap_joined_http_worker(&handle_rx, &exited_tx))
+            .spawn(move || {
+                reap_joined_http_worker_with_signal(
+                    &handle_rx,
+                    &exited_tx,
+                    #[cfg(test)]
+                    join_done_tx,
+                );
+            })
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;
 
         let worker_handle = thread::Builder::new()

@@ -1000,6 +1000,18 @@ fn reap_joined_worker(
     }
 }
 
+fn reap_joined_worker_with_signal(
+    handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
+    exited_tx: &mpsc::SyncSender<()>,
+    #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
+) {
+    reap_joined_worker(handle_rx, exited_tx);
+    #[cfg(test)]
+    if let Some(tx) = join_done_tx {
+        let _ = tx.send(());
+    }
+}
+
 enum ThreadedStopState {
     Running,
     ConfirmedStopped(ConfirmedTermination),
@@ -1376,12 +1388,42 @@ fn shortest_cli_limit(
 impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 'static>
     ThreadedProcessSpawner<R, C>
 {
+    #[cfg(test)]
+    pub(crate) fn spawn_with_join_signal(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: Option<&ChildEnvPolicy>,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        join_done_tx: mpsc::SyncSender<()>,
+    ) -> Result<ThreadedProcessHandle, ProcessError> {
+        self.spawn_inner_with_join_signal(spec, env_policy, timeout, budget_ms, Some(join_done_tx))
+    }
+
     fn spawn_inner(
         &mut self,
         spec: &CommandSpec,
         env_policy: Option<&ChildEnvPolicy>,
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
+    ) -> Result<ThreadedProcessHandle, ProcessError> {
+        self.spawn_inner_with_join_signal(
+            spec,
+            env_policy,
+            timeout,
+            budget_ms,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn spawn_inner_with_join_signal(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: Option<&ChildEnvPolicy>,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
         let started_at = self.clock.now();
         let worker_clock = self.clock.clone();
@@ -1397,7 +1439,14 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
         let _reaper = thread::Builder::new()
-            .spawn(move || reap_joined_worker(&handle_rx, &exited_tx))
+            .spawn(move || {
+                reap_joined_worker_with_signal(
+                    &handle_rx,
+                    &exited_tx,
+                    #[cfg(test)]
+                    join_done_tx,
+                );
+            })
             .map_err(|err| ProcessError::SpawnFailed {
                 program: spec.program.as_str().to_owned(),
                 detail: err.to_string(),

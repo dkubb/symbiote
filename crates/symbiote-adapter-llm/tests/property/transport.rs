@@ -496,6 +496,45 @@ mod shared_http_transport {
         }
     }
 
+    struct PropRecordingBudgetTransport {
+        ceiling: Option<TimeoutSecs>,
+        body: HttpResponseBody,
+        recorded_budget_ms: Option<u64>,
+        calls: usize,
+    }
+
+    impl HttpTransport for PropRecordingBudgetTransport {
+        fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+            self.ceiling
+        }
+
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.calls += 1;
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() })
+        }
+
+        fn post_json_with_budget(
+            &mut self,
+            _request: &HttpRequest,
+            budget_ms: u64,
+        ) -> Result<HttpResponse, TransportError> {
+            self.calls += 1;
+            self.recorded_budget_ms = Some(budget_ms);
+            Ok(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() })
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
+            self.calls += 1;
+            self.recorded_budget_ms = budget_ms;
+            Ok(Some(HttpResponse { status_code: HttpStatusCode::OK, body: self.body.clone() }))
+        }
+    }
+
     mod http_transport {
         use super::*;
 
@@ -536,27 +575,48 @@ mod shared_http_transport {
         }
 
         mod post_json_with_budget {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn rejects_zero_budget_and_forwards_positive_budget(
+                fn rejects_zero_budget_and_forwards_clamped_budget_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in 0u64..=5_000,
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    budget_ms in 0u64..=12_000,
                 ) {
                     if let (Some(req), Ok(body)) = (
                         prop_http_request(),
                         HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
                     ) {
-                        let mut fake = FakeHttpTransport::new();
-                        fake.push_json_ok(body.clone());
-                        let mut shared = SharedHttpTransport::new(fake);
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| TimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
+                            ceiling,
+                            body: body.clone(),
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
+                        let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
+                        let expected_budget = req_ms.min(cap_ms).min(budget_ms);
                         let resp = shared.post_json_with_budget(&req, budget_ms);
                         if budget_ms == 0 {
                             let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
                             prop_assert!(is_timeout);
+                            prop_assert_eq!(shared.inspect(|t| t.calls), Ok(0));
                         } else {
                             prop_assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(body.as_str()));
+                            prop_assert_eq!(
+                                shared.inspect(|t| (t.calls, t.recorded_budget_ms)),
+                                Ok((1, Some(expected_budget)))
+                            );
                         }
                     }
                 }
@@ -594,22 +654,38 @@ mod shared_http_transport {
         }
 
         mod post_json_cancellable_with_budget {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn enforces_zero_budget_and_cancellation(
+                fn enforces_zero_budget_and_cancellation_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in 0u64..=5_000,
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    budget_ms in 0u64..=12_000,
                     is_cancelled in any::<bool>(),
                 ) {
                     if let (Some(req), Ok(body)) = (
                         prop_http_request(),
                         HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
                     ) {
-                        let mut fake = FakeHttpTransport::new();
-                        fake.push_json_ok(body.clone());
-                        let mut shared = SharedHttpTransport::new(fake);
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| TimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
+                            ceiling,
+                            body: body.clone(),
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
+                        let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
+                        let expected_budget = req_ms.min(cap_ms).min(budget_ms);
                         let resp = shared.post_json_cancellable_with_budget(
                             &req,
                             budget_ms,
@@ -617,13 +693,19 @@ mod shared_http_transport {
                         );
                         if is_cancelled {
                             prop_assert_eq!(resp, Ok(None));
+                            prop_assert_eq!(shared.inspect(|t| t.calls), Ok(0));
                         } else if budget_ms == 0 {
                             let is_timeout = matches!(resp, Err(TransportError::TimedOut(_)));
                             prop_assert!(is_timeout);
+                            prop_assert_eq!(shared.inspect(|t| t.calls), Ok(0));
                         } else {
                             prop_assert_eq!(
                                 resp.as_ref().map(|r| r.as_ref().map(|v| v.body.as_str())),
                                 Ok(Some(body.as_str()))
+                            );
+                            prop_assert_eq!(
+                                shared.inspect(|t| (t.calls, t.recorded_budget_ms)),
+                                Ok((1, Some(expected_budget)))
                             );
                         }
                     }
@@ -632,22 +714,39 @@ mod shared_http_transport {
         }
 
         mod post_json_with_stop_handle {
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
 
             proptest! {
                 #[test]
-                fn enforces_zero_budget_and_cancellation(
+                fn enforces_zero_budget_and_cancellation_with_injected_clock(
                     payload in "[a-z0-9]{0,16}",
-                    budget_ms in prop::option::of(0u64..=5_000),
+                    ceiling_secs in prop::option::of(1u16..=6),
+                    budget_ms in prop::option::of(0u64..=12_000),
                     is_cancelled in any::<bool>(),
                 ) {
                     if let (Some(req), Ok(body)) = (
                         prop_http_request(),
                         HttpResponseBody::try_new(format!(r#"{{"v":"{payload}"}}"#)),
                     ) {
-                        let mut fake = FakeHttpTransport::new();
-                        fake.push_json_ok(body.clone());
-                        let mut shared = SharedHttpTransport::new(fake);
+                        let ceiling = ceiling_secs
+                            .and_then(NonZeroU16::new)
+                            .and_then(|nz| TimeoutSecs::try_new(nz).ok());
+                        let clock = Arc::new(ManualClock::new());
+                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
+                            ceiling,
+                            body: body.clone(),
+                            recorded_budget_ms: None,
+                            calls: 0,
+                        })
+                        .with_test_clock(clock);
+                        let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
+                        let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
+                        let base_ms = req_ms.min(cap_ms);
+                        let expected_budget = budget_ms.map_or(base_ms, |ms| base_ms.min(ms));
                         let flag = AtomicBool::new(is_cancelled);
                         let resp = shared.post_json_with_stop_handle(
                             &req,
@@ -657,6 +756,7 @@ mod shared_http_transport {
                         if is_cancelled {
                             let is_none = matches!(resp, Ok(None));
                             prop_assert!(is_none);
+                            prop_assert_eq!(shared.inspect(|t| t.calls), Ok(0));
                         } else if budget_ms == Some(0) {
                             let is_timeout = matches!(
                                 resp,
@@ -665,10 +765,15 @@ mod shared_http_transport {
                                 ))
                             );
                             prop_assert!(is_timeout);
+                            prop_assert_eq!(shared.inspect(|t| t.calls), Ok(0));
                         } else {
                             prop_assert_eq!(
                                 resp.as_ref().ok().and_then(|o| o.as_ref()).map(|v| v.body.as_str()),
                                 Some(body.as_str())
+                            );
+                            prop_assert_eq!(
+                                shared.inspect(|t| (t.calls, t.recorded_budget_ms)),
+                                Ok((1, Some(expected_budget)))
                             );
                         }
                     }

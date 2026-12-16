@@ -4644,49 +4644,62 @@ mod concurrent_cli_worker_port {
 
         use symbiote_runtime::WorkerRetentionState;
 
-        #[derive(Clone)]
-        struct WorkerDropSignal(Option<mpsc::SyncSender<()>>);
-
-        impl Drop for WorkerDropSignal {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
+        use crate::ThreadedProcessSpawner;
 
         #[derive(Clone)]
-        struct DropSignalingUnconfirmedRunner {
-            worker_done_tx: Option<mpsc::SyncSender<()>>,
-            _drop_signal: WorkerDropSignal,
-        }
+        struct HandlelessUnconfirmedRunner;
 
-        impl ProcessRunner for DropSignalingUnconfirmedRunner {
+        impl ProcessRunner for HandlelessUnconfirmedRunner {
             fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                 Err(ProcessError::UnconfirmedTermination("no stop handle".to_owned()))
             }
+        }
 
-            fn prepare_threaded(&mut self, _spec: &CommandSpec) -> Self {
-                Self {
-                    worker_done_tx: None,
-                    _drop_signal: WorkerDropSignal(self.worker_done_tx.take()),
+        struct JoinSignalingCliSpawner {
+            inner: ThreadedProcessSpawner<HandlelessUnconfirmedRunner>,
+            join_done_tx: Option<mpsc::SyncSender<()>>,
+        }
+
+        impl ProcessSpawner for JoinSignalingCliSpawner {
+            type Handle = crate::ThreadedProcessHandle;
+
+            fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                if let Some(tx) = self.join_done_tx.take() {
+                    self.inner.spawn_with_join_signal(spec, None, None, None, tx)
+                } else {
+                    self.inner.spawn(spec)
+                }
+            }
+
+            fn spawn_with_env_policy(
+                &mut self,
+                spec: &CommandSpec,
+                env_policy: &crate::ChildEnvPolicy,
+                timeout: Option<CliTimeoutSecs>,
+                budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+                if let Some(tx) = self.join_done_tx.take() {
+                    self.inner
+                        .spawn_with_join_signal(spec, Some(env_policy), timeout, budget_ms, tx)
+                        .map_err(crate::runner::ProcessFailure::from_error)
+                } else {
+                    self.inner.spawn_with_env_policy(spec, env_policy, timeout, budget_ms)
                 }
             }
         }
 
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-        let runner = DropSignalingUnconfirmedRunner {
-            worker_done_tx: Some(done_tx),
-            _drop_signal: WorkerDropSignal(None),
+        let (join_done_tx, join_done_rx) = mpsc::sync_channel::<()>(1);
+        let spawner = JoinSignalingCliSpawner {
+            inner: ThreadedProcessSpawner::new(HandlelessUnconfirmedRunner),
+            join_done_tx: Some(join_done_tx),
         };
-        let mut port =
-            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), runner, Vec::new());
+        let mut port = ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
         let job = JobId::const_new::<7>();
         assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-        // Wait deterministically until the background worker has sent the outcome and exited.
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        // Synchronize on actual worker thread join + exited_tx signal completion.
+        assert_eq!(join_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         assert_eq!(port.poll_report(), None);
         assert_eq!(port.poll_report(), None);
         assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);

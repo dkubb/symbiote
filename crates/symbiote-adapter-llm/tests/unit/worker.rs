@@ -2745,44 +2745,58 @@ mod concurrent_open_responses_worker_port {
 
         use symbiote_runtime::WorkerRetentionState;
 
-        #[derive(Clone)]
-        struct HttpWorkerDropSignal(Option<mpsc::SyncSender<()>>);
-
-        impl Drop for HttpWorkerDropSignal {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
+        use crate::ThreadedHttpTransportSpawner;
 
         #[derive(Clone)]
-        struct DropSignalingUnconfirmedTransport {
-            worker_done_tx: Option<mpsc::SyncSender<()>>,
-            _drop_signal: HttpWorkerDropSignal,
-        }
+        struct HandlelessUnconfirmedHttpTransport;
 
-        impl HttpTransport for DropSignalingUnconfirmedTransport {
+        impl HttpTransport for HandlelessUnconfirmedHttpTransport {
             fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
                 Err(TransportError::UnconfirmedTermination("no stop handle".to_owned()))
             }
+        }
 
-            fn prepare_threaded(&mut self, _request: &HttpRequest) -> Self {
-                Self {
-                    worker_done_tx: None,
-                    _drop_signal: HttpWorkerDropSignal(self.worker_done_tx.take()),
+        struct JoinSignalingHttpSpawner {
+            inner: ThreadedHttpTransportSpawner<HandlelessUnconfirmedHttpTransport>,
+            join_done_tx: Option<mpsc::SyncSender<()>>,
+        }
+
+        impl HttpTransportSpawner for JoinSignalingHttpSpawner {
+            type Handle = crate::ThreadedHttpHandle;
+
+            fn spawn_post_json(
+                &mut self,
+                request: &HttpRequest,
+            ) -> Result<Self::Handle, TransportError> {
+                if let Some(tx) = self.join_done_tx.take() {
+                    self.inner.spawn_post_json_with_join_signal(request, None, tx)
+                } else {
+                    self.inner.spawn_post_json(request)
+                }
+            }
+
+            fn spawn_post_json_with_stop_handle(
+                &mut self,
+                request: &HttpRequest,
+                budget_ms: Option<u64>,
+            ) -> Result<Self::Handle, crate::transport::TransportFailure> {
+                if let Some(tx) = self.join_done_tx.take() {
+                    self.inner
+                        .spawn_post_json_with_join_signal(request, budget_ms, tx)
+                        .map_err(crate::transport::TransportFailure::from_error)
+                } else {
+                    self.inner.spawn_post_json_with_stop_handle(request, budget_ms)
                 }
             }
         }
 
         let checked = sample_config(false).map(|cfg| {
-            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-            let transport = DropSignalingUnconfirmedTransport {
-                worker_done_tx: Some(done_tx),
-                _drop_signal: HttpWorkerDropSignal(None),
+            let (join_done_tx, join_done_rx) = mpsc::sync_channel::<()>(1);
+            let spawner = JoinSignalingHttpSpawner {
+                inner: ThreadedHttpTransportSpawner::new(HandlelessUnconfirmedHttpTransport),
+                join_done_tx: Some(join_done_tx),
             };
-            let mut port =
-                ConcurrentOpenResponsesWorkerPort::from_transport(cfg, transport, Vec::new());
+            let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
             let job = JobId::const_new::<7>();
             assert_eq!(
                 port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
@@ -2790,8 +2804,8 @@ mod concurrent_open_responses_worker_port {
             );
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-            // Wait deterministically until the background worker has sent the outcome and exited.
-            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+            // Synchronize on actual HTTP worker thread join + exited_tx signal completion.
+            assert_eq!(join_done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
