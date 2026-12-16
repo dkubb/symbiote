@@ -482,6 +482,13 @@
             },
             "type": "object"
           },
+          "resolved_pattern": {
+            "items": [
+              "integer",
+              "string"
+            ],
+            "type": "array"
+          },
           "succeeded_outcome": "integer"
         },
         "type": "object"

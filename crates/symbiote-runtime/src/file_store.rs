@@ -437,6 +437,7 @@ impl EventLogStore for FileEventLogStore {
                             event,
                             report_digest: metadata.report_digest.map(WorkerReportDigestWire::from),
                             expansion_identity: metadata.expansion_identity.as_ref(),
+                            resolved_pattern: metadata.resolved_pattern.as_ref(),
                             succeeded_outcome: metadata.succeeded_outcome,
                             job_report_cursor: metadata.job_report_cursor,
                         },

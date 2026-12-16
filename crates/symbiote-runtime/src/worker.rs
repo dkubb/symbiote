@@ -33,7 +33,33 @@ pub enum ExpansionProposal {
     },
 }
 
+/// Resolved child workflow paired with the historical `(PatternId, PatternVersion)` when
+/// resolved from an [`ExpansionProposal::PatternRef`].
+pub type ResolvedExpansion =
+    (WorkflowNet<CapabilityId, GuardTag>, Option<(PatternId, PatternVersion)>);
+
 impl ExpansionProposal {
+    /// Resolve this expansion proposal into a validated [`WorkflowNet`] via `catalog`,
+    /// also returning the exact `(PatternId, PatternVersion)` resolved for a
+    /// [`Self::PatternRef`] proposal (or `None` for [`Self::Inline`]).
+    #[must_use]
+    pub fn resolve_with_pattern<P: PatternCatalog<CapabilityId, GuardTag>>(
+        &self,
+        catalog: &P,
+    ) -> Option<ResolvedExpansion> {
+        match self {
+            Self::Inline(workflow) => Some((workflow.clone(), None)),
+            Self::PatternRef { id, version: Some(version) } => {
+                catalog.get(id, *version).map(|pattern| {
+                    (pattern.workflow().clone(), Some((pattern.id().clone(), pattern.version())))
+                })
+            }
+            Self::PatternRef { id, version: None } => catalog.latest(id).map(|pattern| {
+                (pattern.workflow().clone(), Some((pattern.id().clone(), pattern.version())))
+            }),
+        }
+    }
+
     /// Resolve this expansion proposal into a validated [`WorkflowNet`] via `catalog`.
     ///
     /// Inline proposals return a clone of their embedded workflow directly.
@@ -44,15 +70,7 @@ impl ExpansionProposal {
         &self,
         catalog: &P,
     ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        match self {
-            Self::Inline(workflow) => Some(workflow.clone()),
-            Self::PatternRef { id, version: Some(version) } => {
-                catalog.get(id, *version).map(|pattern| pattern.workflow().clone())
-            }
-            Self::PatternRef { id, version: None } => {
-                catalog.latest(id).map(|pattern| pattern.workflow().clone())
-            }
-        }
+        self.resolve_with_pattern(catalog).map(|(workflow, _)| workflow)
     }
 }
 

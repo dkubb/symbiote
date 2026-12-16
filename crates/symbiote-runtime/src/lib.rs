@@ -66,6 +66,6 @@ pub use crate::producer::{
 };
 pub use crate::worker::{
     DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
-    OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError,
-    WorkerPort, WorkerReport, WorkerSessionContextSlot,
+    OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, ResolvedExpansion,
+    SequencedWorkerReport, WorkerError, WorkerPort, WorkerReport, WorkerSessionContextSlot,
 };

@@ -58,6 +58,51 @@ mod expansion_proposal {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod resolve_with_pattern {
+        use super::*;
+
+        #[test]
+        fn returns_resolved_pattern_id_and_version_for_pattern_ref_and_none_for_inline() {
+            let mut catalog = InMemoryPatternCatalog::new();
+            let checked = (|| -> Option<()> {
+                let w1 = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let w2 =
+                    sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+                        .ok()?;
+                let pid = PatternId::try_new("core/expand".to_owned()).ok()?;
+                let v1 = PatternVersion::const_new::<1>();
+                let v2 = PatternVersion::const_new::<2>();
+                assert_eq!(catalog.register(Pattern::new(pid.clone(), v1, w1.clone())), Ok(()));
+                assert_eq!(catalog.register(Pattern::new(pid.clone(), v2, w2.clone())), Ok(()));
+
+                assert_eq!(
+                    ExpansionProposal::Inline(w1.clone()).resolve_with_pattern(&catalog),
+                    Some((w1.clone(), None))
+                );
+                assert_eq!(
+                    ExpansionProposal::PatternRef { id: pid.clone(), version: Some(v1) }
+                        .resolve_with_pattern(&catalog),
+                    Some((w1, Some((pid.clone(), v1))))
+                );
+                assert_eq!(
+                    ExpansionProposal::PatternRef { id: pid.clone(), version: None }
+                        .resolve_with_pattern(&catalog),
+                    Some((w2, Some((pid.clone(), v2))))
+                );
+                assert_eq!(
+                    ExpansionProposal::PatternRef {
+                        id: pid,
+                        version: Some(PatternVersion::const_new::<9>()),
+                    }
+                    .resolve_with_pattern(&catalog),
+                    None
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
 }
 
 mod worker_error {

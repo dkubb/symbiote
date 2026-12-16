@@ -38,8 +38,74 @@ mod expansion_proposal {
                             expected_max = Some(wf);
                         }
                     }
-                    let proposal = ExpansionProposal::PatternRef { id: pid, version: None };
+                    let proposal = ExpansionProposal::PatternRef { id: pid.clone(), version: None };
                     prop_assert_eq!(proposal.resolve(&catalog), expected_max);
+                    let missing = ExpansionProposal::PatternRef {
+                        id: pid,
+                        version: Some(PatternVersion::const_new::<99>()),
+                    };
+                    prop_assert_eq!(missing.resolve(&catalog), None);
+                }
+            }
+        }
+    }
+
+    mod resolve_with_pattern {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn resolves_inline_exact_version_and_latest_with_exact_pattern_version(
+                versions in prop::collection::btree_set(1u16..=64, 1..=8),
+                pick_idx in any::<usize>(),
+            ) {
+                let mut catalog = InMemoryPatternCatalog::new();
+                if let Ok(pid) = PatternId::try_new("prop/resolve_with_pattern".to_owned()) {
+                    let mut registered = Vec::new();
+                    for raw_ver in versions {
+                        if let (Ok(ver), Ok(cap)) = (
+                            PatternVersion::try_new(raw_ver),
+                            CapabilityId::try_new(raw_ver),
+                        ) && let Ok(wf) = sequence(vec![cap])
+                        {
+                            prop_assert!(
+                                catalog
+                                    .register(Pattern::new(pid.clone(), ver, wf.clone()))
+                                    .is_ok()
+                            );
+                            registered.push((ver, wf));
+                        }
+                    }
+                    if let Some((latest_ver, latest_wf)) = registered.last().cloned() {
+                        let (picked_ver, picked_wf) =
+                            registered[pick_idx % registered.len()].clone();
+                        prop_assert_eq!(
+                            ExpansionProposal::Inline(picked_wf.clone())
+                                .resolve_with_pattern(&catalog),
+                            Some((picked_wf.clone(), None))
+                        );
+                        prop_assert_eq!(
+                            ExpansionProposal::PatternRef {
+                                id: pid.clone(),
+                                version: Some(picked_ver),
+                            }
+                            .resolve_with_pattern(&catalog),
+                            Some((picked_wf, Some((pid.clone(), picked_ver))))
+                        );
+                        prop_assert_eq!(
+                            ExpansionProposal::PatternRef { id: pid.clone(), version: None }
+                                .resolve_with_pattern(&catalog),
+                            Some((latest_wf, Some((pid.clone(), latest_ver))))
+                        );
+                        prop_assert_eq!(
+                            ExpansionProposal::PatternRef {
+                                id: pid,
+                                version: Some(PatternVersion::const_new::<99>()),
+                            }
+                            .resolve_with_pattern(&catalog),
+                            None
+                        );
+                    }
                 }
             }
         }

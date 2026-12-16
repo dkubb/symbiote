@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read};
 use std::path::Path;
 
+use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{
     Context, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_TOTAL_BYTES,
 };
@@ -70,6 +71,8 @@ pub(super) enum EventLogLineRef<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         expansion_identity: Option<&'a ExpansionProposalIdentity>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_pattern: Option<&'a (PatternId, PatternVersion)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         succeeded_outcome: Option<GuardTag>,
         #[serde(skip_serializing_if = "Option::is_none")]
         job_report_cursor: Option<(JobId, JobReportCursor)>,
@@ -102,11 +105,13 @@ pub(super) enum EventLogLine {
     Accepted {
         #[serde(default = "FormatVersion::legacy_v0")]
         format_version: FormatVersion,
-        event: AcceptedFactWire,
+        event: Box<AcceptedFactWire>,
         #[serde(default)]
         report_digest: Option<WorkerReportDigestWire>,
         #[serde(default)]
         expansion_identity: Option<ExpansionProposalIdentity>,
+        #[serde(default)]
+        resolved_pattern: Option<(PatternId, PatternVersion)>,
         #[serde(default)]
         succeeded_outcome: Option<GuardTag>,
         #[serde(default)]
@@ -278,6 +283,55 @@ fn parse_event_log_reader_with_policy_dyn(
     Ok(replayed)
 }
 
+fn apply_replayed_accepted_line(
+    replayed: &mut ReplayedLog,
+    event: AcceptedFactWire,
+    metadata: AcceptedReportMetadata,
+    path: &Path,
+    line_num: usize,
+) -> Result<(), StoreError> {
+    if replayed.causal_log.contains_accepted(event.id)
+        || replayed.causal_log.contains_rejected(event.id)
+    {
+        return Err(StoreError::Backend(format!(
+            "duplicate event id {} in `{}` line {line_num}",
+            event.id,
+            path.display()
+        )));
+    }
+    let restored =
+        replayed.causal_log.restore_accepted(event.id, event.payload).map_err(|refusal| {
+            StoreError::Backend(format!(
+                "invalid causal event {} in `{}` line {line_num}: {refusal}",
+                event.id,
+                path.display()
+            ))
+        })?;
+    if restored.depth() != event.depth {
+        return Err(StoreError::Backend(format!(
+            "causal depth mismatch for {} in `{}` line {line_num}: expected {}, got {}",
+            event.id,
+            path.display(),
+            restored.depth(),
+            event.depth
+        )));
+    }
+    validate_accepted_report_metadata(&restored, &metadata).map_err(|msg| {
+        StoreError::Backend(format!(
+            "invalid event log `{}` line {line_num}: {msg}",
+            path.display()
+        ))
+    })?;
+    let cursor = metadata.job_report_cursor;
+    if !metadata.is_empty() {
+        drop(replayed.accepted_metadata.insert(event.id, metadata));
+    }
+    if let Some((job, next_expected)) = cursor {
+        advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
+    }
+    Ok(())
+}
+
 pub(super) fn apply_replayed_event_log_line(
     replayed: &mut ReplayedLog,
     parsed: EventLogLine,
@@ -291,55 +345,19 @@ pub(super) fn apply_replayed_event_log_line(
             event,
             report_digest,
             expansion_identity,
+            resolved_pattern,
             succeeded_outcome,
             job_report_cursor,
         } => {
             let _ = format_version;
-            if replayed.causal_log.contains_accepted(event.id)
-                || replayed.causal_log.contains_rejected(event.id)
-            {
-                return Err(StoreError::Backend(format!(
-                    "duplicate event id {} in `{}` line {line_num}",
-                    event.id,
-                    path.display()
-                )));
-            }
-            let restored = replayed.causal_log.restore_accepted(event.id, event.payload).map_err(
-                |refusal| {
-                    StoreError::Backend(format!(
-                        "invalid causal event {} in `{}` line {line_num}: {refusal}",
-                        event.id,
-                        path.display()
-                    ))
-                },
-            )?;
-            if restored.depth() != event.depth {
-                return Err(StoreError::Backend(format!(
-                    "causal depth mismatch for {} in `{}` line {line_num}: expected {}, got {}",
-                    event.id,
-                    path.display(),
-                    restored.depth(),
-                    event.depth
-                )));
-            }
             let metadata = AcceptedReportMetadata {
                 report_digest: report_digest.map(WorkerReportDigest::from),
                 expansion_identity,
+                resolved_pattern,
                 succeeded_outcome,
                 job_report_cursor,
             };
-            validate_accepted_report_metadata(&restored, &metadata).map_err(|msg| {
-                StoreError::Backend(format!(
-                    "invalid event log `{}` line {line_num}: {msg}",
-                    path.display()
-                ))
-            })?;
-            if !metadata.is_empty() {
-                drop(replayed.accepted_metadata.insert(event.id, metadata));
-            }
-            if let Some((job, next_expected)) = job_report_cursor {
-                advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
-            }
+            apply_replayed_accepted_line(replayed, *event, metadata, path, line_num)?;
         }
         EventLogLine::Rejected { format_version, id, reason, job_report_cursor } => {
             let _ = format_version;

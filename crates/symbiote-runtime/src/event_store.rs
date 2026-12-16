@@ -196,6 +196,8 @@ pub struct AcceptedReportMetadata {
     pub report_digest: Option<WorkerReportDigest>,
     /// Exact expansion provenance for [`crate::WorkerReport::Succeeded`] reports.
     pub expansion_identity: Option<ExpansionProposalIdentity>,
+    /// Historically resolved `(PatternId, PatternVersion)` when a `PatternRef` expansion resolved.
+    pub resolved_pattern: Option<(PatternId, PatternVersion)>,
     /// Exact output `GuardTag` for [`crate::WorkerReport::Succeeded`] reports.
     pub succeeded_outcome: Option<GuardTag>,
     /// Consumed per-job `(JobId, next_cursor)` cursor when emitted by a sequenced worker.
@@ -209,9 +211,35 @@ impl AcceptedReportMetadata {
     pub const fn is_empty(&self) -> bool {
         self.report_digest.is_none()
             && self.expansion_identity.is_none()
+            && self.resolved_pattern.is_none()
             && self.succeeded_outcome.is_none()
             && self.job_report_cursor.is_none()
     }
+}
+
+fn validate_resolved_pattern_consistency(
+    event_id: EventId,
+    expansion_identity: Option<&ExpansionProposalIdentity>,
+    resolved_pattern: Option<&(PatternId, PatternVersion)>,
+) -> Result<(), String> {
+    let Some((resolved_id, resolved_ver)) = resolved_pattern else {
+        return Ok(());
+    };
+    if let Some(exp_id) = expansion_identity {
+        let compatible = matches!(
+            exp_id,
+            ExpansionProposalIdentity::PatternRef { id, version }
+                if id == resolved_id && version.is_none_or(|ver| ver == *resolved_ver)
+        );
+        if !compatible {
+            return Err(format!(
+                "accepted report resolved_pattern ({}, v{}) contradicts expansion_identity for {event_id}",
+                resolved_id.as_str(),
+                resolved_ver.as_inner(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_accepted_report_metadata(
@@ -266,6 +294,17 @@ pub(crate) fn validate_accepted_report_metadata(
                     ));
                 }
             }
+            if metadata.resolved_pattern.is_some() && proposed_expansion.is_none() {
+                return Err(format!(
+                    "accepted report resolved_pattern requires Fact::JobSucceeded proposed_expansion for {}",
+                    event.id()
+                ));
+            }
+            validate_resolved_pattern_consistency(
+                event.id(),
+                metadata.expansion_identity.as_ref(),
+                metadata.resolved_pattern.as_ref(),
+            )?;
         }
         Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
             if metadata.expansion_identity.is_some() != metadata.succeeded_outcome.is_some() {
@@ -274,11 +313,25 @@ pub(crate) fn validate_accepted_report_metadata(
                     event.id()
                 ));
             }
+            if metadata.resolved_pattern.is_some() && metadata.expansion_identity.is_none() {
+                return Err(format!(
+                    "ValidationRejected resolved_pattern requires expansion_identity for {}",
+                    event.id()
+                ));
+            }
+            validate_resolved_pattern_consistency(
+                event.id(),
+                metadata.expansion_identity.as_ref(),
+                metadata.resolved_pattern.as_ref(),
+            )?;
         }
         _ => {
-            if metadata.expansion_identity.is_some() || metadata.succeeded_outcome.is_some() {
+            if metadata.expansion_identity.is_some()
+                || metadata.resolved_pattern.is_some()
+                || metadata.succeeded_outcome.is_some()
+            {
                 return Err(format!(
-                    "expansion_identity and succeeded_outcome metadata are only valid on JobSucceeded or ValidationRejected for {}",
+                    "expansion_identity, resolved_pattern, and succeeded_outcome metadata are only valid on JobSucceeded or ValidationRejected for {}",
                     event.id()
                 ));
             }

@@ -169,6 +169,7 @@ mod faulty_event_log_store {
                             expansion_identity: Some(
                                 symbiote_runtime::ExpansionProposalIdentity::Inline,
                             ),
+                            resolved_pattern: None,
                             succeeded_outcome: Some(symbiote_petri::GuardTag::const_new::<1>()),
                             job_report_cursor: Some((j1, c2)),
                         };
@@ -210,6 +211,7 @@ mod faulty_event_log_store {
                             expansion_identity: Some(
                                 symbiote_runtime::ExpansionProposalIdentity::None,
                             ),
+                            resolved_pattern: None,
                             succeeded_outcome: Some(symbiote_petri::GuardTag::const_new::<1>()),
                             job_report_cursor: None,
                         };

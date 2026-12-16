@@ -4,7 +4,7 @@ use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use symbiote_atlas::PatternCatalog;
+use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::{Context, ContextError, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
@@ -1664,7 +1664,7 @@ where
             self.pending_reports.push_front(pending);
             return Err(RuntimeError::EventLogCapacityExceeded);
         }
-        let command = match translate_worker_report(
+        let (command, resolved_pattern) = match translate_worker_report(
             &self.persisted,
             &self.catalog,
             &mut self.contexts,
@@ -1672,7 +1672,7 @@ where
             pending.requires_cancel_token,
             &pending.report,
         ) {
-            Ok(command) => command,
+            Ok(translated) => translated,
             Err(err) => {
                 self.pending_reports.push_front(pending);
                 return Err(err);
@@ -1685,7 +1685,7 @@ where
                 return Err(err);
             }
         };
-        self.admit_pending_worker_command(pending, event_id, command)
+        self.admit_pending_worker_command(pending, event_id, command, resolved_pattern)
     }
 
     fn admit_pending_worker_command(
@@ -1693,9 +1693,15 @@ where
         mut pending: PendingWorkerReport<Item>,
         event_id: EventId,
         command: Command,
+        resolved_pattern: Option<(PatternId, PatternVersion)>,
     ) -> Result<TickOutcome, RuntimeError> {
         let report_job = pending.report.job_id();
-        let result = match self.admit_worker_command_with_id(&pending, event_id, command) {
+        let result = match self.admit_worker_command_with_id(
+            &pending,
+            event_id,
+            command,
+            resolved_pattern,
+        ) {
             Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
                 if err.is_permanent_record_error() =>
             {
@@ -1706,6 +1712,7 @@ where
                         job: report_job,
                         reason: FailureKind::ValidationRejected,
                     },
+                    None,
                 )
                 .map_err(|(fallback_err, _)| fallback_err)
             }
@@ -1743,8 +1750,10 @@ where
         pending: &PendingWorkerReport<Item>,
         event_id: EventId,
         command: Command,
+        resolved_pattern: Option<(PatternId, PatternVersion)>,
     ) -> Result<TickOutcome, (RuntimeError, PersistErrorOrigin)> {
-        let metadata = build_accepted_report_metadata(&pending.report, pending.seq);
+        let metadata =
+            build_accepted_report_metadata(&pending.report, pending.seq, resolved_pattern);
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
         self.persisted
@@ -2248,17 +2257,21 @@ fn persist_consumed_cursor<Item, S: EventLogStore>(
 fn build_accepted_report_metadata<Item: ContextItemBytes>(
     report: &WorkerReport<Item>,
     seq: Option<JobReportSeq>,
+    resolved_pattern: Option<(PatternId, PatternVersion)>,
 ) -> AcceptedReportMetadata {
     let report_digest = Some(compute_worker_report_digest(report));
-    let (expansion_identity, succeeded_outcome) = match report {
-        WorkerReport::Succeeded { outcome, expansion, .. } => {
-            (Some(ExpansionProposalIdentity::from_proposal(expansion.as_ref())), Some(*outcome))
-        }
-        _ => (None, None),
+    let (expansion_identity, resolved_pattern, succeeded_outcome) = match report {
+        WorkerReport::Succeeded { outcome, expansion, .. } => (
+            Some(ExpansionProposalIdentity::from_proposal(expansion.as_ref())),
+            resolved_pattern,
+            Some(*outcome),
+        ),
+        _ => (None, None, None),
     };
     AcceptedReportMetadata {
         report_digest,
         expansion_identity,
+        resolved_pattern,
         succeeded_outcome,
         job_report_cursor: next_cursor_for(report, seq),
     }
@@ -2270,6 +2283,9 @@ type DeriveEffectiveInputFn<'a, Item> =
         &ContextStore<Item>,
     ) -> Result<symbiote_context::EffectiveInput<CapabilityId, Item>, KernelError>;
 
+type ResolveExactPatternFn<'a> =
+    &'a dyn Fn(&PatternId, PatternVersion) -> Option<WorkflowNet<CapabilityId, GuardTag>>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal recovery helper matching persisted JobSucceeded/ValidationRejected facts"
@@ -2278,6 +2294,7 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
     view: ExecutionView<'_>,
     lookup_metadata: &dyn Fn(EventId) -> Option<AcceptedReportMetadata>,
     resolve_proposal: &dyn Fn(&ExpansionProposal) -> Option<WorkflowNet<CapabilityId, GuardTag>>,
+    resolve_exact_pattern: ResolveExactPatternFn<'_>,
     derive_input: DeriveEffectiveInputFn<'_, Item>,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
@@ -2311,7 +2328,8 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
                 if in_memory_reports.get(&ev.id()).is_some_and(|orig| orig != report) {
                     return false;
                 }
-                if let Some(meta) = recorded_metadata(ev.id())
+                let meta = recorded_metadata(ev.id());
+                if let Some(meta) = meta.as_ref()
                     && (meta
                         .expansion_identity
                         .as_ref()
@@ -2322,8 +2340,24 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
                 }
                 let expansion_matches = match (expansion, proposed_expansion) {
                     (None, None) => true,
-                    (Some(proposal), Some(persisted_wf)) => {
-                        resolve_proposal(proposal).as_ref() == Some(persisted_wf)
+                    (Some(ExpansionProposal::Inline(wf)), Some(persisted_wf)) => {
+                        meta.as_ref().is_none_or(|m| m.resolved_pattern.is_none())
+                            && wf == persisted_wf
+                    }
+                    (
+                        Some(proposal @ ExpansionProposal::PatternRef { id, version }),
+                        Some(persisted_wf),
+                    ) => {
+                        if let Some((resolved_id, resolved_ver)) =
+                            meta.as_ref().and_then(|m| m.resolved_pattern.as_ref())
+                        {
+                            resolved_id == id
+                                && version.is_none_or(|v| v == *resolved_ver)
+                                && resolve_exact_pattern(resolved_id, *resolved_ver).as_ref()
+                                    == Some(persisted_wf)
+                        } else {
+                            resolve_proposal(proposal).as_ref() == Some(persisted_wf)
+                        }
                     }
                     _ => false,
                 };
@@ -2367,6 +2401,7 @@ fn is_unacknowledged_report_already_persisted<
         persisted.view(),
         &|ev_id| persisted.store().accepted_report_metadata(ev_id),
         &|proposal| proposal.resolve(catalog),
+        &|id, ver| catalog.get(id, ver).map(|pat| pat.workflow().clone()),
         &|job, ctxs| persisted.derive_effective_input(job, ctxs),
         contexts,
         in_memory_metadata,
@@ -2384,6 +2419,7 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     view: ExecutionView<'_>,
     lookup_metadata: &dyn Fn(EventId) -> Option<AcceptedReportMetadata>,
     resolve_proposal: &dyn Fn(&ExpansionProposal) -> Option<WorkflowNet<CapabilityId, GuardTag>>,
+    resolve_exact_pattern: ResolveExactPatternFn<'_>,
     derive_input: DeriveEffectiveInputFn<'_, Item>,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
@@ -2413,6 +2449,7 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                 view,
                 lookup_metadata,
                 resolve_proposal,
+                resolve_exact_pattern,
                 derive_input,
                 contexts,
                 in_memory_metadata,
@@ -2981,18 +3018,18 @@ fn translate_worker_report<Item, S, P, C>(
     context_sink: &mut C,
     requires_cancel_token: bool,
     report: &WorkerReport<Item>,
-) -> Result<Command, RuntimeError>
+) -> Result<(Command, Option<(PatternId, PatternVersion)>), RuntimeError>
 where
     Item: Clone + Eq + Hash + ContextItemBytes,
     P: PatternCatalog<CapabilityId, GuardTag>,
     C: ContextStoreSink<Item>,
 {
     match report {
-        WorkerReport::Started { job } => Ok(Command::MarkRunning { job: *job }),
-        WorkerReport::InDoubt { job } => Ok(Command::MarkInDoubt { job: *job }),
-        WorkerReport::Reconciled { job } => Ok(Command::ReconcileRunning { job: *job }),
+        WorkerReport::Started { job } => Ok((Command::MarkRunning { job: *job }, None)),
+        WorkerReport::InDoubt { job } => Ok((Command::MarkInDoubt { job: *job }, None)),
+        WorkerReport::Reconciled { job } => Ok((Command::ReconcileRunning { job: *job }, None)),
         WorkerReport::RetryEvidence { job, evidence } => {
-            Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
+            Ok((Command::RecordRetryEvidence { job: *job, evidence: *evidence }, None))
         }
         WorkerReport::CancelAcknowledged { job } => {
             if requires_cancel_token
@@ -3003,92 +3040,121 @@ where
             {
                 // Uncorrelated CancelAcknowledged from a token-enforcing worker must be refused
                 // cleanly via the kernel without transitioning Running -> CancelObserved.
-                Ok(Command::MarkRunning { job: *job })
+                Ok((Command::MarkRunning { job: *job }, None))
             } else {
-                Ok(Command::AcknowledgeCancel { job: *job, cancel_event: None })
+                Ok((Command::AcknowledgeCancel { job: *job, cancel_event: None }, None))
             }
         }
         WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
-            Ok(Command::AcknowledgeCancel { job: *job, cancel_event: Some(*cancel_event) })
+            Ok((Command::AcknowledgeCancel { job: *job, cancel_event: Some(*cancel_event) }, None))
         }
         WorkerReport::Failed { job, reason } => {
             if persisted.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::Created) {
                 // Workers only observe admitted Jobs; route premature Created failures
                 // to a kernel-refused transition so EventId rejection persists cleanly
                 // without killing undispatched work.
-                Ok(Command::MarkRunning { job: *job })
+                Ok((Command::MarkRunning { job: *job }, None))
             } else {
-                Ok(Command::ReportFailure { job: *job, reason: *reason })
+                Ok((Command::ReportFailure { job: *job, reason: *reason }, None))
             }
         }
         WorkerReport::LateNotification { job, detail } => {
-            Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
+            Ok((Command::RecordLateNotification { job: *job, detail: detail.clone() }, None))
         }
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
-            if persisted.view().job(*job).is_none_or(|rec| rec.phase != JobPhase::Running) {
-                return Ok(Command::ReportSuccess {
-                    job: *job,
-                    outcome: *outcome,
-                    output_context_id: ContextId::const_new::<1>(),
-                    proposed_expansion: None,
-                });
-            }
-
-            let resolved_expansion = match expansion.as_ref() {
-                None => Some(None),
-                Some(proposal) => proposal.resolve(catalog).map(Some),
-            };
-            let Some(proposed_expansion) = resolved_expansion else {
-                return Ok(Command::ReportFailure {
-                    job: *job,
-                    reason: FailureKind::ValidationRejected,
-                });
-            };
-
-            let input = match persisted.derive_effective_input(*job, contexts) {
-                Ok(input) => input,
-                Err(KernelError::Context(
-                    ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
-                )) => {
-                    return Ok(Command::ReportFailure {
-                        job: *job,
-                        reason: FailureKind::ValidationRejected,
-                    });
-                }
-                Err(err) => return Err(RuntimeError::Kernel(err)),
-            };
-            let Ok(extended) = input.context().extend_checked_bytes(context_delta) else {
-                return Ok(Command::ReportFailure {
-                    job: *job,
-                    reason: FailureKind::ValidationRejected,
-                });
-            };
-            let output_context_id = match contexts
-                .intern_with_persist(extended, |id, ctx| context_sink.persist_context(id, ctx))
-            {
-                Ok(inner) => inner.map_err(RuntimeError::Context)?,
-                Err(err) if err.is_permanent_record_error() => {
-                    return Ok(Command::ReportFailure {
-                        job: *job,
-                        reason: FailureKind::ValidationRejected,
-                    });
-                }
-                Err(err) => return Err(RuntimeError::Store(err)),
-            };
-            if let Some(stored) = contexts.get(output_context_id) {
-                context_sink
-                    .ensure_persisted(output_context_id, stored)
-                    .map_err(RuntimeError::Store)?;
-            }
-
-            Ok(Command::ReportSuccess {
-                job: *job,
-                outcome: *outcome,
-                output_context_id,
-                proposed_expansion,
-            })
+            translate_succeeded_worker_report(
+                persisted,
+                catalog,
+                contexts,
+                context_sink,
+                *job,
+                *outcome,
+                context_delta,
+                expansion.as_ref(),
+            )
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating Succeeded translation from general worker report dispatch"
+)]
+fn translate_succeeded_worker_report<Item, S, P, C>(
+    persisted: &PersistedState<S>,
+    catalog: &P,
+    contexts: &mut ContextStore<Item>,
+    context_sink: &mut C,
+    job: JobId,
+    outcome: GuardTag,
+    context_delta: &[Item],
+    expansion: Option<&ExpansionProposal>,
+) -> Result<(Command, Option<(PatternId, PatternVersion)>), RuntimeError>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+    C: ContextStoreSink<Item>,
+{
+    if persisted.view().job(job).is_none_or(|rec| rec.phase != JobPhase::Running) {
+        return Ok((
+            Command::ReportSuccess {
+                job,
+                outcome,
+                output_context_id: ContextId::const_new::<1>(),
+                proposed_expansion: None,
+            },
+            None,
+        ));
+    }
+
+    let (proposed_expansion, resolved_pattern) = match expansion {
+        None => (None, None),
+        Some(proposal) => {
+            let Some((wf, resolved_pat)) = proposal.resolve_with_pattern(catalog) else {
+                return Ok((
+                    Command::ReportFailure { job, reason: FailureKind::ValidationRejected },
+                    None,
+                ));
+            };
+            (Some(wf), resolved_pat)
+        }
+    };
+
+    let input = match persisted.derive_effective_input(job, contexts) {
+        Ok(input) => input,
+        Err(KernelError::Context(
+            ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
+        )) => {
+            return Ok((
+                Command::ReportFailure { job, reason: FailureKind::ValidationRejected },
+                None,
+            ));
+        }
+        Err(err) => return Err(RuntimeError::Kernel(err)),
+    };
+    let Ok(extended) = input.context().extend_checked_bytes(context_delta) else {
+        return Ok((Command::ReportFailure { job, reason: FailureKind::ValidationRejected }, None));
+    };
+    let output_context_id = match contexts
+        .intern_with_persist(extended, |id, ctx| context_sink.persist_context(id, ctx))
+    {
+        Ok(inner) => inner.map_err(RuntimeError::Context)?,
+        Err(err) if err.is_permanent_record_error() => {
+            return Ok((
+                Command::ReportFailure { job, reason: FailureKind::ValidationRejected },
+                None,
+            ));
+        }
+        Err(err) => return Err(RuntimeError::Store(err)),
+    };
+    if let Some(stored) = contexts.get(output_context_id) {
+        context_sink.ensure_persisted(output_context_id, stored).map_err(RuntimeError::Store)?;
+    }
+
+    Ok((
+        Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion },
+        resolved_pattern,
+    ))
 }
 
 #[cfg(test)]

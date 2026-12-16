@@ -358,3 +358,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When read-only durable loaders inspect each path
       Then event_log.jsonl, contexts.jsonl, and contexts.json fail closed immediately with backend store errors within bounded time
       And the artifact path reports an invalid availability classification immediately within bounded time without blocking
+
+  Rule: Crash-recovery acknowledgment pins the historically resolved PatternRef version across PatternCatalog updates
+
+    @RT-35
+    Scenario: Retained versionless PatternRef success report acknowledges cleanly after pattern advances from v1 to v2 before recovery
+      Given a Running Job whose Worker emits a Succeeded report proposing a versionless PatternRef for pattern P when PatternCatalog latest is v1
+      And the Coordinator persists the JobSucceeded fact with the resolved v1 workflow and historical (P, v1) resolution metadata before crashing prior to worker acknowledgment
+      When pattern P advances to v2 in PatternCatalog before recovery
+      And a fresh Coordinator recovers from the persisted event log with the retained unacknowledged worker report
+      Then recovery verifies the retained report against the persisted historical (P, v1) resolution instead of latest v2
+      And the worker report is acknowledged cleanly with zero refused events and execution continues with the v1 spliced workflow

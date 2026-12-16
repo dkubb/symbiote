@@ -3864,6 +3864,110 @@ pub(in crate::coordinator) mod coordinator {
         use super::*;
 
         #[test]
+        fn acknowledges_retained_versionless_pattern_ref_when_catalog_advances_v1_to_v2() {
+            let checked = (|| -> Option<()> {
+                let wf =
+                    sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+                        .ok()?;
+                let wf_v1 = sequence(vec![CapabilityId::const_new::<10>()]).ok()?;
+                let wf_v2 = sequence(vec![CapabilityId::const_new::<20>()]).ok()?;
+                let pid = symbiote_atlas::PatternId::try_new("pat/expand".to_owned()).ok()?;
+                let (v1, v2) = (
+                    symbiote_atlas::PatternVersion::const_new::<1>(),
+                    symbiote_atlas::PatternVersion::const_new::<2>(),
+                );
+                let (tag, j1) = (GuardTag::const_new::<1>(), JobId::const_new::<1>());
+                let mut catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                catalog.register(symbiote_atlas::Pattern::new(pid.clone(), v1, wf_v1)).ok()?;
+
+                let mut before = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    catalog.clone(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                before
+                    .start_session(SessionId::const_new::<901>(), wf, Context::empty(), tag)
+                    .ok()?;
+                for _ in 0..2 {
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let report_v1_ref = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok-v1".to_owned()],
+                    expansion: Some(ExpansionProposal::PatternRef {
+                        id: pid.clone(),
+                        version: None,
+                    }),
+                };
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                before.worker_mut().reports.push_back(report_v1_ref.clone());
+                for _ in 0..2 {
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                let succeeded_ev = before.store().accepted().iter().find(
+                    |ev| matches!(ev.payload(), Fact::JobSucceeded { job, .. } if job == &j1),
+                )?;
+                assert_eq!(
+                    before.store().accepted_report_metadata(succeeded_ev.id())?.resolved_pattern,
+                    Some((pid.clone(), v1))
+                );
+
+                // Pattern advances to v2 before crash recovery.
+                catalog
+                    .register(symbiote_atlas::Pattern::new(pid.clone(), v2, wf_v2.clone()))
+                    .ok()?;
+                let recover_with = |cat, unacked| {
+                    Coordinator::recover(
+                        before.store().clone(),
+                        cat,
+                        DurableMockWorker {
+                            session: before.worker().session,
+                            unacked: Some(unacked),
+                            ..DurableMockWorker::default()
+                        },
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    )
+                    .ok()
+                };
+
+                let after = recover_with(catalog.clone(), report_v1_ref.clone())?;
+                assert_eq!(after.worker().unacked, None);
+                assert_eq!(after.worker().acked, vec![j1]);
+                assert_eq!(after.view().event_log().rejected().len(), 0);
+
+                // Spoofed explicit v2 PatternRef fails closed and is NOT auto-acknowledged.
+                let spoofed_after = recover_with(
+                    catalog,
+                    WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["ok-v1".to_owned()],
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: pid.clone(),
+                            version: Some(v2),
+                        }),
+                    },
+                )?;
+                assert!(spoofed_after.worker().unacked.is_some());
+
+                // Catalog missing historical v1 also fails closed.
+                let mut v2_only_catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                v2_only_catalog.register(symbiote_atlas::Pattern::new(pid, v2, wf_v2)).ok()?;
+                let missing_v1_after = recover_with(v2_only_catalog, report_v1_ref)?;
+                assert!(missing_v1_after.worker().unacked.is_some());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn redelivers_outstanding_cancels_and_skips_observed_or_terminal_jobs() {
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
@@ -11629,7 +11733,10 @@ pub(in crate::coordinator) mod coordinator {
                         true,
                         &WorkerReport::<String>::CancelAcknowledged { job: j1 },
                     ),
-                    Ok(symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None })
+                    Ok((
+                        symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None },
+                        None,
+                    ))
                 );
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -11642,7 +11749,10 @@ pub(in crate::coordinator) mod coordinator {
                         true,
                         &WorkerReport::<String>::CancelAcknowledged { job: j1 },
                     ),
-                    Ok(symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None })
+                    Ok((
+                        symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None },
+                        None,
+                    ))
                 );
 
                 // apply_coordinator_command_with_id domain refusal returns RuntimeError::Refused.

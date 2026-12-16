@@ -206,9 +206,10 @@ mod file_event_log_store {
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_parts(11, 22)),
                         expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
-                            id: pid,
+                            id: pid.clone(),
                             version: Some(PatternVersion::const_new::<3>()),
                         }),
+                        resolved_pattern: Some((pid, PatternVersion::const_new::<3>())),
                         succeeded_outcome: Some(GuardTag::const_new::<1>()),
                         job_report_cursor: Some((j1, c2)),
                     };
@@ -281,6 +282,7 @@ mod file_event_log_store {
                             event: &ev1,
                             report_digest: Some(WorkerReportDigest::from_u128(7).into()),
                             expansion_identity: None,
+                            resolved_pattern: None,
                             succeeded_outcome: None,
                             job_report_cursor: None,
                         },
@@ -310,6 +312,7 @@ mod file_event_log_store {
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_u128(0xdead_beef)),
                         expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                        resolved_pattern: None,
                         succeeded_outcome: Some(GuardTag::const_new::<2>()),
                         job_report_cursor: None,
                     };
@@ -1249,6 +1252,7 @@ mod file_event_log_store {
                         event,
                         report_digest: None,
                         expansion_identity: None,
+                        resolved_pattern: None,
                         succeeded_outcome: None,
                         job_report_cursor: None,
                     },

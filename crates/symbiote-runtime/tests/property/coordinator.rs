@@ -917,7 +917,10 @@ pub(in crate::coordinator) mod coordinator {
     }
 
     mod recover {
+        use symbiote_atlas::PatternCatalog;
+
         use super::*;
+        use crate::ExpansionProposal;
 
         #[derive(Default)]
         struct CancelSpyWorker {
@@ -945,6 +948,88 @@ pub(in crate::coordinator) mod coordinator {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn acknowledges_versionless_pattern_ref_after_catalog_advances_to_higher_version(
+                v1_raw in 1u16..=30,
+                delta in 1u16..=30,
+                cap1_raw in 10u16..=100,
+                cap_offset in 1u16..=50,
+            ) {
+                let v2_raw = v1_raw.saturating_add(delta);
+                let cap2_raw = cap1_raw.saturating_add(cap_offset);
+                if let (Ok(v1), Ok(v2), Ok(cap1), Ok(cap2), Ok(pid)) = (
+                    symbiote_atlas::PatternVersion::try_new(v1_raw),
+                    symbiote_atlas::PatternVersion::try_new(v2_raw),
+                    CapabilityId::try_new(cap1_raw),
+                    CapabilityId::try_new(cap2_raw),
+                    symbiote_atlas::PatternId::try_new("prop/mutable".to_owned()),
+                ) && let (Ok(wf), Ok(wf_v1), Ok(wf_v2)) = (
+                    sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]),
+                    sequence(vec![cap1]),
+                    sequence(vec![cap2]),
+                ) {
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                    prop_assert!(
+                        catalog.register(symbiote_atlas::Pattern::new(pid.clone(), v1, wf_v1)).is_ok()
+                    );
+                    let mut before = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        catalog.clone(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(before.start_session(
+                        SessionId::const_new::<77>(),
+                        wf,
+                        Context::empty(),
+                        tag,
+                    ).is_ok());
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let report = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec![v1_raw],
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: pid.clone(),
+                            version: None,
+                        }),
+                    };
+                    before.worker_mut().reports.clear();
+                    before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    before.worker_mut().reports.push_back(report.clone());
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // Advance pattern from v1 to v2 before crash recovery.
+                    prop_assert!(
+                        catalog.register(symbiote_atlas::Pattern::new(pid, v2, wf_v2)).is_ok()
+                    );
+                    let retained = PropDurableWorker {
+                        session: before.worker().session,
+                        unacked: Some(report),
+                        ..PropDurableWorker::default()
+                    };
+                    let recovered = Coordinator::recover(
+                        before.store().clone(),
+                        catalog,
+                        retained,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    );
+                    prop_assert!(recovered.is_ok());
+                    if let Ok(after) = recovered {
+                        prop_assert!(after.worker().unacked.is_none());
+                        prop_assert_eq!(after.view().event_log().rejected().len(), 0);
+                    }
+                }
+            }
 
             #[test]
             fn redelivers_outstanding_cancel_on_every_restart(

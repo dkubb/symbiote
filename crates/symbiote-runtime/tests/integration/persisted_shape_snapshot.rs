@@ -330,6 +330,7 @@ fn write_event_log_snapshot_records(dir: &std::path::Path) -> Option<()> {
             0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
         )),
         expansion_identity: Some(ExpansionProposalIdentity::Inline),
+        resolved_pattern: None,
         succeeded_outcome: Some(GuardTag::const_new::<1>()),
         job_report_cursor: Some((
             JobId::const_new::<1>(),
@@ -918,6 +919,10 @@ fn build_event_log_record_shapes() -> Option<Value> {
             id: PatternId::try_new("remediation".to_owned()).ok()?,
             version: Some(PatternVersion::const_new::<1>()),
         }),
+        resolved_pattern: Some((
+            PatternId::try_new("remediation".to_owned()).ok()?,
+            PatternVersion::const_new::<1>(),
+        )),
         succeeded_outcome: Some(GuardTag::const_new::<1>()),
         job_report_cursor: Some((
             JobId::const_new::<1>(),
@@ -1071,6 +1076,26 @@ fn recursive_persisted_wire_schema_manifest_matches_format_version_current() {
 
 const EVENT_LOG_V2_ALL_FACTS: &str = include_str!("../fixtures/event_log_v2_all_facts.jsonl");
 
+fn sample_all_facts_v2_metadata() -> Option<AcceptedReportMetadata> {
+    let pid = PatternId::try_new("remediation".to_owned()).ok()?;
+    let v1 = PatternVersion::const_new::<1>();
+    Some(AcceptedReportMetadata {
+        report_digest: Some(WorkerReportDigest::from_u128(
+            0xc20c_cd32_66d5_4f95_6a0f_247c_9cf1_7986,
+        )),
+        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+            id: pid.clone(),
+            version: Some(v1),
+        }),
+        resolved_pattern: Some((pid, v1)),
+        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+        job_report_cursor: Some((
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+        )),
+    })
+}
+
 fn build_all_facts_v2_jsonl() -> Option<String> {
     let dir = std::env::temp_dir().join(format!("symbiote-all-facts-gen-{}", std::process::id()));
     drop(fs::remove_dir_all(&dir));
@@ -1138,20 +1163,7 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
         let accepted =
             log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()?.clone();
         if has_metadata {
-            let meta = AcceptedReportMetadata {
-                report_digest: Some(WorkerReportDigest::from_u128(
-                    0xc20c_cd32_66d5_4f95_6a0f_247c_9cf1_7986,
-                )),
-                expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
-                    id: PatternId::try_new("remediation".to_owned()).ok()?,
-                    version: Some(PatternVersion::const_new::<1>()),
-                }),
-                succeeded_outcome: Some(GuardTag::const_new::<1>()),
-                job_report_cursor: Some((
-                    JobId::const_new::<1>(),
-                    JobReportCursor::Next(JobReportSeq::const_new::<2>()),
-                )),
-            };
+            let meta = sample_all_facts_v2_metadata()?;
             store.persist_accepted_with_metadata(&accepted, &meta).ok()?;
         } else {
             store.persist_accepted(&accepted).ok()?;

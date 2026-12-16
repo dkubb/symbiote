@@ -220,20 +220,25 @@ mod accepted_report_metadata {
             fn matches_all_fields_none(
                 has_digest in any::<bool>(),
                 has_exp in any::<bool>(),
+                has_resolved in any::<bool>(),
                 has_outcome in any::<bool>(),
                 has_cursor in any::<bool>(),
             ) {
-                let meta = AcceptedReportMetadata {
-                    report_digest: has_digest.then(|| WorkerReportDigest::from_u128(1)),
-                    expansion_identity: has_exp.then_some(ExpansionProposalIdentity::None),
-                    succeeded_outcome: has_outcome.then_some(GuardTag::const_new::<1>()),
-                    job_report_cursor: has_cursor
-                        .then_some((JobId::const_new::<1>(), JobReportCursor::INITIAL)),
-                };
-                prop_assert_eq!(
-                    meta.is_empty(),
-                    !has_digest && !has_exp && !has_outcome && !has_cursor
-                );
+                if let Ok(pid) = symbiote_atlas::PatternId::try_new("pat/p".to_owned()) {
+                    let meta = AcceptedReportMetadata {
+                        report_digest: has_digest.then(|| WorkerReportDigest::from_u128(1)),
+                        expansion_identity: has_exp.then_some(ExpansionProposalIdentity::None),
+                        resolved_pattern: has_resolved
+                            .then_some((pid, symbiote_atlas::PatternVersion::const_new::<1>())),
+                        succeeded_outcome: has_outcome.then_some(GuardTag::const_new::<1>()),
+                        job_report_cursor: has_cursor
+                            .then_some((JobId::const_new::<1>(), JobReportCursor::INITIAL)),
+                    };
+                    prop_assert_eq!(
+                        meta.is_empty(),
+                        !has_digest && !has_exp && !has_resolved && !has_outcome && !has_cursor
+                    );
+                }
             }
         }
     }
@@ -316,6 +321,7 @@ mod in_memory_event_log_store {
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_parts(high, low)),
                             expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            resolved_pattern: None,
                             succeeded_outcome: Some(outcome),
                             job_report_cursor: Some((j1, cursor)),
                         };
@@ -350,6 +356,7 @@ mod in_memory_event_log_store {
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
                             expansion_identity: Some(ExpansionProposalIdentity::None),
+                            resolved_pattern: None,
                             succeeded_outcome: Some(GuardTag::const_new::<1>()),
                             job_report_cursor: None,
                         };

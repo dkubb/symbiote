@@ -129,12 +129,14 @@ mod file_event_log_store {
                         && let Some(ev) = sample_worker_succeeded(1, j1, outcome, true)
                     {
                         let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
+                        let resolved_ver = version.unwrap_or(PatternVersion::const_new::<1>());
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_parts(high, low)),
                             expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
-                                id: pid,
+                                id: pid.clone(),
                                 version,
                             }),
+                            resolved_pattern: Some((pid, resolved_ver)),
                             succeeded_outcome: Some(outcome),
                             job_report_cursor: Some((j1, cursor)),
                         };
@@ -188,6 +190,7 @@ mod file_event_log_store {
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
                             expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            resolved_pattern: None,
                             succeeded_outcome: Some(GuardTag::const_new::<1>()),
                             job_report_cursor: None,
                         };

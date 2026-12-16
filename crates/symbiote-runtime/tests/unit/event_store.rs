@@ -295,6 +295,20 @@ mod accepted_report_metadata {
                 }
                 .is_empty()
             );
+            let checked_pat =
+                symbiote_atlas::PatternId::try_new("pat/x".to_owned()).ok().map(|p| {
+                    assert!(
+                        !AcceptedReportMetadata {
+                            resolved_pattern: Some((
+                                p,
+                                symbiote_atlas::PatternVersion::const_new::<1>()
+                            )),
+                            ..AcceptedReportMetadata::default()
+                        }
+                        .is_empty()
+                    );
+                });
+            assert_eq!(checked_pat, Some(()));
             assert!(
                 !AcceptedReportMetadata {
                     succeeded_outcome: Some(GuardTag::const_new::<1>()),
@@ -354,9 +368,10 @@ mod in_memory_event_log_store {
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_parts(7, 9)),
                         expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
-                            id: pid,
+                            id: pid.clone(),
                             version: Some(PatternVersion::const_new::<1>()),
                         }),
+                        resolved_pattern: Some((pid.clone(), PatternVersion::const_new::<1>())),
                         succeeded_outcome: Some(outcome),
                         job_report_cursor: Some((j1, c2)),
                     };
@@ -369,7 +384,8 @@ mod in_memory_event_log_store {
                         Err(StoreError::DuplicateEvent(ev.id()))
                     );
 
-                    // Rejects non-worker producer, non-worker fact, wrong job cursor, and mismatched outcome.
+                    // Rejects non-worker producer, non-worker fact, wrong job cursor, mismatched
+                    // outcome, and contradicting resolved_pattern.
                     let coord_ev = sample_accepted(1)?;
                     let mut invalid = InMemoryEventLogStore::new();
                     assert!(matches!(
@@ -386,10 +402,28 @@ mod in_memory_event_log_store {
                     ));
                     let wrong_outcome = AcceptedReportMetadata {
                         succeeded_outcome: Some(GuardTag::const_new::<1>()),
-                        ..meta
+                        ..meta.clone()
                     };
                     assert!(matches!(
                         invalid.persist_accepted_with_metadata(&ev, &wrong_outcome),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let wrong_resolved_ver = AcceptedReportMetadata {
+                        resolved_pattern: Some((pid.clone(), PatternVersion::const_new::<2>())),
+                        ..meta.clone()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&ev, &wrong_resolved_ver),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let no_exp_ev = sample_worker_succeeded(2, j1, outcome, false)?;
+                    let resolved_without_exp = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        resolved_pattern: Some((pid, PatternVersion::const_new::<1>())),
+                        ..meta
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&no_exp_ev, &resolved_without_exp),
                         Err(StoreError::InvalidRecord(_))
                     ));
                     Some(())
@@ -417,6 +451,7 @@ mod in_memory_event_log_store {
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_u128(42)),
                         expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                        resolved_pattern: None,
                         succeeded_outcome: Some(tag),
                         job_report_cursor: None,
                     };

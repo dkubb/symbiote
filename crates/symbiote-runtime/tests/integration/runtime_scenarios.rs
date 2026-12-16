@@ -7804,3 +7804,182 @@ fn rt_34_readonly_file_openers_fail_closed_immediately_on_fifos_and_non_regular_
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn assert_rt_35_post_recovery_runs_v1_splice<S: EventLogStore>(
+    after: &mut Coordinator<
+        String,
+        S,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        DurableAckWorker,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    j1: JobId,
+    tag: GuardTag,
+) {
+    assert_eq!(after.worker().unacked, None);
+    assert_eq!(after.worker().acked_jobs, vec![j1]);
+    assert_eq!(after.view().event_log().rejected().len(), 0);
+    // Splice runs the historically resolved v1 workflow (cap 10), then completes.
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // SpliceAdmitted
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Job 2 Created
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Job 2 Submitted
+    let j2 = JobId::const_new::<2>();
+    assert_eq!(after.view().job(j2).map(|r| r.capability), Some(CapabilityId::const_new::<10>()));
+    after.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+    after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+        job: j2,
+        outcome: tag,
+        context_delta: vec!["spliced-v1".to_owned()],
+        expansion: None,
+    });
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    // Downstream parent step (cap 2) runs after the v1 splice exits, then the session completes.
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Job 3 Created
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Job 3 Submitted
+    let j3 = JobId::const_new::<3>();
+    assert_eq!(after.view().job(j3).map(|r| r.capability), Some(CapabilityId::const_new::<2>()));
+    after.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+    after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+        job: j3,
+        outcome: tag,
+        context_delta: vec!["parent-final".to_owned()],
+        expansion: None,
+    });
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+    assert_eq!(after.view().event_log().rejected().len(), 0);
+}
+
+/// `@RT-35`: Versionless `PatternRef` recovery acknowledges via historically resolved `(P, v1)`
+/// even after pattern `P` advances to `v2` in `PatternCatalog` before crash recovery.
+#[test]
+fn rt_35_mutable_catalog_versionless_pattern_ref_recovers_via_historical_version() {
+    let checked = (|| -> Option<()> {
+        let wf =
+            sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]).ok()?;
+        let wf_v1 = sequence(vec![CapabilityId::const_new::<10>()]).ok()?;
+        let wf_v2 = sequence(vec![CapabilityId::const_new::<20>()]).ok()?;
+        let pid = PatternId::try_new("remediation/mutable".to_owned()).ok()?;
+        let (v1, v2) = (PatternVersion::const_new::<1>(), PatternVersion::const_new::<2>());
+        let (tag, j1) = (GuardTag::const_new::<1>(), JobId::const_new::<1>());
+        let report_v1_ref = WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["phase-1".to_owned()],
+            expansion: Some(ExpansionProposal::PatternRef { id: pid.clone(), version: None }),
+        };
+
+        // 1. In-memory store recovery after P advances v1 -> v2.
+        let mut catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+        catalog.register(Pattern::new(pid.clone(), v1, wf_v1.clone())).ok()?;
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            catalog.clone(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        before
+            .start_session(SessionId::const_new::<435>(), wf.clone(), Context::empty(), tag)
+            .ok()?;
+        for _ in 0..2 {
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        }
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        before.worker_mut().reports.push_back(report_v1_ref.clone());
+        for _ in 0..2 {
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        }
+
+        catalog.register(Pattern::new(pid.clone(), v2, wf_v2.clone())).ok()?;
+        let retained = DurableAckWorker {
+            session: before.worker().session,
+            unacked: Some(report_v1_ref.clone()),
+            ..DurableAckWorker::default()
+        };
+        let mut after = Coordinator::recover(
+            before.store().clone(),
+            catalog,
+            retained,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_rt_35_post_recovery_runs_v1_splice(&mut after, j1, tag);
+
+        // 2. Durable FileEventLogStore recovery across disk reopen after P advances v1 -> v2.
+        #[cfg(feature = "serde")]
+        rt_35_disk_recovery(wf, wf_v1, wf_v2, pid, v1, v2, tag, j1, report_v1_ref)?;
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[cfg(feature = "serde")]
+#[expect(clippy::too_many_arguments, reason = "test helper sharing fixture inputs")]
+fn rt_35_disk_recovery(
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    wf_v1: WorkflowNet<CapabilityId, GuardTag>,
+    wf_v2: WorkflowNet<CapabilityId, GuardTag>,
+    pid: PatternId,
+    v1: PatternVersion,
+    v2: PatternVersion,
+    tag: GuardTag,
+    j1: JobId,
+    report_v1_ref: WorkerReport<String>,
+) -> Option<()> {
+    use symbiote_runtime::SessionPersistence;
+
+    let dir = std::env::temp_dir().join(format!("symbiote-rt35-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    let bundle = SessionPersistence::open(&dir).ok()?;
+    let mut disk_cat = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+    disk_cat.register(Pattern::new(pid.clone(), v1, wf_v1)).ok()?;
+    let mut disk_before = Coordinator::new(
+        bundle.open_event_log().ok()?,
+        disk_cat.clone(),
+        DurableAckWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        bundle.load_contexts().ok()?,
+    );
+    disk_before.start_session(SessionId::const_new::<436>(), wf, Context::empty(), tag).ok()?;
+    for _ in 0..2 {
+        assert_eq!(disk_before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    disk_before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+    disk_before.worker_mut().reports.push_back(report_v1_ref.clone());
+    for _ in 0..2 {
+        assert_eq!(disk_before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    let disk_session = disk_before.worker().session;
+    bundle.save_contexts(disk_before.contexts()).ok()?;
+    drop(disk_before);
+
+    disk_cat.register(Pattern::new(pid, v2, wf_v2)).ok()?;
+    let reopened = SessionPersistence::open(&dir).ok()?;
+    let disk_retained = DurableAckWorker {
+        session: disk_session,
+        unacked: Some(report_v1_ref),
+        ..DurableAckWorker::default()
+    };
+    let mut disk_after = Coordinator::recover(
+        reopened.open_event_log().ok()?,
+        disk_cat,
+        disk_retained,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        reopened.load_contexts().ok()?,
+    )
+    .ok()?;
+    assert_rt_35_post_recovery_runs_v1_splice(&mut disk_after, j1, tag);
+    drop(disk_after);
+    drop(std::fs::remove_dir_all(&dir));
+    Some(())
+}
