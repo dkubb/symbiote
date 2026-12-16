@@ -1154,6 +1154,51 @@ mod sim_process_control_port {
         );
         Ok(())
     }
+
+    #[test]
+    fn clones_share_fifo_script_queue_and_recorded_invocations() -> Result<(), String> {
+        let mut original = SimProcessControlPort::new();
+        original.push_child(SimChildScript::completed(
+            ProcessExit::SUCCESS,
+            b"first".to_vec(),
+            Vec::new(),
+        ));
+        original.push_child(SimChildScript::completed(
+            ProcessExit::SUCCESS,
+            b"second".to_vec(),
+            Vec::new(),
+        ));
+
+        let mut cloned = original.clone();
+        cloned.push_child(SimChildScript::completed(
+            ProcessExit::SUCCESS,
+            b"third".to_vec(),
+            Vec::new(),
+        ));
+
+        let mut runner_a =
+            StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), original.clone());
+        let mut runner_b =
+            StdProcessRunner::with_clock_and_control(Arc::new(SimClock::new()), cloned);
+        let spec_a = sample_spec("from-a")?;
+        let spec_b = sample_spec("from-b")?;
+
+        assert_eq!(runner_a.run(&spec_a).map(|o| o.stdout), Ok("first".to_owned()));
+        assert_eq!(runner_b.run(&spec_b).map(|o| o.stdout), Ok("second".to_owned()));
+        assert_eq!(runner_a.run(&spec_a).map(|o| o.stdout), Ok("third".to_owned()));
+        assert!(matches!(
+            runner_b.run(&spec_b),
+            Err(ProcessError::SpawnFailed { ref detail, .. })
+                if detail.contains("no scripted child remaining")
+        ));
+
+        assert_eq!(original.spawn_count(), 4);
+        assert_eq!(original.recorded_specs().len(), 4);
+        assert_eq!(runner_b.control().recorded_specs().len(), 4);
+        assert_eq!(original.recorded_env_policies().len(), 4);
+        assert_eq!(runner_b.control().recorded_env_policies().len(), 4);
+        Ok(())
+    }
 }
 
 #[cfg(feature = "adapters")]

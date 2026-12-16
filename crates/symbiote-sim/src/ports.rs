@@ -625,15 +625,25 @@ impl ManagedChildPort for SimManagedChild {
     }
 }
 
-/// Deterministic [`ProcessControlPort`] simulator for injecting child spawn,
-/// signal, permission, probe, reap, containment-tier, `setsid()` escape, and
-/// stream-init faults into [`symbiote_adapter_cli::StdProcessRunner`].
 #[cfg(feature = "adapters")]
-#[derive(Debug, Default, Clone)]
-pub struct SimProcessControlPort {
+#[derive(Debug, Default)]
+struct SimProcessControlState {
     queue: VecDeque<Result<SimChildScript, String>>,
     recorded_specs: Vec<CommandSpec>,
     recorded_env_policies: Vec<ChildEnvPolicy>,
+}
+
+/// Deterministic [`ProcessControlPort`] simulator for injecting child spawn,
+/// signal, permission, probe, reap, containment-tier, `setsid()` escape, and
+/// stream-init faults into [`symbiote_adapter_cli::StdProcessRunner`].
+///
+/// Cloning shares the underlying FIFO child queue, recorded invocations, and
+/// counters across all clones so cloned runners consume scripts in strict FIFO
+/// order without duplicating queued children.
+#[cfg(feature = "adapters")]
+#[derive(Debug, Default, Clone)]
+pub struct SimProcessControlPort {
+    state: Arc<Mutex<SimProcessControlState>>,
     counters: Arc<SimProcessControlCounters>,
     containment_tier: ContainmentTier,
 }
@@ -648,6 +658,10 @@ impl SimProcessControlPort {
         Self::default()
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, SimProcessControlState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Override the [`ContainmentTier`] advertised by this port.
     #[inline]
     #[must_use]
@@ -659,27 +673,25 @@ impl SimProcessControlPort {
     /// Enqueue one scripted [`SimChildScript`] to return from the next
     /// [`ProcessControlPort::spawn_child`] call.
     pub fn push_child(&mut self, script: SimChildScript) {
-        self.queue.push_back(Ok(script));
+        self.lock_state().queue.push_back(Ok(script));
     }
 
     /// Enqueue a spawn-time failure to return from the next
     /// [`ProcessControlPort::spawn_child`] call.
     pub fn push_spawn_error(&mut self, detail: impl Into<String>) {
-        self.queue.push_back(Err(detail.into()));
+        self.lock_state().queue.push_back(Err(detail.into()));
     }
 
     /// Return all recorded [`CommandSpec`] invocations in exact spawn order.
-    #[inline]
     #[must_use]
-    pub fn recorded_specs(&self) -> &[CommandSpec] {
-        &self.recorded_specs
+    pub fn recorded_specs(&self) -> Box<[CommandSpec]> {
+        self.lock_state().recorded_specs.clone().into_boxed_slice()
     }
 
     /// Return all recorded [`ChildEnvPolicy`] values in exact spawn order.
-    #[inline]
     #[must_use]
-    pub fn recorded_env_policies(&self) -> &[ChildEnvPolicy] {
-        &self.recorded_env_policies
+    pub fn recorded_env_policies(&self) -> Box<[ChildEnvPolicy]> {
+        self.lock_state().recorded_env_policies.clone().into_boxed_slice()
     }
 
     /// Return the total number of [`ProcessControlPort::spawn_child`] attempts.
@@ -770,12 +782,13 @@ impl ProcessControlPort for SimProcessControlPort {
         env_policy: &ChildEnvPolicy,
     ) -> io::Result<Self::Child> {
         let _ = self.counters.spawn_count.fetch_add(1, AtomicOrdering::AcqRel);
-        self.recorded_specs.push(spec.clone());
-        self.recorded_env_policies.push(env_policy.clone());
-        let next = self
-            .queue
-            .pop_front()
-            .ok_or_else(|| io::Error::other("no scripted child remaining"))?;
+        let next = {
+            let mut state = self.lock_state();
+            state.recorded_specs.push(spec.clone());
+            state.recorded_env_policies.push(env_policy.clone());
+            state.queue.pop_front()
+        }
+        .ok_or_else(|| io::Error::other("no scripted child remaining"))?;
         let script = next.map_err(io::Error::other)?;
         let escaped_descendant_alive =
             matches!(script.setsid_behavior, SimSetsidBehavior::EscapesViaSetsid);
