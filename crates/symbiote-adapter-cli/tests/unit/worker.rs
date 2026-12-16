@@ -1439,6 +1439,34 @@ mod cli_worker_port {
         }
 
         #[test]
+        fn sweep_stale_schema_dirs_with_cursor_returns_empty_stats_when_mutex_is_poisoned() {
+            use std::sync::Arc;
+            use std::thread;
+
+            use super::super::super::{
+                SchemaSweepCursor, SchemaSweepStats, sweep_stale_schema_dirs_with_cursor,
+            };
+
+            let cursor = Arc::new(SchemaSweepCursor::new());
+            let poison_ref = Arc::clone(&cursor);
+            drop(
+                thread::spawn(move || {
+                    let guard = poison_ref.state.lock();
+                    assert!(guard.is_ok());
+                    assert_eq!(0usize, 1usize);
+                })
+                .join(),
+            );
+
+            let stats = sweep_stale_schema_dirs_with_cursor(
+                &std::env::temp_dir(),
+                std::process::id(),
+                &cursor,
+            );
+            assert_eq!(stats, SchemaSweepStats::default());
+        }
+
+        #[test]
         fn covers_schema_sweep_unix_symlink_and_entry_budget_edges() {
             use std::collections::BTreeMap;
             use std::fs;
