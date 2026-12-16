@@ -38,19 +38,20 @@ Keep three things independently inspectable and never conflate them:
 
 Rules for provenance and mechanical commit validation:
 
-- **Mechanical `commit-msg` hook (`planned` future ratchet, not currently
-  active in `.git/hooks`)**: future `cargo xtask` Git `commit-msg` hook
-  automation will validate commit messages automatically at commit time:
-    1. Reject any subject that neither follows `atomic-changes`
-       (`<Verb> <summary>`) nor begins with the `[WIP]` prefix during active
-       branch work.
-    1. Require a `Task: <TASK-ID>` trailer whose ID exists in `plan.yaml` (and
-       optionally a session/decision artifact ID when available).
+- **Mechanical `cargo xtask commit-msg` gate (active in `cargo xtask ci`)**:
+  `cargo xtask commit-msg [RANGE]` (defaulting to `d766ad76..HEAD` and wired
+  into `cargo xtask ci` with `fetch-depth: 0`) validates every non-merge commit
+  in the checked range, including SDLC and SOP commits:
+    1. Reject any `[WIP]` subject prefix or subject that does not start with a
+       closed `atomic-changes` verb (`<Verb> <summary>`).
+    1. Require a `Task: <TASK-ID>` trailer whose ID exists in `plan.yaml`,
+       while cleanly accepting optional `Generated-by:` trailers (and other
+       standard Git trailers).
 - **Publish-time history and `plan.yaml` cross-check**: before pushing or
-  integrating into `main`, reject any remaining `[WIP]` commits, cross-check
-  every commit's `Task:` trailer, and reconcile `plan.yaml` entries
-  (`git_head_revision`, `git_prerequisites`, and `evidence`) against the
-  rewritten atomic commits.
+  integrating into `main`, run `cargo xtask commit-msg` and `cargo xtask verify`
+  to reject any remaining `[WIP]` commits, cross-check every commit's `Task:`
+  trailer, and reconcile `plan.yaml` entries (`git_head_revision`,
+  `git_prerequisites`, and `evidence`) against the rewritten atomic commits.
 - Every published atomic commit message states **what** changed and **why** it
   changed.
 - **Distinguish recorded reasoning from retrospective inference.** When
@@ -265,9 +266,10 @@ deterministically?"**
        `docs/architecture.md` and `docs/verification.md` stay synchronized
        with `Cargo.toml` and `PUBLIC_TRAIT_MANIFEST` (verified mechanically or
        generated rather than hand-maintained as parallel copies).
-    1. Every `completed` task in `plan.yaml` has a reachable `git_head_revision`
-       OID in Git and an `evidence:` block (or explicit `evidence_waived:`
-       reason) with every contract clause either delivered or split to a named
+    1. Every `completed` task in `plan.yaml` has a `git_head_revision` OID that
+       is an ancestor of `HEAD` and a non-empty string `evidence:` (or explicit
+       `evidence_waived:` reason, accepted by both `symbiote-plan` and
+       `xtask`) with every contract clause either delivered or split to a named
        follow-up task.
 - **Verifier honesty**: every `cargo xtask verify` status message and check
   name must state the exact scope it actually inspects. Never print
