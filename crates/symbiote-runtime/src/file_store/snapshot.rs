@@ -205,13 +205,33 @@ fn write_sync_and_rename_with_remove_dyn(
     sync_dir(parent_dir_or_dot(target_path))
 }
 
+pub(super) fn read_bounded_reader(
+    reader: &mut dyn Read,
+    max_bytes: usize,
+    path: &Path,
+) -> Result<Vec<u8>, StoreError> {
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| io_backend_error("read context store", path, &err))?;
+    if bytes.len() > max_bytes {
+        return Err(StoreError::Backend(format!(
+            "context store `{}` exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn load_context_store_with_limit<
     Item: serde::de::DeserializeOwned + Eq + Hash + ContextItemBytes,
 >(
     path: &Path,
     max_bytes: usize,
 ) -> Result<ContextStore<Item>, StoreError> {
-    let file = match open_readonly_regular_file(path) {
+    let mut file = match open_readonly_regular_file(path) {
         Ok(file) => file,
         Err(OpenReadOnlyRegularError::NotFound) => return Ok(ContextStore::new()),
         Err(OpenReadOnlyRegularError::NonRegular) => {
@@ -225,18 +245,7 @@ pub(super) fn load_context_store_with_limit<
         }
     };
 
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    let _ = file
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|err| io_backend_error("read context store", path, &err))?;
-    if bytes.len() > max_bytes {
-        return Err(StoreError::Backend(format!(
-            "context store `{}` exceeds {max_bytes} bytes",
-            path.display()
-        )));
-    }
+    let bytes = read_bounded_reader(&mut file, max_bytes, path)?;
 
     let _format_version = probe_store_format_version(
         &bytes,

@@ -1857,6 +1857,26 @@ mod context_store_persistence {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn read_bounded_reader_propagates_read_io_errors() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated snapshot read failure"))
+            }
+        }
+
+        let res = crate::file_store::snapshot::read_bounded_reader(
+            &mut FailingReader,
+            64,
+            Path::new("contexts.json"),
+        );
+        assert!(matches!(
+            res,
+            Err(StoreError::Backend(ref msg)) if msg.contains("read context store")
+        ));
+    }
 }
 
 mod session_persistence {
