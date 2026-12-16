@@ -1018,17 +1018,18 @@ impl SpawnedProcess for ThreadedProcessHandle {
             ThreadedStopState::ConfirmedStopped(_) => Ok(()),
             ThreadedStopState::UnconfirmedWithHandle(stop) => {
                 stop.kill()?;
-                let witness = match stop.poll_stop_status() {
+                match stop.poll_stop_status() {
                     ProcessStopStatus::ConfirmedStopped(witness)
                     | ProcessStopStatus::ConfirmedWithOutput { termination: witness, .. } => {
-                        witness
+                        self.state = ThreadedStopState::ConfirmedStopped(witness);
+                        Ok(())
                     }
                     ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {
-                        ConfirmedTermination::from_threaded_worker_exit()
+                        Err(ProcessError::UnconfirmedTermination(
+                            "stop handle did not confirm termination after kill".to_owned(),
+                        ))
                     }
-                };
-                self.state = ThreadedStopState::ConfirmedStopped(witness);
-                Ok(())
+                }
             }
             ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
                 Err(ProcessError::UnconfirmedTermination(

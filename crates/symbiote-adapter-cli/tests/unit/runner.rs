@@ -7409,7 +7409,10 @@ mod threaded_process_spawner {
                 ProcMode::TerminalErr,
                 ProcMode::OkNone,
                 ProcMode::Unconfirmed { kill_ok: kill_confirmed, status: stop_confirmed },
-                ProcMode::Unconfirmed { kill_ok: kill_fallback, status: stop_fallback },
+                ProcMode::Unconfirmed {
+                    kill_ok: kill_fallback,
+                    status: Arc::clone(&stop_fallback),
+                },
                 ProcMode::WaitCancel {
                     entered: Arc::new(Mutex::new(Some(entered_tx))),
                     release: Arc::new(Mutex::new(Some(release_rx))),
@@ -7442,7 +7445,25 @@ mod threaded_process_spawner {
             }
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
+                // Contradictory kill()==Ok(()) with StillRunning/Inconclusive must retain stop handle.
+                assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+                assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+                assert_eq!(h.poll_stop_status(), ProcessStopStatus::StillRunning);
+                if let Ok(mut guard) = stop_fallback.lock() {
+                    *guard = ProcessStopStatus::Inconclusive;
+                }
+                assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+                assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+                assert_eq!(h.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                let real_witness = ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                );
+                if let Ok(mut guard) = stop_fallback.lock() {
+                    *guard = ProcessStopStatus::ConfirmedStopped(real_witness);
+                }
                 assert_eq!(h.kill(), Ok(()));
+                assert_eq!(h.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(real_witness));
             }
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
