@@ -971,6 +971,31 @@ mod boxed_spawned_process {
                 }
             }
         }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            struct PropAdoptHandle(bool);
+            impl SpawnedProcess for PropAdoptHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    self.0
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn forwards_adopt_orphan_on_drop(adopt in any::<bool>()) {
+                    let boxed = BoxedSpawnedProcess::new(Box::new(PropAdoptHandle(adopt)));
+                    prop_assert_eq!(boxed.adopt_orphan_on_drop(), adopt);
+                }
+            }
+        }
     }
 }
 
@@ -1655,6 +1680,18 @@ mod spawned_process {
                 let mut handle = PropDefaultStopHandle { code: 0, try_wait_calls: 0 };
                 let returned = handle.retain_resource(Box::new(token));
                 prop_assert!(returned.is_some());
+            }
+        }
+    }
+
+    mod adopt_orphan_on_drop {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_always_returns_true(code in any::<u8>()) {
+                let handle = PropDefaultStopHandle { code, try_wait_calls: 0 };
+                prop_assert!(handle.adopt_orphan_on_drop());
             }
         }
     }

@@ -408,6 +408,18 @@ pub trait SpawnedProcess: Send {
     ) -> Option<Box<dyn core::any::Any + Send>> {
         Some(resource)
     }
+
+    /// Return `true` if abandoning this handle after unconfirmed termination
+    /// should hand it to a background [`symbiote_runtime::SystemClock`]
+    /// orphan-reaper thread.
+    ///
+    /// Real OS child handles return `true`; deterministic in-memory simulator
+    /// handles return `false` so simulated unconfirmed failures never spawn
+    /// real-clock background threads.
+    #[must_use]
+    fn adopt_orphan_on_drop(&self) -> bool {
+        true
+    }
 }
 
 /// Owned dynamic [`SpawnedProcess`] wrapper with a concrete nominal type for
@@ -447,6 +459,10 @@ impl SpawnedProcess for BoxedSpawnedProcess {
         resource: Box<dyn core::any::Any + Send>,
     ) -> Option<Box<dyn core::any::Any + Send>> {
         self.0.retain_resource(resource)
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        self.0.adopt_orphan_on_drop()
     }
 }
 

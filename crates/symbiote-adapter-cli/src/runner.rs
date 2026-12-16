@@ -123,7 +123,9 @@ fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
     match failure {
         ProcessFailure::Terminal(error) => error,
         ProcessFailure::Unconfirmed { error, stop_handle } => {
-            if let Some(handle) = stop_handle {
+            if let Some(handle) = stop_handle
+                && handle.adopt_orphan_on_drop()
+            {
                 adopt_orphan_stop_handle(handle);
             }
             error
@@ -699,6 +701,10 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         self.inner.poll_stop_status()
     }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        self.inner.lifecycle.as_active().is_some_and(|active| active.child().adopt_orphan_on_drop())
+    }
 }
 
 impl<C: ManagedChildPort + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
@@ -1072,6 +1078,16 @@ impl SpawnedProcess for ThreadedProcessHandle {
         match self.resource_tx.as_ref() {
             Some(tx) => tx.send(resource).err().map(|err| err.0),
             None => Some(resource),
+        }
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        match &self.state {
+            ThreadedStopState::Running => true,
+            ThreadedStopState::UnconfirmedWithHandle(stop) => stop.adopt_orphan_on_drop(),
+            ThreadedStopState::ConfirmedStopped(_) | ThreadedStopState::UnconfirmedPermanent => {
+                false
+            }
         }
     }
 }

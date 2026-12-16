@@ -7398,6 +7398,44 @@ mod threaded_process_spawner {
         drive_orphan_stop_cleanup(boxed, &clock);
         assert!(polls.load(AtomicOrdering::Acquire) >= 2);
         assert!(clock.now() > MonotonicInstant::ZERO);
+
+        // Non-adopting simulated handle must NEVER spawn a real SystemClock orphan-reaper thread.
+        struct NonAdoptingFailureHandle {
+            kills: Arc<std::sync::atomic::AtomicUsize>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl SpawnedProcess for NonAdoptingFailureHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                let _ = self.kills.fetch_add(1, AtomicOrdering::AcqRel);
+                Err(ProcessError::IoFailed("simulated unkillable".to_owned()))
+            }
+            fn adopt_orphan_on_drop(&self) -> bool {
+                false
+            }
+        }
+        impl Drop for NonAdoptingFailureHandle {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        let sim_kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sim_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sim_boxed = BoxedSpawnedProcess::new(Box::new(NonAdoptingFailureHandle {
+            kills: Arc::clone(&sim_kills),
+            dropped: Arc::clone(&sim_dropped),
+        }));
+        assert!(!sim_boxed.adopt_orphan_on_drop());
+        let sim_err = adopt_failure_stop_handle(ProcessFailure::with_unconfirmed_stop(
+            ProcessError::UnconfirmedTermination("sim unconfirmed".to_owned()),
+            sim_boxed,
+        ));
+        assert_eq!(sim_err, ProcessError::UnconfirmedTermination("sim unconfirmed".to_owned()));
+        assert!(sim_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(sim_kills.load(AtomicOrdering::Acquire), 0);
     }
 
     #[test]
@@ -7474,7 +7512,9 @@ mod threaded_process_spawner {
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
                 assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+                assert!(h.adopt_orphan_on_drop());
                 assert_eq!(h.kill(), Ok(()));
+                assert!(!h.adopt_orphan_on_drop());
             }
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
@@ -7722,6 +7762,37 @@ mod boxed_spawned_process {
                     consume_resource: true,
                 }));
                 assert!(consuming.retain_resource(Box::new(42u32)).is_none());
+            }
+        }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            struct NonAdoptingStub;
+            impl SpawnedProcess for NonAdoptingStub {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+
+            #[test]
+            fn delegates_adopt_orphan_on_drop_to_inner_handle() {
+                let adopting = BoxedSpawnedProcess::new(Box::new(StubHandle {
+                    wait_result: Ok(None),
+                    kill_result: Ok(()),
+                    stop_status: ProcessStopStatus::StillRunning,
+                    consume_resource: false,
+                }));
+                assert!(adopting.adopt_orphan_on_drop());
+
+                let non_adopting = BoxedSpawnedProcess::new(Box::new(NonAdoptingStub));
+                assert!(!non_adopting.adopt_orphan_on_drop());
             }
         }
     }
@@ -8467,6 +8538,78 @@ mod spawned_process {
             let mut handle = DefaultStopHandle { try_wait_calls: 0 };
             let returned = handle.retain_resource(Box::new(42u32));
             assert!(returned.is_some());
+        }
+    }
+
+    mod adopt_orphan_on_drop {
+        use super::*;
+
+        #[test]
+        fn default_returns_true_for_real_handles_and_false_for_non_adopting_std_handle() {
+            let handle = DefaultStopHandle { try_wait_calls: 0 };
+            assert!(handle.adopt_orphan_on_drop());
+
+            struct SimChild;
+            impl ManagedChildPort for SimChild {
+                fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                    Ok(LeaderPollStatus::Running)
+                }
+                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                    Ok(None)
+                }
+                fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                    Err(std::io::Error::other("sim unkillable"))
+                }
+                fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+            struct SimCtrl;
+            impl ProcessControlPort for SimCtrl {
+                type Child = SimChild;
+                fn spawn_child(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _env_policy: &ChildEnvPolicy,
+                ) -> std::io::Result<Self::Child> {
+                    Ok(SimChild)
+                }
+                fn start_stdin(
+                    &mut self,
+                    _child: &mut Self::Child,
+                    _stdin: &CommandStdin,
+                ) -> std::io::Result<Option<ChildStdinStream>> {
+                    Ok(None)
+                }
+                fn start_stdout(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> std::io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+                fn start_stderr(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> std::io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+            }
+            if let Some(spec) = sample_spec("sim-no-orphan", &[], "") {
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::new(ManualClock::new()),
+                    SimCtrl,
+                    CliTimeoutSecs::const_new::<1>(),
+                );
+                if let Ok(spawned) = runner.spawn(&spec) {
+                    assert!(!spawned.adopt_orphan_on_drop());
+                }
+                // Synchronous run() hitting timeout + unconfirmed kill must return promptly without spawning an orphan thread.
+                let err = runner.run_with_budget(&spec, CliTimeoutSecs::const_new::<1>(), 1);
+                assert!(matches!(err, Err(ProcessError::UnconfirmedTermination(_))));
+            }
         }
     }
 }
