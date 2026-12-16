@@ -276,6 +276,12 @@ fn select_target_jobs(
     }
 }
 
+fn witness_id_from_hash(hash: u64) -> RetryWitnessId {
+    let masked = hash & 0x7fff_ffff_ffff_ffff;
+    let raw = if masked == 0 { 1 } else { masked };
+    RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
+}
+
 fn derive_retry_witness_id(
     session_id: SessionId,
     job_id: JobId,
@@ -296,9 +302,7 @@ fn derive_retry_witness_id(
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let masked = hash & 0x7fff_ffff_ffff_ffff;
-    let raw = if masked == 0 { 1 } else { masked };
-    RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
+    witness_id_from_hash(hash)
 }
 
 fn find_matching_evidence_for_current_in_doubt(
@@ -433,6 +437,56 @@ fn validate_reconcile_capacity(
     Ok(())
 }
 
+fn require_reconcile_session_id(view: ExecutionView<'_>) -> Result<SessionId, AppError> {
+    view.session_id().ok_or_else(|| AppError::InvalidConfig {
+        field: "state_dir",
+        detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
+    })
+}
+
+fn validate_reconcile_event_snapshot(
+    options: &ReconcileOptions,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+) -> Result<(ExecutionState, SessionId), AppError> {
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile empty state directory `{}` with zero persisted events",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    let session_id = require_reconcile_session_id(state.view())?;
+    Ok((state, session_id))
+}
+
+fn validate_reconcile_contexts_and_targets(
+    options: &ReconcileOptions,
+    state: &ExecutionState,
+    session_id: SessionId,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &symbiote_context::ContextStore<String>,
+    max_events: usize,
+) -> Result<(), AppError> {
+    drop(
+        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+            .map_err(RuntimeError::Kernel)?,
+    );
+    let targets = select_target_jobs(state.view(), options.target)?;
+    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
+    let _ =
+        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
+    Ok(())
+}
+
 fn validate_reconcile_readonly(
     options: &ReconcileOptions,
     max_events: usize,
@@ -458,37 +512,11 @@ fn validate_reconcile_readonly(
         });
     }
     let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    if snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot reconcile empty state directory `{}` with zero persisted events",
-                options.state_dir.as_str()
-            ),
-        });
-    }
-    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
-    let Some(session_id) = state.view().session_id() else {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
-        });
-    };
+    let (state, session_id) = validate_reconcile_event_snapshot(options, &snapshot)?;
     let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
-    drop(
-        ExecutionState::replay_with_contexts(&snapshot.accepted, &contexts)
-            .map_err(RuntimeError::Kernel)?,
-    );
-    let targets = select_target_jobs(state.view(), options.target)?;
-    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
-    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
-    let _ = crate::plan_runner::load_persisted_plan_capacity(dir)?;
-    Ok(())
+    validate_reconcile_contexts_and_targets(
+        options, &state, session_id, &snapshot, &contexts, max_events,
+    )
 }
 
 /// Reconcile targeted `InDoubt` (or orphaned `Submitted`/`Running`) `Job`s in
@@ -526,37 +554,29 @@ fn validate_reconcile_snapshot(
     contexts: &symbiote_context::ContextStore<String>,
     max_events: usize,
 ) -> Result<(), AppError> {
-    if snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot reconcile empty state directory `{}` with zero persisted events",
-                options.state_dir.as_str()
-            ),
-        });
+    let (state, session_id) = validate_reconcile_event_snapshot(options, snapshot)?;
+    validate_reconcile_contexts_and_targets(
+        options, &state, session_id, snapshot, contexts, max_events,
+    )
+}
+
+fn extract_replacement_job(job_id: JobId, fact: &Fact) -> Result<JobId, AppError> {
+    match fact {
+        Fact::JobRetried { replacement, .. } => Ok(*replacement),
+        _ => Err(AppError::InvalidConfig {
+            field: "job",
+            detail: format!("unexpected fact admitted when retrying job {}", job_id.as_u64()),
+        }),
     }
-    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
-    let Some(session_id) = state.view().session_id() else {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
-        });
-    };
-    drop(
-        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-            .map_err(RuntimeError::Kernel)?,
-    );
-    let targets = select_target_jobs(state.view(), options.target)?;
-    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
-    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
-    let _ =
-        crate::plan_runner::load_persisted_plan_capacity(Path::new(options.state_dir.as_str()))?;
-    Ok(())
+}
+
+fn checked_reconciled_job_list(
+    items: Vec<ReconciledJobEntry>,
+) -> Result<ReconciledJobList, AppError> {
+    ReconciledJobList::try_new(items).map_err(|err| AppError::InvalidConfig {
+        field: "reconciled_jobs",
+        detail: err.to_string(),
+    })
 }
 
 fn reconcile_session_jobs_with_max_events(
@@ -585,12 +605,7 @@ fn reconcile_session_jobs_with_max_events(
         context_log,
     )?;
 
-    let Some(session_id) = coord.view().session_id() else {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
-        });
-    };
+    let session_id = require_reconcile_session_id(coord.view())?;
     let targets = select_target_jobs(coord.view(), options.target)?;
     validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(coord.view(), session_id, &targets, &options.evidence, max_events)?;
@@ -619,18 +634,7 @@ fn reconcile_session_jobs_with_max_events(
                 coord.record_retry_evidence(job_id, expected_safety)?.id()
             };
             let retried = coord.retry_job(job_id, evidence_event)?;
-            let replacement_job = match retried.payload() {
-                Fact::JobRetried { replacement, .. } => *replacement,
-                _ => {
-                    return Err(AppError::InvalidConfig {
-                        field: "job",
-                        detail: format!(
-                            "unexpected fact admitted when retrying job {}",
-                            job_id.as_u64()
-                        ),
-                    });
-                }
-            };
+            let replacement_job = extract_replacement_job(job_id, retried.payload())?;
             ReconcileResolution::Retried { replacement_job, evidence_event }
         };
         reconciled.push(ReconciledJobEntry { original_job: job_id, resolution });
@@ -638,9 +642,7 @@ fn reconcile_session_jobs_with_max_events(
 
     let (post_jobs, disposition) = classify_offline_status_disposition(coord.view(), capacity)?;
     let remaining_count = post_jobs.iter().filter(|job| is_reconcilable_phase(job.phase)).count();
-    let reconciled_jobs = ReconciledJobList::try_new(reconciled).map_err(|err| {
-        AppError::InvalidConfig { field: "reconciled_jobs", detail: err.to_string() }
-    })?;
+    let reconciled_jobs = checked_reconciled_job_list(reconciled)?;
     let remaining_in_doubt = checked_event_count("remaining_in_doubt", remaining_count)?;
 
     drop(coord);

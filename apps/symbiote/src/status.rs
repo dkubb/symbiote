@@ -283,16 +283,23 @@ enum WriterLockState {
     Inactive,
 }
 
+fn classify_writer_lock_result(
+    file: &std::fs::File,
+    lock_result: &Result<(), std::fs::TryLockError>,
+) -> WriterLockState {
+    match lock_result {
+        Ok(()) => {
+            drop(file.unlock());
+            WriterLockState::Inactive
+        }
+        Err(std::fs::TryLockError::WouldBlock) => WriterLockState::Active,
+        Err(std::fs::TryLockError::Error(_)) => WriterLockState::Inactive,
+    }
+}
+
 fn probe_writer_lock_state(path: &std::path::Path) -> WriterLockState {
     match std::fs::File::open(path) {
-        Ok(file) => match file.try_lock_shared() {
-            Ok(()) => {
-                drop(file.unlock());
-                WriterLockState::Inactive
-            }
-            Err(std::fs::TryLockError::WouldBlock) => WriterLockState::Active,
-            Err(std::fs::TryLockError::Error(_)) => WriterLockState::Inactive,
-        },
+        Ok(file) => classify_writer_lock_result(&file, &file.try_lock_shared()),
         Err(_) => WriterLockState::Inactive,
     }
 }
@@ -372,11 +379,7 @@ pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
-    let jobs = collect_job_summaries::<symbiote_runtime::InMemoryArtifactStore>(
-        view.event_log().accepted(),
-        view,
-        None,
-    )?;
+    let jobs = collect_job_summaries(view.event_log().accepted(), view, None)?;
     let disposition = classify_status_disposition(
         view,
         jobs.as_slice(),
@@ -387,17 +390,22 @@ pub(crate) fn classify_offline_status_disposition(
     Ok((jobs, disposition))
 }
 
-fn resolve_job_producer<A: ArtifactStore>(
-    artifacts: Option<&A>,
+fn checked_job_status_list(jobs: Vec<JobStatusSummary>) -> Result<JobStatusList, AppError> {
+    JobStatusList::try_new(jobs)
+        .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
+}
+
+fn resolve_job_producer(
+    load_descriptor: Option<&dyn Fn(&ArtifactDigest) -> ProducerDescriptorLookup>,
     descriptor_id: Option<&ArtifactDigest>,
 ) -> Result<JobProducerProvenance, AppError> {
     let Some(digest) = descriptor_id else {
         return Ok(JobProducerProvenance::Unrecorded);
     };
-    let Some(store) = artifacts else {
+    let Some(load) = load_descriptor else {
         return Ok(JobProducerProvenance::Unrecorded);
     };
-    match ProducerDescriptor::load_from(store, digest) {
+    match load(digest) {
         ProducerDescriptorLookup::Available(descriptor) => {
             Ok(JobProducerProvenance::Resolved { descriptor_id: digest.clone(), descriptor })
         }
@@ -421,10 +429,10 @@ fn resolve_job_producer<A: ArtifactStore>(
     }
 }
 
-fn collect_job_summaries<A: ArtifactStore>(
+fn collect_job_summaries(
     accepted: &[symbiote_event_log::Accepted<Fact>],
     view: ExecutionView<'_>,
-    artifacts: Option<&A>,
+    load_descriptor: Option<&dyn Fn(&ArtifactDigest) -> ProducerDescriptorLookup>,
 ) -> Result<JobStatusList, AppError> {
     let mut job_ids = BTreeSet::new();
     for event in accepted {
@@ -441,7 +449,8 @@ fn collect_job_summaries<A: ArtifactStore>(
     let mut jobs = Vec::with_capacity(job_ids.len());
     for job_id in job_ids {
         if let Some(record) = view.job(job_id) {
-            let producer = resolve_job_producer(artifacts, record.producer_descriptor_id.as_ref())?;
+            let producer =
+                resolve_job_producer(load_descriptor, record.producer_descriptor_id.as_ref())?;
             jobs.push(JobStatusSummary {
                 job_id: record.job_id,
                 scope: record.scope,
@@ -453,8 +462,7 @@ fn collect_job_summaries<A: ArtifactStore>(
             });
         }
     }
-    JobStatusList::try_new(jobs)
-        .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
+    checked_job_status_list(jobs)
 }
 
 enum LoadedContextLog {
@@ -517,6 +525,18 @@ fn replay_with_context_fallback(
     }
 }
 
+fn restore_rejected_ids(
+    state: &mut ExecutionState,
+    rejected: &[symbiote_event_log::EventId],
+) -> Result<(), AppError> {
+    for &rejected_id in rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    Ok(())
+}
+
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
 ///
 /// Replays `ExecutionState::replay_with_contexts` against `event_log.jsonl` and
@@ -568,22 +588,25 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         }
     };
 
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
+    restore_rejected_ids(&mut state, &snapshot.rejected)?;
 
     let view = state.view();
     let artifact_store = persistence.open_readonly_artifact_store();
-    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&artifact_store))?;
+    let load_descriptor = |digest: &ArtifactDigest| {
+        fn load_with_store<A: ArtifactStore>(
+            store: &A,
+            digest: &ArtifactDigest,
+        ) -> ProducerDescriptorLookup {
+            ProducerDescriptor::load_from(store, digest)
+        }
+        load_with_store(&artifact_store, digest)
+    };
+    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&load_descriptor))?;
     let capacity =
         crate::plan_runner::load_persisted_plan_capacity(std::path::Path::new(state_dir.as_str()))?;
     let disposition =
         classify_status_disposition(view, jobs.as_slice(), writer_lock, capacity, context_status);
-    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
-        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
-    })?;
+    let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
     let final_context = if disposition == StatusDisposition::Completed {
         Some(derive_final_context(&contexts, &view.root_exit_tokens())?)
     } else {
