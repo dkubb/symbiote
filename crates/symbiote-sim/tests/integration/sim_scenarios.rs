@@ -1303,7 +1303,8 @@ fn sim_21_setsid_containment_chaos_verifies_full_and_process_group_only_boundari
     }
 }
 
-/// Bound to `spec/features/sim.feature` (`@SIM-22`).
+/// Bound to `spec/features/sim.feature` (`@SIM-22`) and
+/// `spec/features/adapter-cli.feature` (`@ACLI-16`, `@ACLI-17`, `@ACLI-18`).
 #[cfg(feature = "adapters")]
 #[test]
 fn sim_22_child_env_isolation_chaos_verifies_policy_and_real_child_env() {

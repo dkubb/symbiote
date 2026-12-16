@@ -6,7 +6,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Hierarchical demo scenario executes a WorkflowNet with dynamic Splices cleanly
 
-    @SIM-01
+    @SIM-01 @DST
     Scenario: Clean hierarchical Splice demo completes with pattern-reference and inline expansions
       Given a hierarchical Splice demo initialized with seed 1 and zero faults
       And a PatternCatalog containing the distilled remediation Pattern
@@ -17,7 +17,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Completion reordering preserves deterministic Context join and seed reproducibility
 
-    @SIM-02
+    @SIM-02 @DST
     Scenario: Full completion reordering keeps identical seed output and declared port-order Context
       Given a fault profile with completion reordering at 100 percent and all other fault probabilities at 0 percent
       When the hierarchical Splice simulation executes under repeated identical seeds and across distinct seeds
@@ -26,7 +26,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: InDoubt Jobs reconcile or retry with RetrySafetyEvidence and isolate late notifications
 
-    @SIM-03
+    @SIM-03 @DST
     Scenario: Dropped Running acknowledgments trigger InDoubt reconciliation, guarded retries, and isolated late notifications
       Given a fault profile with in-doubt injection at 100 percent and all other fault probabilities at 0 percent
       When the hierarchical Splice simulation executes across multiple seeds with dropped Running acknowledgments
@@ -36,7 +36,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Cooperative cancellation races enforce observed-cancel no-success and persist refusals
 
-    @SIM-04
+    @SIM-04 @DST
     Scenario: Cancel races refuse stale success after cancel acknowledgement and refuse late cancel acknowledgement after success
       Given a simulation worker configured for both acknowledge-first and success-first cancel race orders
       When Coordinator requests cancellation on a Running Job in each cancel race mode
@@ -45,7 +45,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Mid-flight Coordinator crashes recover seamlessly from persisted EventLog snapshots
 
-    @SIM-05
+    @SIM-05 @DST
     Scenario: Dropping and reconstructing Coordinator during recovery completes with zero identifier collisions
       Given a fault profile with crash recovery at 100 percent and all other fault probabilities at 0 percent
       When the simulation drops the live Coordinator mid-flight and recovers it with a fresh RuntimeEnv
@@ -55,7 +55,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Missing pattern-reference proposals fail closed without crashing the Session
 
-    @SIM-06
+    @SIM-06 @DST
     Scenario: Malformed pattern reference fails the proposing Job with validation rejection while isolating Terminal side-branches
       Given a fault profile with malformed Splice injection at 100 percent and all other fault probabilities at 0 percent
       When the simulation worker proposes a missing pattern reference on an isolated Terminal side-branch Job
@@ -64,7 +64,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Multi-seed chaos sweeps satisfy per-tick invariants and causal replay confluence
 
-    @SIM-07
+    @SIM-07 @DST
     Scenario: Sixty-seed chaos sweep exercises all five fault classes and passes replay-confluence verification
       Given a chaos fault profile with non-zero probabilities across all five fault classes
       When the multi-seed sweep executes sixty consecutive seeds with per-tick invariant checks and replay-confluence verification
@@ -74,7 +74,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Deep nested composite ScopeInstances isolate concurrent invocations and child Splices
 
-    @SIM-08
+    @SIM-08 @DST
     Scenario: Three-level nested composite WorkflowNet runs two concurrent same-composite invocations under chaos
       Given a deep hierarchy WorkflowNet with Root, Composite Level1, and Composite Level2 containing fan-out, fan-in, and a child-scope pattern-reference Splice
       When two parallel branches feed distinct ContextId values into the same Composite Level1 Transition under chaos faults
@@ -84,7 +84,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Guarded conflict branching isolates Control ports and diagnoses unmatched Tokens as Stuck
 
-    @SIM-09
+    @SIM-09 @DST
     Scenario: Dynamic guarded branching executes matched paths with zero Control payload leak and reports Stuck on unmatched GuardTags
       Given a guarded branching WorkflowNet embedding a three-path guarded composite behind a downstream Control PortKind gate and a parallel Dependency PortKind lane
       When a seeded simulation worker dynamically selects Alpha, Beta, Gamma, an unmatched router GuardTag, or an unmatched Control GuardTag under chaos faults
@@ -94,7 +94,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Capacity saturation and ranker policies preserve admission bounds and canonical Context
 
-    @SIM-10
+    @SIM-10 @DST
     Scenario: Differential policy sweep across capacity 1, 2, 4 and both rankers preserves Context and replay confluence
       Given a four-branch fan-out-join WorkflowNet with descending branch CapabilityId values
       When the Scheduler stress scenario executes the same seed under capacity 1, capacity 2, and capacity 4 with both causal-FIFO and capability-priority rankers under chaos faults
@@ -104,7 +104,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: ArtifactStore enforces five-state availability fault injection and payload size bounds
 
-    @SIM-11
+    @SIM-11 @DST
     Scenario: ArtifactStore fault injection exercises all five availability modes and byte limits
       Given an ArtifactStore configured with a bounded byte cap
       When ArtifactStore chaos testing stores seeded payloads, checks deduplication, overrides every availability mode, clears overrides, and submits an oversized payload
@@ -114,7 +114,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Live CLI and OpenResponses adapters fail closed under seeded chaos and Coordinator recovery
 
-    @SIM-12
+    @SIM-12 @DST
     Scenario: CLI and OpenResponses workers survive transport, HTTP, malformed payload, and cancel chaos across Coordinator recovery
       Given an adapter chaos WorkflowNet with a main path proposing dynamic Splices and three isolated Terminal side-branches
       When CLI adapter chaos fuzzes agy and codex process outputs and LLM adapter chaos fuzzes OpenResponses HTTP responses under mid-flight Coordinator recovery
@@ -125,7 +125,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Continuous multi-scenario chaos sweeps verify every simulation world end to end
 
-    @SIM-13
+    @SIM-13 @DST
     Scenario: Continuous chaos sweep runs every scenario track with per-tick invariants and replay confluence
       Given chaos faults across hierarchical demo, deep hierarchy, guarded branching, Scheduler stress, ArtifactStore chaos, and CLI and OpenResponses adapter chaos
       When the continuous chaos sweep executes consecutive seeds across every scenario track
@@ -134,7 +134,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Transient EventLogStore persistence faults preserve store parity and worker report durability
 
-    @SIM-14
+    @SIM-14 @DST
     Scenario: Fault-injecting EventLogStore injects transient persistence failures while preserving store parity and canonical replay
       Given a fault profile with store fault injection at 100 percent and a fault-injecting EventLogStore capping consecutive faults
       When the hierarchical Splice simulation executes under transient accepted and rejected persistence errors
@@ -144,7 +144,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Oversized inline WorkflowNet expansions trigger Splice rejection cleanly under chaos
 
-    @SIM-15
+    @SIM-15 @DST
     Scenario: Oversized inline expansions and concurrent place-limit overflow reject via Splice rejection without crashing
       Given chaos faults with oversized Splice injection enabled and a two-branch concurrent Splice overflow WorkflowNet
       When the simulation injects maximum-place inline expansions on isolated Terminal side-branches and races two half-capacity inline WorkflowNets
@@ -154,7 +154,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Parametric generated WorkflowNets satisfy differential policy equivalence and bimodal chaos
 
-    @SIM-16
+    @SIM-16 @DST
     Scenario: Randomly generated compositional WorkflowNets survive bimodal faults, hostile workers, and differential policies
       Given a seeded constructive generator composing sequences, fan-out-joins, guarded branches, nested composites, control-only transitions, multi-port same-place joins, bounded feedback loops, and adversarial Splices
       When generated-workflow chaos executes sixty generated worlds under bimodal fault sampling, variable-latency hostile worker delivery, and randomized capacity and ranker policies
@@ -164,7 +164,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Compiled TaskGraph plans execute confluently across filters, capacities, and YAML fuzzing
 
-    @SIM-17
+    @SIM-17 @DST
     Scenario: Randomized TaskGraph plans round-trip YAML, compile to WorkflowNets, and preserve capacity equivalence
       Given a seeded acyclic TaskGraph generator covering chains, diamonds, multi-root forks, multi-leaf joins, mixed TaskStatus values, and hostile YAML mutations
       When plan-to-Petri chaos parses YAML, rejects malformed YAML and invalid task structures fail-closed, compiles filtered subgraphs, and executes them under bimodal faults and differential capacities
@@ -173,7 +173,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Durable on-disk persistence preserves non-persistent store parity and fails closed on corruption
 
-    @SIM-18
+    @SIM-18 @DST
     Scenario: File-backed EventLog and Context logs survive mid-flight disk reopens and reject on-disk corruption
       Given a hierarchical Splice simulation backed by real durable disk persistence
       When file-store chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects unacknowledged torn trailing lines, complete-line corruption, unknown fields, duplicates, and OS lock contention
@@ -182,7 +182,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: Concurrent CLI and OpenResponses adapters preserve parallel execution and cancel retries
 
-    @SIM-19
+    @SIM-19 @DST
     Scenario: Concurrent CLI and OpenResponses workers survive parallel polling, routing, and cancel retries
       Given a three-way parallel WorkflowNet with three isolated Terminal side-branches and a capability task router mixing synthetic and routed CLI capabilities
       When concurrent CLI and LLM adapter chaos inject transient kill and cancel errors, spawn failures, mid-flight Coordinator recovery, and threaded spawner runs
@@ -191,7 +191,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
 
   Rule: ProcessControlPort fault injection preserves Coordinator safety and replay confluence
 
-    @SIM-20
+    @SIM-20 @DST
     Scenario: Simulated ProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults through Coordinator
       Given a WorkflowNet combining delivered and broken-pipe stdin main branches with four isolated Terminal side-branches running through a standard process runner, an injectable ProcessControlPort, concurrent CLI workers, an injectable clock, and Coordinator
       When process-control chaos injects transient and permanent kill errors, permission-denied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window errors, managed-abort retry exhaustion, and stream init-cleanup failures under chaos faults
