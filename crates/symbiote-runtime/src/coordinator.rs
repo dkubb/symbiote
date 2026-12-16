@@ -711,7 +711,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
         mut self,
         run_salt: SessionRunSalt,
     ) -> Result<Self, (Box<Self>, RuntimeError)> {
-        if self.session_binding.is_some() || self.persisted.view().session_id().is_some() {
+        if self.session_binding.is_some() {
             return Err((Box::new(self), RuntimeError::Kernel(KernelError::SessionAlreadyStarted)));
         }
         self.run_salt = Some(run_salt);
@@ -1417,14 +1417,17 @@ where
                 let seq = self.worker.unacknowledged_report_seq();
                 self.pending_report = Some(PendingWorkerReport::new(polled, seq));
             }
-            let Some(pending) = self.pending_report.as_mut() else {
+            let Some(pending) = self.pending_report.take() else {
                 break;
             };
             if is_capped_droppable_report(self.persisted.view(), &pending.report) {
-                persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)?;
-                if let Some(completed) = self.pending_report.take() {
-                    self.acknowledge_pending_report(&completed);
+                if let Err(err) =
+                    persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)
+                {
+                    self.pending_report = Some(pending);
+                    return Err(err);
                 }
+                self.acknowledge_pending_report(&pending);
                 dropped_capped += 1;
                 if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
                     let diagnosis = self.diagnose_without_mutation();
@@ -1436,21 +1439,7 @@ where
                 }
                 continue;
             }
-            let report_job = pending.report.job_id();
-            let log = self.persisted.view().event_log();
-            if log.len() >= log.max_events() {
-                return Err(RuntimeError::EventLogCapacityExceeded);
-            }
-            let command = translate_worker_report(
-                &self.persisted,
-                &self.catalog,
-                &mut self.contexts,
-                &mut self.context_sink,
-                self.worker.requires_cancel_token(),
-                &pending.report,
-            )?;
-            let event_id = pending.ensure_event_id(&mut self.env)?;
-            return self.admit_pending_worker_command(report_job, event_id, command).map(Some);
+            return self.process_pending_report(pending).map(Some);
         }
 
         if !skip_orphan_sweep && let Some((job, command)) = self.next_unowned_recovered_job() {
@@ -1560,18 +1549,52 @@ where
         })
     }
 
+    fn process_pending_report(
+        &mut self,
+        mut pending: PendingWorkerReport<Item>,
+    ) -> Result<TickOutcome, RuntimeError> {
+        let log = self.persisted.view().event_log();
+        if log.len() >= log.max_events() {
+            self.pending_report = Some(pending);
+            return Err(RuntimeError::EventLogCapacityExceeded);
+        }
+        let command = match translate_worker_report(
+            &self.persisted,
+            &self.catalog,
+            &mut self.contexts,
+            &mut self.context_sink,
+            self.worker.requires_cancel_token(),
+            &pending.report,
+        ) {
+            Ok(command) => command,
+            Err(err) => {
+                self.pending_report = Some(pending);
+                return Err(err);
+            }
+        };
+        let event_id = match pending.ensure_event_id(&mut self.env) {
+            Ok(event_id) => event_id,
+            Err(err) => {
+                self.pending_report = Some(pending);
+                return Err(err);
+            }
+        };
+        self.admit_pending_worker_command(pending, event_id, command)
+    }
+
     fn admit_pending_worker_command(
         &mut self,
-        report_job: JobId,
+        mut pending: PendingWorkerReport<Item>,
         event_id: EventId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
-        let result = match self.admit_worker_command_with_id(report_job, event_id, command) {
+        let report_job = pending.report.job_id();
+        let result = match self.admit_worker_command_with_id(&pending, event_id, command) {
             Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
                 if err.is_permanent_record_error() =>
             {
                 self.admit_worker_command_with_id(
-                    report_job,
+                    &pending,
                     event_id,
                     Command::ReportFailure {
                         job: report_job,
@@ -1583,10 +1606,12 @@ where
             Err((err, _)) => Err(err),
             Ok(outcome) => Ok(outcome),
         };
-        if matches!(result, Err(RuntimeError::Store(StoreError::DuplicateEvent(dup))) if dup == event_id)
-            && let Some(pending) = self.pending_report.as_mut()
-        {
-            pending.event_id = None;
+        if let Err(ref err) = result {
+            if matches!(err, RuntimeError::Store(StoreError::DuplicateEvent(dup)) if *dup == event_id)
+            {
+                pending.event_id = None;
+            }
+            self.pending_report = Some(pending);
         }
         result
     }
@@ -1606,39 +1631,32 @@ where
 
     fn admit_worker_command_with_id(
         &mut self,
-        _report_job: JobId,
+        pending: &PendingWorkerReport<Item>,
         event_id: EventId,
         command: Command,
     ) -> Result<TickOutcome, (RuntimeError, PersistErrorOrigin)> {
-        let metadata =
-            self.pending_report.as_ref().map(|p| build_accepted_report_metadata(&p.report, p.seq));
+        let metadata = build_accepted_report_metadata(&pending.report, pending.seq);
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
         self.persisted
-            .apply_and_persist_with_origin(proposal, &self.contexts, metadata.as_ref())
+            .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata))
             .and_then(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted) => {
-                    if let Some(completed) = self.pending_report.take() {
-                        if completed.worker_mutated
-                            && let Fact::CancelAcknowledged { job, .. }
-                            | Fact::JobRunning { job, .. } = accepted.payload()
-                        {
-                            let _ = self.recovered_jobs.insert(*job);
-                        }
-                        if let Some(meta) = metadata {
-                            drop(self.persisted_report_metadata.insert(accepted.id(), meta));
-                        }
-                        self.acknowledge_pending_report(&completed);
+                    if pending.worker_mutated
+                        && let Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } =
+                            accepted.payload()
+                    {
+                        let _ = self.recovered_jobs.insert(*job);
                     }
+                    drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
+                    self.acknowledge_pending_report(pending);
                     Ok(TickOutcome::Progressed(accepted))
                 }
                 PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
                     Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
                 }
                 PersistedOutcome::Refused { id, refusal } => {
-                    if let Some(completed) = self.pending_report.take() {
-                        self.acknowledge_pending_report(&completed);
-                    }
+                    self.acknowledge_pending_report(pending);
                     Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
                 }
             })
@@ -1699,38 +1717,38 @@ where
                     match self.apply_coordinator_command_with_id(event_id, enter_cmd) {
                         Ok(accepted) => Ok(TickOutcome::Progressed(accepted)),
                         Err((
-                            RuntimeError::Store(ref err),
+                            RuntimeError::Store(err),
                             PersistErrorOrigin::AcceptedCompositeEntered,
-                        )) if Self::composite_rejection_reason_for_store_error(err).is_some() => {
-                            let reason = Self::composite_rejection_reason_for_store_error(err)
-                                .unwrap_or(CompositeEntryRejectionReason::RecordTooLarge);
-                            self.apply_coordinator_command_with_id(
-                                event_id,
-                                Command::RejectCompositeEntry {
-                                    parent_scope: ready.scope,
-                                    transition: ready.transition,
-                                    selected_indices: ready.selected_indices,
-                                    reason,
-                                },
-                            )
-                            .map(TickOutcome::Progressed)
-                            .map_err(|(fallback_err, _)| fallback_err)
-                        }
+                        )) => match Self::composite_rejection_reason_for_store_error(&err) {
+                            Some(reason) => self
+                                .apply_coordinator_command_with_id(
+                                    event_id,
+                                    Command::RejectCompositeEntry {
+                                        parent_scope: ready.scope,
+                                        transition: ready.transition,
+                                        selected_indices: ready.selected_indices,
+                                        reason,
+                                    },
+                                )
+                                .map(TickOutcome::Progressed)
+                                .map_err(|(fallback_err, _)| fallback_err),
+                            None => Err(RuntimeError::Store(err)),
+                        },
                         Err((err, _)) => Err(err),
                     }
                 }
-                Err(RuntimeError::Store(ref err))
-                    if Self::composite_rejection_reason_for_store_error(err).is_some() =>
-                {
-                    let reason = Self::composite_rejection_reason_for_store_error(err)
-                        .unwrap_or(CompositeEntryRejectionReason::RecordTooLarge);
-                    self.apply_coordinator_command(Command::RejectCompositeEntry {
-                        parent_scope: ready.scope,
-                        transition: ready.transition,
-                        selected_indices: ready.selected_indices,
-                        reason,
-                    })
-                    .map(TickOutcome::Progressed)
+                Err(RuntimeError::Store(err)) => {
+                    match Self::composite_rejection_reason_for_store_error(&err) {
+                        Some(reason) => self
+                            .apply_coordinator_command(Command::RejectCompositeEntry {
+                                parent_scope: ready.scope,
+                                transition: ready.transition,
+                                selected_indices: ready.selected_indices,
+                                reason,
+                            })
+                            .map(TickOutcome::Progressed),
+                        None => Err(RuntimeError::Store(err)),
+                    }
                 }
                 Err(err) => Err(err),
             },
@@ -1963,9 +1981,8 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
         }
         if accepted.id().producer() == WORKER_PRODUCER.as_inner()
             && let Some(job) = fact_worker_report_job(accepted.payload())
-            && let Some(count) = counts.get_mut(&job)
         {
-            *count = count.saturating_add(1);
+            let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
         }
     }
     let mut cursors: BTreeMap<JobId, JobReportSeq> = counts
