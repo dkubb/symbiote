@@ -577,6 +577,47 @@ mod retry_evidence_count {
         assert_eq!(cur, RetryEvidenceCount::MAX);
         assert_eq!(cur.increment(), None);
     }
+
+    mod from_str {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors FromStr::from_str"
+        )]
+        mod from_str {
+            use core::str::FromStr;
+
+            use super::super::super::super::RetryEvidenceCount;
+
+            #[test]
+            fn parses_valid_and_rejects_invalid_strings() {
+                assert_eq!(RetryEvidenceCount::from_str("0").ok(), Some(RetryEvidenceCount::ZERO));
+                assert_eq!(RetryEvidenceCount::from_str("16").ok(), Some(RetryEvidenceCount::MAX));
+                assert!(RetryEvidenceCount::from_str("17").is_err());
+                assert!(RetryEvidenceCount::from_str("bad").is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::super::RetryEvidenceCount;
+
+            #[test]
+            fn round_trips_valid_and_rejects_invalid_wire_values() {
+                assert_eq!(
+                    serde_json::from_str::<RetryEvidenceCount>("16").ok(),
+                    Some(RetryEvidenceCount::MAX)
+                );
+                assert!(serde_json::from_str::<RetryEvidenceCount>("17").is_err());
+                assert!(serde_json::from_str::<RetryEvidenceCount>("\"bad\"").is_err());
+            }
+        }
+    }
 }
 
 mod session_late_notification_count {
@@ -605,6 +646,102 @@ mod session_late_notification_count {
         }
         assert_eq!(cur, SessionLateNotificationCount::MAX);
         assert_eq!(cur.increment(), None);
+    }
+
+    mod from_str {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors FromStr::from_str"
+        )]
+        mod from_str {
+            use core::str::FromStr;
+
+            use super::super::super::super::SessionLateNotificationCount;
+
+            #[test]
+            fn parses_valid_and_rejects_invalid_strings() {
+                assert_eq!(
+                    SessionLateNotificationCount::from_str("0").ok(),
+                    Some(SessionLateNotificationCount::ZERO)
+                );
+                assert_eq!(
+                    SessionLateNotificationCount::from_str("512").ok(),
+                    Some(SessionLateNotificationCount::MAX)
+                );
+                assert!(SessionLateNotificationCount::from_str("513").is_err());
+                assert!(SessionLateNotificationCount::from_str("bad").is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::super::SessionLateNotificationCount;
+
+            #[test]
+            fn round_trips_valid_and_rejects_invalid_wire_values() {
+                assert_eq!(
+                    serde_json::from_str::<SessionLateNotificationCount>("512").ok(),
+                    Some(SessionLateNotificationCount::MAX)
+                );
+                assert!(serde_json::from_str::<SessionLateNotificationCount>("513").is_err());
+                assert!(serde_json::from_str::<SessionLateNotificationCount>("\"bad\"").is_err());
+            }
+        }
+    }
+}
+
+mod late_notification_count {
+    mod from_str {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors FromStr::from_str"
+        )]
+        mod from_str {
+            use core::str::FromStr;
+
+            use super::super::super::super::LateNotificationCount;
+
+            #[test]
+            fn parses_valid_and_rejects_invalid_strings() {
+                assert_eq!(
+                    LateNotificationCount::from_str("0").ok(),
+                    Some(LateNotificationCount::ZERO)
+                );
+                assert_eq!(
+                    LateNotificationCount::from_str("64").ok(),
+                    Some(LateNotificationCount::MAX)
+                );
+                assert!(LateNotificationCount::from_str("65").is_err());
+                assert!(LateNotificationCount::from_str("bad").is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::super::LateNotificationCount;
+
+            #[test]
+            fn round_trips_valid_and_rejects_invalid_wire_values() {
+                assert_eq!(
+                    serde_json::from_str::<LateNotificationCount>("64").ok(),
+                    Some(LateNotificationCount::MAX)
+                );
+                assert!(serde_json::from_str::<LateNotificationCount>("65").is_err());
+                assert!(serde_json::from_str::<LateNotificationCount>("\"bad\"").is_err());
+            }
+        }
     }
 }
 
@@ -665,6 +802,22 @@ mod splice_rejection_reason {
                 SpliceRejectionReason::from_splice_error(SpliceError::TargetOutputTargetsEntry(p1)),
                 SpliceRejectionReason::InvalidTargetOutputs
             );
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::SpliceRejectionReason;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<SpliceRejectionReason>("123").is_err());
+            }
         }
     }
 }
@@ -759,5 +912,185 @@ mod artifact_digest {
         }
         assert!(serde_json::from_str::<ArtifactDigest>("\"short\"").is_err());
         assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
+    }
+}
+
+#[cfg(feature = "serde")]
+mod job_phase {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::JobPhase;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<JobPhase>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod scope_output_state {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ScopeOutputState;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<ScopeOutputState>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod scope_drain_state {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ScopeDrainState;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<ScopeDrainState>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod expansion_state {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::ExpansionState;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<ExpansionState>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod splice_admissibility {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::SpliceAdmissibility;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<SpliceAdmissibility>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod composite_entry_rejection_reason {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::CompositeEntryRejectionReason;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<CompositeEntryRejectionReason>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod failure_kind {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::FailureKind;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<FailureKind>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod retry_witness_id_error {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::RetryWitnessIdError;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<RetryWitnessIdError>("123").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod retry_witness_id {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::RetryWitnessId;
+
+            #[test]
+            fn rejects_non_integer_wire_values() {
+                assert!(serde_json::from_str::<RetryWitnessId>("\"bad\"").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod retry_safety_kind {
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::super::RetrySafetyKind;
+
+            #[test]
+            fn rejects_non_string_wire_values() {
+                assert!(serde_json::from_str::<RetrySafetyKind>("123").is_err());
+            }
+        }
     }
 }
