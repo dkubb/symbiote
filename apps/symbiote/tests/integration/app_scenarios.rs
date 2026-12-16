@@ -4587,3 +4587,108 @@ fn app_29_status_verifies_artifacts_dir_and_leaf_provenance_consistently_with_re
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[cfg(unix)]
+fn replace_with_fifo(path: &std::path::Path) -> Option<Vec<u8>> {
+    let original = fs::read(path).ok()?;
+    fs::remove_file(path).ok()?;
+    let status = std::process::Command::new("mkfifo").arg(path).status().ok()?;
+    assert!(status.success());
+    Some(original)
+}
+
+#[cfg(unix)]
+fn restore_regular_file(path: &std::path::Path, bytes: &[u8]) -> Option<()> {
+    fs::remove_file(path).ok()?;
+    fs::write(path, bytes).ok()?;
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-30`).
+#[test]
+fn app_30_sym_status_rejects_fifos_at_all_four_state_paths_without_blocking() {
+    let checked = (|| -> Option<()> {
+        let (_tmp, state_path, state_dir, _fresh_opts) = setup_app_29_two_step_session()?;
+        let baseline = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(baseline.disposition, StatusDisposition::Active);
+        let symbiote::JobProducerProvenance::Resolved { descriptor_id, .. } =
+            &baseline.jobs[0].producer
+        else {
+            return None;
+        };
+        let artifact_path =
+            state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(descriptor_id.as_str());
+        let bindings_path = state_path.join("plan_bindings.json");
+        let event_log_path = state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        let context_log_path = state_path.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+
+        #[cfg(unix)]
+        {
+            use std::time::{Duration, Instant};
+
+            let bound = Duration::from_secs(2);
+
+            // 1. FIFO at artifacts/<digest> -> Corrupt + Unavailable(Invalid) immediately.
+            let orig_artifact = replace_with_fifo(&artifact_path)?;
+            let t1 = Instant::now();
+            let art_status = inspect_session_status(&state_dir).ok()?;
+            assert!(t1.elapsed() < bound);
+            assert_eq!(art_status.disposition, StatusDisposition::Corrupt);
+            assert!(matches!(
+                &art_status.jobs[0].producer,
+                symbiote::JobProducerProvenance::Unavailable {
+                    status: symbiote_runtime::ArtifactStatus::Invalid,
+                    ..
+                }
+            ));
+            restore_regular_file(&artifact_path, &orig_artifact)?;
+
+            // 2. FIFO at plan_bindings.json -> AppError::Io immediately.
+            let orig_bindings = replace_with_fifo(&bindings_path)?;
+            let t2 = Instant::now();
+            let bind_res = inspect_session_status(&state_dir);
+            assert!(t2.elapsed() < bound);
+            assert!(matches!(
+                bind_res,
+                Err(AppError::Io { operation: "open plan bindings file", ref detail })
+                    if detail.contains("not a regular file")
+            ));
+            restore_regular_file(&bindings_path, &orig_bindings)?;
+
+            // 3. FIFO at event_log.jsonl -> AppError::Runtime(Store(_)) immediately.
+            let orig_events = replace_with_fifo(&event_log_path)?;
+            let t3 = Instant::now();
+            let ev_res = inspect_session_status(&state_dir);
+            assert!(t3.elapsed() < bound);
+            assert!(matches!(
+                ev_res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                    symbiote_runtime::StoreError::Backend(ref msg)
+                ))) if msg.contains("not a regular file")
+            ));
+            restore_regular_file(&event_log_path, &orig_events)?;
+
+            // 4. FIFO at contexts.jsonl -> Corrupt + ContextRecoveryStatus::Unavailable immediately.
+            let orig_contexts = replace_with_fifo(&context_log_path)?;
+            let t4 = Instant::now();
+            let ctx_status = inspect_session_status(&state_dir).ok()?;
+            assert!(t4.elapsed() < bound);
+            assert_eq!(ctx_status.disposition, StatusDisposition::Corrupt);
+            assert_eq!(ctx_status.context_status, symbiote::ContextRecoveryStatus::Unavailable);
+            assert_eq!(ctx_status.context_log_tail_health, symbiote::ContextLogTailHealth::Unknown);
+            restore_regular_file(&context_log_path, &orig_contexts)?;
+
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.disposition,
+                StatusDisposition::Active
+            );
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (&artifact_path, &bindings_path, &event_log_path, &context_log_path);
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

@@ -5470,8 +5470,26 @@ tasks:
                 fs::create_dir_all(dir_as_bindings.join("plan_bindings.json")).ok()?;
                 assert!(matches!(
                     super::super::bindings::load_plan_bindings(&dir_as_bindings),
-                    Err(AppError::Io { operation: "read plan bindings file", .. })
+                    Err(AppError::Io { operation: "open plan bindings file", .. })
                 ));
+
+                let fifo_dir = tmp.path.join("bindings-is-fifo");
+                fs::create_dir_all(&fifo_dir).ok()?;
+                let fifo_path = fifo_dir.join("plan_bindings.json");
+                let mkfifo = std::process::Command::new("mkfifo").arg(&fifo_path).status().ok()?;
+                assert!(mkfifo.success());
+                let start = std::time::Instant::now();
+                assert!(matches!(
+                    super::super::bindings::load_plan_bindings(&fifo_dir),
+                    Err(AppError::Io { operation: "open plan bindings file", ref detail })
+                        if detail.contains("not a regular file")
+                ));
+                assert!(matches!(
+                    super::super::bindings::load_persisted_status_plan(&fifo_dir),
+                    Err(AppError::Io { operation: "open plan bindings file", ref detail })
+                        if detail.contains("not a regular file")
+                ));
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
             }
             let oversized_dir = tmp.path.join("bindings-oversized");
             fs::create_dir(&oversized_dir).ok()?;

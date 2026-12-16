@@ -282,3 +282,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       And when a present-but-invalid leaf artifact blocks run-plan --resume fail-closed, sym status and run-plan --resume agree that the Session is not healthy
       When the Session artifacts directory is replaced by a regular file or made unreadable
       Then both sym status and run-plan --resume fail closed with a runtime store error
+
+  Rule: sym status fails closed immediately when POSIX FIFOs replace durable Session state files
+
+    @APP-30
+    Scenario: sym status rejects POSIX FIFOs planted at artifact, plan bindings, event log, and context log paths without blocking
+      Given a durable run-plan Session with persisted event log, context log, plan bindings, and producer artifact files
+      When a POSIX FIFO is planted at each of the four state paths (artifact digest, plan bindings, event log, and context log) in turn
+      Then sym status returns fail-closed immediately within bounded time on every path without hanging
+      And a FIFO at the event log or plan bindings fails closed with an error while a FIFO at the context log or a referenced artifact reports corrupt disposition

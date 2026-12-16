@@ -277,6 +277,113 @@ fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
     StatusDiagnostic::try_new(slice.to_owned()).ok()
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0080;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0800;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0800;
+
+#[derive(Debug)]
+pub(crate) enum OpenReadOnlyRegularError {
+    NotFound,
+    DanglingSymlink(std::io::Error),
+    NonRegular,
+    Io(std::io::Error),
+}
+
+pub(crate) fn open_readonly_nonblocking_verified(
+    path: &std::path::Path,
+) -> Result<std::fs::File, OpenReadOnlyRegularError> {
+    let mut opts = std::fs::OpenOptions::new();
+    let _ = opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = opts.custom_flags(UNIX_O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OpenReadOnlyRegularError::NotFound);
+        }
+        Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+    };
+    let fmeta = file.metadata().map_err(OpenReadOnlyRegularError::Io)?;
+    if !fmeta.is_file() {
+        return Err(OpenReadOnlyRegularError::NonRegular);
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_readonly_regular_file(
+    path: &std::path::Path,
+) -> Result<std::fs::File, OpenReadOnlyRegularError> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(OpenReadOnlyRegularError::NotFound);
+        }
+        Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+    };
+    if lmeta.file_type().is_symlink() {
+        let target_meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OpenReadOnlyRegularError::DanglingSymlink(err));
+            }
+            Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
+        };
+        if !target_meta.is_file() {
+            return Err(OpenReadOnlyRegularError::NonRegular);
+        }
+    } else if !lmeta.is_file() {
+        return Err(OpenReadOnlyRegularError::NonRegular);
+    }
+    open_readonly_nonblocking_verified(path)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriterLockState {
     Active,
@@ -298,7 +405,7 @@ fn classify_writer_lock_result(
 }
 
 fn probe_writer_lock_state(path: &std::path::Path) -> WriterLockState {
-    match std::fs::File::open(path) {
+    match open_readonly_regular_file(path) {
         Ok(file) => classify_writer_lock_result(&file, &file.try_lock_shared()),
         Err(_) => WriterLockState::Inactive,
     }
@@ -561,18 +668,20 @@ fn load_readonly_context_log(
     persistence: &SessionPersistence,
 ) -> LoadedContextLog {
     let path = persistence.context_log_path();
-    match std::fs::File::open(&path) {
-        Err(err)
-            if err.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path)
-                    .is_err_and(|meta_err| meta_err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            LoadedContextLog::Missing
+    match open_readonly_regular_file(&path) {
+        Err(OpenReadOnlyRegularError::NotFound) => LoadedContextLog::Missing,
+        Err(OpenReadOnlyRegularError::NonRegular) => {
+            LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
+                "open context log `{}`: path is not a regular file",
+                path.display()
+            )))
         }
-        Err(err) => LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
-            "open context log `{}`: {err}",
-            path.display()
-        ))),
+        Err(OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err)) => {
+            LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
+                "open context log `{}`: {err}",
+                path.display()
+            )))
+        }
         Ok(_file) => {
             match symbiote_runtime::FileContextLog::<String>::load_readonly_with_health(
                 state_dir.as_str(),

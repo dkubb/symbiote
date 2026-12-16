@@ -1480,4 +1480,44 @@ mod inspect_session_status {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_readonly_regular_file_and_status_reject_fifos_immediately_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("status-fifo-guard").ok()?;
+            let fifo_path = tmp.path.join("test.fifo");
+            assert!(Command::new("mkfifo").arg(&fifo_path).status().ok()?.success());
+
+            let start = Instant::now();
+            assert!(matches!(
+                super::super::open_readonly_regular_file(&fifo_path),
+                Err(super::super::OpenReadOnlyRegularError::NonRegular)
+            ));
+            // Directly exercise the post-open O_NONBLOCK + fstat TOCTOU defense on a real FIFO.
+            assert!(matches!(
+                super::super::open_readonly_nonblocking_verified(&fifo_path),
+                Err(super::super::OpenReadOnlyRegularError::NonRegular)
+            ));
+            assert_eq!(
+                super::super::probe_writer_lock_state(&fifo_path),
+                super::super::WriterLockState::Inactive
+            );
+
+            // Symlink pointing to a FIFO fails closed immediately as NonRegular.
+            let link_to_fifo = tmp.path.join("link-to-fifo");
+            symlink(&fifo_path, &link_to_fifo).ok()?;
+            assert!(matches!(
+                super::super::open_readonly_regular_file(&link_to_fifo),
+                Err(super::super::OpenReadOnlyRegularError::NonRegular)
+            ));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

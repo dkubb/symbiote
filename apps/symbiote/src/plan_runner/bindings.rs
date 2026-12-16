@@ -18,6 +18,7 @@ use symbiote_scheduler::Capacity;
 
 use crate::cli::{CatalogMode, MAX_PLAN_CAPACITY, RunPlanOptions};
 use crate::session::AppError;
+use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
 
 use super::platform::{
     PlanDirAnchor, PlanFileIdentity, PlanIdentityOutcome, PlanPathIdentityCheck,
@@ -805,16 +806,16 @@ fn load_plan_bindings_optional(
     state_dir: &Path,
 ) -> Result<Option<PersistedPlanBindings>, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
-    let file = match File::open(&path) {
+    let file = match open_readonly_regular_file(&path) {
         Ok(file) => file,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(&path)
-                    .is_err_and(|meta_err| meta_err.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
+        Err(OpenReadOnlyRegularError::NotFound) => return Ok(None),
+        Err(OpenReadOnlyRegularError::NonRegular) => {
+            return Err(AppError::Io {
+                operation: "open plan bindings file",
+                detail: format!("`{}`: path is not a regular file", path.display()),
+            });
         }
-        Err(err) => {
+        Err(OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err)) => {
             return Err(AppError::Io {
                 operation: "open plan bindings file",
                 detail: format!("`{}`: {err}", path.display()),
