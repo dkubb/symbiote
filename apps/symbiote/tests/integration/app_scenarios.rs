@@ -2813,6 +2813,144 @@ fn app_22_verify_virtual_timeout(plan_path: PlanPath, ok_a: Vec<u8>) {
     );
 }
 
+fn app_22_assert_tb_durable_deadline(
+    state_dir_path: &Path,
+    first_job: JobId,
+    hanging_job: JobId,
+    first_deadline: EpochMillis,
+    hanging_deadline: EpochMillis,
+    expect_in_doubt: bool,
+) -> Option<()> {
+    use symbiote_kernel::Fact;
+    use symbiote_runtime::FileEventLogStore;
+
+    let snapshot = FileEventLogStore::load_snapshot_readonly(state_dir_path).ok()?;
+    let mut first_deadlines = Vec::new();
+    let mut hanging_deadlines = Vec::new();
+    let mut hanging_in_doubt = false;
+    for ev in &snapshot.accepted {
+        match ev.payload() {
+            Fact::JobSubmitted { job, deadline_epoch_ms, .. } if *job == first_job => {
+                first_deadlines.push(*deadline_epoch_ms);
+            }
+            Fact::JobSubmitted { job, deadline_epoch_ms, .. } if *job == hanging_job => {
+                hanging_deadlines.push(*deadline_epoch_ms);
+            }
+            Fact::JobInDoubt { job, .. } if *job == hanging_job => {
+                hanging_in_doubt = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(first_deadlines, vec![Some(first_deadline)]);
+    assert_eq!(hanging_deadlines, vec![Some(hanging_deadline)]);
+    assert_eq!(hanging_in_doubt, expect_in_doubt);
+    Some(())
+}
+
+fn app_22_verify_durable_deadline_recovery(
+    state_dir_path: &Path,
+    plan_path: PlanPath,
+    ok_a: Vec<u8>,
+) -> Option<()> {
+    let state_dir = StateDirPath::try_new(state_dir_path.to_str()?.to_owned()).ok()?;
+    let t0 = EpochMillis::from_millis(1_700_000_000_000);
+    let clock_fresh = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, t0));
+    let mut ctrl_fresh = SimProcessControlPort::new();
+    ctrl_fresh.push_child(SimChildScript::completed(ProcessExit::SUCCESS, ok_a, Vec::new()));
+    ctrl_fresh.push_child(SimChildScript::running());
+    let runner_fresh = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock_fresh),
+        ctrl_fresh,
+        CliTimeoutSecs::const_new::<10>(),
+    );
+    let fresh_opts = app_22_plan_options(
+        plan_path.clone(),
+        Some(state_dir.clone()),
+        ResumeMode::Fresh,
+        MaxTicks::const_new::<8>(),
+        MaxBlockedPolls::const_new::<2>(),
+    );
+    let progress_clk = Arc::clone(&clock_fresh);
+    let mut advanced_after_first = false;
+    let fresh_res = execute_plan_with_spawner_and_clock(
+        &fresh_opts,
+        runner_fresh,
+        Arc::clone(&clock_fresh),
+        |_| {},
+        |line| {
+            if !advanced_after_first && line.contains("\"event\":\"job_succeeded\"") {
+                let _ = progress_clk.advance_millis(1_500);
+                advanced_after_first = true;
+            }
+        },
+    );
+    assert!(matches!(fresh_res, Err(AppError::JobsInDoubt(_))));
+    assert!(advanced_after_first);
+
+    let first_deadline = EpochMillis::from_millis(t0.as_millis() + 10_000);
+    let hanging_deadline = EpochMillis::from_millis(t0.as_millis() + 11_500);
+    let status_before = inspect_session_status(&state_dir).ok()?;
+    assert_eq!(status_before.disposition, StatusDisposition::InDoubt);
+    assert_eq!(status_before.jobs.as_slice().len(), 2);
+    let first_summary = &status_before.jobs.as_slice()[0];
+    let hanging_summary = &status_before.jobs.as_slice()[1];
+    assert_eq!(first_summary.phase, JobPhase::Succeeded);
+    assert_eq!(hanging_summary.phase, JobPhase::Running);
+    assert_ne!(first_summary.job_id, hanging_summary.job_id);
+
+    app_22_assert_tb_durable_deadline(
+        state_dir_path,
+        first_summary.job_id,
+        hanging_summary.job_id,
+        first_deadline,
+        hanging_deadline,
+        false,
+    )?;
+
+    let clock_resume = Arc::new(ManualClock::at_epoch(
+        MonotonicInstant::ZERO,
+        EpochMillis::from_millis(t0.as_millis() + 15_000),
+    ));
+    let ctrl_resume = SimProcessControlPort::new();
+    let runner_resume = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock_resume),
+        ctrl_resume.clone(),
+        CliTimeoutSecs::const_new::<10>(),
+    );
+    let resume_opts = app_22_plan_options(
+        plan_path,
+        Some(state_dir.clone()),
+        ResumeMode::Resume,
+        MaxTicks::const_new::<32>(),
+        MaxBlockedPolls::const_new::<8>(),
+    );
+    let resume_res = execute_plan_with_spawner_and_clock(
+        &resume_opts,
+        runner_resume,
+        Arc::clone(&clock_resume),
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(resume_res, Err(AppError::JobsInDoubt(_))));
+    assert_eq!(ctrl_resume.spawn_count(), 0);
+    app_22_assert_tb_durable_deadline(
+        state_dir_path,
+        first_summary.job_id,
+        hanging_summary.job_id,
+        first_deadline,
+        hanging_deadline,
+        true,
+    )?;
+    let status = inspect_session_status(&state_dir).ok()?;
+    assert_eq!(status.disposition, StatusDisposition::InDoubt);
+    assert_eq!(status.jobs.as_slice().len(), 2);
+    assert_eq!(status.jobs.as_slice()[0].phase, JobPhase::Succeeded);
+    assert_eq!(status.jobs.as_slice()[1].job_id, hanging_summary.job_id);
+    assert_eq!(status.jobs.as_slice()[1].phase, JobPhase::InDoubt);
+    Some(())
+}
+
 /// Bound to `spec/features/app.feature` (`@APP-22`).
 #[test]
 fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_recovery() {
@@ -2835,69 +2973,8 @@ fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_re
         // 1. Per-job timeout expiry driven purely by SimClock (zero real sleeps).
         app_22_verify_virtual_timeout(plan_path.clone(), ok_a.clone());
 
-        // 2. Durable deadline crash recovery: fresh run submits T-B with persisted
-        //    deadline_epoch_ms = T0 + 10_000, halts InDoubt on hung quiesce; resume with
-        //    ManualClock advanced past T0 + 12_000 still marks T-B InDoubt fail-closed and
-        //    preserves its durable deadline_epoch_ms in events.jsonl.
-        let state_dir_path = dir.0.join("state");
-        let state_dir = StateDirPath::try_new(state_dir_path.to_str()?.to_owned()).ok()?;
-        let t0 = EpochMillis::from_millis(1_700_000_000_000);
-        let clock_fresh = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, t0));
-        let mut ctrl_fresh = SimProcessControlPort::new();
-        ctrl_fresh.push_child(SimChildScript::completed(ProcessExit::SUCCESS, ok_a, Vec::new()));
-        ctrl_fresh.push_child(SimChildScript::running());
-        let runner_fresh = StdProcessRunner::with_clock_control_and_timeout(
-            Arc::clone(&clock_fresh),
-            ctrl_fresh,
-            CliTimeoutSecs::const_new::<10>(),
-        );
-        let fresh_opts = app_22_plan_options(
-            plan_path.clone(),
-            Some(state_dir.clone()),
-            ResumeMode::Fresh,
-            MaxTicks::const_new::<8>(),
-            MaxBlockedPolls::const_new::<2>(),
-        );
-        let fresh_res = execute_plan_with_spawner_and_clock(
-            &fresh_opts,
-            runner_fresh,
-            Arc::clone(&clock_fresh),
-            |_| {},
-            |_| {},
-        );
-        assert!(matches!(fresh_res, Err(AppError::JobsInDoubt(_))));
-
-        let events_raw = fs::read_to_string(state_dir_path.join("event_log.jsonl")).ok()?;
-        let expected_deadline = t0.as_millis() + 10_000;
-        assert!(events_raw.contains(&format!("\"deadline_epoch_ms\":{expected_deadline}")));
-
-        let clock_resume = Arc::new(ManualClock::at_epoch(
-            MonotonicInstant::ZERO,
-            EpochMillis::from_millis(t0.as_millis() + 12_000),
-        ));
-        let runner_resume = StdProcessRunner::with_clock_control_and_timeout(
-            Arc::clone(&clock_resume),
-            SimProcessControlPort::new(),
-            CliTimeoutSecs::const_new::<10>(),
-        );
-        let resume_opts = app_22_plan_options(
-            plan_path,
-            Some(state_dir.clone()),
-            ResumeMode::Resume,
-            MaxTicks::const_new::<32>(),
-            MaxBlockedPolls::const_new::<8>(),
-        );
-        let resume_res = execute_plan_with_spawner_and_clock(
-            &resume_opts,
-            runner_resume,
-            Arc::clone(&clock_resume),
-            |_| {},
-            |_| {},
-        );
-        assert!(matches!(resume_res, Err(AppError::JobsInDoubt(_))));
-        let status = inspect_session_status(&state_dir).ok()?;
-        assert_eq!(status.disposition, StatusDisposition::InDoubt);
-        Some(())
+        // 2. Durable deadline crash recovery for T-B with distinct virtual submission time.
+        app_22_verify_durable_deadline_recovery(&dir.0.join("state"), plan_path, ok_a)
     })();
     assert_eq!(checked, Some(()));
 }
