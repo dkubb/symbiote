@@ -226,6 +226,39 @@ mod inspect_session_status {
     use super::*;
 
     #[test]
+    fn covers_status_closed_sets_and_diagnostic_serde_error_paths() {
+        fn assert_closed_set_serde<T>(members: &[T])
+        where
+            T: Copy + Eq + core::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+        {
+            for &m in members {
+                let encoded = serde_json::to_string(&m);
+                assert!(encoded.is_ok());
+                if let Ok(json_str) = encoded {
+                    assert_eq!(serde_json::from_str::<T>(&json_str).ok(), Some(m));
+                }
+            }
+            assert!(serde_json::from_str::<T>("\"__invalid__\"").is_err());
+            assert!(serde_json::from_str::<T>("123").is_err());
+        }
+
+        assert_closed_set_serde(StatusDisposition::members());
+        assert_closed_set_serde(CancelRequestState::members());
+        assert_closed_set_serde(ContextRecoveryStatus::members());
+        assert_closed_set_serde(ContextLogTailHealth::members());
+
+        assert_eq!(
+            serde_json::from_str::<super::super::StatusDiagnostic>("\"mismatch\"")
+                .ok()
+                .as_ref()
+                .map(super::super::StatusDiagnostic::as_str),
+            Some("mismatch")
+        );
+        assert!(serde_json::from_str::<super::super::StatusDiagnostic>("\"\"").is_err());
+        assert!(serde_json::from_str::<super::super::StatusDiagnostic>("123").is_err());
+    }
+
+    #[test]
     fn inspects_live_active_cancelled_and_completed_sessions_without_lock_collision() {
         let checked = (|| -> Option<()> {
             let tmp = TempStatusDir::new("live-lifecycle").ok()?;
@@ -816,6 +849,304 @@ mod inspect_session_status {
             assert_eq!(
                 speculative_torn.context_log_tail_health,
                 ContextLogTailHealth::TornTrailingLine
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_lock_errors_invalid_producer_payload_and_replay_fallbacks() {
+        use symbiote_context::ContextStore;
+        use symbiote_event_log::{EventId, EventLog, Proposal};
+        use symbiote_kernel::{ArtifactDigest, Fact, ROOT_SCOPE_ID};
+        use symbiote_runtime::{
+            ArtifactStatus, ArtifactStore as _, InMemoryArtifactStore, ProducerDescriptor,
+            RuntimeError,
+        };
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("edge-status").ok()?;
+            let probe_path = tmp.path.join("probe.lock");
+            fs::write(&probe_path, b"").ok()?;
+            let probe_file = fs::File::open(&probe_path).ok()?;
+            assert_eq!(
+                super::super::classify_writer_lock_result(
+                    &probe_file,
+                    &Err(fs::TryLockError::Error(io::Error::other("simulated lock error")))
+                ),
+                super::super::WriterLockState::Inactive
+            );
+
+            let mut store = InMemoryArtifactStore::new();
+            let bad_digest = store.put(b"{not-valid-producer-json").ok()?;
+            assert_eq!(
+                super::super::resolve_job_producer(None, Some(&bad_digest)),
+                Ok(super::super::JobProducerProvenance::Unrecorded)
+            );
+            let loader = |d: &ArtifactDigest| ProducerDescriptor::load_from(&store, d);
+            let invalid = super::super::resolve_job_producer(Some(&loader), Some(&bad_digest));
+            assert!(matches!(
+                invalid,
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::Invalid,
+                    diagnostic: Some(_),
+                    ..
+                })
+            ));
+
+            let dummy_job = super::super::JobStatusSummary {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1001>(),
+                phase: JobPhase::Succeeded,
+                cancel_state: CancelRequestState::None,
+                producer: super::super::JobProducerProvenance::Unrecorded,
+            };
+            assert!(matches!(
+                super::super::checked_job_status_list(vec![dummy_job; MAX_STATUS_JOBS + 1]),
+                Err(AppError::InvalidConfig { field: "jobs", .. })
+            ));
+
+            let mut raw_log: EventLog<Fact> = EventLog::new();
+            let bad_ev = EventId::try_new(1, 1).ok()?;
+            drop(
+                raw_log
+                    .admit(
+                        Proposal::new(
+                            bad_ev,
+                            Fact::JobInDoubt { job: JobId::const_new::<1>(), causes: vec![] },
+                        ),
+                        |_, _| Ok::<_, ()>(()),
+                    )
+                    .ok()?,
+            );
+            let kernel_err = super::super::replay_with_context_fallback(
+                raw_log.accepted(),
+                ContextStore::new(),
+                ContextLogTailHealth::Clean,
+            );
+            assert!(matches!(kernel_err, Err(AppError::Runtime(RuntimeError::Kernel(_)))));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_rejected_event_restoration_and_snapshot_conflict() {
+        use symbiote_event_log::EventId;
+        use symbiote_runtime::{EventLogStore as _, RuntimeError};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("rejected-status").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let (mut ev_store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+            let rej_id = EventId::try_new(1, 99).ok()?;
+            ev_store.persist_rejected(rej_id, "simulated refusal").ok()?;
+            drop((ev_store, ctx_log, ctxs));
+            let with_rej = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(with_rej.disposition, StatusDisposition::NotStarted);
+            assert_eq!(with_rej.rejected_events.as_usize(), 1);
+
+            let tmp_conflict = TempStatusDir::new("rejected-conflict").ok()?;
+            let conflict_dir = tmp_conflict.state_dir()?;
+            let p2 = SessionPersistence::open(conflict_dir.as_str()).ok()?;
+            let (ev_store2, ctx_log2, ctxs2) = p2.open_session_logs::<String>().ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                ev_store2,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs2,
+                ctx_log2,
+            );
+            let started = coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    one_step_workflow(None)?,
+                    Context::try_new(vec!["goal".to_owned()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?;
+            let conflict_id = started.id();
+            drop(coord);
+            let tmp_rej_line = TempStatusDir::new("rej-line").ok()?;
+            let p_line = SessionPersistence::open(tmp_rej_line.state_dir()?.as_str()).ok()?;
+            let mut line_store = p_line.open_event_log().ok()?;
+            line_store.persist_rejected(conflict_id, "conflicting rejection").ok()?;
+            drop(line_store);
+            let rej_line = fs::read_to_string(p_line.event_log_path()).ok()?;
+            let ev_path = p2.event_log_path();
+            let mut existing = fs::read_to_string(&ev_path).ok()?;
+            existing.push_str(&rej_line);
+            fs::write(&ev_path, existing).ok()?;
+            let conflict_res = inspect_session_status(&conflict_dir);
+            assert!(matches!(conflict_res, Err(AppError::Runtime(RuntimeError::Store(_)))));
+
+            let mut replay_state = symbiote_kernel::ExecutionState::replay(&[started]).ok()?;
+            assert_eq!(
+                super::super::restore_rejected_ids(&mut replay_state, &[conflict_id]),
+                Err(AppError::Runtime(RuntimeError::SnapshotConflict(conflict_id)))
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_composite_progress_and_blocked_disposition_classification() {
+        use symbiote_context::ContextStore;
+
+        let checked = (|| -> Option<()> {
+            let child_wf = one_step_workflow(None)?;
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let comp_tr = Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )
+            .ok()?;
+            let root_wf = WorkflowNet::try_new(
+                PetriNet::try_new(vec![p1, p2], vec![comp_tr]).ok()?,
+                p1,
+                p2,
+                Vec::new(),
+            )
+            .ok()?;
+            let mut comp_coord = Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                comp_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        root_wf,
+                        Context::try_new(vec!["g".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            assert_eq!(
+                super::super::classify_capacity_progress(
+                    comp_coord.view(),
+                    Capacity::const_new::<2>()
+                ),
+                super::super::CapacityProgressState::CanProgress
+            );
+            for _ in 0..4 {
+                drop(comp_coord.tick().ok()?);
+            }
+            comp_coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: JobId::const_new::<1>(),
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec!["child-done".to_owned()],
+                expansion: None,
+            });
+            drop(comp_coord.tick().ok()?);
+            assert_ne!(comp_coord.view().ready_composite_exits().len(), 0);
+            assert_eq!(
+                super::super::classify_capacity_progress(
+                    comp_coord.view(),
+                    Capacity::const_new::<2>()
+                ),
+                super::super::CapacityProgressState::CanProgress
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_blocked_status_disposition_classification() {
+        use symbiote_context::ContextStore;
+        use symbiote_kernel::ROOT_SCOPE_ID;
+
+        let checked = (|| -> Option<()> {
+            let dummy_job = super::super::JobStatusSummary {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1001>(),
+                phase: JobPhase::Succeeded,
+                cancel_state: CancelRequestState::None,
+                producer: super::super::JobProducerProvenance::Unrecorded,
+            };
+            let mut blocked_coord = Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                blocked_coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        one_step_workflow(None)?,
+                        Context::try_new(vec!["g".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            drop(blocked_coord.tick().ok()?);
+            drop(blocked_coord.tick().ok()?);
+            let cancel_obs_job = super::super::JobStatusSummary {
+                phase: JobPhase::CancelObserved,
+                ..dummy_job.clone()
+            };
+            assert_eq!(
+                super::super::classify_status_disposition(
+                    blocked_coord.view(),
+                    &[cancel_obs_job],
+                    super::super::WriterLockState::Inactive,
+                    Capacity::const_new::<1>(),
+                    ContextRecoveryStatus::Verified,
+                ),
+                StatusDisposition::Active
+            );
+            let submitted_job =
+                super::super::JobStatusSummary { phase: JobPhase::Submitted, ..dummy_job };
+            assert_eq!(
+                super::super::classify_status_disposition(
+                    blocked_coord.view(),
+                    core::slice::from_ref(&submitted_job),
+                    super::super::WriterLockState::Active,
+                    Capacity::const_new::<1>(),
+                    ContextRecoveryStatus::Verified,
+                ),
+                StatusDisposition::Active
+            );
+            assert_eq!(
+                super::super::classify_status_disposition(
+                    blocked_coord.view(),
+                    &[submitted_job],
+                    super::super::WriterLockState::Inactive,
+                    Capacity::const_new::<1>(),
+                    ContextRecoveryStatus::Verified,
+                ),
+                StatusDisposition::InDoubt
+            );
+            // Synthetic empty-jobs slice with BlockedByAdmitted exercises the fallback false branch.
+            assert_eq!(
+                super::super::classify_status_disposition(
+                    blocked_coord.view(),
+                    &[],
+                    super::super::WriterLockState::Inactive,
+                    Capacity::const_new::<1>(),
+                    ContextRecoveryStatus::Verified,
+                ),
+                StatusDisposition::Active
             );
             Some(())
         })();

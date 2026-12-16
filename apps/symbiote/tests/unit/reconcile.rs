@@ -879,4 +879,272 @@ mod reconcile_session_jobs {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn covers_reconcile_worker_evidence_reuse_and_missing_target_errors() {
+        use symbiote_context::EffectiveInput;
+        use symbiote_kernel::{ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId};
+        use symbiote_runtime::{
+            DispatchedJob, ProducerProvenance, SessionBinding, SessionOriginDigest, WorkerError,
+            WorkerSessionError,
+        };
+
+        let checked = (|| -> Option<()> {
+            let mut rw = ReconcileWorker::default();
+            let job_spec = DispatchedJob {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            assert!(matches!(rw.dispatch(job_spec.clone()), Err(WorkerError::DispatchRejected(_))));
+            assert_eq!(rw.producer_provenance(&job_spec), ProducerProvenance::Synthetic);
+            let b1 = SessionBinding::new(
+                SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"origin-1"),
+            );
+            let b2 = SessionBinding::new(
+                SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"origin-2"),
+            );
+            assert_eq!(rw.bind_session(b1), Ok(()));
+            assert_eq!(rw.bind_session(b1), Ok(()));
+            assert_eq!(rw.bind_session(b2), Err(WorkerSessionError::AlreadyBound(b1)));
+
+            assert_eq!(super::super::witness_id_from_hash(0), RetryWitnessId::const_new::<1>());
+            assert_eq!(
+                super::super::witness_id_from_hash(0x8000_0000_0000_0000),
+                RetryWitnessId::const_new::<1>()
+            );
+
+            let tmp_reuse = TempReconcileDir::new("evidence-reuse").ok()?;
+            let reuse_dir = tmp_reuse.state_dir()?;
+            seed_two_in_doubt_jobs(&reuse_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let ev = ReconcileEvidence::from_str("confirmed worker dead").ok()?;
+            let expected_witness = derive_retry_witness_id(SessionId::const_new::<1>(), j2, &ev);
+            let expected_safety = RetrySafetyEvidence::explicit_policy(expected_witness);
+            let pre_recorded_id = {
+                let p = SessionPersistence::open(reuse_dir.as_str()).ok()?;
+                let (s, c_log, ctxs) = p.open_session_logs::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    s,
+                    InMemoryPatternCatalog::new(),
+                    ReconcileWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    c_log,
+                )
+                .ok()?;
+                coord.record_retry_evidence(j2, expected_safety).ok()?.id()
+            };
+            let reused = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: reuse_dir.clone(),
+                target: ReconcileTarget::Job(j2),
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(reused.reconciled_jobs.len(), 1);
+            assert!(matches!(
+                reused.reconciled_jobs[0].resolution,
+                ReconcileResolution::Retried { evidence_event, .. } if evidence_event == pre_recorded_id
+            ));
+
+            let missing_job = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: reuse_dir,
+                target: ReconcileTarget::Job(JobId::const_new::<999>()),
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(missing_job, Err(AppError::InvalidConfig { field: "job", .. })));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_missing_empty_unstarted_and_conflicting_reconcile_state_dirs() {
+        use symbiote_event_log::EventId;
+        use symbiote_runtime::{EventLogSnapshot, EventLogStore as _, RuntimeError};
+
+        let checked = (|| -> Option<()> {
+            let ev = ReconcileEvidence::from_str("confirmed worker dead").ok()?;
+            let missing_dir = StateDirPath::from_str(&format!(
+                "{}/symbiote-reconcile-nonexistent-{}",
+                std::env::temp_dir().display(),
+                std::process::id()
+            ))
+            .ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: missing_dir,
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            let tmp_empty = TempReconcileDir::new("empty-dir").ok()?;
+            let empty_dir = tmp_empty.state_dir()?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: empty_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            let p_empty = SessionPersistence::open(empty_dir.as_str()).ok()?;
+            fs::write(p_empty.event_log_path(), b"").ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: empty_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            {
+                let mut ev_store = p_empty.open_event_log().ok()?;
+                ev_store
+                    .persist_rejected(EventId::try_new(1, 50).ok()?, "unstarted refusal")
+                    .ok()?;
+            }
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: empty_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            let tmp_conf = TempReconcileDir::new("snapshot-conflict").ok()?;
+            let conf_dir = tmp_conf.state_dir()?;
+            seed_two_in_doubt_jobs(&conf_dir)?;
+            let p_conf = SessionPersistence::open(conf_dir.as_str()).ok()?;
+            let snap = p_conf.load_readonly_event_log_snapshot().ok()?;
+            let first_id = snap.accepted.first()?.id();
+            let tmp_rej_line = TempReconcileDir::new("rej-line").ok()?;
+            let p_line = SessionPersistence::open(tmp_rej_line.state_dir()?.as_str()).ok()?;
+            let mut line_store = p_line.open_event_log().ok()?;
+            line_store.persist_rejected(first_id, "conflict").ok()?;
+            drop(line_store);
+            let rej_line = fs::read_to_string(p_line.event_log_path()).ok()?;
+            let mut raw_log = fs::read_to_string(p_conf.event_log_path()).ok()?;
+            raw_log.push_str(&rej_line);
+            fs::write(p_conf.event_log_path(), raw_log).ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: conf_dir,
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::Runtime(RuntimeError::Store(_)))
+            ));
+
+            let conflict_snap =
+                EventLogSnapshot { accepted: snap.accepted, rejected: vec![first_id] };
+            assert_eq!(
+                super::super::validate_reconcile_event_snapshot(
+                    &ReconcileOptions {
+                        state_dir: empty_dir,
+                        target: ReconcileTarget::All,
+                        evidence: ev,
+                        format: OutputFormat::Text,
+                    },
+                    &conflict_snap,
+                )
+                .err(),
+                Some(AppError::Runtime(RuntimeError::SnapshotConflict(first_id)))
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_reconcile_helper_error_paths_and_missing_job_planners() {
+        use symbiote_context::ContextStore;
+        use symbiote_event_log::EventId;
+        use symbiote_kernel::{ExecutionState, Fact};
+        use symbiote_runtime::EventLogSnapshot;
+
+        let checked = (|| -> Option<()> {
+            let tmp_empty = TempReconcileDir::new("helper-empty").ok()?;
+            let empty_dir = tmp_empty.state_dir()?;
+            let ev = ReconcileEvidence::from_str("confirmed worker dead").ok()?;
+            let j2 = JobId::const_new::<2>();
+
+            let locked_err = super::super::LockedReconcileError::from(AppError::MissingConfig("x"));
+            assert_eq!(locked_err.0, AppError::MissingConfig("x"));
+
+            let wrong_fact = Fact::JobInDoubt { job: j2, causes: vec![] };
+            assert!(matches!(
+                super::super::extract_replacement_job(j2, &wrong_fact),
+                Err(AppError::InvalidConfig { field: "job", .. })
+            ));
+
+            let dummy_entry = super::super::ReconciledJobEntry {
+                original_job: j2,
+                resolution: ReconcileResolution::Cancelled {
+                    cancelled_event: EventId::try_new(1, 1).ok()?,
+                },
+            };
+            assert!(matches!(
+                super::super::checked_reconciled_job_list(vec![
+                    dummy_entry;
+                    crate::status::MAX_STATUS_JOBS + 1
+                ]),
+                Err(AppError::InvalidConfig { field: "reconciled_jobs", .. })
+            ));
+
+            let empty_opts = ReconcileOptions {
+                state_dir: empty_dir,
+                target: ReconcileTarget::All,
+                evidence: ev.clone(),
+                format: OutputFormat::Text,
+            };
+            assert!(matches!(
+                super::super::validate_reconcile_snapshot(
+                    &empty_opts,
+                    &EventLogSnapshot::default(),
+                    &ContextStore::new(),
+                    16,
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            let empty_state = ExecutionState::new();
+            assert!(
+                super::super::validate_retry_evidence_headroom(
+                    empty_state.view(),
+                    SessionId::const_new::<1>(),
+                    &[JobId::const_new::<99>()],
+                    &ev,
+                )
+                .is_ok()
+            );
+            let empty_budget = super::super::required_reconcile_resources(
+                empty_state.view(),
+                SessionId::const_new::<1>(),
+                &[JobId::const_new::<99>()],
+                &ev,
+            );
+            assert_eq!(empty_budget.events, 0);
+            assert_eq!(empty_budget.replacement_jobs, 0);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
