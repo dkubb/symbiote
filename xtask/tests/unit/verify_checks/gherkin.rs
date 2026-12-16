@@ -286,3 +286,53 @@ fn gherkin_dst_tag_linkage_requires_valid_scenario_tag_and_sim_binding() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn gherkin_scenario_tag_parity_handles_cfg_attr_tests_and_block_comments() -> Result<(), String> {
+    let dir = TempDir::new("gherkin-cfg-attr-comments")?;
+    dir.write(
+        "spec/features/demo.feature",
+        concat!(
+            "Feature: Demo\n",
+            "  @DEMO-01 @DST\n",
+            "  Scenario: Bound via cfg_attr test and multi-line block comment\n",
+            "  @DEMO-02 @DST\n",
+            "  Scenario: Bound via proptest with non-test attr and cfg_attr test\n",
+            "  @DEMO-03\n",
+            "  Scenario: Inner doc block comment does not attach to following test\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/tests/integration/sim_scenarios.rs",
+        concat!(
+            "/*! Inner doc comment mentioning `@DEMO-03`.\n",
+            "    Must not attach to the following test.\n",
+            " */\n",
+            "#[test]\n",
+            "fn unrelated_test() {}\n",
+            "\n",
+            "/* Multi-line block comment\n",
+            " * binding `@DEMO-01`.\n",
+            " */\n",
+            "#[cfg_attr(all(), test)]\n",
+            "fn cfg_attr_test() {}\n",
+            "\n",
+            "proptest! {\n",
+            "    /// Bound to `@DEMO-02`.\n",
+            "    #[allow(dead_code)]\n",
+            "    #[cfg_attr(all(), core::prelude::v1::test)]\n",
+            "    fn proptest_cfg_attr(x in 0u8..2) { assert!(x < 2); }\n",
+            "}\n",
+        ),
+    )?;
+
+    let err = check_gherkin_scenario_tag_parity(&dir.path)
+        .err()
+        .ok_or_else(|| "expected `@DEMO-03` in inner doc block comment to fail".to_owned())?;
+    assert!(
+        err.contains("`@DEMO-03`") && !err.contains("`@DEMO-01`") && !err.contains("`@DEMO-02`"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
