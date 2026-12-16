@@ -281,14 +281,12 @@ fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
+#[derive(schemars::JsonSchema)]
+#[expect(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
 struct Men(String);
 
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
+#[derive(schemars::JsonSchema)]
+#[expect(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
 struct Menu(u16);
 
 #[test]

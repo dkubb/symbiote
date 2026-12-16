@@ -2108,10 +2108,6 @@ impl ExecutionState {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "unpacks TransitionEffect::ExitComposite fields directly"
-    )]
     fn apply_exit_composite(
         &mut self,
         event_id: EventId,
