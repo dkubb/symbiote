@@ -702,20 +702,43 @@ mod confirmed_termination {
 mod process_output {
     use super::*;
 
-    #[test]
-    fn defaults_stdin_delivery_and_containment_tier_and_allows_explicit_override() {
-        let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
-        assert_eq!(base.exit, ProcessExit::SUCCESS);
-        assert_eq!(base.stdout, "out");
-        assert_eq!(base.stderr, "err");
-        assert_eq!(base.stdin_delivery, StdinDeliveryState::NotProvided);
-        assert_eq!(base.containment_tier, ContainmentTier::ProcessGroupOnly);
+    mod new {
+        use super::*;
 
-        let early = base
-            .with_stdin_delivery(StdinDeliveryState::ChildExitedEarly)
-            .with_containment_tier(ContainmentTier::FullContainment);
-        assert_eq!(early.stdin_delivery, StdinDeliveryState::ChildExitedEarly);
-        assert_eq!(early.containment_tier, ContainmentTier::FullContainment);
+        #[test]
+        fn defaults_stdin_delivery_and_fail_closed_containment_tier() {
+            let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
+            assert_eq!(base.exit, ProcessExit::SUCCESS);
+            assert_eq!(base.stdout, "out");
+            assert_eq!(base.stderr, "err");
+            assert_eq!(base.stdin_delivery, StdinDeliveryState::NotProvided);
+            assert_eq!(base.containment_tier(), ContainmentTier::ProcessGroupOnly);
+        }
+    }
+
+    mod containment_tier {
+        use super::*;
+
+        #[test]
+        fn returns_sealed_containment_tier_across_default_and_verified_values() {
+            let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
+            assert_eq!(base.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+            let full = base.with_containment_tier(ContainmentTier::FullContainment);
+            assert_eq!(full.containment_tier(), ContainmentTier::FullContainment);
+        }
+    }
+
+    mod with_stdin_delivery {
+        use super::*;
+
+        #[test]
+        fn overrides_stdin_delivery_without_altering_containment_tier() {
+            let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
+            let early = base.with_stdin_delivery(StdinDeliveryState::ChildExitedEarly);
+            assert_eq!(early.stdin_delivery, StdinDeliveryState::ChildExitedEarly);
+            assert_eq!(early.containment_tier(), ContainmentTier::ProcessGroupOnly);
+        }
     }
 }
 

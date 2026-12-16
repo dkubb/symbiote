@@ -2079,6 +2079,31 @@ mod threaded_http_transport_spawner {
         assert_eq!(checked, Some(()));
     }
 
+    fn real_confirmed_stop_status() -> symbiote_adapter_cli::ProcessStopStatus {
+        use symbiote_adapter_cli::{
+            CommandArgs, CommandStdin, FakeProcessRunner, ProgramName, ThreadedProcessSpawner,
+        };
+        let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+        let dummy = CommandSpec {
+            program: ProgramName::CURL,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let mut done_handle = spawner.spawn(&dummy);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(handle) = done_handle.as_mut() {
+                let status = handle.poll_stop_status();
+                if status.is_confirmed() {
+                    return status;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     struct GatedProcHandle(Arc<std::sync::atomic::AtomicU8>);
 
     impl SpawnedProcess for GatedProcHandle {
@@ -2100,13 +2125,7 @@ mod threaded_http_transport_spawner {
             match self.0.load(std::sync::atomic::Ordering::Acquire) {
                 0 => symbiote_adapter_cli::ProcessStopStatus::StillRunning,
                 1 => symbiote_adapter_cli::ProcessStopStatus::Inconclusive,
-                _ => symbiote_adapter_cli::ProcessStopStatus::confirmed_with_output(
-                    symbiote_adapter_cli::ProcessOutput::new(
-                        symbiote_adapter_cli::ProcessExit::Signaled,
-                        String::new(),
-                        String::new(),
-                    ),
-                ),
+                _ => real_confirmed_stop_status(),
             }
         }
     }
@@ -2754,29 +2773,11 @@ mod threaded_http_transport_spawner {
             }
         }
 
-        let confirmed_stopped = {
-            use symbiote_adapter_cli::{
-                CommandArgs, CommandStdin, FakeProcessRunner, ProgramName, ThreadedProcessSpawner,
-            };
-            let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
-            let dummy = CommandSpec {
-                program: ProgramName::CURL,
-                args: CommandArgs::empty(),
-                stdin: CommandStdin::empty(),
-                working_dir: None,
-            };
-            let mut done_handle = spawner.spawn(&dummy);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if let Ok(handle) = done_handle.as_mut() {
-                    let status = handle.poll_stop_status();
-                    if status.is_confirmed() {
-                        break status;
-                    }
-                }
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+        let confirmed_stopped = real_confirmed_stop_status();
+        let witness = confirmed_stopped.termination();
+        assert!(witness.is_some());
+        let Some(termination) = witness else {
+            return;
         };
 
         let checked = sample_request(Vec::new(), r#"{"ok":true}"#).map(|request| {
@@ -2784,19 +2785,21 @@ mod threaded_http_transport_spawner {
                 ProcessStopStatus::StillRunning,
                 ProcessStopStatus::Inconclusive,
                 // Nonzero curl exit (e.g. exit 7) is a confirmed stopped process.
-                ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
-                    ProcessExit::Exited(ExitCode::const_new::<7>()),
-                    String::new(),
-                    "connect failed",
-                )),
+                ProcessStopStatus::ConfirmedWithOutput {
+                    output: ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<7>()),
+                        String::new(),
+                        "connect failed",
+                    ),
+                    termination,
+                },
                 // Already-reaped process (e.g. TimedOut) is confirmed stopped.
                 confirmed_stopped,
                 // Valid 200 response preserves response interpretation.
-                ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
-                    ProcessExit::SUCCESS,
-                    "{}\n200",
-                    String::new(),
-                )),
+                ProcessStopStatus::ConfirmedWithOutput {
+                    output: ProcessOutput::new(ProcessExit::SUCCESS, "{}\n200", String::new()),
+                    termination,
+                },
             ]));
             let mut transport = CurlHttpTransport::new(ScriptedStopSpawner(Some(proc_handle)));
             let spawned = transport.spawn_post_json(&request);

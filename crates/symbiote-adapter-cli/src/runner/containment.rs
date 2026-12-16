@@ -682,6 +682,24 @@ verin::verus! {
 
 /// Captured termination status, stdin delivery classification, containment
 /// tier, and UTF-8 output streams from a completed child process.
+///
+/// The recorded [`ContainmentTier`] is crate-sealed so external callers cannot
+/// forge [`ContainmentTier::FullContainment`] without completing through a
+/// verified process-control confirmation path:
+///
+/// ```compile_fail
+/// use symbiote_adapter_cli::{ContainmentTier, ProcessExit, ProcessOutput};
+///
+/// let _forged = ProcessOutput::new(ProcessExit::SUCCESS, "", "")
+///     .with_containment_tier(ContainmentTier::FullContainment);
+/// ```
+///
+/// ```compile_fail
+/// use symbiote_adapter_cli::{ContainmentTier, ProcessExit, ProcessOutput};
+///
+/// let mut out = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
+/// out.containment_tier = ContainmentTier::FullContainment;
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
@@ -695,7 +713,7 @@ pub struct ProcessOutput {
     pub stdin_delivery: StdinDeliveryState,
     /// Closed classification recording the OS process-tree containment tier
     /// enforced for this process invocation.
-    pub containment_tier: ContainmentTier,
+    containment_tier: ContainmentTier,
 }
 
 impl ProcessOutput {
@@ -713,6 +731,14 @@ impl ProcessOutput {
         }
     }
 
+    /// Return the verified [`ContainmentTier`] recorded for this completed
+    /// process invocation.
+    #[inline]
+    #[must_use]
+    pub const fn containment_tier(&self) -> ContainmentTier {
+        self.containment_tier
+    }
+
     /// Override the recorded [`StdinDeliveryState`] on this [`ProcessOutput`].
     #[inline]
     #[must_use]
@@ -722,9 +748,12 @@ impl ProcessOutput {
     }
 
     /// Override the recorded [`ContainmentTier`] on this [`ProcessOutput`].
+    ///
+    /// Crate-sealed so only verified process-control confirmation paths can
+    /// stamp [`ContainmentTier::FullContainment`].
     #[inline]
     #[must_use]
-    pub const fn with_containment_tier(mut self, containment_tier: ContainmentTier) -> Self {
+    pub(crate) const fn with_containment_tier(mut self, containment_tier: ContainmentTier) -> Self {
         self.containment_tier = containment_tier;
         self
     }

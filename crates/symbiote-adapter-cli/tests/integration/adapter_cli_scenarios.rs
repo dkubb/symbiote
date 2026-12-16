@@ -3233,11 +3233,14 @@ fn acli_21_delegated_cgroup_v2_proves_full_containment_while_fallback_stays_hone
         CliTimeoutSecs::const_new::<5>(),
     );
     let out = done_runner.run(&spec);
-    assert_eq!(
-        out,
-        Ok(ProcessOutput::new(ProcessExit::SUCCESS, "contained-ok", "")
-            .with_containment_tier(ContainmentTier::FullContainment))
-    );
+    assert!(out.is_ok());
+    if let Ok(output) = out {
+        assert_eq!(output.exit, ProcessExit::SUCCESS);
+        assert_eq!(output.stdout, "contained-ok");
+        assert_eq!(output.stderr, "");
+        assert_eq!(output.stdin_delivery, StdinDeliveryState::NotProvided);
+        assert_eq!(output.containment_tier(), ContainmentTier::FullContainment);
+    }
 
     // 3. ProcessGroupOnly fallback never claims Contained.
     assert!(!ContainmentTier::ProcessGroupOnly.guarantees_full_tree_containment());

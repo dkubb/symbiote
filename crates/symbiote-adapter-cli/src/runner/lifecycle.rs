@@ -373,13 +373,15 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         };
         let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
 
-        Ok(Some(ProcessOutput {
-            exit,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-            stdin_delivery,
-            containment_tier: witness.containment_tier(),
-        }))
+        Ok(Some(
+            ProcessOutput::new(
+                exit,
+                String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            )
+            .with_stdin_delivery(stdin_delivery)
+            .with_containment_tier(witness.containment_tier()),
+        ))
     }
 
     pub(super) fn kill(&mut self) -> Result<(), ProcessError> {

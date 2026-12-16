@@ -825,7 +825,7 @@ fn probe_setsid_witnesses(seed: SimSeed, tier: ContainmentTier) -> Option<Setsid
             escapee_tier: w_esc.containment_tier(),
             escapee_status: w_esc.escape_status(),
             same_group_status: w_same.escape_status(),
-            completed_output_tier: completed.containment_tier,
+            completed_output_tier: completed.containment_tier(),
             cgroup_stats,
         },
     )

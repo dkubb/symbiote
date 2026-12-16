@@ -279,6 +279,17 @@ pub trait ProcessRunner {
 }
 
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
+///
+/// External callers cannot mint a [`ConfirmedTermination`] witness from an
+/// arbitrary [`ProcessOutput`]:
+///
+/// ```compile_fail
+/// use symbiote_adapter_cli::{ProcessExit, ProcessOutput, ProcessStopStatus};
+///
+/// let _forged = ProcessStopStatus::confirmed_with_output(
+///     ProcessOutput::new(ProcessExit::SUCCESS, "", ""),
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessStopStatus {
     /// Execution is confirmed terminated and reaped with captured output and
@@ -301,11 +312,14 @@ pub enum ProcessStopStatus {
 
 impl ProcessStopStatus {
     /// Construct [`Self::ConfirmedWithOutput`] carrying a witness minted from a
-    /// completed [`ProcessOutput`] and its [`ContainmentTier`].
+    /// completed [`ProcessOutput`] and its verified [`ContainmentTier`].
+    ///
+    /// Crate-sealed so external callers cannot fabricate or extract a
+    /// [`ConfirmedTermination`] witness from an arbitrary [`ProcessOutput`].
     #[inline]
     #[must_use]
-    pub const fn confirmed_with_output(output: ProcessOutput) -> Self {
-        let tier = output.containment_tier;
+    pub(crate) const fn confirmed_with_output(output: ProcessOutput) -> Self {
+        let tier = output.containment_tier();
         Self::ConfirmedWithOutput {
             output,
             termination: ConfirmedTermination::from_output_reaped(tier),

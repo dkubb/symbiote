@@ -323,25 +323,68 @@ mod confirmed_termination {
 mod process_output {
     use super::*;
 
-    proptest! {
-        #[test]
-        fn preserves_fields_across_stdin_delivery_and_containment_variants(
-            code in any::<u8>(),
-            stdout in "[a-z0-9]{0,16}",
-            stderr in "[a-z0-9]{0,16}",
-            idx in 0usize..3,
-            tier_idx in 0usize..2,
-        ) {
-            let state = StdinDeliveryState::members()[idx];
-            let tier = ContainmentTier::members()[tier_idx];
-            let out = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), stdout.clone(), stderr.clone())
-                .with_stdin_delivery(state)
-                .with_containment_tier(tier);
-            prop_assert_eq!(out.exit, ProcessExit::Exited(ExitCode::new(code)));
-            prop_assert_eq!(out.stdout, stdout);
-            prop_assert_eq!(out.stderr, stderr);
-            prop_assert_eq!(out.stdin_delivery, state);
-            prop_assert_eq!(out.containment_tier, tier);
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_defaults_to_process_group_only_and_not_provided(
+                code in any::<u8>(),
+                stdout in "[a-z0-9]{0,16}",
+                stderr in "[a-z0-9]{0,16}",
+            ) {
+                let out = ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::new(code)),
+                    stdout.clone(),
+                    stderr.clone(),
+                );
+                prop_assert_eq!(out.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                prop_assert_eq!(out.exit, ProcessExit::Exited(ExitCode::new(code)));
+                prop_assert_eq!(out.stdout, stdout);
+                prop_assert_eq!(out.stderr, stderr);
+                prop_assert_eq!(out.stdin_delivery, StdinDeliveryState::NotProvided);
+            }
+        }
+    }
+
+    mod containment_tier {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_recorded_tier(tier_idx in 0usize..2) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let out = ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new())
+                    .with_containment_tier(tier);
+                prop_assert_eq!(out.containment_tier(), tier);
+            }
+        }
+    }
+
+    mod with_stdin_delivery {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_fields_across_stdin_delivery_variants(
+                code in any::<u8>(),
+                stdout in "[a-z0-9]{0,16}",
+                stderr in "[a-z0-9]{0,16}",
+                idx in 0usize..3,
+            ) {
+                let state = StdinDeliveryState::members()[idx];
+                let out = ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::new(code)),
+                    stdout.clone(),
+                    stderr.clone(),
+                )
+                .with_stdin_delivery(state);
+                prop_assert_eq!(out.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                prop_assert_eq!(out.exit, ProcessExit::Exited(ExitCode::new(code)));
+                prop_assert_eq!(out.stdout, stdout);
+                prop_assert_eq!(out.stderr, stderr);
+                prop_assert_eq!(out.stdin_delivery, state);
+            }
         }
     }
 }
