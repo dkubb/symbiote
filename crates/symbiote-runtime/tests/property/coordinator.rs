@@ -2862,7 +2862,7 @@ pub(in crate::coordinator) mod coordinator {
                                 )
                         );
                         prop_assert!(is_validation_rejected);
-                        prop_assert!(coord.pending_report.is_none());
+                        prop_assert!(coord.pending_reports.is_empty());
                         prop_assert!(coord.request_cancel(main_job).is_ok());
                     }
                 }
@@ -3180,6 +3180,63 @@ pub(in crate::coordinator) mod coordinator {
                         Some(JobPhase::Cancelled)
                     );
                     prop_assert_eq!(coord.view().admission_count(), 0);
+                }
+            }
+
+            #[test]
+            fn multi_swap_retains_distinct_unresolved_reports_across_second_replacement(
+                sid in 1u64..1000,
+                v1 in any::<u16>(),
+            ) {
+                if let (Ok(session), Ok(wf)) = (
+                    SessionId::try_new(sid),
+                    sequence(vec![CapabilityId::const_new::<1>()]),
+                ) {
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        TransientFaultStore::default(),
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(coord.start_session(session, wf, Context::empty(), tag).is_ok());
+                    // Tick 1..3: Create j1, Submit j1, Started j1.
+                    for _ in 0..3 {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    coord.worker_mut().reports.clear();
+                    coord.worker_mut().unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
+                    coord.store_mut().fail_next_reject = true;
+                    prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                    // Swap 1: replacement worker holds distinct unresolved Succeeded(v1) while reject still fails.
+                    let w2 = PropDurableWorker {
+                        session: coord.worker().session,
+                        unacked: Some(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec![v1],
+                            expansion: None,
+                        }),
+                        ..PropDurableWorker::default()
+                    };
+                    *coord.worker_mut() = w2;
+                    coord.store_mut().fail_next_reject = true;
+                    prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                    // Swap 2: empty worker 3; both w1's CancelAcknowledged (refused) and w2's Succeeded(v1) survive.
+                    let w3 = PropDurableWorker {
+                        session: coord.worker().session,
+                        ..PropDurableWorker::default()
+                    };
+                    *coord.worker_mut() = w3;
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 }
             }
         }

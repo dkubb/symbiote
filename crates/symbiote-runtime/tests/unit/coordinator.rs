@@ -1755,7 +1755,7 @@ pub(in crate::coordinator) mod coordinator {
                 )))
             );
             assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
-            assert!(coord.pending_report.is_some());
+            assert!(coord.pending_reports.front().is_some());
 
             // Restoring ContextStore replays the retained Succeeded report to completion.
             coord.contexts = saved_contexts;
@@ -1791,7 +1791,7 @@ pub(in crate::coordinator) mod coordinator {
             });
             assert_eq!(exhausted.tick(), Err(RuntimeError::Context(ContextError::LimitExceeded)));
             assert_eq!(exhausted.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
-            assert!(exhausted.pending_report.is_some());
+            assert!(exhausted.pending_reports.front().is_some());
         });
         assert_eq!(checked, Some(()));
     }
@@ -2116,13 +2116,16 @@ pub(in crate::coordinator) mod coordinator {
                 contexts: ContextStore::<String>::new(),
                 context_sink: super::super::NoopContextSink,
                 artifacts: crate::InMemoryArtifactStore::new(),
-                pending_report: None,
+                pending_reports: VecDeque::new(),
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
+                owned_jobs: BTreeSet::new(),
                 session_binding: None,
                 session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
+                worker_was_bound: false,
+                worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
             };
             let tag = GuardTag::const_new::<1>();
@@ -2147,7 +2150,7 @@ pub(in crate::coordinator) mod coordinator {
                 expansion: None,
             });
             assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
-            assert!(coord.pending_report.is_some());
+            assert!(coord.pending_reports.front().is_some());
             assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
             assert_eq!(coord.store().rejected_reasons(), []);
             assert!(coord.view().event_log().rejected().is_empty());
@@ -2167,7 +2170,7 @@ pub(in crate::coordinator) mod coordinator {
             if let Ok(eid) = EventId::try_new(1, 1) {
                 assert_eq!(coord.retry_job(j1, eid), Err(RuntimeError::EventLogCapacityExceeded));
             }
-            assert!(coord.pending_report.is_some());
+            assert!(coord.pending_reports.front().is_some());
             assert_eq!(coord.store().rejected_reasons(), []);
             assert!(coord.view().event_log().rejected().is_empty());
             assert_eq!(coord.contexts().len(), contexts_before);
@@ -2313,7 +2316,7 @@ pub(in crate::coordinator) mod coordinator {
                 coord.tick(),
                 Err(RuntimeError::Store(StoreError::Backend("sink disk full".to_owned())))
             );
-            assert!(coord.pending_report.is_some());
+            assert!(coord.pending_reports.front().is_some());
             assert_eq!(coord.contexts().len(), 1);
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
@@ -2382,7 +2385,7 @@ pub(in crate::coordinator) mod coordinator {
                 .reports
                 .push_back(WorkerReport::LateNotification { job: j1, detail: huge_detail });
             let outcome = coord.tick().ok()?;
-            assert!(coord.pending_report.is_none());
+            assert!(coord.pending_reports.is_empty());
             match outcome {
                 TickOutcome::Progressed(accepted) => match accepted.payload() {
                     Fact::LateNotificationRecorded { detail, .. } => {
@@ -2402,6 +2405,41 @@ pub(in crate::coordinator) mod coordinator {
         assert_eq!(checked, Some(()));
     }
 
+    fn make_capped_mock_coordinator(
+        max_events: usize,
+    ) -> Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        MockWorker,
+        DeterministicEnv,
+    > {
+        Coordinator {
+            persisted: super::super::PersistedState::with_max_events(
+                InMemoryEventLogStore::new(),
+                max_events,
+            ),
+            catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            worker: MockWorker::default(),
+            env: DeterministicEnv::new(),
+            policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            contexts: ContextStore::<String>::new(),
+            context_sink: super::super::NoopContextSink,
+            artifacts: crate::InMemoryArtifactStore::new(),
+            pending_reports: VecDeque::new(),
+            pending_dispatch_failure: None,
+            recovered_jobs: BTreeSet::new(),
+            owned_jobs: BTreeSet::new(),
+            session_binding: None,
+            session_initial_context_id: None,
+            run_salt: None,
+            needs_cancel_redelivery: false,
+            worker_was_bound: false,
+            worker_replaced_fresh: false,
+            persisted_report_metadata: BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn capacity_prechecks_prevent_context_and_id_mutations_across_entry_points() {
         use crate::env::RuntimeEnv as _;
@@ -2411,27 +2449,7 @@ pub(in crate::coordinator) mod coordinator {
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
 
             // 1. start_session at capacity 0 leaves contexts untouched.
-            let mut zero_coord = Coordinator {
-                persisted: super::super::PersistedState::with_max_events(
-                    InMemoryEventLogStore::new(),
-                    0,
-                ),
-                catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                worker: MockWorker::default(),
-                env: DeterministicEnv::new(),
-                policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                contexts: ContextStore::<String>::new(),
-                context_sink: super::super::NoopContextSink,
-                artifacts: crate::InMemoryArtifactStore::new(),
-                pending_report: None,
-                pending_dispatch_failure: None,
-                recovered_jobs: BTreeSet::new(),
-                session_binding: None,
-                session_initial_context_id: None,
-                run_salt: None,
-                needs_cancel_redelivery: false,
-                persisted_report_metadata: BTreeMap::new(),
-            };
+            let mut zero_coord = make_capped_mock_coordinator(0);
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
             assert_eq!(
                 zero_coord.start_session(
@@ -2445,27 +2463,7 @@ pub(in crate::coordinator) mod coordinator {
             assert!(zero_coord.contexts().is_empty());
 
             // 2. CreateJob and retry_job at capacity 1 do not advance env.next_job_id().
-            let mut atomic_coord = Coordinator {
-                persisted: super::super::PersistedState::with_max_events(
-                    InMemoryEventLogStore::new(),
-                    1,
-                ),
-                catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                worker: MockWorker::default(),
-                env: DeterministicEnv::new(),
-                policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                contexts: ContextStore::<String>::new(),
-                context_sink: super::super::NoopContextSink,
-                artifacts: crate::InMemoryArtifactStore::new(),
-                pending_report: None,
-                pending_dispatch_failure: None,
-                recovered_jobs: BTreeSet::new(),
-                session_binding: None,
-                session_initial_context_id: None,
-                run_salt: None,
-                needs_cancel_redelivery: false,
-                persisted_report_metadata: BTreeMap::new(),
-            };
+            let mut atomic_coord = make_capped_mock_coordinator(1);
             atomic_coord
                 .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
                 .ok()?;
@@ -2478,27 +2476,7 @@ pub(in crate::coordinator) mod coordinator {
 
             // 3. EnterComposite at capacity 1 does not intern contexts or advance next_scope_id().
             let comp_wf = composite_step(wf).ok()?;
-            let mut comp_coord = Coordinator {
-                persisted: super::super::PersistedState::with_max_events(
-                    InMemoryEventLogStore::new(),
-                    1,
-                ),
-                catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                worker: MockWorker::default(),
-                env: DeterministicEnv::new(),
-                policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                contexts: ContextStore::<String>::new(),
-                context_sink: super::super::NoopContextSink,
-                artifacts: crate::InMemoryArtifactStore::new(),
-                pending_report: None,
-                pending_dispatch_failure: None,
-                recovered_jobs: BTreeSet::new(),
-                session_binding: None,
-                session_initial_context_id: None,
-                run_salt: None,
-                needs_cancel_redelivery: false,
-                persisted_report_metadata: BTreeMap::new(),
-            };
+            let mut comp_coord = make_capped_mock_coordinator(1);
             comp_coord.start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag).ok()?;
             assert_eq!(comp_coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
             assert_eq!(comp_coord.contexts().len(), 1);
@@ -2532,13 +2510,16 @@ pub(in crate::coordinator) mod coordinator {
                 contexts: ContextStore::<String>::new(),
                 context_sink: super::super::NoopContextSink,
                 artifacts: crate::InMemoryArtifactStore::new(),
-                pending_report: None,
+                pending_reports: VecDeque::new(),
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
+                owned_jobs: BTreeSet::new(),
                 session_binding: None,
                 session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
+                worker_was_bound: false,
+                worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
             };
             coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
@@ -3253,7 +3234,7 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert!(coord.pending_report.is_some());
+                assert!(coord.pending_reports.front().is_some());
                 coord.store_mut().fail_accept = false;
 
                 // Must fail closed with PendingWorkerReport so buffered JobSucceeded is preserved.
@@ -3404,7 +3385,7 @@ pub(in crate::coordinator) mod coordinator {
                 coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert!(coord.pending_report.is_some());
+                assert!(coord.pending_reports.front().is_some());
                 coord.store_mut().fail_accept = false;
 
                 // retry_job must fail closed with PendingWorkerReport without superseding j1
@@ -3705,7 +3686,7 @@ pub(in crate::coordinator) mod coordinator {
                 coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
                 coord.store_mut().fail_reject = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert!(coord.pending_report.is_some());
+                assert!(coord.pending_reports.front().is_some());
                 coord.store_mut().fail_reject = false;
 
                 // request_cancel must fail closed without notifying worker or mutating state.
@@ -6015,7 +5996,7 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         #[test]
-        fn excludes_succeeded_canceled_job_and_ignores_non_report_worker_facts_on_restore() {
+        fn fences_succeeded_canceled_job_and_ignores_non_report_worker_facts_on_restore() {
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -6035,7 +6016,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert!(coord.request_cancel(j1).is_ok());
+                let cancel_ev = coord.request_cancel(j1).ok()?.id();
                 coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                     job: j1,
                     outcome: tag,
@@ -6044,9 +6025,11 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
-                assert!(
-                    crate::coordinator::collect_outstanding_cancel_jobs(coord.view()).is_empty()
+                assert_eq!(
+                    crate::coordinator::collect_outstanding_cancel_jobs(coord.view()).get(&j1),
+                    Some(&cancel_ev)
                 );
+                assert!(crate::coordinator::collect_retired_jobs(coord.view()).contains(&j1));
 
                 let mut contexts = ContextStore::<String>::new();
                 let init_ctx_id = contexts.intern(Context::empty()).ok()?;
@@ -9888,13 +9871,16 @@ pub(in crate::coordinator) mod coordinator {
                     contexts: ContextStore::<String>::new(),
                     context_sink: super::super::super::NoopContextSink,
                     artifacts: crate::InMemoryArtifactStore::new(),
-                    pending_report: None,
+                    pending_reports: VecDeque::new(),
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    owned_jobs: BTreeSet::new(),
                     session_binding: None,
                     session_initial_context_id: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    worker_was_bound: false,
+                    worker_replaced_fresh: false,
                     persisted_report_metadata: BTreeMap::new(),
                 };
                 drop(
@@ -9919,7 +9905,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
                 assert_eq!(coord.worker().acked, acked_at_cap);
                 assert_eq!(coord.worker().unacked, Some(invalid));
-                assert!(coord.pending_report.is_some());
+                assert!(coord.pending_reports.front().is_some());
                 assert_eq!(coord.view().event_log().rejected().len(), 4);
                 Some(())
             })();
@@ -9997,16 +9983,365 @@ pub(in crate::coordinator) mod coordinator {
                     before.contexts().clone(),
                 )
                 .ok()?;
-                recovered2.pending_report = Some(super::super::super::PendingWorkerReport::new(
-                    WorkerReport::Started { job: j1 },
-                    None,
-                ));
+                recovered2.pending_reports.push_front(
+                    super::super::super::PendingWorkerReport::new(
+                        WorkerReport::Started { job: j1 },
+                        None,
+                        false,
+                        false,
+                    ),
+                );
 
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert!(recovered2.worker().unacked.is_some());
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(recovered2.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn multi_swap_preserves_distinct_unresolved_replacement_reports_across_persist_failure() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = make_flood_split_wf()?;
+                let (j1, j2, j3) =
+                    (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<96>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                // Finish split job j1 so parallel branches j2 and j3 are both Running.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["split".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Worker 1 retains j2 Succeeded and hits a transient persist failure.
+                coord.worker_mut().unacked = Some(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: vec!["w1-j2".to_owned()],
+                    expansion: None,
+                });
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                // Swap 1: Worker 2 retains distinct unresolved j3 Succeeded while persist still fails.
+                let w2 = DurableMockWorker {
+                    session: coord.worker().session,
+                    unacked: Some(WorkerReport::Succeeded {
+                        job: j3,
+                        outcome: tag,
+                        context_delta: vec!["w2-j3".to_owned()],
+                        expansion: None,
+                    }),
+                    ..DurableMockWorker::default()
+                };
+                *coord.worker_mut() = w2;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                // Swap 2: Worker 3 is empty; both j2 and j3 reports MUST survive and flush in FIFO order.
+                let w3 = DurableMockWorker {
+                    session: coord.worker().session,
+                    ..DurableMockWorker::default()
+                };
+                *coord.worker_mut() = w3;
+                coord.store_mut().fail_accept = false;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reconciled_then_swapped_running_job_and_captured_cancel_observed_register_orphans() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+
+                // 1. Reconciled -> Running on owning worker, then swapped to pre-bound unowning worker.
+                let mut coord = make_running_durable_session(SessionId::const_new::<97>(), "g")?;
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                let prebound_empty = DurableMockWorker {
+                    session: coord.worker().session,
+                    ..DurableMockWorker::default()
+                };
+                *coord.worker_mut() = prebound_empty;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                // 2. Replacement worker brings an unacknowledged CancelAcknowledged while unowned.
+                let mut cancel_coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    cancel_coord
+                        .start_session(SessionId::const_new::<98>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                cancel_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(cancel_coord.request_cancel(j1).ok()?);
+
+                let unowned_with_ack = DurableMockWorker {
+                    session: cancel_coord.worker().session,
+                    unacked: Some(WorkerReport::CancelAcknowledged { job: j1 }),
+                    ..DurableMockWorker::default()
+                };
+                *cancel_coord.worker_mut() = unowned_with_ack;
+                // Tick 1 captures + commits CancelAcknowledged -> CancelObserved and registers orphan.
+                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    cancel_coord.view().job(j1).map(|r| r.phase),
+                    Some(JobPhase::CancelObserved)
+                );
+                // Tick 2 reconciles unowned CancelObserved -> Cancelled.
+                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(cancel_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn displaced_worker_succeeded_fact_fences_stale_replacement_worker_before_poll() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<99>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let stale_worker = coord.worker().clone();
+
+                // Displaced worker's Succeeded hits transient persist error and buffers.
+                coord.worker_mut().unacked = Some(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                // Swap in stale_worker (still owning j1) and clear persist fault.
+                *coord.worker_mut() = stale_worker;
+                coord.store_mut().fail_accept = false;
+                assert_eq!(coord.worker().cancelled, Vec::new());
+                // Tick commits displaced Succeeded and immediately fences j1 on stale_worker.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.worker().cancelled, vec![j1]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        struct ConfigurableTokenWorker {
+            session: WorkerSessionSlot,
+            require_token: bool,
+            unacked: Option<WorkerReport<String>>,
+        }
+
+        impl WorkerPort<String> for ConfigurableTokenWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn send_cancel(&mut self, _job: JobId) {}
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.unacked.take()
+            }
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                self.unacked.clone()
+            }
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                self.unacked.clone()
+            }
+            fn acknowledge_report(&mut self, job: JobId) {
+                if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                    self.unacked = None;
+                }
+            }
+            fn requires_cancel_token(&self) -> bool {
+                self.require_token
+            }
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.session.binding()
+            }
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
+            }
+        }
+
+        #[test]
+        fn pending_cancel_ack_preserves_originating_requires_cancel_token_across_worker_swap() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    ConfigurableTokenWorker {
+                        session: WorkerSessionSlot::new(),
+                        require_token: true,
+                        unacked: None,
+                    },
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<101>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().unacked = Some(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(coord.request_cancel(j1).ok()?);
+
+                // Token-enforcing worker emits untokened CancelAcknowledged; persist fails transiently.
+                coord.worker_mut().unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
+                coord.store_mut().fail_reject = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                // Swap to non-token worker (require_token: false); pending report MUST still be refused!
+                let session = coord.worker().session;
+                *coord.worker_mut() =
+                    ConfigurableTokenWorker { session, require_token: false, unacked: None };
+                coord.store_mut().fail_reject = false;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn acknowledge_pending_report_requires_matching_seq_on_replacement_worker() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<102>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Buffer Started(j1) at seq=1 across a transient persist error.
+                let s1 = crate::JobReportSeq::const_new::<1>();
+                let s2 = crate::JobReportSeq::const_new::<2>();
+                assert_eq!(
+                    coord.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: s1,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+
+                // Replacement sequenced worker holds identical Started(j1) payload at seq=2.
+                let mut replacement = crate::OrderedWorkerPort::new(DurableMockWorker::default());
+                replacement
+                    .bind_session_with_context(coord.session_binding()?, &Context::empty())
+                    .ok()?;
+                replacement.restore_job_cursor(j1, crate::JobReportCursor::Next(s2));
+                assert_eq!(
+                    replacement.enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: s2,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    replacement.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j1 })
+                );
+                assert_eq!(replacement.unacknowledged_report_seq(), Some(s2));
+
+                *coord.worker_mut() = replacement;
+                coord.store_mut().fail_accept = false;
+                // Flushing seq=1 MUST NOT acknowledge replacement worker's distinct seq=2 report.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.worker().unacknowledged_report_seq(), Some(s2));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -10048,7 +10383,7 @@ pub(in crate::coordinator) mod coordinator {
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
-                assert!(coord.pending_report.is_some());
+                assert!(coord.pending_reports.front().is_some());
 
                 // Restore store availability and swap in an empty DurableMockWorker.
                 coord.store_mut().fail_accept = false;
@@ -10298,7 +10633,7 @@ pub(in crate::coordinator) mod coordinator {
                                 if *job == side_job
                         )
                 ));
-                assert!(coord.pending_report.is_none());
+                assert!(coord.pending_reports.is_empty());
                 assert_eq!(coord.contexts().len(), ctx_len_before);
                 assert_eq!(
                     coord.worker().acked.iter().filter(|&&job| job == side_job).count(),
@@ -10541,7 +10876,7 @@ pub(in crate::coordinator) mod coordinator {
                                 if *job == j4
                         )
                 ));
-                assert!(coord.pending_report.is_none());
+                assert!(coord.pending_reports.is_empty());
                 assert_eq!(
                     coord.worker().acked.iter().filter(|&&j| j == j4).count(),
                     acks_before + 1

@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::hash::Hash;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextItemBytes, ContextStore};
@@ -434,11 +434,25 @@ struct PendingWorkerReport<Item> {
     seq: Option<JobReportSeq>,
     event_id: Option<EventId>,
     worker_mutated: bool,
+    reconcile_ownership: bool,
+    requires_cancel_token: bool,
 }
 
 impl<Item> PendingWorkerReport<Item> {
-    const fn new(report: WorkerReport<Item>, seq: Option<JobReportSeq>) -> Self {
-        Self { report, seq, event_id: None, worker_mutated: false }
+    const fn new(
+        report: WorkerReport<Item>,
+        seq: Option<JobReportSeq>,
+        requires_cancel_token: bool,
+        reconcile_ownership: bool,
+    ) -> Self {
+        Self {
+            report,
+            seq,
+            event_id: None,
+            worker_mutated: false,
+            reconcile_ownership,
+            requires_cancel_token,
+        }
     }
 
     fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
@@ -476,13 +490,16 @@ pub struct Coordinator<
     contexts: ContextStore<Item>,
     context_sink: C,
     artifacts: A,
-    pending_report: Option<PendingWorkerReport<Item>>,
+    pending_reports: VecDeque<PendingWorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
+    owned_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
     session_initial_context_id: Option<ContextId>,
     run_salt: Option<SessionRunSalt>,
     needs_cancel_redelivery: bool,
+    worker_was_bound: bool,
+    worker_replaced_fresh: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
 }
 
@@ -649,13 +666,16 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             contexts,
             context_sink,
             artifacts,
-            pending_report: None,
+            pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
+            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
             needs_cancel_redelivery: false,
+            worker_was_bound: false,
+            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
         }
     }
@@ -675,13 +695,16 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             contexts: self.contexts,
             context_sink: self.context_sink,
             artifacts,
-            pending_report: self.pending_report,
+            pending_reports: self.pending_reports,
             pending_dispatch_failure: self.pending_dispatch_failure,
             recovered_jobs: self.recovered_jobs,
+            owned_jobs: self.owned_jobs,
             session_binding: self.session_binding,
             session_initial_context_id: self.session_initial_context_id,
             run_salt: self.run_salt,
             needs_cancel_redelivery: self.needs_cancel_redelivery,
+            worker_was_bound: self.worker_was_bound,
+            worker_replaced_fresh: self.worker_replaced_fresh,
             persisted_report_metadata: self.persisted_report_metadata,
         }
     }
@@ -969,10 +992,17 @@ where
         let run_salt = persisted.view().run_salt();
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
+        let owned_jobs: BTreeSet<JobId> = recovered_jobs
+            .iter()
+            .copied()
+            .filter(|&job| worker.job_ownership(job).is_owned())
+            .collect();
+        let worker_was_bound = worker.session_binding().is_some();
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
         restore_worker_report_cursors(&persisted, &mut worker);
         let empty_metadata = BTreeMap::new();
-        let pending_report = match reconcile_persisted_unacknowledged_report(
+        let mut pending_reports = VecDeque::new();
+        match reconcile_persisted_unacknowledged_report(
             &mut persisted,
             &catalog,
             &contexts,
@@ -980,15 +1010,20 @@ where
             &mut worker,
         ) {
             Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
-                Some(PendingWorkerReport::new(report, seq))
+                pending_reports.push_back(PendingWorkerReport::new(
+                    report,
+                    seq,
+                    worker.requires_cancel_token(),
+                    true,
+                ));
             }
             Ok(
                 UnackedReconcileOutcome::None
                 | UnackedReconcileOutcome::AcknowledgedPersisted
                 | UnackedReconcileOutcome::DroppedCapped,
-            ) => None,
+            ) => {}
             Err(err) => return Err((worker, err)),
-        };
+        }
         Ok(Self {
             persisted,
             catalog,
@@ -998,13 +1033,16 @@ where
             contexts,
             context_sink,
             artifacts: InMemoryArtifactStore::new(),
-            pending_report,
+            pending_reports,
             pending_dispatch_failure: None,
             recovered_jobs,
+            owned_jobs,
             session_binding,
             session_initial_context_id,
             run_salt,
             needs_cancel_redelivery: false,
+            worker_was_bound,
+            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
         })
     }
@@ -1078,10 +1116,18 @@ where
     where
         W: WorkerPort<Item>,
     {
+        let was_unbound = self.worker.session_binding().is_none();
         let expected = self
             .session_binding
             .zip(self.session_initial_context_id.and_then(|id| self.contexts.get(id)));
-        verify_or_bind_worker(&mut self.worker, expected)
+        verify_or_bind_worker(&mut self.worker, expected)?;
+        if self.needs_cancel_redelivery && self.worker_was_bound && was_unbound {
+            self.worker_replaced_fresh = true;
+        }
+        if self.worker.session_binding().is_some() {
+            self.worker_was_bound = true;
+        }
+        Ok(())
     }
 
     /// Start a new `Session`, interning `initial_context`, persisting [`Fact::SessionStarted`],
@@ -1299,7 +1345,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        if let Some(pending) = self.pending_report.as_ref() {
+        if let Some(pending) = self.pending_reports.front() {
             return Err(RuntimeError::PendingWorkerReport(pending.report.job_id()));
         }
         if let Some(report) = self.worker.unacknowledged_report() {
@@ -1435,20 +1481,25 @@ where
 
         let mut skip_orphan_sweep = false;
         loop {
-            if self.pending_report.is_none()
+            if self.pending_reports.is_empty()
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
                 let seq = self.worker.unacknowledged_report_seq();
-                self.pending_report = Some(PendingWorkerReport::new(polled, seq));
+                self.pending_reports.push_back(PendingWorkerReport::new(
+                    polled,
+                    seq,
+                    self.worker.requires_cancel_token(),
+                    false,
+                ));
             }
-            let Some(pending) = self.pending_report.take() else {
+            let Some(pending) = self.pending_reports.pop_front() else {
                 break;
             };
             if is_capped_droppable_report(self.persisted.view(), &pending.report) {
                 if let Err(err) =
                     persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)
                 {
-                    self.pending_report = Some(pending);
+                    self.pending_reports.push_front(pending);
                     return Err(err);
                 }
                 self.acknowledge_pending_report(&pending);
@@ -1533,8 +1584,9 @@ where
         if !self.needs_cancel_redelivery {
             return Ok(0);
         }
-        if let Some(pending) = self.pending_report.as_mut() {
+        for pending in &mut self.pending_reports {
             pending.worker_mutated = true;
+            pending.reconcile_ownership = true;
         }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
         restore_worker_report_cursors(&self.persisted, &mut self.worker);
@@ -1547,14 +1599,37 @@ where
         )? {
             UnackedReconcileOutcome::DroppedCapped => 1,
             UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
-                if self.pending_report.is_none() {
-                    self.pending_report = Some(PendingWorkerReport::new(report, seq));
+                if !self.pending_reports.iter().any(|p| p.report == report && p.seq == seq) {
+                    self.pending_reports.push_back(PendingWorkerReport::new(
+                        report,
+                        seq,
+                        self.worker.requires_cancel_token(),
+                        true,
+                    ));
                 }
                 0
             }
             UnackedReconcileOutcome::None | UnackedReconcileOutcome::AcknowledgedPersisted => 0,
         };
-        for job in collect_cancel_observed_jobs(self.persisted.view()) {
+        let view = self.persisted.view();
+        if self.worker_replaced_fresh {
+            for job in collect_recovered_active_jobs(view) {
+                let _ = self.recovered_jobs.insert(job);
+            }
+            self.worker_replaced_fresh = false;
+        }
+        self.owned_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
+        let mut lost_ownership = Vec::new();
+        for &job in &self.owned_jobs {
+            if !self.worker.job_ownership(job).is_owned() {
+                lost_ownership.push(job);
+            }
+        }
+        for job in lost_ownership {
+            let _ = self.owned_jobs.remove(&job);
+            let _ = self.recovered_jobs.insert(job);
+        }
+        for job in collect_cancel_observed_jobs(view) {
             let _ = self.recovered_jobs.insert(job);
         }
         self.needs_cancel_redelivery = false;
@@ -1579,7 +1654,7 @@ where
     ) -> Result<TickOutcome, RuntimeError> {
         let log = self.persisted.view().event_log();
         if log.len() >= log.max_events() {
-            self.pending_report = Some(pending);
+            self.pending_reports.push_front(pending);
             return Err(RuntimeError::EventLogCapacityExceeded);
         }
         let command = match translate_worker_report(
@@ -1587,19 +1662,19 @@ where
             &self.catalog,
             &mut self.contexts,
             &mut self.context_sink,
-            self.worker.requires_cancel_token(),
+            pending.requires_cancel_token,
             &pending.report,
         ) {
             Ok(command) => command,
             Err(err) => {
-                self.pending_report = Some(pending);
+                self.pending_reports.push_front(pending);
                 return Err(err);
             }
         };
         let event_id = match pending.ensure_event_id(&mut self.env) {
             Ok(event_id) => event_id,
             Err(err) => {
-                self.pending_report = Some(pending);
+                self.pending_reports.push_front(pending);
                 return Err(err);
             }
         };
@@ -1635,7 +1710,7 @@ where
             {
                 pending.event_id = None;
             }
-            self.pending_report = Some(pending);
+            self.pending_reports.push_front(pending);
         }
         result
     }
@@ -1643,7 +1718,10 @@ where
     fn acknowledge_pending_report(&mut self, completed: &PendingWorkerReport<Item>) {
         match self.worker.unacknowledged_report().map(normalize_worker_report) {
             None => self.worker.acknowledge_report(completed.report.job_id()),
-            Some(ref unacked) if unacked == &completed.report => {
+            Some(ref unacked)
+                if unacked == &completed.report
+                    && self.worker.unacknowledged_report_seq() == completed.seq =>
+            {
                 self.worker.acknowledge_report(completed.report.job_id());
             }
             Some(_) => {}
@@ -1666,14 +1744,31 @@ where
             .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata))
             .and_then(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted) => {
-                    if pending.worker_mutated
-                        && let Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } =
-                            accepted.payload()
-                    {
-                        let _ = self.recovered_jobs.insert(*job);
+                    match accepted.payload() {
+                        Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } => {
+                            if pending.reconcile_ownership {
+                                let _ = self.recovered_jobs.insert(*job);
+                            }
+                            if self.worker.job_ownership(*job).is_owned() {
+                                let _ = self.owned_jobs.insert(*job);
+                            }
+                        }
+                        Fact::JobSucceeded { job, .. }
+                        | Fact::JobFailed { job, .. }
+                        | Fact::JobCancelled { job, .. } => {
+                            let _ = self.owned_jobs.remove(job);
+                        }
+                        _ => {}
                     }
                     drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
                     self.acknowledge_pending_report(pending);
+                    if pending.worker_mutated
+                        && let Fact::JobSucceeded { job, .. }
+                        | Fact::JobFailed { job, .. }
+                        | Fact::JobCancelled { job, .. } = accepted.payload()
+                    {
+                        fence_worker_job(self.persisted.view(), &mut self.worker, *job);
+                    }
                     Ok(TickOutcome::Progressed(accepted))
                 }
                 PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
@@ -1882,7 +1977,12 @@ where
             producer_descriptor_id,
         })?;
         match self.worker.dispatch(dispatched) {
-            Ok(()) => Ok(TickOutcome::Progressed(accepted)),
+            Ok(()) => {
+                if self.worker.job_ownership(job_id).is_owned() {
+                    let _ = self.owned_jobs.insert(job_id);
+                }
+                Ok(TickOutcome::Progressed(accepted))
+            }
             Err(worker_err) => {
                 self.pending_dispatch_failure = Some(job_id);
                 Err(RuntimeError::Worker(worker_err))
@@ -1930,17 +2030,7 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, E
     let mut pending_cancels = BTreeMap::new();
     for accepted in view.event_log().accepted() {
         if let Fact::CancelRequested { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| {
-                matches!(
-                    rec.phase,
-                    JobPhase::Submitted
-                        | JobPhase::Running
-                        | JobPhase::InDoubt
-                        | JobPhase::CancelObserved
-                        | JobPhase::Cancelled
-                        | JobPhase::Failed
-                )
-            })
+            && view.job(*job).is_some()
         {
             let _ = pending_cancels.insert(*job, accepted.id());
         }
@@ -1948,25 +2038,57 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, E
     pending_cancels
 }
 
-fn collect_superseded_retried_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
-    let mut retried = BTreeSet::new();
+fn collect_retired_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
+    let mut retired = BTreeSet::new();
     for accepted in view.event_log().accepted() {
-        if let Fact::JobRetried { superseded, .. } = accepted.payload() {
-            let _ = retried.insert(*superseded);
+        let maybe_job = match accepted.payload() {
+            Fact::JobSucceeded { job, .. }
+            | Fact::JobFailed { job, .. }
+            | Fact::JobCancelled { job, .. } => Some(*job),
+            Fact::JobRetried { superseded, .. } => Some(*superseded),
+            _ => None,
+        };
+        if let Some(job) = maybe_job
+            && view.job(job).is_some_and(|rec| {
+                matches!(
+                    rec.phase,
+                    JobPhase::Succeeded
+                        | JobPhase::Failed
+                        | JobPhase::Cancelled
+                        | JobPhase::Retried
+                )
+            })
+        {
+            let _ = retired.insert(job);
         }
     }
-    retried
+    retired
+}
+
+fn fence_worker_job<Item, W: WorkerPort<Item>>(
+    view: ExecutionView<'_>,
+    worker: &mut W,
+    job: JobId,
+) {
+    if let Some(cancel_event) = view.cancel_requested_event(job) {
+        worker.send_cancel_with_token(job, cancel_event);
+    } else {
+        worker.send_cancel(job);
+    }
 }
 
 fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     view: ExecutionView<'_>,
     worker: &mut W,
 ) {
-    for (job, cancel_event) in collect_outstanding_cancel_jobs(view) {
+    let cancel_jobs = collect_outstanding_cancel_jobs(view);
+    for (&job, &cancel_event) in &cancel_jobs {
         worker.send_cancel_with_token(job, cancel_event);
     }
-    for job in collect_superseded_retried_jobs(view) {
-        worker.send_cancel(job);
+    for job in collect_retired_jobs(view) {
+        if !cancel_jobs.contains_key(&job) {
+            worker.send_cancel(job);
+        }
     }
 }
 
