@@ -2,9 +2,9 @@ use proptest::prelude::*;
 
 use super::{
     CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination, ContainmentTier,
-    ExitCode, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput,
-    ProcessRunner, ProcessStopStatus, ProgramName, SessionEscapeStatus, StdinDeliveryState,
-    TerminationProofBasis,
+    ExitCode, FakeProcessRunner, GroupKillOutcome, MAX_CLI_TIMEOUT_SECS, MAX_POSIX_PID, PosixPid,
+    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessStopStatus, ProgramName,
+    SessionEscapeStatus, StdinDeliveryState, TerminationProofBasis,
 };
 
 mod command_stdin {
@@ -546,6 +546,61 @@ mod os_process_control {
                 prop_assert_eq!(configured.cgroup_v2_root(), Some(&root));
                 prop_assert_eq!(configured.containment_tier(), ContainmentTier::ProcessGroupOnly);
             }
+        }
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        #[test]
+        fn child_pid_parser_succeeds_iff_raw_pid_is_within_posix_bounds(raw in any::<u32>()) {
+            let parsed = super::super::parse_child_posix_pid(raw);
+            if (1..=super::MAX_POSIX_PID).contains(&raw) {
+                prop_assert_eq!(parsed.ok().map(super::PosixPid::as_u32), Some(raw));
+            } else {
+                prop_assert_eq!(
+                    parsed.err().map(|err| err.kind()),
+                    Some(std::io::ErrorKind::InvalidInput)
+                );
+            }
+        }
+
+        #[test]
+        fn kill_output_success_always_yields_signaled_regardless_of_stderr(stderr in ".*") {
+            prop_assert_eq!(
+                super::super::classify_kill_output(true, &stderr).ok(),
+                Some(super::GroupKillOutcome::Signaled)
+            );
+        }
+
+        #[test]
+        fn kill_output_unknown_failure_stderr_fails_closed(prefix in "[a-z0-9: -]{0,24}") {
+            prop_assume!(!prefix.contains("No such process"));
+            prop_assume!(!prefix.contains("Operation not permitted"));
+            prop_assert!(super::super::classify_kill_output(false, &prefix).is_err());
+        }
+
+        #[test]
+        fn kill_zero_success_always_reports_group_present(stderr in ".*") {
+            prop_assert_eq!(
+                super::super::classify_kill_zero_output(true, &stderr).ok(),
+                Some(false)
+            );
+        }
+
+        #[test]
+        fn posix_pid_accepts_iff_within_signed_posix_bounds(raw in any::<u32>()) {
+            let parsed = super::PosixPid::try_from_u32(raw);
+            if (1..=super::MAX_POSIX_PID).contains(&raw) {
+                prop_assert_eq!(parsed.map(super::PosixPid::as_u32), Some(raw));
+            } else {
+                prop_assert_eq!(parsed, None);
+            }
+        }
+
+        #[test]
+        fn kill_zero_non_esrch_failure_stderr_fails_closed(prefix in "[a-z0-9: -]{0,24}") {
+            prop_assume!(!prefix.contains("No such process"));
+            prop_assert!(super::super::classify_kill_zero_output(false, &prefix).is_err());
         }
     }
 }

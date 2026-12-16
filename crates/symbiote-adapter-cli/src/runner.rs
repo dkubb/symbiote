@@ -39,7 +39,9 @@ pub use self::ports::{
     BoxedSpawnedProcess, ManagedChildPort, ProcessControlPort, ProcessRunner, ProcessSpawner,
     ProcessStopStatus, SpawnedProcess,
 };
-pub use self::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
+pub use self::process_group::{
+    GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_POSIX_PID, PosixPid, PosixPidError,
+};
 pub use self::streams::{ChildOutputSender, ChildOutputStream, ChildStdinStream};
 pub use self::types::{
     CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
@@ -65,6 +67,8 @@ use self::ports::{build_std_command_with_env, is_allowed_child_env_key};
 #[cfg(target_os = "macos")]
 use self::process_group::process_group_has_only_zombies;
 use self::process_group::status_to_process_exit;
+#[cfg(all(test, unix))]
+use self::process_group::{classify_kill_output, classify_kill_zero_output};
 #[cfg(unix)]
 use self::process_group::{
     kill_process_group, probe_leader_is_zombie, probe_process_group_stopped,
@@ -144,11 +148,22 @@ impl fmt::Debug for OsManagedChild {
     }
 }
 
+#[cfg(unix)]
+fn parse_child_posix_pid(raw: u32) -> io::Result<PosixPid> {
+    PosixPid::try_from_u32(raw).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "child process id out of valid POSIX pid_t range",
+        )
+    })
+}
+
 impl ManagedChildPort for OsManagedChild {
     fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
         #[cfg(unix)]
         {
-            if probe_leader_is_zombie(self.child.id())? {
+            let pid = parse_child_posix_pid(self.child.id())?;
+            if probe_leader_is_zombie(pid)? {
                 Ok(LeaderPollStatus::ExitedUnreaped)
             } else {
                 Ok(LeaderPollStatus::Running)
@@ -175,7 +190,7 @@ impl ManagedChildPort for OsManagedChild {
         }
         #[cfg(unix)]
         {
-            kill_process_group(self.child.id())
+            kill_process_group(parse_child_posix_pid(self.child.id())?)
         }
         #[cfg(not(unix))]
         {
@@ -190,7 +205,7 @@ impl ManagedChildPort for OsManagedChild {
     fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
         #[cfg(target_os = "macos")]
         {
-            process_group_has_only_zombies(self.child.id())
+            process_group_has_only_zombies(parse_child_posix_pid(self.child.id())?)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -208,7 +223,7 @@ impl ManagedChildPort for OsManagedChild {
         }
         #[cfg(unix)]
         {
-            probe_process_group_stopped(self.child.id())
+            probe_process_group_stopped(parse_child_posix_pid(self.child.id())?)
         }
         #[cfg(not(unix))]
         {
@@ -219,7 +234,7 @@ impl ManagedChildPort for OsManagedChild {
     fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            process_group_is_absent_via_kill_zero(self.child.id())
+            process_group_is_absent_via_kill_zero(parse_child_posix_pid(self.child.id())?)
         }
         #[cfg(not(unix))]
         {

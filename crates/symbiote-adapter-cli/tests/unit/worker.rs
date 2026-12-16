@@ -2817,14 +2817,21 @@ mod concurrent_cli_worker_port {
             super::super::parse_codex_schema_dir_pid(&format!(
                 "symbiote-codex-schema-{pid}-{nonce:016x}-1"
             )),
-            Some(pid)
+            crate::runner::PosixPid::try_from_u32(pid)
         );
         assert_eq!(
             super::super::parse_codex_schema_dir_pid(&format!("symbiote-codex-schema-{pid}-1")),
-            Some(pid)
+            crate::runner::PosixPid::try_from_u32(pid)
         );
         assert_eq!(
             super::super::parse_codex_schema_dir_pid("symbiote-codex-schema-42-nothex-1"),
+            None
+        );
+        assert_eq!(
+            super::super::parse_codex_schema_dir_pid(&format!(
+                "symbiote-codex-schema-{}-1",
+                u32::MAX
+            )),
             None
         );
 

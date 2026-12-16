@@ -12,10 +12,10 @@ use super::{
     ChildOutputStream, ChildStdinStream, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
     ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
     FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort,
-    NonZeroExitCode, OsProcessControl, ProcessControlPort, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
-    SessionEscapeStatus, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
+    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_POSIX_PID, MAX_PROCESS_OUTPUT_BYTES,
+    ManagedChildPort, NonZeroExitCode, OsProcessControl, PosixPid, ProcessControlPort,
+    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
+    ProgramName, SessionEscapeStatus, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
     TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
 };
 
@@ -1207,14 +1207,14 @@ mod os_process_control {
     fn covers_process_group_parsers_and_safe_unix_error_paths() {
         #[cfg(target_os = "macos")]
         use super::super::process_group_has_only_zombies;
-        #[cfg(unix)]
-        use super::super::{
-            kill_process_group, probe_leader_is_zombie, probe_process_group_stopped,
-            process_group_is_absent_via_kill_zero,
-        };
         use super::super::{
             parse_ps_group_has_only_zombies, parse_ps_group_stop_state, parse_ps_leader_is_zombie,
             parse_ps_linux_is_waitable_zombie,
+        };
+        #[cfg(unix)]
+        use super::super::{
+            probe_leader_is_zombie, probe_process_group_stopped,
+            process_group_is_absent_via_kill_zero,
         };
 
         assert_eq!(parse_ps_group_has_only_zombies("\n  \n10 10 Z\n", 10), Some(true));
@@ -1244,16 +1244,14 @@ mod os_process_control {
             use std::os::unix::process::CommandExt as _;
             use std::process::{Command, Stdio};
 
-            assert!(kill_process_group(u32::MAX).is_err());
-            assert!(process_group_is_absent_via_kill_zero(u32::MAX).is_err());
-            assert!(probe_process_group_stopped(u32::MAX).is_err());
-            assert!(probe_leader_is_zombie(999_999).is_err());
+            let nonexistent_pid = PosixPid::MAX;
+            assert!(probe_leader_is_zombie(nonexistent_pid).is_err());
             assert_eq!(
-                probe_process_group_stopped(999_999).ok(),
+                probe_process_group_stopped(nonexistent_pid).ok(),
                 Some(GroupProbeStatus::NoLiveMembers)
             );
             #[cfg(target_os = "macos")]
-            assert_eq!(process_group_has_only_zombies(999_999).ok(), Some(false));
+            assert_eq!(process_group_has_only_zombies(nonexistent_pid).ok(), Some(false));
 
             let spawned = Command::new("/bin/sleep")
                 .arg("5")
@@ -1264,12 +1262,68 @@ mod os_process_control {
                 .spawn();
             assert!(spawned.is_ok());
             if let Ok(mut child) = spawned {
-                let pgid = child.id();
-                assert_eq!(process_group_is_absent_via_kill_zero(pgid).ok(), Some(false));
+                let pgid = PosixPid::try_from_u32(child.id());
+                assert!(pgid.is_some());
+                if let Some(pgid) = pgid {
+                    assert_eq!(process_group_is_absent_via_kill_zero(pgid).ok(), Some(false));
+                }
                 drop(child.kill());
                 drop(child.wait());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_kill_outputs_and_validates_child_posix_pids() {
+        assert_eq!(super::super::parse_child_posix_pid(42).ok(), Some(PosixPid::const_new::<42>()));
+        assert_eq!(super::super::parse_child_posix_pid(MAX_POSIX_PID).ok(), Some(PosixPid::MAX));
+        assert_eq!(
+            super::super::parse_child_posix_pid(0).err().map(|err| err.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            super::super::parse_child_posix_pid(u32::MAX).err().map(|err| err.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+
+        assert_eq!(
+            super::super::classify_kill_output(true, "").ok(),
+            Some(GroupKillOutcome::Signaled)
+        );
+        assert_eq!(
+            super::super::classify_kill_output(false, "kill: -99: No such process\n").ok(),
+            Some(GroupKillOutcome::NoSuchProcessGroup)
+        );
+        assert_eq!(
+            super::super::classify_kill_output(false, "kill: -1: Operation not permitted\n").ok(),
+            Some(GroupKillOutcome::PermissionDenied)
+        );
+        assert!(super::super::classify_kill_output(false, "kill: invalid signal\n").is_err());
+
+        assert_eq!(super::super::classify_kill_zero_output(true, "").ok(), Some(false));
+        assert_eq!(
+            super::super::classify_kill_zero_output(false, "kill: -99: No such process\n").ok(),
+            Some(true)
+        );
+        assert!(
+            super::super::classify_kill_zero_output(false, "kill: -1: Operation not permitted\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn posix_pid_accepts_signed_range_and_rejects_zero_or_overflow() {
+        assert_eq!(PosixPid::try_from_u32(0), None);
+        assert_eq!(PosixPid::try_from_u32(MAX_POSIX_PID + 1), None);
+        assert_eq!(PosixPid::try_from_u32(u32::MAX), None);
+        assert_eq!(PosixPid::try_from_u32(1).map(PosixPid::as_u32), Some(1));
+        assert_eq!(PosixPid::const_new::<42>().as_u32(), 42);
+        assert_eq!(
+            PosixPid::try_from_u32(MAX_POSIX_PID).map(PosixPid::as_u32),
+            Some(MAX_POSIX_PID)
+        );
+        assert_eq!(PosixPid::MAX.as_u32(), MAX_POSIX_PID);
     }
 }
 
@@ -2337,7 +2391,7 @@ mod std_process_runner {
 
             // Also verify kill_process_group classifies a nonexistent group ID as ESRCH.
             assert_eq!(
-                super::super::super::kill_process_group(999_999_999).ok(),
+                super::super::super::kill_process_group(PosixPid::const_new::<999_999_999>()).ok(),
                 Some(super::super::super::GroupKillOutcome::NoSuchProcessGroup)
             );
 

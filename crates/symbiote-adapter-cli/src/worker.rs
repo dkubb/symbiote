@@ -600,7 +600,7 @@ fn is_hex_nonce(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<u32> {
+fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<crate::runner::PosixPid> {
     let rest = dir_name.strip_prefix(CODEX_SCHEMA_DIR_PREFIX)?;
     let (pid_str, tail) = rest.split_once('-')?;
     if !is_ascii_digits(pid_str) {
@@ -619,18 +619,18 @@ fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<u32> {
     if !valid_suffix {
         return None;
     }
-    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
+    pid_str.parse::<u32>().ok().and_then(crate::runner::PosixPid::try_from_u32)
 }
 
-fn is_process_dead(pid: u32) -> bool {
+fn is_process_dead(pid: crate::runner::PosixPid) -> bool {
     #[cfg(unix)]
     {
         use std::process::{Command, Stdio};
 
-        let pid_str = pid.to_string();
+        let pid_str = pid.as_u32().to_string();
         let Ok(output) = Command::new("/bin/kill")
             .env_clear()
-            .args(["-0", &pid_str])
+            .args(["-0", "--", &pid_str])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -678,7 +678,7 @@ fn sweep_stale_schema_entries<I>(
     entries: &mut I,
     current_pid: u32,
     scan_budget: usize,
-    pid_dead_cache: &mut BTreeMap<u32, bool>,
+    pid_dead_cache: &mut BTreeMap<crate::runner::PosixPid, bool>,
     stats: &mut SchemaSweepStats,
 ) -> bool
 where
@@ -700,7 +700,7 @@ where
                 let Some(entry_pid) = parse_codex_schema_dir_pid(name_str) else {
                     continue;
                 };
-                if entry_pid == current_pid {
+                if entry_pid.as_u32() == current_pid {
                     continue;
                 }
                 let dead =
@@ -720,7 +720,7 @@ fn sweep_stale_schema_dirs_with_cursor(
     cursor: &SchemaSweepCursor,
 ) -> SchemaSweepStats {
     let mut stats = SchemaSweepStats::default();
-    let mut pid_dead_cache = BTreeMap::<u32, bool>::new();
+    let mut pid_dead_cache = BTreeMap::<crate::runner::PosixPid, bool>::new();
     let Ok(mut guard) = cursor.state.lock() else {
         return stats;
     };
