@@ -121,6 +121,24 @@ mod open_responses_worker_port {
         assert_eq!(checked, Some(()));
     }
 
+    #[test]
+    fn assemble_open_responses_http_request_rejects_empty_body() {
+        let checked = sample_config(false).and_then(|cfg| {
+            cfg.base_url().responses_url().ok().map(|url| {
+                let err = super::super::assemble_open_responses_http_request(
+                    &cfg,
+                    url.clone(),
+                    String::new(),
+                );
+                assert_eq!(err, Err(FailureKind::ValidationRejected));
+                let ok =
+                    super::super::assemble_open_responses_http_request(&cfg, url, "{}".to_owned());
+                assert!(ok.is_ok());
+            })
+        });
+        assert_eq!(checked, Some(()));
+    }
+
     mod worker_port {
         use super::*;
 

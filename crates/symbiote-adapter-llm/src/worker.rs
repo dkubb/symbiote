@@ -26,6 +26,18 @@ use crate::transport::{
     TransportError, TransportFailure,
 };
 
+fn assemble_open_responses_http_request(
+    config: &OpenResponsesConfig,
+    url: crate::config::EndpointUrl,
+    body_json: String,
+) -> Result<HttpRequest, FailureKind> {
+    let Ok(body) = HttpBody::try_new(body_json) else {
+        return Err(FailureKind::ValidationRejected);
+    };
+    let headers = HttpHeaders::for_json_request(config.bearer_token().cloned());
+    Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
+}
+
 fn build_open_responses_http_request(
     config: &OpenResponsesConfig,
     catalog_ids: &[PatternId],
@@ -42,11 +54,7 @@ fn build_open_responses_http_request(
         return Err(FailureKind::CapabilityError);
     };
     let request_dto = build_responses_request(config, &prompt);
-    let Ok(body) = HttpBody::try_new(request_dto.to_json_value().to_string()) else {
-        return Err(FailureKind::ValidationRejected);
-    };
-    let headers = HttpHeaders::for_json_request(config.bearer_token().cloned());
-    Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
+    assemble_open_responses_http_request(config, url, request_dto.to_json_value().to_string())
 }
 
 fn build_open_responses_producer_provenance(
