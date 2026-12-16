@@ -732,6 +732,8 @@ tasks:
 }
 
 mod execute_plan_with_spawner_and_clock {
+    use std::thread::sleep;
+
     use super::*;
 
     #[test]
@@ -6695,7 +6697,7 @@ tasks:
             let mut f1 = FakeProcessRunner::new();
             f1.push_stdout(agy_ok("step-1"));
             assert_eq!(
-                execute_plan_with_spawner(&fresh, ThreadedProcessSpawner::new(f1), |_| {}, |_| {}),
+                execute_plan_with_spawner(&fresh, ThreadedProcessSpawner::new(f1), sleep, |_| {}),
                 Err(AppError::TickBudgetExceeded {
                     limit: MaxTicks::const_new::<4>(),
                     resumability: BudgetStopResumability::Resumable,

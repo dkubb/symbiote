@@ -1206,7 +1206,7 @@ mod execute_plan_with_spawner_and_clock {
             let first = execute_plan_with_spawner(
                 &fresh,
                 ThreadedProcessSpawner::new(r1),
-                |_| {},
+                std::thread::sleep,
                 |_| {},
             );
             let is_resumable = matches!(
