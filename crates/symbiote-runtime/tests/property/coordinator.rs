@@ -1317,6 +1317,65 @@ pub(in crate::coordinator) mod coordinator {
                     );
                 }
             }
+
+            #[test]
+            fn validation_rejected_requires_exact_evidence_or_consumed_cursor_on_recovery(
+                sid in 1u64..1000,
+                suffix in "[a-z0-9]{1,8}",
+            ) {
+                if let (Ok(session), Ok(wf), Ok(pid)) = (
+                    SessionId::try_new(sid),
+                    sequence(vec![CapabilityId::const_new::<1>()]),
+                    symbiote_atlas::PatternId::try_new(format!("missing/{suffix}")),
+                ) {
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let invalid = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec![1u16],
+                        expansion: Some(crate::ExpansionProposal::PatternRef {
+                            id: pid,
+                            version: None,
+                        }),
+                    };
+                    // 1. Unsequenced fresh recovery fails closed; hot-swap auto-acknowledges.
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(coord.start_session(session, wf, Context::empty(), tag).is_ok());
+                    for _ in 0..3 {
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    coord.worker_mut().reports.clear();
+                    coord.worker_mut().unacked = Some(invalid.clone());
+                    let before_ack = coord.worker().clone();
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+                    let Ok(mut fresh) = Coordinator::try_recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        before_ack.clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    ) else {
+                        return Err(TestCaseError::fail("fresh recovery failed"));
+                    };
+                    prop_assert!(fresh.worker().unacknowledged_report().is_some());
+                    prop_assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                    *coord.worker_mut() = before_ack;
+                    prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                    prop_assert_eq!(coord.worker().unacknowledged_report(), None);
+                }
+            }
         }
     }
 

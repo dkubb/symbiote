@@ -5728,13 +5728,16 @@ mod durable_persistence_scenarios {
         use super::DurableAckWorker;
         use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
         use symbiote_kernel::FailureKind;
-        use symbiote_runtime::{TickKind, WorkerPort};
+        use symbiote_runtime::{
+            JobReportSeq, OrderedWorkerPort, SequencedWorkerReport, TickKind, WorkerPort,
+        };
 
         let checked = (|| -> Option<()> {
             let dir = TempSessionDir::new("rt21-byte-overflow-crash-ack").ok()?;
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
             let tag = GuardTag::const_new::<1>();
             let j1 = JobId::const_new::<1>();
+            let (s1, s2) = (JobReportSeq::const_new::<1>(), JobReportSeq::const_new::<2>());
 
             let bundle = SessionPersistence::open(dir.path()).ok()?;
             let store = bundle.open_event_log().ok()?;
@@ -5742,7 +5745,7 @@ mod durable_persistence_scenarios {
             let mut live = Coordinator::with_context_sink(
                 store,
                 InMemoryPatternCatalog::new(),
-                DurableAckWorker::default(),
+                OrderedWorkerPort::new(DurableAckWorker::default()),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 ctx_store,
@@ -5759,7 +5762,13 @@ mod durable_persistence_scenarios {
             );
             assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            live.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(
+                live.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s1,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
             assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
             let oversized_report = WorkerReport::Succeeded {
@@ -5768,11 +5777,17 @@ mod durable_persistence_scenarios {
                 context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
                 expansion: None,
             };
-            live.worker_mut().reports.push_back(oversized_report.clone());
+            assert_eq!(
+                live.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s2,
+                    report: oversized_report.clone(),
+                }),
+                Ok(())
+            );
             let mut pre_ack_worker = live.worker().clone();
             assert_eq!(pre_ack_worker.poll_durable_report(), Some(oversized_report));
 
-            // Persist JobFailed(ValidationRejected), then drop before acking pre_ack_worker.
+            // Persist JobFailed(ValidationRejected) with durable cursor, then drop before acking.
             let outcome = live.tick().ok()?;
             assert!(matches!(
                 outcome,
@@ -5786,7 +5801,7 @@ mod durable_persistence_scenarios {
             let rejected_before = live.store().load_snapshot().ok()?.rejected.len();
             drop(live);
 
-            // Digestless FileEventLogStore recovery recognizes byte overflow via extend_checked_bytes.
+            // Sequenced FileEventLogStore recovery auto-acknowledges via durable cursor authority.
             let reopened = SessionPersistence::open(dir.path()).ok()?;
             let reopened_store = reopened.open_event_log().ok()?;
             let (reopened_ctx_log, reopened_ctx_store) =
@@ -5804,6 +5819,153 @@ mod durable_persistence_scenarios {
             assert_eq!(recovered.worker().unacknowledged_report(), None);
             assert_eq!(recovered.tick(), Ok(TickOutcome::Idle));
             assert_eq!(recovered.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn file_backed_unsequenced_validation_rejected_fails_closed_on_recovery() {
+        use super::DurableAckWorker;
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_runtime::{TickKind, WorkerPort};
+
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let dir1 = TempSessionDir::new("rt21-unseq-val-fail-closed").ok()?;
+            let b1 = SessionPersistence::open(dir1.path()).ok()?;
+            let (cl1, cs1) = b1.open_context_log::<String>().ok()?;
+            let mut live1 = Coordinator::with_context_sink(
+                b1.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                DurableAckWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                cs1,
+                cl1,
+            );
+            drop(
+                live1
+                    .start_session(
+                        SessionId::const_new::<372>(),
+                        wf,
+                        Context::try_new(vec!["a".to_owned()]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(live1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            live1.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(live1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let oversized = WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+                expansion: None,
+            };
+            live1.worker_mut().reports.push_back(oversized.clone());
+            let mut unseq_before_ack = live1.worker().clone();
+            assert_eq!(unseq_before_ack.poll_durable_report(), Some(oversized));
+            assert_eq!(live1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            drop(live1);
+
+            let reopened = SessionPersistence::open(dir1.path()).ok()?;
+            let (reopened_ctx_log, reopened_ctx_store) =
+                reopened.open_context_log::<String>().ok()?;
+            let mut recovered = Coordinator::recover_with_context_sink(
+                reopened.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                unseq_before_ack,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_ctx_store,
+                reopened_ctx_log,
+            )
+            .ok()?;
+            assert!(recovered.worker().unacknowledged_report().is_some());
+            assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn file_backed_job_report_seq_max_persists_exhausted_cursor_across_reopen() {
+        use super::DurableAckWorker;
+        use symbiote_runtime::{
+            JobReportCursor, JobReportSeq, OrderedWorkerPort, ReportOrderError,
+            SequencedWorkerReport, TickKind, WorkerPort,
+        };
+
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let dir2 = TempSessionDir::new("rt-seq-max-exhausted-disk").ok()?;
+            let b2 = SessionPersistence::open(dir2.path()).ok()?;
+            let (cl2, cs2) = b2.open_context_log::<String>().ok()?;
+            let mut live2 = Coordinator::with_context_sink(
+                b2.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                OrderedWorkerPort::new(DurableAckWorker::default()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                cs2,
+                cl2,
+            );
+            drop(
+                live2
+                    .start_session(SessionId::const_new::<373>(), wf, Context::empty(), tag)
+                    .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(live2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            live2.worker_mut().restore_job_cursor(j1, JobReportCursor::Next(JobReportSeq::MAX));
+            assert_eq!(
+                live2.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
+            let mut seq_before_ack = live2.worker().clone();
+            assert_eq!(
+                seq_before_ack.poll_durable_report(),
+                Some(WorkerReport::Started { job: j1 })
+            );
+            assert_eq!(live2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(
+                live2.store().job_report_cursors().get(&j1),
+                Some(&JobReportCursor::Exhausted)
+            );
+            drop(live2);
+
+            let reopened = SessionPersistence::open(dir2.path()).ok()?;
+            let (reopened_ctx_log, reopened_ctx_store) =
+                reopened.open_context_log::<String>().ok()?;
+            let mut recovered = Coordinator::recover_with_context_sink(
+                reopened.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                seq_before_ack,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_ctx_store,
+                reopened_ctx_log,
+            )
+            .ok()?;
+            assert_eq!(recovered.worker().unacknowledged_report(), None);
+            assert_eq!(
+                recovered.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::MAX,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Err(ReportOrderError::SequenceExhausted { job: j1 })
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

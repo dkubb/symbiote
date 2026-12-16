@@ -501,6 +501,7 @@ pub struct Coordinator<
     worker_was_bound: bool,
     worker_replaced_fresh: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
+    persisted_reports: BTreeMap<EventId, WorkerReport<Item>>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -677,6 +678,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_was_bound: false,
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
+            persisted_reports: BTreeMap::new(),
         }
     }
 
@@ -706,6 +708,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_was_bound: self.worker_was_bound,
             worker_replaced_fresh: self.worker_replaced_fresh,
             persisted_report_metadata: self.persisted_report_metadata,
+            persisted_reports: self.persisted_reports,
         }
     }
 
@@ -1001,12 +1004,14 @@ where
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
         restore_worker_report_cursors(&persisted, &mut worker);
         let empty_metadata = BTreeMap::new();
+        let empty_reports = BTreeMap::new();
         let mut pending_reports = VecDeque::new();
         match reconcile_persisted_unacknowledged_report(
             &mut persisted,
             &catalog,
             &contexts,
             &empty_metadata,
+            &empty_reports,
             &mut worker,
         ) {
             Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
@@ -1044,6 +1049,7 @@ where
             worker_was_bound,
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
+            persisted_reports: BTreeMap::new(),
         })
     }
 
@@ -1595,6 +1601,7 @@ where
             &self.catalog,
             &self.contexts,
             &self.persisted_report_metadata,
+            &self.persisted_reports,
             &mut self.worker,
         )? {
             UnackedReconcileOutcome::DroppedCapped => 1,
@@ -1761,6 +1768,7 @@ where
                         _ => {}
                     }
                     drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
+                    drop(self.persisted_reports.insert(accepted.id(), pending.report.clone()));
                     self.acknowledge_pending_report(pending);
                     if pending.worker_mutated
                         && let Fact::JobSucceeded { job, .. }
@@ -2273,6 +2281,8 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
     derive_input: DeriveEffectiveInputFn<'_, Item>,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
+    report: &WorkerReport<Item>,
     report_digest: WorkerReportDigest,
     job: JobId,
     outcome: GuardTag,
@@ -2283,66 +2293,60 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
     let expected_identity = ExpansionProposalIdentity::from_proposal(expansion);
     let recorded_metadata =
         |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
-    accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
-        Fact::JobSucceeded {
-            job: persisted_job,
-            outcome: persisted_outcome,
-            output_context_id,
-            proposed_expansion,
-            ..
-        } => {
-            if *persisted_job != job || *persisted_outcome != outcome {
-                return false;
-            }
-            if let Some(meta) = recorded_metadata(ev.id())
-                && (meta
-                    .expansion_identity
-                    .as_ref()
-                    .is_some_and(|recorded| *recorded != expected_identity)
-                    || meta.report_digest.is_some_and(|recorded| recorded != report_digest))
-            {
-                return false;
-            }
-            let expansion_matches = match (expansion, proposed_expansion) {
-                (None, None) => true,
-                (Some(proposal), Some(persisted_wf)) => {
-                    resolve_proposal(proposal).as_ref() == Some(persisted_wf)
+    accepted.iter().enumerate().any(|(idx, ev)| {
+        if ev.id().producer() != WORKER_PRODUCER.as_inner() {
+            return false;
+        }
+        match ev.payload() {
+            Fact::JobSucceeded {
+                job: persisted_job,
+                outcome: persisted_outcome,
+                output_context_id,
+                proposed_expansion,
+                ..
+            } => {
+                if *persisted_job != job || *persisted_outcome != outcome {
+                    return false;
                 }
-                _ => false,
-            };
-            if !expansion_matches {
-                return false;
+                if in_memory_reports.get(&ev.id()).is_some_and(|orig| orig != report) {
+                    return false;
+                }
+                if let Some(meta) = recorded_metadata(ev.id())
+                    && (meta
+                        .expansion_identity
+                        .as_ref()
+                        .is_some_and(|recorded| *recorded != expected_identity)
+                        || meta.report_digest.is_some_and(|recorded| recorded != report_digest))
+                {
+                    return false;
+                }
+                let expansion_matches = match (expansion, proposed_expansion) {
+                    (None, None) => true,
+                    (Some(proposal), Some(persisted_wf)) => {
+                        resolve_proposal(proposal).as_ref() == Some(persisted_wf)
+                    }
+                    _ => false,
+                };
+                if !expansion_matches {
+                    return false;
+                }
+                let Ok(input) = derive_input(job, contexts) else {
+                    return false;
+                };
+                let Ok(expected_ctx) = input.context().extend_checked_bytes(context_delta) else {
+                    return false;
+                };
+                contexts.get(*output_context_id) == Some(&expected_ctx)
             }
-            let Ok(input) = derive_input(job, contexts) else {
-                return false;
-            };
-            let Ok(expected_ctx) = input.context().extend_checked_bytes(context_delta) else {
-                return false;
-            };
-            contexts.get(*output_context_id) == Some(&expected_ctx)
+            Fact::JobFailed {
+                job: persisted_job, reason: FailureKind::ValidationRejected, ..
+            } => {
+                *persisted_job == job
+                    && phase_before_fact_for_job(accepted, job, idx) == Some(JobPhase::Running)
+                    && in_memory_reports.get(&ev.id()) == Some(report)
+            }
+            _ => false,
         }
-        Fact::JobFailed { job: persisted_job, reason: FailureKind::ValidationRejected, .. } => {
-            if *persisted_job != job
-                || phase_before_fact_for_job(accepted, job, idx) != Some(JobPhase::Running)
-            {
-                return false;
-            }
-            if let Some(meta) = recorded_metadata(ev.id()) {
-                return meta.expansion_identity.as_ref() == Some(&expected_identity)
-                    && meta.succeeded_outcome == Some(outcome)
-                    && meta.report_digest == Some(report_digest);
-            }
-            let missing_pattern = expansion.is_some_and(|p| resolve_proposal(p).is_none());
-            let context_overflow = match derive_input(job, contexts) {
-                Ok(input) => input.context().extend_checked_bytes(context_delta).is_err(),
-                Err(KernelError::Context(
-                    ContextError::LimitExceeded | ContextError::ByteLimitExceeded,
-                )) => true,
-                Err(_) => false,
-            };
-            missing_pattern || context_overflow
-        }
-        _ => false,
     })
 }
 
@@ -2355,6 +2359,7 @@ fn is_unacknowledged_report_already_persisted<
     catalog: &P,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
     requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
@@ -2365,6 +2370,7 @@ fn is_unacknowledged_report_already_persisted<
         &|job, ctxs| persisted.derive_effective_input(job, ctxs),
         contexts,
         in_memory_metadata,
+        in_memory_reports,
         requires_cancel_token,
         report,
     )
@@ -2381,6 +2387,7 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     derive_input: DeriveEffectiveInputFn<'_, Item>,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
     requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
@@ -2389,16 +2396,18 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     let recorded_metadata =
         |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
     match report {
-        WorkerReport::CancelAcknowledged { job } => !requires_cancel_token
-            && accepted.iter().any(
-                |ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job),
-            ),
-        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => view
-            .cancel_requested_event(*job)
-            == Some(*cancel_event)
-            && accepted.iter().any(
-                |ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job),
-            ),
+        WorkerReport::CancelAcknowledged { job } => {
+            !requires_cancel_token && accepted.iter().any(|ev| {
+                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                    && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
+            })
+        }
+        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+            view.cancel_requested_event(*job) == Some(*cancel_event) && accepted.iter().any(|ev| {
+                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                    && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
+            })
+        }
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             is_succeeded_report_already_persisted(
                 view,
@@ -2407,6 +2416,8 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                 derive_input,
                 contexts,
                 in_memory_metadata,
+                in_memory_reports,
+                report,
                 report_digest,
                 *job,
                 *outcome,
@@ -2414,17 +2425,40 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                 expansion.as_ref(),
             )
         }
-        WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted
-            .iter()
-            .any(|ev| matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)),
-        WorkerReport::Failed { job, reason } => accepted.iter().any(|ev| {
-            matches!(
-                ev.payload(),
-                Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason
-            ) && recorded_metadata(ev.id()).is_none_or(|meta| {
-                meta.expansion_identity.is_none()
-                    && meta.report_digest.is_none_or(|d| d == report_digest)
+        WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted.iter().any(|ev| {
+            ev.id().producer() == WORKER_PRODUCER.as_inner()
+                && matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)
+                && in_memory_reports.get(&ev.id()).is_none_or(|orig| orig == report)
+        }),
+        WorkerReport::Failed { job, reason: FailureKind::ValidationRejected } => {
+            accepted.iter().any(|ev| {
+                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                    && matches!(
+                        ev.payload(),
+                        Fact::JobFailed { job: j, reason: FailureKind::ValidationRejected, .. }
+                            if j == job
+                    )
+                    && (in_memory_reports.get(&ev.id()) == Some(report)
+                        || (in_memory_reports.get(&ev.id()).is_none()
+                            && recorded_metadata(ev.id()).is_some_and(|meta| {
+                                meta.expansion_identity.is_none()
+                                    && meta.succeeded_outcome.is_none()
+                                    && meta.report_digest == Some(report_digest)
+                            })))
             })
+        }
+        WorkerReport::Failed { job, reason } => accepted.iter().any(|ev| {
+            ev.id().producer() == WORKER_PRODUCER.as_inner()
+                && matches!(
+                    ev.payload(),
+                    Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason
+                )
+                && in_memory_reports.get(&ev.id()).is_none_or(|orig| orig == report)
+                && recorded_metadata(ev.id()).is_none_or(|meta| {
+                    meta.expansion_identity.is_none()
+                        && meta.succeeded_outcome.is_none()
+                        && meta.report_digest.is_none_or(|d| d == report_digest)
+                })
         }),
         WorkerReport::Started { job } => {
             view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
@@ -2492,20 +2526,31 @@ fn reconcile_persisted_unacknowledged_report<
     catalog: &P,
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
     worker: &mut W,
 ) -> Result<UnackedReconcileOutcome<Item>, RuntimeError> {
     let Some(report) = worker.unacknowledged_report() else {
         return Ok(UnackedReconcileOutcome::None);
     };
     let seq = worker.unacknowledged_report_seq();
-    let outcome = if is_unacknowledged_report_already_persisted(
-        persisted,
-        catalog,
-        contexts,
-        in_memory_metadata,
-        worker.requires_cancel_token(),
-        &report,
-    ) {
+    let already_persisted = if let Some(report_seq) = seq {
+        persisted
+            .store()
+            .job_report_cursors()
+            .get(&report.job_id())
+            .is_some_and(|cursor| cursor.is_consumed(report_seq))
+    } else {
+        is_unacknowledged_report_already_persisted(
+            persisted,
+            catalog,
+            contexts,
+            in_memory_metadata,
+            in_memory_reports,
+            worker.requires_cancel_token(),
+            &report,
+        )
+    };
+    let outcome = if already_persisted {
         UnackedReconcileOutcome::AcknowledgedPersisted
     } else if is_capped_droppable_report(persisted.view(), &report) {
         UnackedReconcileOutcome::DroppedCapped

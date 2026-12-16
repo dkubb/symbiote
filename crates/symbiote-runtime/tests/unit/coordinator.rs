@@ -2127,6 +2127,7 @@ pub(in crate::coordinator) mod coordinator {
                 worker_was_bound: false,
                 worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
+                persisted_reports: BTreeMap::new(),
             };
             let tag = GuardTag::const_new::<1>();
             let j1 = JobId::const_new::<1>();
@@ -2437,6 +2438,7 @@ pub(in crate::coordinator) mod coordinator {
             worker_was_bound: false,
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
+            persisted_reports: BTreeMap::new(),
         }
     }
 
@@ -2521,6 +2523,7 @@ pub(in crate::coordinator) mod coordinator {
                 worker_was_bound: false,
                 worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
+                persisted_reports: BTreeMap::new(),
             };
             coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -4161,6 +4164,8 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(c5.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(c5.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
 
+                // Unsequenced fresh recovery MUST fail closed without exact original-report
+                // evidence (never auto-acknowledge ValidationRejected on digest alone).
                 let mut rec5 = Coordinator::recover(
                     c5.store().clone(),
                     InMemoryPatternCatalog::new(),
@@ -4170,12 +4175,12 @@ pub(in crate::coordinator) mod coordinator {
                     c5.contexts().clone(),
                 )
                 .ok()?;
-                assert_eq!(rec5.worker().unacknowledged_report(), None);
-                assert_eq!(rec5.tick().map(|o| o.kind()), Ok(TickKind::Idle));
-                assert_eq!(rec5.store().rejected_reasons(), &[]);
+                assert!(rec5.worker().unacknowledged_report().is_some());
+                assert_eq!(rec5.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(rec5.store().rejected_reasons().len(), 1);
 
-                // Hot-swapping a crash-before-ack worker via worker_mut also reconciles
-                // before polling so no spurious refusal is emitted.
+                // Hot-swapping a crash-before-ack worker via worker_mut retains exact in-memory
+                // original-report evidence and reconciles cleanly with zero refusals.
                 *c5.worker_mut() = w5_before_ack;
                 assert_eq!(c5.tick().map(|o| o.kind()), Ok(TickKind::Idle));
                 assert_eq!(c5.worker().unacknowledged_report(), None);
@@ -4484,17 +4489,24 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(c2.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
 
-                let rec_perm = Coordinator::recover_with_context_sink(
+                // Unsequenced fresh recovery fails closed without exact original-report evidence.
+                let mut rec_perm = Coordinator::recover_with_context_sink(
                     c2.store().clone(),
                     InMemoryPatternCatalog::new(),
-                    w_before_ack,
+                    w_before_ack.clone(),
                     DeterministicEnv::new(),
                     SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                     c2.contexts().clone(),
                     PermanentOversizeSink { reject_non_empty: false },
                 )
                 .ok()?;
-                assert_eq!(rec_perm.worker().unacknowledged_report(), None);
+                assert!(rec_perm.worker().unacknowledged_report().is_some());
+                assert_eq!(rec_perm.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                // Same-process hot-swap retains exact in-memory report evidence and auto-acks.
+                *c2.worker_mut() = w_before_ack;
+                assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                assert_eq!(c2.worker().unacknowledged_report(), None);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -6158,6 +6170,7 @@ pub(in crate::coordinator) mod coordinator {
                 succ_coord.worker_mut().reports.push_back(succ_report.clone());
                 assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
+                let empty_reports = BTreeMap::new();
                 let check_dup = |ctxs: &ContextStore<String>,
                                  meta: &BTreeMap<_, _>,
                                  report: &WorkerReport<String>| {
@@ -6166,6 +6179,7 @@ pub(in crate::coordinator) mod coordinator {
                         &catalog,
                         ctxs,
                         meta,
+                        &empty_reports,
                         false,
                         report,
                     )
@@ -6216,18 +6230,19 @@ pub(in crate::coordinator) mod coordinator {
         #[test]
         fn deduplicates_validation_rejected_and_failed_reports_across_metadata_branches() {
             let checked = (|| -> Option<()> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let other_tag = GuardTag::const_new::<2>();
-                let j1 = JobId::const_new::<1>();
-                let j2 = JobId::const_new::<2>();
+                let (wf, tag, other_tag, j1, j2) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    GuardTag::const_new::<2>(),
+                    JobId::const_new::<1>(),
+                    JobId::const_new::<2>(),
+                );
                 let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
-                let empty_meta = BTreeMap::new();
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
                 let missing_proposal = ExpansionProposal::PatternRef {
                     id: PatternId::try_new("missing-pattern".to_owned()).ok()?,
                     version: None,
                 };
-
                 let mut val_coord = Coordinator::new(
                     NoMetadataStore(InMemoryEventLogStore::new()),
                     catalog.clone(),
@@ -6241,15 +6256,16 @@ pub(in crate::coordinator) mod coordinator {
                         .start_session(SessionId::const_new::<94>(), wf, Context::empty(), tag)
                         .ok()?,
                 );
-                assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for _ in 0..2 {
+                    assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
                 val_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let succ = |job, outcome, delta, exp| WorkerReport::Succeeded {
+                let succ = |job, outcome, context_delta, expansion| WorkerReport::Succeeded {
                     job,
                     outcome,
-                    context_delta: delta,
-                    expansion: exp,
+                    context_delta,
+                    expansion,
                 };
                 let missing_exp_report = succ(j1, tag, Vec::new(), Some(missing_proposal.clone()));
                 val_coord.worker_mut().reports.push_back(missing_exp_report.clone());
@@ -6257,60 +6273,58 @@ pub(in crate::coordinator) mod coordinator {
 
                 let check_dup = |ctxs: &ContextStore<String>,
                                  meta: &BTreeMap<_, _>,
+                                 reports: &BTreeMap<_, _>,
                                  report: &WorkerReport<String>| {
                     crate::coordinator::is_unacknowledged_report_already_persisted(
                         &val_coord.persisted,
                         &catalog,
                         ctxs,
                         meta,
+                        reports,
                         false,
                         report,
                     )
                 };
-                let ctxs = val_coord.contexts();
-                let mem = &val_coord.persisted_report_metadata;
-                assert!(!check_dup(ctxs, &empty_meta, &succ(j2, tag, Vec::new(), None)));
-                assert!(!check_dup(ctxs, mem, &succ(j1, other_tag, Vec::new(), None)));
-                assert!(!check_dup(
-                    ctxs,
-                    mem,
-                    &succ(j1, other_tag, Vec::new(), Some(missing_proposal.clone())),
-                ));
-                assert!(!check_dup(
-                    ctxs,
-                    mem,
-                    &succ(j1, tag, vec!["other".to_owned()], Some(missing_proposal)),
-                ));
-                assert!(check_dup(ctxs, &empty_meta, &missing_exp_report));
-                assert!(check_dup(
-                    ctxs,
-                    &empty_meta,
-                    &succ(j1, tag, vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1], None),
-                ));
+                let (ctxs, mem, exact) = (
+                    val_coord.contexts(),
+                    &val_coord.persisted_report_metadata,
+                    &val_coord.persisted_reports,
+                );
+                let check_empty =
+                    |r: &WorkerReport<String>| check_dup(ctxs, &empty_meta, &empty_reports, r);
+                let failed = |job, reason| WorkerReport::Failed { job, reason };
+                for neg in [
+                    succ(j2, tag, Vec::new(), None),
+                    missing_exp_report.clone(),
+                    succ(j1, tag, vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1], None),
+                    succ(j1, tag, vec!["small".to_owned()], None),
+                    failed(j1, FailureKind::ValidationRejected),
+                    failed(j2, FailureKind::ValidationRejected),
+                    failed(j1, FailureKind::CapabilityError),
+                    WorkerReport::RetryEvidence {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<3>(),
+                        ),
+                    },
+                ] {
+                    assert!(!check_empty(&neg));
+                }
+                for neg_mem in [
+                    succ(j1, other_tag, Vec::new(), None),
+                    succ(j1, other_tag, Vec::new(), Some(missing_proposal.clone())),
+                    succ(j1, tag, vec!["other".to_owned()], Some(missing_proposal)),
+                    missing_exp_report.clone(),
+                ] {
+                    assert!(!check_dup(ctxs, mem, &empty_reports, &neg_mem));
+                }
+                assert!(check_dup(ctxs, mem, exact, &missing_exp_report));
+                assert!(!check_dup(ctxs, mem, exact, &failed(j1, FailureKind::ValidationRejected)));
                 assert!(!check_dup(
                     &ContextStore::<String>::new(),
                     &empty_meta,
+                    &empty_reports,
                     &succ(j1, tag, Vec::new(), None),
-                ));
-                assert!(!check_dup(
-                    ctxs,
-                    &empty_meta,
-                    &succ(j1, tag, vec!["small".to_owned()], None),
-                ));
-                let failed = |job, reason| WorkerReport::Failed { job, reason };
-                assert!(!check_dup(ctxs, mem, &failed(j1, FailureKind::ValidationRejected)));
-                assert!(!check_dup(
-                    ctxs,
-                    &empty_meta,
-                    &failed(j2, FailureKind::ValidationRejected)
-                ));
-                assert!(!check_dup(ctxs, &empty_meta, &failed(j1, FailureKind::CapabilityError)));
-                let retry_ev =
-                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
-                assert!(!check_dup(
-                    ctxs,
-                    &empty_meta,
-                    &WorkerReport::RetryEvidence { job: j1, evidence: retry_ev },
                 ));
                 Some(())
             })();
@@ -6320,13 +6334,14 @@ pub(in crate::coordinator) mod coordinator {
         #[test]
         fn deduplicates_cancelled_and_cancel_acknowledged_and_non_running_validation_failures() {
             let checked = (|| -> Option<()> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let j1 = JobId::const_new::<1>();
-                let j2 = JobId::const_new::<2>();
+                let (wf, tag, j1, j2) = (
+                    sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                    JobId::const_new::<1>(),
+                    JobId::const_new::<2>(),
+                );
                 let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
-                let empty_meta = BTreeMap::new();
-
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
                 let mut cancel_coord = make_coordinator(1);
                 drop(
                     cancel_coord
@@ -6338,24 +6353,23 @@ pub(in crate::coordinator) mod coordinator {
                         )
                         .ok()?,
                 );
-                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for _ in 0..2 {
+                    assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
                 cancel_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 let cancel_acc = cancel_coord.request_cancel(j1).ok()?;
                 let wrong_event = EventId::try_new(9, 99).ok()?;
-                cancel_coord.worker_mut().reports.push_back(
+                cancel_coord.worker_mut().reports.extend([
                     WorkerReport::CancelAcknowledgedWithToken {
                         job: j1,
                         cancel_event: cancel_acc.id(),
                     },
-                );
-                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                cancel_coord
-                    .worker_mut()
-                    .reports
-                    .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
-                assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled },
+                ]);
+                for _ in 0..2 {
+                    assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
 
                 let check_cancel = |req_tok: bool, report: &WorkerReport<String>| {
                     crate::coordinator::is_unacknowledged_report_already_persisted(
@@ -6363,60 +6377,80 @@ pub(in crate::coordinator) mod coordinator {
                         &catalog,
                         cancel_coord.contexts(),
                         &empty_meta,
+                        &empty_reports,
                         req_tok,
                         report,
                     )
                 };
-                assert!(!check_cancel(true, &WorkerReport::CancelAcknowledged { job: j1 }));
-                assert!(!check_cancel(false, &WorkerReport::CancelAcknowledged { job: j2 }));
-                assert!(!check_cancel(
-                    true,
-                    &WorkerReport::CancelAcknowledgedWithToken {
-                        job: j1,
-                        cancel_event: wrong_event,
-                    },
-                ));
-                assert!(!check_cancel(
-                    true,
-                    &WorkerReport::CancelAcknowledgedWithToken {
-                        job: j2,
-                        cancel_event: cancel_acc.id(),
-                    },
-                ));
-                assert!(check_cancel(
-                    false,
-                    &WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled },
-                ));
-                assert!(!check_cancel(
-                    false,
-                    &WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled },
-                ));
+                for (req_tok, report, expected) in [
+                    (true, WorkerReport::CancelAcknowledged { job: j1 }, false),
+                    (false, WorkerReport::CancelAcknowledged { job: j2 }, false),
+                    (
+                        true,
+                        WorkerReport::CancelAcknowledgedWithToken {
+                            job: j1,
+                            cancel_event: wrong_event,
+                        },
+                        false,
+                    ),
+                    (
+                        true,
+                        WorkerReport::CancelAcknowledgedWithToken {
+                            job: j2,
+                            cancel_event: cancel_acc.id(),
+                        },
+                        false,
+                    ),
+                    (false, WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled }, true),
+                    (
+                        false,
+                        WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled },
+                        false,
+                    ),
+                ] {
+                    assert_eq!(check_cancel(req_tok, &report), expected);
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
+        #[test]
+        fn ignores_succeeded_against_non_running_validation_rejected_failure() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let (empty_meta, empty_reports) = (BTreeMap::new(), BTreeMap::new());
                 let mut sub_fail = make_coordinator(1);
                 drop(
                     sub_fail
                         .start_session(SessionId::const_new::<96>(), wf, Context::empty(), tag)
                         .ok()?,
                 );
-                assert_eq!(sub_fail.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(sub_fail.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for _ in 0..2 {
+                    assert_eq!(sub_fail.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
                 sub_fail.worker_mut().reports.push_back(WorkerReport::Failed {
                     job: j1,
                     reason: FailureKind::ValidationRejected,
                 });
                 assert_eq!(sub_fail.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let ok_report = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                };
                 assert!(!crate::coordinator::is_unacknowledged_report_already_persisted(
                     &sub_fail.persisted,
                     &catalog,
                     sub_fail.contexts(),
                     &empty_meta,
+                    &empty_reports,
                     false,
-                    &WorkerReport::Succeeded {
-                        job: j1,
-                        outcome: tag,
-                        context_delta: Vec::new(),
-                        expansion: None,
-                    },
+                    &ok_report,
                 ));
                 Some(())
             })();
@@ -6488,17 +6522,194 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
                 let empty_meta = BTreeMap::new();
+                let empty_reports = BTreeMap::new();
                 assert!(!crate::coordinator::is_unacknowledged_report_already_persisted(
                     &coord.persisted,
                     &catalog,
                     coord.contexts(),
                     &empty_meta,
+                    &empty_reports,
                     true,
                     &WorkerReport::CancelAcknowledgedWithToken {
                         job: j3,
                         cancel_event: cancel_j3.id(),
                     },
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn sequenced_cursor_authority_deduplicates_validation_rejected_and_refuses_duplicate_seq2()
+        {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = crate::JobReportSeq::const_new::<1>();
+                let s2 = crate::JobReportSeq::const_new::<2>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                // 1. Sequenced worker persists Started(seq=1), then crash-recovers with duplicate
+                //    Started(seq=2): durable cursor is Next(2), so seq=2 MUST NOT auto-ack!
+                let mut c1 = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    c1.start_session(
+                        SessionId::const_new::<112>(),
+                        wf.clone(),
+                        Context::empty(),
+                        tag,
+                    )
+                    .ok()?,
+                );
+                assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    c1.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: s1,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                let mut w_dup_seq2 = crate::OrderedWorkerPort::new(DurableMockWorker::default());
+                w_dup_seq2
+                    .bind_session_with_context(c1.session_binding()?, &Context::empty())
+                    .ok()?;
+                w_dup_seq2.restore_job_cursor(j1, crate::JobReportCursor::Next(s2));
+                assert_eq!(
+                    w_dup_seq2.enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: s2,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    w_dup_seq2.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j1 })
+                );
+                let mut rec_dup = Coordinator::try_recover(
+                    c1.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    w_dup_seq2,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    c1.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(rec_dup.worker().unacknowledged_report_seq(), Some(s2));
+                assert_eq!(rec_dup.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                // 2. Sequenced worker persists ValidationRejected Succeeded(seq=2) and crashes
+                //    before ack: fresh recovery auto-acks via durable cursor authority (zero refusals).
+                let missing_succ = WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["bad".to_owned()],
+                    expansion: Some(ExpansionProposal::PatternRef {
+                        id: PatternId::try_new("missing/seq".to_owned()).ok()?,
+                        version: None,
+                    }),
+                };
+                assert_eq!(
+                    c1.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: s2,
+                        report: missing_succ.clone(),
+                    }),
+                    Ok(())
+                );
+                let mut w_before_ack = c1.worker().clone();
+                assert_eq!(w_before_ack.poll_durable_report(), Some(missing_succ));
+                assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+                let mut rec_val = Coordinator::try_recover(
+                    c1.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    w_before_ack,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    c1.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(rec_val.worker().unacknowledged_report(), None);
+                assert_eq!(rec_val.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                assert_eq!(rec_val.store().rejected_reasons(), &[]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn job_report_seq_max_persists_exhausted_cursor_across_fresh_recovery() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    crate::OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<113>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord
+                    .worker_mut()
+                    .restore_job_cursor(j1, crate::JobReportCursor::Next(crate::JobReportSeq::MAX));
+                assert_eq!(
+                    coord.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::MAX,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                let mut w_before_ack = coord.worker().clone();
+                assert_eq!(
+                    w_before_ack.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j1 })
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    coord.store().job_report_cursors().get(&j1),
+                    Some(&crate::JobReportCursor::Exhausted)
+                );
+
+                // Fresh recovery restores Exhausted cursor, retires unacked MAX report, and rejects further enqueues.
+                let mut rec = Coordinator::try_recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    w_before_ack,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(rec.worker().unacknowledged_report(), None);
+                assert_eq!(
+                    rec.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
+                        seq: crate::JobReportSeq::MAX,
+                        report: WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut },
+                    }),
+                    Err(crate::ReportOrderError::SequenceExhausted { job: j1 })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -9882,6 +10093,7 @@ pub(in crate::coordinator) mod coordinator {
                     worker_was_bound: false,
                     worker_replaced_fresh: false,
                     persisted_report_metadata: BTreeMap::new(),
+                    persisted_reports: BTreeMap::new(),
                 };
                 drop(
                     coord
