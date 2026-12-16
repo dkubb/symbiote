@@ -13,10 +13,9 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
-    ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore, StoreError,
+    ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore, ProducerDescriptor,
+    ProducerDescriptorLookup, StoreError,
 };
-#[cfg(feature = "file-store")]
-use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup};
 use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy, verify_ranked_prefix};
 
 use crate::rng::{SimRng, SimSeed};
@@ -776,7 +775,6 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
     Ok(resolved)
 }
 
-#[cfg(feature = "file-store")]
 fn verify_referenced_artifact<A: ArtifactStore>(
     job: JobId,
     label: &'static str,
@@ -802,13 +800,26 @@ fn verify_referenced_artifact<A: ArtifactStore>(
     }
 }
 
-#[cfg(feature = "file-store")]
+fn load_producer_descriptor<A: ArtifactStore>(
+    artifacts: &A,
+    digest: &ArtifactDigest,
+) -> ProducerDescriptorLookup {
+    #[cfg(feature = "file-store")]
+    {
+        ProducerDescriptor::load_from(artifacts, digest)
+    }
+    #[cfg(not(feature = "file-store"))]
+    {
+        ProducerDescriptor::load_canonical_from(artifacts, digest)
+    }
+}
+
 fn verify_producer_artifact<A: ArtifactStore>(
     job: JobId,
     digest: &ArtifactDigest,
     artifacts: &A,
 ) -> Result<(), OracleError> {
-    match ProducerDescriptor::load_from(artifacts, digest) {
+    match load_producer_descriptor(artifacts, digest) {
         ProducerDescriptorLookup::Available(descriptor) => {
             if descriptor.content_digest().ok().as_ref() != Some(digest) {
                 return Err(OracleError::ProducerProvenanceMismatch {
@@ -836,35 +847,6 @@ fn verify_producer_artifact<A: ArtifactStore>(
         ProducerDescriptorLookup::InvalidPayload(detail) => {
             Err(OracleError::ProducerProvenanceMismatch { job, detail })
         }
-    }
-}
-
-#[cfg(not(feature = "file-store"))]
-fn verify_producer_artifact<A: ArtifactStore>(
-    job: JobId,
-    digest: &ArtifactDigest,
-    artifacts: &A,
-) -> Result<(), OracleError> {
-    match artifacts.get(digest) {
-        ArtifactLookup::Available(bytes) => {
-            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
-                return Err(OracleError::ProducerProvenanceMismatch {
-                    job,
-                    detail: format!("artifact bytes failed digest check for {digest}"),
-                });
-            }
-            if !(bytes.starts_with(b"{") && bytes.ends_with(b"}")) {
-                return Err(OracleError::ProducerProvenanceMismatch {
-                    job,
-                    detail: format!("artifact {digest} is not a JSON object"),
-                });
-            }
-            Ok(())
-        }
-        ArtifactLookup::Unavailable(status) => Err(OracleError::ProducerProvenanceMismatch {
-            job,
-            detail: format!("artifact {digest} unavailable: {status}"),
-        }),
     }
 }
 

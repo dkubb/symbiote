@@ -2779,10 +2779,12 @@ mod verify_producer_provenance {
                 Err(OracleError::ProducerProvenanceMismatch { job: j, .. }) if j == job
             ));
 
-            #[cfg(feature = "file-store")]
             {
                 let symbiote_runtime::ProducerDescriptorLookup::Available(desc) =
-                    symbiote_runtime::ProducerDescriptor::load_from(coord.artifacts(), &digest)
+                    symbiote_runtime::ProducerDescriptor::load_canonical_from(
+                        coord.artifacts(),
+                        &digest,
+                    )
                 else {
                     return None;
                 };
@@ -2939,10 +2941,8 @@ mod verify_producer_provenance {
         assert_eq!(checked, Some(()));
     }
 
-    #[cfg(feature = "file-store")]
     struct MapArtifactStore(std::collections::BTreeMap<symbiote_kernel::ArtifactDigest, Vec<u8>>);
 
-    #[cfg(feature = "file-store")]
     impl symbiote_runtime::ArtifactStore for MapArtifactStore {
         fn put(
             &mut self,
@@ -2964,7 +2964,110 @@ mod verify_producer_provenance {
         }
     }
 
-    #[cfg(feature = "file-store")]
+    #[test]
+    fn verifies_checked_in_historical_v0_v1_and_v2_producer_descriptor_fixtures() {
+        use std::collections::BTreeMap;
+
+        use symbiote_kernel::{ArtifactDigest, Command};
+        use symbiote_runtime::ArtifactStore;
+
+        const PRODUCER_V0: &[u8] =
+            include_bytes!("../../../symbiote-runtime/tests/fixtures/producer_descriptor_v0.json");
+        const PRODUCER_V1: &[u8] =
+            include_bytes!("../../../symbiote-runtime/tests/fixtures/producer_descriptor_v1.json");
+        const PRODUCER_V2: &[u8] =
+            include_bytes!("../../../symbiote-runtime/tests/fixtures/producer_descriptor_v2.json");
+
+        struct FixtureCase {
+            descriptor_bytes: &'static [u8],
+            referenced_blobs: &'static [&'static [u8]],
+            expected_hex: Option<&'static str>,
+        }
+
+        let checked = (|| -> Option<()> {
+            let cases = [
+                FixtureCase {
+                    descriptor_bytes: PRODUCER_V0,
+                    referenced_blobs: &[b"foobar"],
+                    expected_hex: None,
+                },
+                FixtureCase {
+                    descriptor_bytes: PRODUCER_V1,
+                    referenced_blobs: &[b"foobar"],
+                    expected_hex: Some("f6fa19a3b350370ba375daaf2cb5df76"),
+                },
+                FixtureCase {
+                    descriptor_bytes: PRODUCER_V2,
+                    referenced_blobs: &[b"standing-policy-v2", b"rendered-prompt-v2"],
+                    expected_hex: Some("aed22a07af77b99de1a27b8ccfa72a48"),
+                },
+            ];
+
+            for FixtureCase { descriptor_bytes, referenced_blobs, expected_hex } in cases {
+                let mut store = MapArtifactStore(BTreeMap::new());
+                for blob in referenced_blobs {
+                    drop(store.put(blob).ok()?);
+                }
+                let digest = store.put(descriptor_bytes).ok()?;
+                if let Some(hex) = expected_hex {
+                    assert_eq!(digest.as_str(), hex);
+                }
+
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let state = apply_seq(vec![
+                    (
+                        1,
+                        1,
+                        Command::StartSession {
+                            session: SessionId::const_new::<42>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        1,
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        1,
+                        3,
+                        Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: Some(digest),
+                        },
+                    ),
+                ])?;
+
+                assert_eq!(verify_producer_provenance(&state.view(), &store), Ok(1));
+
+                // Brace-delimited non-descriptor JSON fails closed with or without file-store.
+                let empty_obj = b"{}".to_vec();
+                let empty_digest = ArtifactDigest::from_bytes(&empty_obj).ok()?;
+                let mut empty_store = MapArtifactStore(BTreeMap::new());
+                drop(empty_store.0.insert(empty_digest.clone(), empty_obj));
+                assert!(matches!(
+                    super::super::verify_producer_artifact(
+                        JobId::const_new::<1>(),
+                        &empty_digest,
+                        &empty_store
+                    ),
+                    Err(OracleError::ProducerProvenanceMismatch { .. })
+                ));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn negative_controls_cover_artifact_integrity_and_descriptor_decode_failures() {
         use std::collections::BTreeMap;
@@ -3004,7 +3107,9 @@ mod verify_producer_provenance {
                 assert!(matches!(
                     super::super::verify_producer_artifact(job, &non_canon_digest, &wrong_canon),
                     Err(OracleError::ProducerProvenanceMismatch { job: j, ref detail })
-                        if j == job && detail.contains("canonical digest")
+                        if j == job
+                            && (detail.contains("canonical digest")
+                                || detail.contains("JSON object"))
                 ));
             }
             if let Ok(alt_digest) = alt_desc.content_digest() {
