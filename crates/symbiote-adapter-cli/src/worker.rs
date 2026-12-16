@@ -530,29 +530,25 @@ fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
 
 #[derive(Debug, Default)]
 struct FailureDiagnosticCache {
-    entries: BTreeMap<JobId, CliFailureDiagnostic>,
-    order: VecDeque<JobId>,
+    entries: VecDeque<(JobId, CliFailureDiagnostic)>,
 }
 
 impl FailureDiagnosticCache {
     const fn new() -> Self {
-        Self { entries: BTreeMap::new(), order: VecDeque::new() }
+        Self { entries: VecDeque::new() }
     }
 
     fn get(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
-        self.entries.get(&job)
+        self.entries.iter().find_map(|(id, diagnostic)| (*id == job).then_some(diagnostic))
     }
 
     fn record(&mut self, job: JobId, diagnostic: CliFailureDiagnostic) {
-        if self.entries.contains_key(&job) {
-            self.order.retain(|existing| *existing != job);
-        } else if self.entries.len() >= MAX_RETAINED_FAILURE_DIAGNOSTICS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            drop(self.entries.remove(&oldest));
+        if let Some(pos) = self.entries.iter().position(|(id, _)| *id == job) {
+            drop(self.entries.remove(pos));
+        } else if self.entries.len() >= MAX_RETAINED_FAILURE_DIAGNOSTICS {
+            drop(self.entries.pop_front());
         }
-        self.order.push_back(job);
-        drop(self.entries.insert(job, diagnostic));
+        self.entries.push_back((job, diagnostic));
     }
 }
 
