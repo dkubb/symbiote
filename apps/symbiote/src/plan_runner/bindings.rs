@@ -225,7 +225,14 @@ pub(super) struct SerializedPlanBindings {
 
 impl SerializedPlanBindings {
     pub(super) fn try_encode(bindings: &PersistedPlanBindings) -> Result<Self, AppError> {
-        let bytes = serde_json::to_vec(bindings).map_err(|err| AppError::InvalidConfig {
+        Self::try_encode_with(bindings, serde_json::to_vec)
+    }
+
+    pub(super) fn try_encode_with(
+        bindings: &PersistedPlanBindings,
+        encode: fn(&PersistedPlanBindings) -> serde_json::Result<Vec<u8>>,
+    ) -> Result<Self, AppError> {
+        let bytes = encode(bindings).map_err(|err| AppError::InvalidConfig {
             field: "plan_bindings",
             detail: format!("failed to serialize plan bindings: {err}"),
         })?;
@@ -579,7 +586,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
     before_publish: Box<dyn FnOnce(&Path) + '_>,
     write_and_sync: Box<dyn FnOnce(&mut File, &[u8]) -> io::Result<()> + '_>,
     sync_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+    mut remove: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<PublishedPlanBindings, AppError> {
     dir_anchor.ensure_matches(state_dir)?;
     let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +594,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
     let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let (mut tmp_file, tmp_identity) =
-        create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut |p| remove(p))?;
+        create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut remove)?;
     let write_res = write_and_sync(&mut tmp_file, encoded.as_bytes());
     #[cfg(not(unix))]
     drop(tmp_file);
@@ -802,11 +809,32 @@ pub(super) fn decode_plan_bindings_bytes(
     })
 }
 
+pub(super) fn read_bounded_plan_bindings(
+    reader: &mut dyn io::Read,
+    path: &Path,
+) -> Result<Vec<u8>, AppError> {
+    let limit = u64::try_from(MAX_PLAN_BINDINGS_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = reader.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
+        operation: "read plan bindings file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "`{PLAN_BINDINGS_FILE_NAME}` exceeds maximum {MAX_PLAN_BINDINGS_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
 fn load_plan_bindings_optional(
     state_dir: &Path,
 ) -> Result<Option<PersistedPlanBindings>, AppError> {
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
-    let file = match open_readonly_regular_file(&path) {
+    let mut file = match open_readonly_regular_file(&path) {
         Ok(file) => file,
         Err(OpenReadOnlyRegularError::NotFound) => return Ok(None),
         Err(OpenReadOnlyRegularError::NonRegular) => {
@@ -822,20 +850,7 @@ fn load_plan_bindings_optional(
             });
         }
     };
-    let limit = u64::try_from(MAX_PLAN_BINDINGS_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    let _ = file.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
-        operation: "read plan bindings file",
-        detail: format!("`{}`: {err}", path.display()),
-    })?;
-    if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "`{PLAN_BINDINGS_FILE_NAME}` exceeds maximum {MAX_PLAN_BINDINGS_BYTES} bytes"
-            ),
-        });
-    }
+    let bytes = read_bounded_plan_bindings(&mut file, &path)?;
     decode_plan_bindings_bytes(&bytes, &path).map(Some)
 }
 
