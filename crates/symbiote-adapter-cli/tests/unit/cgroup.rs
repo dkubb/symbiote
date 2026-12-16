@@ -413,40 +413,32 @@ mod cgroup_v2_error {
     }
 }
 
-mod os_cgroup_v2_fs {
-    use super::*;
-
-    mod new {
-        use super::*;
-
-        #[test]
-        fn performs_real_temp_dir_lifecycle_without_unsafe() {
-            let fs = OsCgroupV2Fs::new();
-            assert_eq!(fs, OsCgroupV2Fs::new());
-            let Some(temp) = TempCgroupDir::new() else {
-                return;
-            };
-            let leaf = temp.path().join("leaf-os");
-            assert!(fs.create_leaf_dir(&leaf).is_ok());
-            assert!(!fs.control_file_exists(&leaf, CgroupControlFile::Procs));
-            assert!(!fs.control_file_exists(&leaf, CgroupControlFile::Kill));
-            assert!(fs.write_control_file(&leaf, CgroupControlFile::Procs, b"123\n").is_ok());
-            assert!(fs.write_control_file(&leaf, CgroupControlFile::Kill, b"1\n").is_ok());
-            assert!(fs.control_file_exists(&leaf, CgroupControlFile::Procs));
-            assert!(fs.control_file_exists(&leaf, CgroupControlFile::Kill));
-            assert_eq!(
-                fs.read_control_file(&leaf, CgroupControlFile::Procs).ok().as_deref(),
-                Some("123\n")
-            );
-            drop(std::fs::remove_file(leaf.join("cgroup.procs")));
-            drop(std::fs::remove_file(leaf.join("cgroup.kill")));
-            assert!(fs.remove_leaf_dir(&leaf).is_ok());
-        }
-    }
-}
-
 mod is_delegated_cgroup_v2_root_ready {
     use super::*;
+
+    #[test]
+    fn performs_real_temp_dir_lifecycle_without_unsafe() {
+        let fs = OsCgroupV2Fs::new();
+        assert_eq!(fs, OsCgroupV2Fs::new());
+        let Some(temp) = TempCgroupDir::new() else {
+            return;
+        };
+        let leaf = temp.path().join("leaf-os");
+        assert!(fs.create_leaf_dir(&leaf).is_ok());
+        assert!(!fs.control_file_exists(&leaf, CgroupControlFile::Procs));
+        assert!(!fs.control_file_exists(&leaf, CgroupControlFile::Kill));
+        assert!(fs.write_control_file(&leaf, CgroupControlFile::Procs, b"123\n").is_ok());
+        assert!(fs.write_control_file(&leaf, CgroupControlFile::Kill, b"1\n").is_ok());
+        assert!(fs.control_file_exists(&leaf, CgroupControlFile::Procs));
+        assert!(fs.control_file_exists(&leaf, CgroupControlFile::Kill));
+        assert_eq!(
+            fs.read_control_file(&leaf, CgroupControlFile::Procs).ok().as_deref(),
+            Some("123\n")
+        );
+        drop(std::fs::remove_file(leaf.join("cgroup.procs")));
+        drop(std::fs::remove_file(leaf.join("cgroup.kill")));
+        assert!(fs.remove_leaf_dir(&leaf).is_ok());
+    }
 
     #[test]
     fn requires_both_procs_and_kill_control_files() {
