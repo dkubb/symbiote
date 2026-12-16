@@ -213,11 +213,10 @@ impl From<AppError> for LockedOpenError {
     }
 }
 
-pub(super) fn validate_resume_snapshot_and_plan(
+pub(super) fn validate_resume_event_snapshot(
     state_dir: &StateDirPath,
-    canonical_dir: &Path,
+    dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
-    contexts: &ContextStore<String>,
     compiled: &CompiledPlan,
     expected_bindings: &PersistedPlanBindings,
 ) -> Result<(), AppError> {
@@ -236,7 +235,24 @@ pub(super) fn validate_resume_snapshot_and_plan(
             return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
         }
     }
-    verify_resumed_plan(canonical_dir, state.view(), compiled, expected_bindings)?;
+    verify_resumed_plan(dir, state.view(), compiled, expected_bindings)
+}
+
+pub(super) fn validate_resume_snapshot_and_plan(
+    state_dir: &StateDirPath,
+    canonical_dir: &Path,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &ContextStore<String>,
+    compiled: &CompiledPlan,
+    expected_bindings: &PersistedPlanBindings,
+) -> Result<(), AppError> {
+    validate_resume_event_snapshot(
+        state_dir,
+        canonical_dir,
+        snapshot,
+        compiled,
+        expected_bindings,
+    )?;
     verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
     drop(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)

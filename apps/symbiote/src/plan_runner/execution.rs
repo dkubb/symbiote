@@ -299,18 +299,17 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coor
     A,
 >;
 
-pub(super) fn finish_budget_stop<S, C, SP, Clk, A, O>(
+pub(super) fn finish_budget_stop<S, C, SP, Clk, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
-    progress: &mut O,
+    progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
 where
     S: EventLogStore,
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
-    O: FnMut(&str),
 {
     use symbiote_runtime::WorkerPort as _;
 
@@ -347,15 +346,14 @@ where
     }
 }
 
-pub(super) fn emit_progressed_fact<SP, Clk, O>(
+pub(super) fn emit_progressed_fact<SP, Clk>(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
     worker: &ConcurrentCliWorkerPort<SP, Clk>,
-    progress: &mut O,
+    progress: &mut dyn FnMut(&str),
 ) where
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
-    O: FnMut(&str),
 {
     let failure_diagnostic = match accepted.payload() {
         Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
@@ -364,14 +362,11 @@ pub(super) fn emit_progressed_fact<SP, Clk, O>(
     progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
 }
 
-pub(super) fn check_normal_in_doubt_halt<O>(
+pub(super) fn check_normal_in_doubt_halt(
     view: symbiote_kernel::ExecutionView<'_>,
     compiled: &CompiledPlan,
-    progress: &mut O,
-) -> Result<(), AppError>
-where
-    O: FnMut(&str),
-{
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), AppError> {
     let admitted = classify_admitted_jobs(view, compiled);
     if admitted.synthetic_in_doubt.is_none()
         && admitted.in_flight_jobs.is_empty()
@@ -384,11 +379,70 @@ where
     Ok(())
 }
 
-pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A, P, O>(
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "internal helper handles non-generic tick outcome transitions without extra declarations"
+)]
+pub(super) fn apply_tick_outcome(
+    outcome: TickOutcome,
+    view: symbiote_kernel::ExecutionView<'_>,
+    params: &PlanLoopParams<'_>,
+    mode: LoopMode,
+    counts: &mut LoopProgress,
+    consecutive_blocked: &mut usize,
+    emit_progressed: &mut dyn FnMut(&Accepted<Fact>, &mut dyn FnMut(&str)),
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&str),
+) -> Result<Option<Result<Vec<symbiote_kernel::KernelToken>, BudgetTrigger>>, AppError> {
+    let blocked_limit = params.max_blocked_polls.as_usize();
+    let poll_duration = Duration::from_millis(params.poll_ms.as_u64());
+    match outcome {
+        TickOutcome::Progressed(accepted) => {
+            counts.ticks += 1;
+            *consecutive_blocked = 0;
+            emit_progressed(&accepted, progress);
+            Ok(None)
+        }
+        TickOutcome::ReportRefused { id, reason } => {
+            counts.ticks += 1;
+            *consecutive_blocked = 0;
+            progress(&format_report_refused_ndjson(id, &reason));
+            Ok(None)
+        }
+        TickOutcome::Blocked(_) => {
+            if matches!(mode, LoopMode::Normal) {
+                check_normal_in_doubt_halt(view, params.compiled, progress)?;
+            }
+            *consecutive_blocked += 1;
+            counts.blocked_polls = counts.blocked_polls.saturating_add(1);
+            if *consecutive_blocked >= blocked_limit {
+                let trigger = match mode {
+                    LoopMode::Normal => BudgetTrigger::BlockedPoll(params.max_blocked_polls),
+                    LoopMode::Draining(trigger) => trigger,
+                };
+                return Ok(Some(Err(trigger)));
+            }
+            sleep(poll_duration);
+            Ok(None)
+        }
+        TickOutcome::Completed(exit_tokens) => Ok(Some(Ok(exit_tokens))),
+        TickOutcome::Stuck(_) => {
+            progress(&format_halted_ndjson(HaltKind::Stuck));
+            Err(AppError::SessionHalted(HaltKind::Stuck))
+        }
+        TickOutcome::Idle => {
+            progress(&format_halted_ndjson(HaltKind::Idle));
+            Err(AppError::SessionHalted(HaltKind::Idle))
+        }
+    }
+}
+
+pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
     params: &PlanLoopParams<'_>,
-    sleep: &mut P,
-    progress: &mut O,
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
 where
     S: EventLogStore,
@@ -396,12 +450,8 @@ where
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
     A: ArtifactStore,
-    P: FnMut(Duration),
-    O: FnMut(&str),
 {
     let tick_limit = params.max_ticks.as_usize();
-    let blocked_limit = params.max_blocked_polls.as_usize();
-    let poll_duration = Duration::from_millis(params.poll_ms.as_u64());
     let persistence = StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref());
     let mut mode = LoopMode::Normal;
     let mut counts = LoopProgress::default();
@@ -436,33 +486,25 @@ where
 
         let tick_mode =
             if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
-        match coord.tick_with_mode(tick_mode)? {
-            TickOutcome::Progressed(accepted) => {
-                counts.ticks += 1;
-                consecutive_blocked = 0;
-                emit_progressed_fact(&accepted, params.compiled, coord.worker(), progress);
+        let outcome = coord.tick_with_mode(tick_mode)?;
+        match apply_tick_outcome(
+            outcome,
+            coord.view(),
+            params,
+            mode,
+            &mut counts,
+            &mut consecutive_blocked,
+            &mut |accepted, progress_out| {
+                emit_progressed_fact(accepted, params.compiled, coord.worker(), progress_out);
+            },
+            sleep,
+            progress,
+        )? {
+            None => {}
+            Some(Err(trigger)) => {
+                return finish_budget_stop(coord, params, trigger, counts, progress);
             }
-            TickOutcome::ReportRefused { id, reason } => {
-                counts.ticks += 1;
-                consecutive_blocked = 0;
-                progress(&format_report_refused_ndjson(id, &reason));
-            }
-            TickOutcome::Blocked(_) => {
-                if matches!(mode, LoopMode::Normal) {
-                    check_normal_in_doubt_halt(coord.view(), params.compiled, progress)?;
-                }
-                consecutive_blocked += 1;
-                counts.blocked_polls = counts.blocked_polls.saturating_add(1);
-                if consecutive_blocked >= blocked_limit {
-                    let trigger = match mode {
-                        LoopMode::Normal => BudgetTrigger::BlockedPoll(params.max_blocked_polls),
-                        LoopMode::Draining(trigger) => trigger,
-                    };
-                    return finish_budget_stop(coord, params, trigger, counts, progress);
-                }
-                sleep(poll_duration);
-            }
-            TickOutcome::Completed(exit_tokens) => {
+            Some(Ok(exit_tokens)) => {
                 return finalize_plan_summary(
                     params,
                     coord,
@@ -472,52 +514,33 @@ where
                     progress,
                 );
             }
-            TickOutcome::Stuck(_) => {
-                progress(&format_halted_ndjson(HaltKind::Stuck));
-                return Err(AppError::SessionHalted(HaltKind::Stuck));
-            }
-            TickOutcome::Idle => {
-                progress(&format_halted_ndjson(HaltKind::Idle));
-                return Err(AppError::SessionHalted(HaltKind::Idle));
-            }
         }
     }
 }
 
-pub(super) fn finalize_plan_summary<S, C, W, A, O>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper consolidates non-generic plan run summary construction"
+)]
+fn build_plan_run_summary(
     params: &PlanLoopParams<'_>,
-    coord: &Coordinator<
-        String,
-        S,
-        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        W,
-        DeterministicEnv,
-        CausalFifoRanker,
-        C,
-        A,
-    >,
+    view: symbiote_kernel::ExecutionView<'_>,
+    contexts: &ContextStore<String>,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
     progress_ticks: usize,
     total_blocked_polls: u64,
     exit_tokens: &[symbiote_kernel::KernelToken],
-    progress: &mut O,
-) -> Result<PlanRunSummary, AppError>
-where
-    S: EventLogStore,
-    O: FnMut(&str),
-{
-    let view = coord.view();
+    progress: &mut dyn FnMut(&str),
+) -> Result<PlanRunSummary, AppError> {
     let session_id = view.session_id().unwrap_or(SessionId::const_new::<1>());
-    let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
     let splices_admitted = snapshot
         .accepted
         .iter()
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
 
-    let final_context = derive_final_context(coord.contexts(), exit_tokens)?;
-    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
-        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
-    })?;
+    let final_context = derive_final_context(contexts, exit_tokens)?;
+    let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
     let ticks = checked_event_count("ticks", progress_ticks)?;
     let blocked_polls = BlockedPollCount::saturating_new(total_blocked_polls);
     let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
@@ -552,6 +575,39 @@ where
     })
 }
 
+pub(super) fn finalize_plan_summary<S, C, W, A>(
+    params: &PlanLoopParams<'_>,
+    coord: &Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+        A,
+    >,
+    progress_ticks: usize,
+    total_blocked_polls: u64,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    progress: &mut dyn FnMut(&str),
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+{
+    let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
+    build_plan_run_summary(
+        params,
+        coord.view(),
+        coord.contexts(),
+        &snapshot,
+        progress_ticks,
+        total_blocked_polls,
+        exit_tokens,
+        progress,
+    )
+}
+
 pub(super) fn initial_plan_context(options: &RunPlanOptions) -> Result<Context<String>, AppError> {
     checked_context(vec![format!(
         "plan:{} filter:{}",
@@ -576,16 +632,11 @@ pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::Pat
     }
 }
 
-pub(super) fn execute_fresh_in_memory<
-    S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
-    P: FnMut(Duration),
-    O: FnMut(&str),
->(
+pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
-    sleep: &mut P,
-    progress: &mut O,
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let initial_context = initial_plan_context(params.options)?;
     let mut coord = Coordinator::with_context_sink(

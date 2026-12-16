@@ -65,7 +65,10 @@ impl<S, Clk> PinnedWorktreeSpawner<S, Clk> {
     }
 }
 
-pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
+pub(super) fn verify_pinned_working_dir_with(
+    spec: &CommandSpec,
+    canonicalize_fn: &mut dyn FnMut(&Path) -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), ProcessError> {
     if let Some(dir) = spec.working_dir.as_ref() {
         let expected = Path::new(dir.as_str());
         if !expected.is_dir() {
@@ -77,7 +80,7 @@ pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), Proces
                 ),
             });
         }
-        let actual = fs::canonicalize(expected).map_err(|err| ProcessError::SpawnFailed {
+        let actual = canonicalize_fn(expected).map_err(|err| ProcessError::SpawnFailed {
             program: spec.program.as_str().to_owned(),
             detail: format!(
                 "failed to re-canonicalize pinned working directory `{}` at dispatch: {err}",
@@ -98,6 +101,58 @@ pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), Proces
     Ok(())
 }
 
+pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
+    verify_pinned_working_dir_with(spec, &mut |p| fs::canonicalize(p))
+}
+
+fn verify_and_deduct_budget_dyn(
+    clock: &dyn symbiote_runtime::ClockPort,
+    ceiling: Option<CliTimeoutSecs>,
+    spec: &CommandSpec,
+    timeout: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
+    let limit = shortest_pinned_limit(timeout, ceiling, budget_ms);
+    if let Some((limit_secs, 0)) = limit {
+        return Err(ProcessError::TimedOut { timeout: limit_secs });
+    }
+    let started_at = clock.now();
+    verify_pinned_working_dir(spec)?;
+    match limit {
+        Some((limit_secs, limit_ms)) => {
+            let elapsed_ms = clock.now().saturating_duration_since(started_at);
+            let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
+            if remaining_ms == 0 {
+                return Err(ProcessError::TimedOut { timeout: limit_secs });
+            }
+            Ok(Some((limit_secs, remaining_ms)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn verify_and_deduct_required_budget_dyn(
+    clock: &dyn symbiote_runtime::ClockPort,
+    ceiling: Option<CliTimeoutSecs>,
+    spec: &CommandSpec,
+    timeout: CliTimeoutSecs,
+    budget_ms: Option<u64>,
+) -> Result<(CliTimeoutSecs, u64), ProcessError> {
+    let limit_secs = ceiling.map_or(timeout, |cap| timeout.min(cap));
+    let limit_ms = budget_ms.map_or(limit_secs.as_millis(), |ms| limit_secs.as_millis().min(ms));
+    if limit_ms == 0 {
+        return Err(ProcessError::TimedOut { timeout: limit_secs });
+    }
+    let started_at = clock.now();
+    verify_pinned_working_dir(spec)?;
+    let elapsed_ms = clock.now().saturating_duration_since(started_at);
+    let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
+    if remaining_ms == 0 {
+        return Err(ProcessError::TimedOut { timeout: limit_secs });
+    }
+    Ok((limit_secs, remaining_ms))
+}
+
 impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<S, Clk> {
     fn verify_and_deduct_budget(
         &self,
@@ -105,23 +160,13 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
-        let limit = shortest_pinned_limit(timeout, self.inner.max_timeout(), budget_ms);
-        if let Some((limit_secs, 0)) = limit {
-            return Err(ProcessError::TimedOut { timeout: limit_secs });
-        }
-        let started_at = self.clock.now();
-        verify_pinned_working_dir(spec)?;
-        match limit {
-            Some((limit_secs, limit_ms)) => {
-                let elapsed_ms = self.clock.now().saturating_duration_since(started_at);
-                let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
-                if remaining_ms == 0 {
-                    return Err(ProcessError::TimedOut { timeout: limit_secs });
-                }
-                Ok(Some((limit_secs, remaining_ms)))
-            }
-            None => Ok(None),
-        }
+        verify_and_deduct_budget_dyn(
+            &self.clock,
+            self.inner.max_timeout(),
+            spec,
+            timeout,
+            budget_ms,
+        )
     }
 }
 
@@ -146,10 +191,14 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        match self.verify_and_deduct_budget(spec, Some(timeout), None)? {
-            Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
-            None => self.inner.spawn_with_timeout(spec, timeout),
-        }
+        let (limit, remaining_ms) = verify_and_deduct_required_budget_dyn(
+            &self.clock,
+            self.inner.max_timeout(),
+            spec,
+            timeout,
+            None,
+        )?;
+        self.inner.spawn_with_budget(spec, limit, remaining_ms)
     }
 
     fn spawn_with_budget(
@@ -158,10 +207,14 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        match self.verify_and_deduct_budget(spec, Some(timeout), Some(budget_ms))? {
-            Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
-            None => self.inner.spawn_with_budget(spec, timeout, budget_ms),
-        }
+        let (limit, remaining_ms) = verify_and_deduct_required_budget_dyn(
+            &self.clock,
+            self.inner.max_timeout(),
+            spec,
+            timeout,
+            Some(budget_ms),
+        )?;
+        self.inner.spawn_with_budget(spec, limit, remaining_ms)
     }
 
     fn spawn_with_stop_handle(
@@ -170,15 +223,16 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let deducted = self
-            .verify_and_deduct_budget(spec, timeout, budget_ms)
-            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?;
-        match deducted {
-            Some((limit, remaining_ms)) => {
-                self.inner.spawn_with_stop_handle(spec, Some(limit), Some(remaining_ms))
-            }
-            None => self.inner.spawn_with_stop_handle(spec, None, None),
-        }
+        let (limit, remaining_ms) = verify_and_deduct_budget_dyn(
+            &self.clock,
+            self.inner.max_timeout(),
+            spec,
+            timeout,
+            budget_ms,
+        )
+        .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
+        .unzip();
+        self.inner.spawn_with_stop_handle(spec, limit, remaining_ms)
     }
 
     fn spawn_with_env_policy(
@@ -188,30 +242,44 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let deducted = self
-            .verify_and_deduct_budget(spec, timeout, budget_ms)
-            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?;
-        match deducted {
-            Some((limit, remaining_ms)) => {
-                self.inner.spawn_with_env_policy(spec, env_policy, Some(limit), Some(remaining_ms))
-            }
-            None => self.inner.spawn_with_env_policy(spec, env_policy, None, None),
-        }
+        let (limit, remaining_ms) = verify_and_deduct_budget_dyn(
+            &self.clock,
+            self.inner.max_timeout(),
+            spec,
+            timeout,
+            budget_ms,
+        )
+        .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
+        .unzip();
+        self.inner.spawn_with_env_policy(spec, env_policy, limit, remaining_ms)
     }
 }
 
-pub(super) fn fallback_plan_working_dir(
+pub(super) fn path_to_utf8_str<'a>(
+    field: &'static str,
+    label: &'static str,
+    path: &'a Path,
+) -> Result<&'a str, AppError> {
+    path.to_str().ok_or_else(|| AppError::InvalidConfig {
+        field,
+        detail: format!("{label} is not valid UTF-8"),
+    })
+}
+
+pub(super) fn fallback_plan_working_dir_with(
     plan_path: &PlanPath,
     mode: ExecutionMode,
+    canonicalize_fn: &mut dyn FnMut(&Path) -> std::io::Result<std::path::PathBuf>,
+    absolute_fn: &mut dyn FnMut(&Path) -> std::io::Result<std::path::PathBuf>,
 ) -> Result<WorkingDir, AppError> {
     let parent = Path::new(plan_path.as_str())
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let resolved = match fs::canonicalize(parent) {
+    let resolved = match canonicalize_fn(parent) {
         Ok(canonical) => canonical,
         Err(err) if mode == ExecutionMode::DryRun => {
-            std::path::absolute(parent).map_err(|abs_err| AppError::InvalidConfig {
+            absolute_fn(parent).map_err(|abs_err| AppError::InvalidConfig {
                 field: "plan_path",
                 detail: format!(
                     "failed to resolve plan parent directory `{}`: {abs_err} ({err})",
@@ -229,17 +297,24 @@ pub(super) fn fallback_plan_working_dir(
             });
         }
     };
-    let raw = resolved.to_str().ok_or_else(|| AppError::InvalidConfig {
-        field: "plan_path",
-        detail: "plan parent directory is not valid UTF-8".to_owned(),
-    })?;
+    let raw = path_to_utf8_str("plan_path", "plan parent directory", &resolved)?;
     validated_working_dir("plan_path", raw)
 }
 
-pub(super) fn resolve_task_working_dir(
+pub(super) fn fallback_plan_working_dir(
+    plan_path: &PlanPath,
+    mode: ExecutionMode,
+) -> Result<WorkingDir, AppError> {
+    fallback_plan_working_dir_with(plan_path, mode, &mut |p| fs::canonicalize(p), &mut |p| {
+        std::path::absolute(p)
+    })
+}
+
+pub(super) fn resolve_task_working_dir_with(
     task: &BoundTask,
     fallback_dir: &WorkingDir,
     mode: ExecutionMode,
+    canonicalize_fn: &mut dyn FnMut(&Path) -> std::io::Result<std::path::PathBuf>,
 ) -> Result<WorkingDir, AppError> {
     let Some(worktree) = task.git_worktree_path() else {
         return Ok(fallback_dir.clone());
@@ -261,23 +336,33 @@ pub(super) fn resolve_task_working_dir(
                 ),
             });
         }
-        fs::canonicalize(&joined).map_err(|err| AppError::InvalidConfig {
+        canonicalize_fn(&joined).map_err(|err| AppError::InvalidConfig {
             field: "git_worktree_path",
             detail: format!(
                 "failed to canonicalize worktree directory `{}`: {err}",
                 joined.display()
             ),
         })?
-    } else if let Ok(canonical) = fs::canonicalize(&joined) {
+    } else if let Ok(canonical) = canonicalize_fn(&joined) {
         canonical
     } else {
         std::path::absolute(&joined).unwrap_or(joined)
     };
-    let raw = resolved_path.to_str().ok_or_else(|| AppError::InvalidConfig {
-        field: "git_worktree_path",
-        detail: "task worktree directory is not valid UTF-8".to_owned(),
-    })?;
+    let raw = path_to_utf8_str("git_worktree_path", "task worktree directory", &resolved_path)?;
     validated_working_dir("git_worktree_path", raw)
+}
+
+pub(super) fn resolve_task_working_dir(
+    task: &BoundTask,
+    fallback_dir: &WorkingDir,
+    mode: ExecutionMode,
+) -> Result<WorkingDir, AppError> {
+    resolve_task_working_dir_with(task, fallback_dir, mode, &mut |p| fs::canonicalize(p))
+}
+
+pub(super) fn checked_prompt_text(text: String) -> Result<PromptText, AppError> {
+    PromptText::try_new(text)
+        .map_err(|err| AppError::InvalidConfig { field: "instructions", detail: err.to_string() })
 }
 
 pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, AppError> {
@@ -302,8 +387,26 @@ pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, A
         text,
         "Complete this bounded task in the configured working directory and return ONLY the structured JSON response (`outcome`, `context_delta`, and optional `expansion`) conforming to the schema."
     );
-    PromptText::try_new(text)
-        .map_err(|err| AppError::InvalidConfig { field: "instructions", detail: err.to_string() })
+    checked_prompt_text(text)
+}
+
+pub(super) fn insert_plan_route(
+    router: &mut CapabilityTaskRouter,
+    route_key: TaskRouteKey,
+    route: TaskRoute,
+) -> Result<(), AppError> {
+    drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
+        field: "task_router",
+        detail: err.to_string(),
+    })?);
+    Ok(())
+}
+
+pub(super) fn checked_compiled_step_list(
+    steps: Vec<CompiledStepSummary>,
+) -> Result<CompiledStepList, AppError> {
+    CompiledStepList::try_new(steps)
+        .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })
 }
 
 pub(super) fn build_plan_router_with_base(
@@ -317,50 +420,42 @@ pub(super) fn build_plan_router_with_base(
 
     for binding in compiled.bindings().values() {
         let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
-        let step =
-            match binding.body() {
-                TaskBindingBody::PlanFork => {
-                    let route =
-                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                    drop(router.insert(route_key, route).map_err(|err| {
-                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                    })?);
-                    CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
+        let step = match binding.body() {
+            TaskBindingBody::PlanFork => {
+                let route =
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                insert_plan_route(&mut router, route_key, route)?;
+                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
+            }
+            TaskBindingBody::PlanJoin(leaves) => {
+                let route =
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                insert_plan_route(&mut router, route_key, route)?;
+                CompiledStepSummary::PlanJoin {
+                    transition_id: binding.transition_id(),
+                    leaves: leaves.clone(),
                 }
-                TaskBindingBody::PlanJoin(leaves) => {
-                    let route =
-                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                    drop(router.insert(route_key, route).map_err(|err| {
-                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                    })?);
-                    CompiledStepSummary::PlanJoin {
-                        transition_id: binding.transition_id(),
-                        leaves: leaves.clone(),
-                    }
+            }
+            TaskBindingBody::Task(task) => {
+                let instructions = render_task_instructions(task)?;
+                let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+                let route = TaskRoute::Cli(CliTaskRoute::new(
+                    Some(instructions),
+                    Some(working_dir.clone()),
+                ));
+                insert_plan_route(&mut router, route_key, route)?;
+                CompiledStepSummary::Task {
+                    transition_id: binding.transition_id(),
+                    task: task.clone(),
+                    working_dir,
                 }
-                TaskBindingBody::Task(task) => {
-                    let instructions = render_task_instructions(task)?;
-                    let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
-                    let route = TaskRoute::Cli(CliTaskRoute::new(
-                        Some(instructions),
-                        Some(working_dir.clone()),
-                    ));
-                    drop(router.insert(route_key, route).map_err(|err| {
-                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                    })?);
-                    CompiledStepSummary::Task {
-                        transition_id: binding.transition_id(),
-                        task: task.clone(),
-                        working_dir,
-                    }
-                }
-            };
+            }
+        };
         steps.push(step);
     }
 
     steps.sort_by_key(CompiledStepSummary::transition_id);
-    let step_list = CompiledStepList::try_new(steps)
-        .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })?;
+    let step_list = checked_compiled_step_list(steps)?;
     Ok((router, step_list, fallback_dir))
 }
 

@@ -85,16 +85,23 @@ use self::resume::{
 };
 use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_base};
 
-fn open_session_persistence_and_anchor_with<A>(
+fn open_session_persistence_and_anchor_with_dyn(
     state_dir: &StateDirPath,
-    anchor_fn: A,
-) -> Result<(SessionPersistence, PlanDirAnchor), AppError>
-where
-    A: FnOnce(&Path) -> Result<PlanDirAnchor, AppError>,
-{
+    anchor_fn: &mut dyn FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
+) -> Result<(SessionPersistence, PlanDirAnchor), AppError> {
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
     Ok((persistence, dir_anchor))
+}
+
+fn open_session_persistence_and_anchor_with<A>(
+    state_dir: &StateDirPath,
+    mut anchor_fn: A,
+) -> Result<(SessionPersistence, PlanDirAnchor), AppError>
+where
+    A: FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
+{
+    open_session_persistence_and_anchor_with_dyn(state_dir, &mut anchor_fn)
 }
 
 fn open_session_persistence_and_anchor(
@@ -196,22 +203,13 @@ fn validate_resume_state_readonly(
         });
     }
     let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    if snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot resume empty state directory `{}` with zero persisted events",
-                state_dir.as_str()
-            ),
-        });
-    }
-    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
-    verify_resumed_plan(dir, state.view(), compiled, expected_bindings)?;
+    self::resume::validate_resume_event_snapshot(
+        state_dir,
+        dir,
+        &snapshot,
+        compiled,
+        expected_bindings,
+    )?;
     let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
     verify_snapshot_contexts_present(&snapshot.accepted, &contexts)?;
     drop(
@@ -221,21 +219,15 @@ fn validate_resume_state_readonly(
     Ok(ValidatedResumeState { _private: () })
 }
 
-fn open_fresh_persistent_logs_and_bindings_with_sync_hook<O, G, C, S>(
+fn open_fresh_persistent_logs_and_bindings_dyn(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
     initial_context: &Context<String>,
-    before_open: O,
-    after_guard: G,
-    before_commit: C,
-    mut sync_bindings_dir: S,
-) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
-where
-    O: FnOnce(),
-    G: FnOnce(&Path) -> Result<(), AppError>,
-    C: FnOnce(&Path) -> Result<(), AppError>,
-    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-{
+    before_open: &mut dyn FnMut(),
+    after_guard: &mut dyn FnMut(&Path) -> Result<(), AppError>,
+    before_commit: &mut dyn FnMut(&Path) -> Result<(), AppError>,
+    sync_bindings_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError> {
     initial_context
         .check_byte_limit()
         .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
@@ -243,7 +235,10 @@ where
     before_open();
     let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
     persistence
-        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (PublishedPlanBindings, S)>(
+        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (
+            PublishedPlanBindings,
+            &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+        )>(
             |canonical_dir, snapshot, contexts| {
                 validate_fresh_state_under_guard(
                     state_dir,
@@ -262,17 +257,43 @@ where
                     canonical_dir,
                     &dir_anchor,
                     encoded_bindings,
-                    &mut sync_bindings_dir,
+                    &mut *sync_bindings_dir,
                 )?;
                 Ok((published, sync_bindings_dir))
             },
-            |(published, mut sync_bindings_dir)| {
+            |(published, sync_bindings_dir)| {
                 published
-                    .rollback_with(&dir_anchor, remove_plan_path, &mut sync_bindings_dir)
+                    .rollback_with(&dir_anchor, &mut remove_plan_path, sync_bindings_dir)
                     .map_err(LockedOpenError::from)
             },
         )
         .map_err(|err| err.0)
+}
+
+fn open_fresh_persistent_logs_and_bindings_with_sync_hook<O, G, C, S>(
+    state_dir: &StateDirPath,
+    encoded_bindings: &SerializedPlanBindings,
+    initial_context: &Context<String>,
+    mut before_open: O,
+    mut after_guard: G,
+    mut before_commit: C,
+    mut sync_bindings_dir: S,
+) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
+where
+    O: FnMut(),
+    G: FnMut(&Path) -> Result<(), AppError>,
+    C: FnMut(&Path) -> Result<(), AppError>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    open_fresh_persistent_logs_and_bindings_dyn(
+        state_dir,
+        encoded_bindings,
+        initial_context,
+        &mut before_open,
+        &mut after_guard,
+        &mut before_commit,
+        &mut sync_bindings_dir,
+    )
 }
 
 fn open_fresh_persistent_logs_and_bindings_with_race_hooks<O, G, C>(
@@ -284,9 +305,9 @@ fn open_fresh_persistent_logs_and_bindings_with_race_hooks<O, G, C>(
     before_commit: C,
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
 where
-    O: FnOnce(),
-    G: FnOnce(&Path) -> Result<(), AppError>,
-    C: FnOnce(&Path) -> Result<(), AppError>,
+    O: FnMut(),
+    G: FnMut(&Path) -> Result<(), AppError>,
+    C: FnMut(&Path) -> Result<(), AppError>,
 {
     open_fresh_persistent_logs_and_bindings_with_sync_hook(
         state_dir,
@@ -307,8 +328,8 @@ fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
     before_commit: C,
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError>
 where
-    G: FnOnce(&Path) -> Result<(), AppError>,
-    C: FnOnce(&Path) -> Result<(), AppError>,
+    G: FnMut(&Path) -> Result<(), AppError>,
+    C: FnMut(&Path) -> Result<(), AppError>,
 {
     open_fresh_persistent_logs_and_bindings_with_race_hooks(
         state_dir,
@@ -320,18 +341,13 @@ where
     )
 }
 
-fn execute_fresh_persistent<
-    S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
-    P: FnMut(Duration),
-    O: FnMut(&str),
->(
+fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
-    sleep: &mut P,
-    progress: &mut O,
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let encoded_bindings = SerializedPlanBindings::try_encode(bindings)?;
     let initial_context = initial_plan_context(params.options)?;
@@ -365,18 +381,13 @@ fn execute_fresh_persistent<
     drive_plan_coordinator(&mut coord, params, sleep, progress)
 }
 
-fn execute_resumed_persistent<
-    S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
-    P: FnMut(Duration),
-    O: FnMut(&str),
->(
+fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     state_dir: &StateDirPath,
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
-    sleep: &mut P,
-    progress: &mut O,
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
@@ -416,28 +427,24 @@ fn execute_resumed_persistent<
     drive_plan_coordinator(&mut coord, params, sleep, progress)
 }
 
-/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
-/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
-/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
-/// callback.
-///
-/// # Errors
-///
-/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
-/// recovery, or `Coordinator` execution fails.
-pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+#[expect(
+    clippy::type_complexity,
+    reason = "internal tuple avoids introducing extra private declarations for dry-run vs execution split"
+)]
+fn prepare_plan_execution(
     options: &RunPlanOptions,
-    spawner: S,
-    clock: Clk,
-    mut sleep: P,
-    mut progress: O,
-) -> Result<PlanExecutionOutput, AppError>
-where
-    S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort + Clone,
-    P: FnMut(Duration),
-    O: FnMut(&str),
-{
+) -> Result<
+    Result<
+        Box<(
+            CompiledPlan,
+            symbiote_adapter_cli::CapabilityTaskRouter,
+            PersistedPlanBindings,
+            symbiote_adapter_cli::CliProviderConfig,
+        )>,
+        Box<PlanDryRunSummary>,
+    >,
+    AppError,
+> {
     if options.catalog == CatalogMode::Starter
         && options.worker_mode == CliExecutionMode::WorkspaceWrite
     {
@@ -471,7 +478,7 @@ where
             has_plan_join: SyntheticStepPresence::from_present(compiled.has_plan_join()),
             steps,
         };
-        return Ok(PlanExecutionOutput::DryRun(dry_run));
+        return Ok(Err(Box::new(dry_run)));
     }
 
     let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options, &base_dir);
@@ -484,6 +491,36 @@ where
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
+    Ok(Ok(Box::new((compiled, router, persisted_bindings, provider_config))))
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
+/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
+/// callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: Clk,
+    mut sleep: P,
+    mut progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort + Clone,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let (compiled, router, persisted_bindings, provider_config) =
+        match prepare_plan_execution(options)? {
+            Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
+            Ok(run) => *run,
+        };
     let worker = ConcurrentCliWorkerPort::with_clock(
         provider_config,
         PinnedWorktreeSpawner::new(spawner, clock.clone()),

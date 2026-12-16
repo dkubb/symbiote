@@ -137,7 +137,7 @@ pub(super) fn remove_plan_path(path: &Path) -> io::Result<()> {
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, checks, and cleanup callback"
 )]
-pub(super) fn verify_temp_plan_file_with_recovery<R>(
+pub(super) fn verify_temp_plan_file_with_recovery(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
@@ -145,11 +145,8 @@ pub(super) fn verify_temp_plan_file_with_recovery<R>(
     file_check: Result<PlanPathIdentityCheck, AppError>,
     tmp_path: &Path,
     operation: &'static str,
-    remove_fn: &mut R,
-) -> Result<(), AppError>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), AppError> {
     match classify_plan_dir_and_file_identity(dir_check, file_check, tmp_path, operation) {
         PlanIdentityOutcome::Matches => Ok(()),
         #[cfg(unix)]
@@ -179,7 +176,7 @@ where
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
 )]
-pub(super) fn verify_published_plan_target_with_recovery<R, S>(
+pub(super) fn verify_published_plan_target_with_recovery(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
@@ -187,13 +184,9 @@ pub(super) fn verify_published_plan_target_with_recovery<R, S>(
     file_check: Result<PlanPathIdentityCheck, AppError>,
     target_path: &Path,
     operation: &'static str,
-    remove_fn: &mut R,
-    sync_dir_fn: &mut S,
-) -> Result<(), AppError>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
     match classify_plan_dir_and_file_identity(dir_check, file_check, target_path, operation) {
         PlanIdentityOutcome::Matches => Ok(()),
         #[cfg(unix)]
@@ -220,15 +213,12 @@ where
     }
 }
 
-pub(super) fn remove_owned_plan_file_for_check<R>(
+pub(super) fn remove_owned_plan_file_for_check(
     dir_check: Result<PlanPathIdentityCheck, AppError>,
     file_check: Result<PlanPathIdentityCheck, AppError>,
     path: &Path,
-    remove_fn: &mut R,
-) -> Result<bool, String>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, String> {
     match dir_check {
         Ok(PlanPathIdentityCheck::Matches) => {}
         #[cfg(unix)]
@@ -256,16 +246,13 @@ where
     }
 }
 
-pub(super) fn remove_owned_plan_file_with<R>(
+pub(super) fn remove_owned_plan_file_with(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
     path: &Path,
-    remove_fn: &mut R,
-) -> Result<bool, String>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, String> {
     remove_owned_plan_file_for_check(
         dir_anchor.check_path(state_dir),
         file_identity.check_path(path),
@@ -274,18 +261,14 @@ where
     )
 }
 
-pub(super) fn rollback_owned_plan_file_with_sync<R, S>(
+pub(super) fn rollback_owned_plan_file_with_sync(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
     path: &Path,
-    remove_fn: &mut R,
-    sync_dir_fn: &mut S,
-) -> Result<(), String>
-where
-    R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(), String> {
     let removed =
         remove_owned_plan_file_with(dir_anchor, state_dir, file_identity, path, remove_fn)?;
     if removed {
@@ -295,6 +278,17 @@ where
     Ok(())
 }
 
+pub(super) fn remove_plan_file_ignoring_not_found_dyn(
+    path: &Path,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match remove(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn remove_plan_file_ignoring_not_found_with<R>(
     path: &Path,
     mut remove: R,
@@ -302,11 +296,7 @@ pub(super) fn remove_plan_file_ignoring_not_found_with<R>(
 where
     R: FnMut(&Path) -> io::Result<()>,
 {
-    match remove(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
+    remove_plan_file_ignoring_not_found_dyn(path, &mut remove)
 }
 
 pub(super) fn write_and_sync_plan_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
@@ -319,17 +309,14 @@ pub(super) struct PlanBindingsSaveOps<W, S, R> {
     pub(super) remove: R,
 }
 
-pub(super) fn finish_plan_bindings_write_error<R>(
+pub(super) fn finish_plan_bindings_write_error(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     tmp_identity: PlanFileIdentity,
     tmp_path: &Path,
     err: &io::Error,
-    remove_fn: &mut R,
-) -> AppError
-where
-    R: FnMut(&Path) -> io::Result<()>,
-{
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> AppError {
     let detail =
         match remove_owned_plan_file_with(dir_anchor, state_dir, tmp_identity, tmp_path, remove_fn)
         {
@@ -351,23 +338,19 @@ pub(super) struct PublishedPlanBindings {
 }
 
 impl PublishedPlanBindings {
-    pub(super) fn rollback_with<R, S>(
+    pub(super) fn rollback_with(
         self,
         dir_anchor: &PlanDirAnchor,
-        mut remove_fn: R,
-        mut sync_dir_fn: S,
-    ) -> Result<(), AppError>
-    where
-        R: FnMut(&Path) -> io::Result<()>,
-        S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-    {
+        remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+        sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let res = rollback_owned_plan_file_with_sync(
             dir_anchor,
             &self.state_dir,
             self.identity,
             &self.target_path,
-            &mut remove_fn,
-            &mut sync_dir_fn,
+            remove_fn,
+            sync_dir_fn,
         )
         .map_err(|detail| AppError::Io {
             operation: "roll back published plan bindings file",
@@ -383,7 +366,7 @@ impl PublishedPlanBindings {
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, link results, and rollback ops"
 )]
-pub(super) fn finalize_plan_bindings_link_with_ops<S, R>(
+pub(super) fn finalize_plan_bindings_link_with_ops(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     tmp_identity: PlanFileIdentity,
@@ -391,13 +374,9 @@ pub(super) fn finalize_plan_bindings_link_with_ops<S, R>(
     target_path: &Path,
     link_res: io::Result<()>,
     unlink_res: Result<bool, String>,
-    sync_dir: &mut S,
-    remove: &mut R,
-) -> Result<(), AppError>
-where
-    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-    R: FnMut(&Path) -> io::Result<()>,
-{
+    sync_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), AppError> {
     match (link_res, unlink_res) {
         (Ok(()), Ok(_)) => {
             verify_published_plan_target_with_recovery(
@@ -475,27 +454,27 @@ where
     }
 }
 
-pub(super) fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
+#[expect(
+    clippy::type_complexity,
+    reason = "internal helper coordinates dynamic save callbacks without introducing extra type aliases"
+)]
+fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
-    before_publish: B,
-    mut ops: PlanBindingsSaveOps<W, S, R>,
-) -> Result<PublishedPlanBindings, AppError>
-where
-    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
-    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-    R: FnMut(&Path) -> io::Result<()>,
-    B: FnOnce(&Path),
-{
+    before_publish: Box<dyn FnOnce(&Path) + '_>,
+    write_and_sync: Box<dyn FnOnce(&mut File, &[u8]) -> io::Result<()> + '_>,
+    sync_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<PublishedPlanBindings, AppError> {
     dir_anchor.ensure_matches(state_dir)?;
     let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path =
         state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
     let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let (mut tmp_file, tmp_identity) =
-        create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut ops.remove)?;
-    let write_res = (ops.write_and_sync)(&mut tmp_file, encoded.as_bytes());
+        create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut |p| remove(p))?;
+    let write_res = write_and_sync(&mut tmp_file, encoded.as_bytes());
     #[cfg(not(unix))]
     drop(tmp_file);
     if let Err(err) = write_res {
@@ -505,7 +484,7 @@ where
             tmp_identity,
             &tmp_path,
             &err,
-            &mut ops.remove,
+            remove,
         );
         #[cfg(unix)]
         drop(tmp_file);
@@ -520,20 +499,15 @@ where
         tmp_identity.check_path(&tmp_path),
         &tmp_path,
         "atomically publish plan bindings file",
-        &mut ops.remove,
+        remove,
     ) {
         #[cfg(unix)]
         drop(tmp_file);
         return Err(err);
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res = remove_owned_plan_file_with(
-        dir_anchor,
-        state_dir,
-        tmp_identity,
-        &tmp_path,
-        &mut ops.remove,
-    );
+    let unlink_res =
+        remove_owned_plan_file_with(dir_anchor, state_dir, tmp_identity, &tmp_path, remove);
     let res = finalize_plan_bindings_link_with_ops(
         state_dir,
         dir_anchor,
@@ -542,8 +516,8 @@ where
         &target_path,
         link_res,
         unlink_res,
-        &mut ops.sync_dir,
-        &mut ops.remove,
+        sync_dir,
+        remove,
     );
     match res {
         Ok(()) => Ok(PublishedPlanBindings {
@@ -559,6 +533,30 @@ where
             Err(err)
         }
     }
+}
+
+pub(super) fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
+    state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
+    encoded: &SerializedPlanBindings,
+    before_publish: B,
+    mut ops: PlanBindingsSaveOps<W, S, R>,
+) -> Result<PublishedPlanBindings, AppError>
+where
+    W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+    R: FnMut(&Path) -> io::Result<()>,
+    B: FnOnce(&Path),
+{
+    save_plan_bindings_bytes_with_anchor_and_ops_dyn(
+        state_dir,
+        dir_anchor,
+        encoded,
+        Box::new(before_publish),
+        Box::new(ops.write_and_sync),
+        &mut ops.sync_dir,
+        &mut ops.remove,
+    )
 }
 
 #[cfg(test)]
