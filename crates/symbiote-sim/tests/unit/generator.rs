@@ -79,6 +79,26 @@ mod generate_world {
             ));
         }
     }
+
+    #[test]
+    fn compose_serial_rejects_empty_and_budget_cap_falls_back_to_single_stage() {
+        assert_eq!(super::super::compose_serial(&[]), None);
+
+        let mut st = super::super::WorldGenState::new(crate::rng::SimSeed(1));
+        st.place_budget_used = super::super::MAX_PLACE_BUDGET;
+        let wf = st.gen_workflow(0, 1);
+        assert!(wf.is_some());
+        if let Some(world) = generate_world(1) {
+            let res = super::super::execute_generated_with_ranker(
+                &world,
+                world.capacity,
+                &symbiote_scheduler::CausalFifoRanker,
+                true,
+                0,
+            );
+            assert_eq!(res.err(), Some(crate::scenario::SimError::TickBudgetExceeded { limit: 0 }));
+        }
+    }
 }
 
 mod run_generated_workflow_chaos {

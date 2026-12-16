@@ -145,6 +145,11 @@ pub(crate) const fn ensure_oracle(ok: bool, field: &'static str) -> Result<(), S
     if ok { Ok(()) } else { Err(SimError::Oracle(OracleError::StateMismatch { field })) }
 }
 
+/// Fail closed with [`OracleError::StoreSnapshotMismatch`] when `ok` is false.
+pub(crate) const fn ensure_snapshot_parity(ok: bool, detail: &'static str) -> Result<(), SimError> {
+    if ok { Ok(()) } else { Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { detail })) }
+}
+
 /// Fail closed with [`SimError::SessionDidNotComplete`] (`Idle`) when `ok` is false.
 pub(crate) const fn ensure_completed(ok: bool) -> Result<(), SimError> {
     if ok { Ok(()) } else { Err(SimError::SessionDidNotComplete(TickKind::Idle)) }
@@ -153,6 +158,13 @@ pub(crate) const fn ensure_completed(ok: bool) -> Result<(), SimError> {
 /// Evaluate whether every boolean check in `checks` holds.
 pub(crate) fn all_true(checks: &[bool]) -> bool {
     checks.iter().all(|&ok| ok)
+}
+
+/// Notify `worker` when `fact` is [`Fact::JobRetried`].
+pub(crate) fn notify_retried_worker(worker: &mut SimWorker, fact: &Fact) {
+    if let Fact::JobRetried { superseded, .. } = fact {
+        worker.notify_job_retried(*superseded);
+    }
 }
 
 /// Load an `EventLogSnapshot`, mapping backend failures into `SimError::Runtime`.

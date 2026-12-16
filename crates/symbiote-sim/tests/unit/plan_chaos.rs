@@ -661,5 +661,14 @@ tasks:
                 );
             }
         }
+        let mut rendered_lead = String::new();
+        let mut lead_rng = crate::rng::SimRng::from_u64(1);
+        super::super::render_task_description(
+            &mut rendered_lead,
+            " leading\nline2",
+            0,
+            &mut lead_rng,
+        );
+        assert!(rendered_lead.contains("description: |2\n"));
     }
 }

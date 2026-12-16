@@ -13,26 +13,23 @@ use symbiote_atlas::{
 use symbiote_context::{Context, ContextId, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, KernelToken, SessionId};
 use symbiote_petri::{
-    FireError, GuardTag, InputPort, MAX_OUTPUT_PLACES, Marking, PetriNet, PlaceId, Transition,
-    TransitionId, WorkflowNet,
+    FireError, GuardTag, InputPort, MAX_OUTPUT_PLACES, Marking, PlaceId, Transition, TransitionId,
+    WorkflowNet,
 };
-use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
-    TickOutcome,
-};
+use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind, TickOutcome};
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
 };
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{
-    check_step_invariants_with_contexts, check_store_parity, verify_replay_confluence_with_contexts,
-};
+use crate::oracle::verify_replay_confluence_with_contexts;
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, build_workflow_net};
 use crate::scheduler_stress::RankerKind;
 use crate::store::{
-    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim, notify_retried_worker,
+    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
+    verify_coord_step_with_contexts_and_parity,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -190,10 +187,10 @@ impl WorldGenState {
             if self.place_budget_used >= MAX_PLACE_BUDGET {
                 break;
             }
-            if let Some(stage) = self.gen_stage(depth, max_depth) {
+            let _ = self.gen_stage(depth, max_depth).map(|stage| {
                 self.place_budget_used += stage.net().places().len().saturating_sub(1);
                 stages.push(stage);
-            }
+            });
         }
         if stages.is_empty() {
             let fallback = self.alloc_cap("seq");
@@ -400,27 +397,31 @@ impl WorldGenState {
             ),
         );
 
-        if let (Ok(id), Ok(term_wf)) = (
-            PatternId::try_new(GEN_TERMINAL_SPLICE_PATTERN.to_owned()),
-            with_terminal_branch(splice_main, splice_side),
-        ) {
-            for version in [
-                PatternVersion::const_new::<1>(),
-                PatternVersion::const_new::<2>(),
-                PatternVersion::const_new::<3>(),
-            ] {
-                drop(catalog.register(Pattern::new(id.clone(), version, term_wf.clone())));
-            }
-        }
+        let _ = PatternId::try_new(GEN_TERMINAL_SPLICE_PATTERN.to_owned())
+            .ok()
+            .zip(with_terminal_branch(splice_main, splice_side).ok())
+            .map(|(id, term_wf)| {
+                for version in [
+                    PatternVersion::const_new::<1>(),
+                    PatternVersion::const_new::<2>(),
+                    PatternVersion::const_new::<3>(),
+                ] {
+                    drop(catalog.register(Pattern::new(id.clone(), version, term_wf.clone())));
+                }
+            });
 
-        if let (Ok(id), Ok(direct_wf)) = (
-            PatternId::try_new(GEN_DIRECT_EXIT_PATTERN.to_owned()),
-            guarded_branch(direct_router, vec![(tag_a, direct_a), (tag_b, direct_b)], None),
-        ) {
-            for version in [PatternVersion::const_new::<1>(), PatternVersion::const_new::<2>()] {
-                drop(catalog.register(Pattern::new(id.clone(), version, direct_wf.clone())));
-            }
-        }
+        let _ = PatternId::try_new(GEN_DIRECT_EXIT_PATTERN.to_owned())
+            .ok()
+            .zip(
+                guarded_branch(direct_router, vec![(tag_a, direct_a), (tag_b, direct_b)], None)
+                    .ok(),
+            )
+            .map(|(id, direct_wf)| {
+                for version in [PatternVersion::const_new::<1>(), PatternVersion::const_new::<2>()]
+                {
+                    drop(catalog.register(Pattern::new(id.clone(), version, direct_wf.clone())));
+                }
+            });
 
         // Attach up to one valid dynamic splice on a main-path capability.
         if !self.main_splice_candidates.is_empty() && self.rng.chance_percent(75) {
@@ -435,30 +436,27 @@ impl WorldGenState {
                 let inline_side = self.alloc_isolated_cap("spl-inline-side");
                 with_terminal_branch(inline_step, inline_side).ok().map(ExpansionProposal::Inline)
             };
-            if let Some(exp) = proposal {
-                self.scope_expansions.push((target_cap, exp));
-            }
+            self.scope_expansions.extend(proposal.map(|exp| (target_cap, exp)));
         }
 
         // Attach adversarial OutputPortLimitExceeded splice on a 2-output isolated side-fork.
-        if !self.side_fork_candidates.is_empty()
-            && self.rng.chance_percent(75)
-            && let Some(high_fanout) = build_high_fanout_splice_child(self.alloc_cap("spl-hi"))
-        {
+        if !self.side_fork_candidates.is_empty() && self.rng.chance_percent(75) {
+            let high_fanout = build_high_fanout_splice_child(self.alloc_cap("spl-hi"));
             let idx = self.rng.next_usize_below(self.side_fork_candidates.len());
             let target = self.side_fork_candidates[idx];
-            self.scope_expansions.push((target, ExpansionProposal::Inline(high_fanout)));
+            self.scope_expansions
+                .extend(high_fanout.map(|wf| (target, ExpansionProposal::Inline(wf))));
         }
 
         // Attach adversarial TerminalInDegreeExceeded splice on a single-terminal side-branch.
-        if !self.single_terminal_candidates.is_empty()
-            && self.rng.chance_percent(75)
-            && let Ok(id) = PatternId::try_new(GEN_DIRECT_EXIT_PATTERN.to_owned())
-        {
+        if !self.single_terminal_candidates.is_empty() && self.rng.chance_percent(75) {
             let idx = self.rng.next_usize_below(self.single_terminal_candidates.len());
             let target = self.single_terminal_candidates[idx];
-            self.scope_expansions
-                .push((target, ExpansionProposal::PatternRef { id, version: None }));
+            self.scope_expansions.extend(
+                PatternId::try_new(GEN_DIRECT_EXIT_PATTERN.to_owned())
+                    .ok()
+                    .map(|id| (target, ExpansionProposal::PatternRef { id, version: None })),
+            );
         }
 
         catalog
@@ -521,11 +519,11 @@ pub fn compose_serial(
                 tr.outputs().iter().map(|out| pmap.get(out).copied().unwrap_or(*out)).collect();
             let built = match tr.body() {
                 symbiote_petri::TransitionBody::Atomic(cap) => {
-                    Transition::try_atomic(tid, mapped_inputs, mapped_outputs, *cap).ok()?
+                    Transition::try_atomic(tid, mapped_inputs, mapped_outputs, *cap).ok()
                 }
                 symbiote_petri::TransitionBody::Composite(child) => {
                     Transition::try_composite(tid, mapped_inputs, mapped_outputs, (**child).clone())
-                        .ok()?
+                        .ok()
                 }
             };
             transitions.push(built);
@@ -537,22 +535,27 @@ pub fn compose_serial(
         current = stage_exit;
     }
 
-    let net = PetriNet::try_new(places, transitions).ok()?;
-    WorkflowNet::try_new(net, entry, current, terminals).ok()
+    build_workflow_net(places, transitions, entry, current, terminals)
 }
 
 fn build_control_only_atomic(cap: CapabilityId) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
-    let tr = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::control(p1, None)],
-        vec![p2],
-        cap,
+    build_workflow_net(
+        vec![p1, p2],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::control(p1, None)],
+                vec![p2],
+                cap,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
+        Vec::new(),
     )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
 }
 
 fn build_control_only_composite(
@@ -560,15 +563,21 @@ fn build_control_only_composite(
 ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
-    let tr = Transition::try_composite(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::control(p1, None)],
-        vec![p2],
-        inner,
+    build_workflow_net(
+        vec![p1, p2],
+        vec![
+            Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::control(p1, None)],
+                vec![p2],
+                inner,
+            )
+            .ok(),
+        ],
+        p1,
+        p2,
+        Vec::new(),
     )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
 }
 
 fn build_two_terminal_side_branch(
@@ -580,22 +589,28 @@ fn build_two_terminal_side_branch(
     let p3 = PlaceId::const_new::<3>();
     let p4 = PlaceId::const_new::<4>();
     let p5 = PlaceId::const_new::<5>();
-    let t_main = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p3, p2],
-        main_cap,
-    )
-    .ok()?;
-    let t_side = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
+    build_workflow_net(
+        vec![p1, p2, p3, p4, p5],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p3, p2],
+                main_cap,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4, p5],
+                side_cap,
+            )
+            .ok(),
+        ],
+        p1,
+        p3,
         vec![p4, p5],
-        side_cap,
     )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5], vec![t_main, t_side]).ok()?;
-    WorkflowNet::try_new(net, p1, p3, vec![p4, p5]).ok()
 }
 
 fn build_multi_port_same_place(
@@ -609,39 +624,45 @@ fn build_multi_port_same_place(
     let p3 = PlaceId::const_new::<3>();
     let p4 = PlaceId::const_new::<4>();
     let p5 = PlaceId::const_new::<5>();
-    let t_fork = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2, p3],
-        fork,
-    )
-    .ok()?;
-    let t_b1 = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, None)],
-        vec![p4],
-        b1,
-    )
-    .ok()?;
-    let t_b2 = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p3, None)],
-        vec![p4],
-        b2,
-    )
-    .ok()?;
-    let t_join = Transition::try_atomic(
-        TransitionId::const_new::<4>(),
+    build_workflow_net(
+        vec![p1, p2, p3, p4, p5],
         vec![
-            InputPort::dependency(p4, None),
-            InputPort::dependency(p4, Some(TAG_SAME_PLACE_GUARDED)),
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                fork,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                b1,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                b2,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![
+                    InputPort::dependency(p4, None),
+                    InputPort::dependency(p4, Some(TAG_SAME_PLACE_GUARDED)),
+                ],
+                vec![p5],
+                join,
+            )
+            .ok(),
         ],
-        vec![p5],
-        join,
+        p1,
+        p5,
+        Vec::new(),
     )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5], vec![t_fork, t_b1, t_b2, t_join]).ok()?;
-    WorkflowNet::try_new(net, p1, p5, Vec::new()).ok()
 }
 
 fn build_bounded_feedback_loop(
@@ -652,29 +673,35 @@ fn build_bounded_feedback_loop(
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
     let p3 = PlaceId::const_new::<3>();
-    let t_init = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p1, None)],
-        vec![p2],
-        init_cap,
+    build_workflow_net(
+        vec![p1, p2, p3],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                init_cap,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, Some(TAG_LOOP_AGAIN))],
+                vec![p2],
+                body_cap,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p2, Some(TAG_LOOP_DONE))],
+                vec![p3],
+                exit_cap,
+            )
+            .ok(),
+        ],
+        p1,
+        p3,
+        Vec::new(),
     )
-    .ok()?;
-    let t_body = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::dependency(p2, Some(TAG_LOOP_AGAIN))],
-        vec![p2],
-        body_cap,
-    )
-    .ok()?;
-    let t_exit = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::dependency(p2, Some(TAG_LOOP_DONE))],
-        vec![p3],
-        exit_cap,
-    )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2, p3], vec![t_init, t_body, t_exit]).ok()?;
-    WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
 }
 
 /// Build a `WorkflowNet` fragment whose healthy main step advances `p1 -> p2` while forking two
@@ -697,41 +724,43 @@ fn build_divergent_composite_overflow(
     let right_out = PlaceId::const_new::<6>();
     let p_term = PlaceId::const_new::<7>();
 
-    let t_main = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(p_entry, None)],
-        vec![p_exit, left_in, right_in],
-        main_cap,
-    )
-    .ok()?;
-    let t_fill_a = Transition::try_atomic(
-        TransitionId::const_new::<2>(),
-        vec![InputPort::control(left_in, None)],
-        vec![left_out],
-        fill_a,
-    )
-    .ok()?;
-    let t_fill_b = Transition::try_atomic(
-        TransitionId::const_new::<3>(),
-        vec![InputPort::control(right_in, None)],
-        vec![right_out],
-        fill_b,
-    )
-    .ok()?;
     let inner = sequence(vec![inner_cap]).ok()?;
-    let t_comp = Transition::try_composite(
-        TransitionId::const_new::<4>(),
-        vec![InputPort::dependency(left_out, None), InputPort::dependency(right_out, None)],
-        vec![p_term],
-        inner,
-    )
-    .ok()?;
-    let net = PetriNet::try_new(
+    build_workflow_net(
         vec![p_entry, p_exit, left_in, right_in, left_out, right_out, p_term],
-        vec![t_main, t_fill_a, t_fill_b, t_comp],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p_entry, None)],
+                vec![p_exit, left_in, right_in],
+                main_cap,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::control(left_in, None)],
+                vec![left_out],
+                fill_a,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::control(right_in, None)],
+                vec![right_out],
+                fill_b,
+            )
+            .ok(),
+            Transition::try_composite(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(left_out, None), InputPort::dependency(right_out, None)],
+                vec![p_term],
+                inner,
+            )
+            .ok(),
+        ],
+        p_entry,
+        p_exit,
+        vec![p_term],
     )
-    .ok()?;
-    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term]).ok()
 }
 
 /// Build a valid single-transition `WorkflowNet` with `MAX_OUTPUT_PLACES` (64)
@@ -744,27 +773,30 @@ fn build_high_fanout_splice_child(
     let entry = PlaceId::const_new::<1>();
     let exit = PlaceId::const_new::<2>();
     let terminal_count = MAX_OUTPUT_PLACES - 1;
+    let terminals: Vec<PlaceId> =
+        (0..terminal_count).map(|idx| place_id(3 + idx)).collect::<Option<_>>()?;
     let mut places = Vec::with_capacity(terminal_count + 2);
     places.push(entry);
     places.push(exit);
+    places.extend_from_slice(&terminals);
     let mut outputs = Vec::with_capacity(MAX_OUTPUT_PLACES);
     outputs.push(exit);
-    let mut terminals = Vec::with_capacity(terminal_count);
-    for idx in 0..terminal_count {
-        let p = place_id(3 + idx)?;
-        places.push(p);
-        outputs.push(p);
-        terminals.push(p);
-    }
-    let tr = Transition::try_atomic(
-        TransitionId::const_new::<1>(),
-        vec![InputPort::dependency(entry, None)],
-        outputs,
-        cap,
+    outputs.extend_from_slice(&terminals);
+    build_workflow_net(
+        places,
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(entry, None)],
+                outputs,
+                cap,
+            )
+            .ok(),
+        ],
+        entry,
+        exit,
+        terminals,
     )
-    .ok()?;
-    let net = PetriNet::try_new(places, vec![tr]).ok()?;
-    WorkflowNet::try_new(net, entry, exit, terminals).ok()
 }
 
 /// Deterministically construct a complete randomized [`GeneratedWorld`] from `seed`.
@@ -861,8 +893,7 @@ fn finalize_generated_run<R: Ranker>(
     clean: bool,
     counters: &GenLoopCounters,
 ) -> Result<GenRunMetrics, SimError> {
-    let snapshot =
-        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let snapshot = load_snapshot_for_sim(coord.store())?;
     let trials = if clean { 4 } else { 12 };
     let conf = verify_replay_confluence_with_contexts(
         &snapshot,
@@ -918,10 +949,9 @@ fn recover_generated_coord<R: Ranker + Clone>(
         durable_contexts,
     )
     .map_err(SimError::Runtime)?;
-    check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
-        .map_err(SimError::Oracle)?;
-    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
-    Ok(recovered)
+    verify_coord_step_with_contexts_and_parity(&recovered, capacity)
+        .map_err(SimError::Oracle)
+        .map(|()| recovered)
 }
 
 fn execute_generated_with_ranker<R: Ranker + Clone>(
@@ -929,6 +959,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
     capacity: Capacity,
     ranker: &R,
     clean: bool,
+    max_ticks: usize,
 ) -> Result<GenRunMetrics, SimError> {
     let seed = world.seed.as_u64();
     let fault_pct = if clean { Percent::ZERO } else { world.profile.store_fault_pct };
@@ -955,7 +986,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
     )?;
 
     let mut rng = SimRng::from_u64(seed ^ 0xbf58_476d_1ce4_e5b9);
-    while counters.ticks < MAX_GEN_TICKS {
+    while counters.ticks < max_ticks {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
             capacity,
@@ -993,10 +1024,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
                     && !coord.view().is_root_exited()
                 {
                     counters.mid_flight_checked = true;
-                    let mid_snap = coord
-                        .store()
-                        .load_snapshot()
-                        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+                    let mid_snap = load_snapshot_for_sim(coord.store())?;
                     let mid_conf = verify_replay_confluence_with_contexts(
                         &mid_snap,
                         coord.contexts(),
@@ -1027,7 +1055,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: MAX_GEN_TICKS })
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 fn handle_progressed_fact<R: Ranker>(
@@ -1056,38 +1084,24 @@ fn handle_progressed_fact<R: Ranker>(
                 .and_then(|rec| world.behaviors.get(&rec.capability))
                 .is_some_and(|b| b.isolated_branch);
             if is_isolated {
-                drop(retry_store_write(
+                drop(retry_coord_write_with_contexts(
                     coord,
+                    capacity,
                     |c| c.request_cancel(job),
-                    |c| {
-                        check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                        check_store_parity(&c.view(), c.store())
-                    },
                     store_faults_recovered,
                 )?);
-                check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                    .map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             }
         }
-        Fact::RetryEvidenceRecorded { job, .. }
-            if coord.view().job(job).is_some_and(|rec| !rec.cancel_requested) =>
-        {
-            let retried = retry_store_write(
+        Fact::RetryEvidenceRecorded { job, .. } => {
+            let retried = retry_coord_write_with_contexts(
                 coord,
+                capacity,
                 |c| c.retry_job(job, accepted.id()),
-                |c| {
-                    check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                    check_store_parity(&c.view(), c.store())
-                },
                 store_faults_recovered,
             )?;
-            if let Fact::JobRetried { superseded, .. } = retried.payload() {
-                coord.worker_mut().notify_job_retried(*superseded);
-            }
-            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+            notify_retried_worker(coord.worker_mut(), retried.payload());
+            verify_coord_step_with_contexts_and_parity(coord, capacity)
                 .map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
         _ => {}
     }
@@ -1095,8 +1109,9 @@ fn handle_progressed_fact<R: Ranker>(
 }
 
 fn sim_kernel_token(seq: u64, ctx: ContextId, tag: GuardTag) -> Option<KernelToken> {
-    let origin = symbiote_event_log::EventId::try_new(1, seq).ok()?;
-    Some(KernelToken::new(origin, ctx, tag))
+    symbiote_event_log::EventId::try_new(1, seq)
+        .ok()
+        .map(|origin| KernelToken::new(origin, ctx, tag))
 }
 
 fn verify_petri_fire_error_boundaries() -> bool {
@@ -1104,113 +1119,104 @@ fn verify_petri_fire_error_boundaries() -> bool {
     let p2 = PlaceId::const_new::<2>();
     let t_id = TransitionId::const_new::<1>();
     let missing_tid = TransitionId::const_new::<99>();
-    let Ok(t_dup) = Transition::try_atomic(
-        t_id,
+    let setup = build_workflow_net(
+        vec![p1, p2],
         vec![
-            InputPort::dependency(p1, None),
-            InputPort::dependency(p1, Some(TAG_SAME_PLACE_GUARDED)),
+            Transition::try_atomic(
+                t_id,
+                vec![
+                    InputPort::dependency(p1, None),
+                    InputPort::dependency(p1, Some(TAG_SAME_PLACE_GUARDED)),
+                ],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok(),
         ],
-        vec![p2],
-        CapabilityId::const_new::<1>(),
-    ) else {
-        return false;
-    };
-    let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![t_dup]) else {
-        return false;
-    };
-    let Ok(wf) = WorkflowNet::try_new(net, p1, p2, Vec::new()) else {
-        return false;
-    };
-    let (Some(tok1), Some(tok2), Some(produced)) = (
-        sim_kernel_token(1, ContextId::const_new::<10>(), GuardTag::const_new::<1>()),
-        sim_kernel_token(2, ContextId::const_new::<20>(), TAG_SAME_PLACE_GUARDED),
-        sim_kernel_token(3, ContextId::const_new::<30>(), GuardTag::const_new::<1>()),
-    ) else {
-        return false;
-    };
-    let mut marking: Marking<KernelToken> = Marking::empty();
-    marking.push(p1, tok1);
-    marking.push(p1, tok2);
+        p1,
+        p2,
+        Vec::new(),
+    )
+    .zip(sim_kernel_token(1, ContextId::const_new::<10>(), GuardTag::const_new::<1>()))
+    .zip(sim_kernel_token(2, ContextId::const_new::<20>(), TAG_SAME_PLACE_GUARDED))
+    .zip(sim_kernel_token(3, ContextId::const_new::<30>(), GuardTag::const_new::<1>()));
+    setup.is_some_and(|(((wf, tok1), tok2), produced)| {
+        let mut marking: Marking<KernelToken> = Marking::empty();
+        marking.push(p1, tok1);
+        marking.push(p1, tok2);
 
-    let unknown = wf.fire(&marking, missing_tid, &[0, 1], &produced);
-    let arity = wf.fire(&marking, t_id, &[0], &produced);
-    let oob = wf.fire(&marking, t_id, &[0, 5], &produced);
-    let dup = wf.fire(&marking, t_id, &[1, 1], &produced);
-    let guard = wf.fire(&marking, t_id, &[1, 0], &produced);
-    let valid = wf.fire(&marking, t_id, &[0, 1], &produced);
+        let unknown = wf.fire(&marking, missing_tid, &[0, 1], &produced);
+        let arity = wf.fire(&marking, t_id, &[0], &produced);
+        let oob = wf.fire(&marking, t_id, &[0, 5], &produced);
+        let dup = wf.fire(&marking, t_id, &[1, 1], &produced);
+        let guard = wf.fire(&marking, t_id, &[1, 0], &produced);
+        let valid = wf.fire(&marking, t_id, &[0, 1], &produced);
 
-    matches!(&unknown, Err(FireError::UnknownTransition(_)))
-        && unknown.as_ref().is_err_and(|e| !e.to_string().is_empty())
-        && matches!(&arity, Err(FireError::InputArityMismatch { .. }))
-        && arity.as_ref().is_err_and(|e| !e.to_string().is_empty())
-        && matches!(&oob, Err(FireError::TokenIndexOutOfBounds { .. }))
-        && oob.as_ref().is_err_and(|e| !e.to_string().is_empty())
-        && matches!(&dup, Err(FireError::DuplicateTokenSelection { .. }))
-        && dup.as_ref().is_err_and(|e| !e.to_string().is_empty())
-        && matches!(&guard, Err(FireError::GuardMismatch { .. }))
-        && guard.as_ref().is_err_and(|e| !e.to_string().is_empty())
-        && valid.as_ref().is_ok_and(|out| {
-            out.consumed().len() == 2
-                && out.marking().tokens_at(p2).len() == 1
-                && out.clone().into_parts().1.len() == 2
-        })
+        all_true(&[
+            matches!(&unknown, Err(FireError::UnknownTransition(_))),
+            unknown.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            matches!(&arity, Err(FireError::InputArityMismatch { .. })),
+            arity.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            matches!(&oob, Err(FireError::TokenIndexOutOfBounds { .. })),
+            oob.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            matches!(&dup, Err(FireError::DuplicateTokenSelection { .. })),
+            dup.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            matches!(&guard, Err(FireError::GuardMismatch { .. })),
+            guard.as_ref().is_err_and(|e| !e.to_string().is_empty()),
+            valid.as_ref().is_ok_and(|out| {
+                all_true(&[
+                    out.consumed().len() == 2,
+                    out.marking().tokens_at(p2).len() == 1,
+                    out.clone().into_parts().1.len() == 2,
+                ])
+            }),
+        ])
+    })
 }
 
 fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool {
-    let (Some(entry_tok), Some(produced), Some(tok_a), Some(tok_b)) = (
-        sim_kernel_token(1, ContextId::const_new::<1>(), GuardTag::const_new::<1>()),
-        sim_kernel_token(2, ContextId::const_new::<2>(), GuardTag::const_new::<1>()),
-        sim_kernel_token(3, ContextId::const_new::<3>(), GuardTag::const_new::<1>()),
-        sim_kernel_token(4, ContextId::const_new::<4>(), GuardTag::const_new::<1>()),
-    ) else {
-        return false;
-    };
-    let mut marking: Marking<KernelToken> = Marking::empty();
-    marking.push(wf.entry(), entry_tok);
-
-    let Some(first_tid) = wf
+    let tokens = sim_kernel_token(1, ContextId::const_new::<1>(), GuardTag::const_new::<1>())
+        .zip(sim_kernel_token(2, ContextId::const_new::<2>(), GuardTag::const_new::<1>()))
+        .zip(sim_kernel_token(3, ContextId::const_new::<3>(), GuardTag::const_new::<1>()))
+        .zip(sim_kernel_token(4, ContextId::const_new::<4>(), GuardTag::const_new::<1>()));
+    let first_tid = wf
         .net()
         .transitions()
         .iter()
         .find(|t| t.inputs().len() == 1 && t.inputs()[0].place() == wf.entry())
-        .map(Transition::id)
-    else {
-        return true;
-    };
-    if !wf.is_enabled(&marking, first_tid, &[0]) {
-        return false;
-    }
-    let Ok(outcome) = wf.fire(&marking, first_tid, &[0], &produced) else {
-        return false;
-    };
-    let (after_first, consumed) = outcome.into_parts();
-    if consumed.len() != 1 {
-        return false;
-    }
-
-    // Check commutation whenever two input-disjoint single-input transitions are concurrently enabled.
-    let enabled: Vec<(TransitionId, PlaceId)> = wf
-        .net()
-        .transitions()
-        .iter()
-        .filter(|t| t.inputs().len() == 1 && wf.is_enabled(&after_first, t.id(), &[0]))
-        .map(|t| (t.id(), t.inputs()[0].place()))
-        .collect();
-    if enabled.len() >= 2 && enabled[0].1 != enabled[1].1 {
-        let ab = wf
-            .fire(&after_first, enabled[0].0, &[0], &tok_a)
-            .and_then(|o| wf.fire(o.marking(), enabled[1].0, &[0], &tok_b));
-        let ba = wf
-            .fire(&after_first, enabled[1].0, &[0], &tok_b)
-            .and_then(|o| wf.fire(o.marking(), enabled[0].0, &[0], &tok_a));
-        if let (Ok(ab_out), Ok(ba_out)) = (ab, ba)
-            && ab_out.marking() != ba_out.marking()
-        {
-            return false;
-        }
-    }
-
-    verify_petri_fire_error_boundaries()
+        .map(Transition::id);
+    let fire_ok =
+        tokens.zip(first_tid).is_some_and(|((((entry_tok, produced), tok_a), tok_b), tid)| {
+            let mut marking: Marking<KernelToken> = Marking::empty();
+            marking.push(wf.entry(), entry_tok);
+            let enabled_ok = wf.is_enabled(&marking, tid, &[0]);
+            let outcome_ok = wf.fire(&marking, tid, &[0], &produced).is_ok_and(|outcome| {
+                let (after_first, consumed) = outcome.into_parts();
+                let enabled: Vec<(TransitionId, PlaceId)> = wf
+                    .net()
+                    .transitions()
+                    .iter()
+                    .filter(|t| t.inputs().len() == 1 && wf.is_enabled(&after_first, t.id(), &[0]))
+                    .map(|t| (t.id(), t.inputs()[0].place()))
+                    .collect();
+                let commute_ok = if enabled.len() >= 2 && enabled[0].1 != enabled[1].1 {
+                    let ab = wf
+                        .fire(&after_first, enabled[0].0, &[0], &tok_a)
+                        .and_then(|o| wf.fire(o.marking(), enabled[1].0, &[0], &tok_b));
+                    let ba = wf
+                        .fire(&after_first, enabled[1].0, &[0], &tok_b)
+                        .and_then(|o| wf.fire(o.marking(), enabled[0].0, &[0], &tok_a));
+                    ab.ok()
+                        .zip(ba.ok())
+                        .is_some_and(|(ab_out, ba_out)| ab_out.marking() == ba_out.marking())
+                } else {
+                    true
+                };
+                all_true(&[consumed.len() == 1, commute_ok])
+            });
+            all_true(&[enabled_ok, outcome_ok])
+        });
+    all_true(&[fire_ok, verify_petri_fire_error_boundaries()])
 }
 
 /// Generate a random valid [`GeneratedWorld`] from `seed`, execute it under
@@ -1224,18 +1230,22 @@ fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool
 /// checking, replay confluence, or differential policy equivalence fails.
 pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, SimError> {
     let world = generate_world(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    if !verify_petri_fire_semantics(&world.workflow) {
-        return Err(SimError::Oracle(crate::oracle::OracleError::StateMismatch {
-            field: "petri_fire_semantics",
-        }));
-    }
+    ensure_oracle(verify_petri_fire_semantics(&world.workflow), "petri_fire_semantics")?;
     let chaos_metrics = match world.ranker {
-        RankerKind::CausalFifo => {
-            execute_generated_with_ranker(&world, world.capacity, &CausalFifoRanker, false)?
-        }
-        RankerKind::CapabilityPriority => {
-            execute_generated_with_ranker(&world, world.capacity, &CapabilityPriorityRanker, false)?
-        }
+        RankerKind::CausalFifo => execute_generated_with_ranker(
+            &world,
+            world.capacity,
+            &CausalFifoRanker,
+            false,
+            MAX_GEN_TICKS,
+        )?,
+        RankerKind::CapabilityPriority => execute_generated_with_ranker(
+            &world,
+            world.capacity,
+            &CapabilityPriorityRanker,
+            false,
+            MAX_GEN_TICKS,
+        )?,
     };
 
     // Differential reference under flipped Ranker + shifted Capacity with clean profile.
@@ -1245,19 +1255,26 @@ pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, S
         .map_or(0, |idx| (idx + 1) % GEN_CAPACITIES.len());
     let alt_capacity = GEN_CAPACITIES[alt_cap_idx];
     let ref_metrics = match world.ranker {
-        RankerKind::CausalFifo => {
-            execute_generated_with_ranker(&world, alt_capacity, &CapabilityPriorityRanker, true)?
-        }
-        RankerKind::CapabilityPriority => {
-            execute_generated_with_ranker(&world, alt_capacity, &CausalFifoRanker, true)?
-        }
+        RankerKind::CausalFifo => execute_generated_with_ranker(
+            &world,
+            alt_capacity,
+            &CapabilityPriorityRanker,
+            true,
+            MAX_GEN_TICKS,
+        )?,
+        RankerKind::CapabilityPriority => execute_generated_with_ranker(
+            &world,
+            alt_capacity,
+            &CausalFifoRanker,
+            true,
+            MAX_GEN_TICKS,
+        )?,
     };
 
-    if chaos_metrics.final_context_items != ref_metrics.final_context_items {
-        return Err(SimError::Oracle(crate::oracle::OracleError::StateMismatch {
-            field: "differential_root_exit_context",
-        }));
-    }
+    ensure_oracle(
+        chaos_metrics.final_context_items == ref_metrics.final_context_items,
+        "differential_root_exit_context",
+    )?;
 
     Ok(GeneratedChaosReport {
         seed: world.seed,

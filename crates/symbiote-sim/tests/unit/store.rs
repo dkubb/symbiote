@@ -1013,11 +1013,19 @@ mod faulty_event_log_store {
             ),
             Err(SimError::Runtime(_))
         ));
+    }
 
+    #[test]
+    fn shared_oracle_and_worker_helpers_enforce_predicates() {
         assert_eq!(super::super::ensure_oracle(true, "ok"), Ok(()));
         assert_eq!(
             super::super::ensure_oracle(false, "bad"),
             Err(SimError::Oracle(OracleError::StateMismatch { field: "bad" }))
+        );
+        assert_eq!(super::super::ensure_snapshot_parity(true, "ok"), Ok(()));
+        assert_eq!(
+            super::super::ensure_snapshot_parity(false, "bad"),
+            Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { detail: "bad" }))
         );
         assert_eq!(super::super::ensure_completed(true), Ok(()));
         assert_eq!(
@@ -1026,6 +1034,33 @@ mod faulty_event_log_store {
         );
         assert!(super::super::all_true(&[true, true]));
         assert!(!super::super::all_true(&[true, false]));
+
+        let mut idle_worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
+        super::super::notify_retried_worker(
+            &mut idle_worker,
+            &Fact::JobRunning { job: JobId::const_new::<1>(), causes: Vec::new() },
+        );
+        if let Ok(evidence_event) = EventId::try_new(1, 1) {
+            super::super::notify_retried_worker(
+                &mut idle_worker,
+                &Fact::JobRetried {
+                    superseded: JobId::const_new::<1>(),
+                    replacement: JobId::const_new::<2>(),
+                    evidence_event,
+                    causes: Vec::new(),
+                },
+            );
+        }
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            SimWorker::new(SimSeed(2), FaultProfile::clean()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let mut recovered = 0usize;
         assert!(matches!(
             super::super::retry_coord_write_with_contexts(
                 &mut coord,
