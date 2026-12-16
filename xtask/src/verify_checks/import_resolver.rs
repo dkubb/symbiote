@@ -406,6 +406,7 @@ pub(super) struct ImportScope {
     crate_ident: String,
     mod_path: Vec<String>,
     parent: Option<Box<Self>>,
+    enclosing_module: Option<Box<Self>>,
     aliases: BTreeMap<String, Vec<ImportTarget>>,
     local_defs: BTreeMap<String, Vec<ImportTarget>>,
     super_glob_aliases: BTreeMap<String, Vec<ImportTarget>>,
@@ -422,12 +423,19 @@ impl ImportScope {
         items: &[syn::Item],
     ) -> Result<Self, String> {
         let mut scope = if inherit_all_from_parent && let Some(parent_scope) = parent {
-            parent_scope.clone()
+            let mut cloned = parent_scope.clone();
+            if cloned.enclosing_module.is_none() {
+                cloned.enclosing_module = Some(Box::new(parent_scope.clone()));
+            }
+            cloned
         } else {
+            let mod_parent =
+                parent.map(|p| p.enclosing_module.clone().unwrap_or_else(|| Box::new(p.clone())));
             Self {
                 crate_ident: crate_ident.to_owned(),
                 mod_path: mod_path.to_vec(),
-                parent: parent.cloned().map(Box::new),
+                parent: mod_parent,
+                enclosing_module: None,
                 aliases: BTreeMap::new(),
                 local_defs: BTreeMap::new(),
                 super_glob_aliases: BTreeMap::new(),
@@ -451,23 +459,14 @@ impl ImportScope {
         }
     }
 
-    fn inherit_super_glob_from(
+    fn inherit_glob_from_scope(
         &mut self,
-        ancestor_levels: usize,
+        source_scope: &Self,
         item_cfg: &CfgExpr,
     ) -> Result<(), String> {
-        let mut ancestor = self.parent.as_deref();
-        for _ in 1..ancestor_levels {
-            ancestor = ancestor.and_then(|s| s.parent.as_deref());
-        }
-        let Some(ancestor_scope) = ancestor else {
-            return Ok(());
-        };
-        for map in [
-            &ancestor_scope.aliases,
-            &ancestor_scope.local_defs,
-            &ancestor_scope.super_glob_aliases,
-        ] {
+        for map in
+            [&source_scope.aliases, &source_scope.local_defs, &source_scope.super_glob_aliases]
+        {
             for (k, targets) in map {
                 let slot = self.super_glob_aliases.entry(k.clone()).or_default();
                 for target in targets {
@@ -483,7 +482,7 @@ impl ImportScope {
                 }
             }
         }
-        for g in &ancestor_scope.globs {
+        for g in &source_scope.globs {
             let combined = CfgExpr::and(g.cfg.clone(), item_cfg.clone());
             push_unique_target(
                 &mut self.globs,
@@ -491,6 +490,21 @@ impl ImportScope {
             )?;
         }
         Ok(())
+    }
+
+    fn inherit_super_glob_from(
+        &mut self,
+        ancestor_levels: usize,
+        item_cfg: &CfgExpr,
+    ) -> Result<(), String> {
+        let mut ancestor = self.parent.as_deref();
+        for _ in 1..ancestor_levels {
+            ancestor = ancestor.and_then(|s| s.parent.as_deref());
+        }
+        let Some(ancestor_scope) = ancestor.cloned() else {
+            return Ok(());
+        };
+        self.inherit_glob_from_scope(&ancestor_scope, item_cfg)
     }
 
     fn collect_items(
@@ -519,10 +533,15 @@ impl ImportScope {
                 if shadow_inherited {
                     self.shadow_inherited_name(&name, &item_cfg);
                 }
-                let mut path = Vec::with_capacity(2 + self.mod_path.len());
-                path.push(self.crate_ident.clone());
-                path.extend(self.mod_path.iter().cloned());
-                path.push(name.clone());
+                let path = if shadow_inherited {
+                    vec!["<block-local>".to_owned(), name.clone()]
+                } else {
+                    let mut p = Vec::with_capacity(2 + self.mod_path.len());
+                    p.push(self.crate_ident.clone());
+                    p.extend(self.mod_path.iter().cloned());
+                    p.push(name.clone());
+                    p
+                };
                 let target = ImportTarget { path, absolute: true, cfg: item_cfg.clone() };
                 push_unique_target(self.local_defs.entry(name).or_default(), target)?;
             }
@@ -534,7 +553,14 @@ impl ImportScope {
         for (binding, item_cfg) in &item_use_entries {
             let expanded = {
                 let parent = self.parent.as_deref();
-                Self::expand_binding_prefixes(&self.crate_ident, parent, binding, item_cfg)?
+                let enclosing_mod = self.enclosing_module.as_deref();
+                Self::expand_binding_prefixes(
+                    &self.crate_ident,
+                    parent,
+                    enclosing_mod,
+                    binding,
+                    item_cfg,
+                )?
             };
             match &binding.local_name {
                 Some(local) => {
@@ -554,6 +580,13 @@ impl ImportScope {
                         && binding.path.iter().all(|seg| seg == "super")
                     {
                         self.inherit_super_glob_from(binding.path.len(), item_cfg)?;
+                    } else if !binding.leading_colon
+                        && binding.path.len() == 1
+                        && binding.path[0] == "self"
+                    {
+                        if let Some(mod_scope) = self.enclosing_module.clone() {
+                            self.inherit_glob_from_scope(&mod_scope, item_cfg)?;
+                        }
                     } else {
                         for prefix in expanded {
                             push_unique_target(&mut self.globs, prefix)?;
@@ -775,6 +808,7 @@ impl ImportScope {
     fn expand_binding_prefixes(
         crate_ident: &str,
         parent: Option<&Self>,
+        enclosing_module: Option<&Self>,
         binding: &SynUseBinding,
         item_cfg: &CfgExpr,
     ) -> Result<Vec<ImportTarget>, String> {
@@ -799,6 +833,13 @@ impl ImportScope {
             ["self", rest @ ..] => {
                 if rest.is_empty() {
                     Ok(Vec::new())
+                } else if let Some(mod_scope) = enclosing_module {
+                    let tail: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+                    Ok(mod_scope
+                        .resolve_segments_in_scope(&tail, item_cfg, false)?
+                        .into_iter()
+                        .map(|(path, cfg)| ImportTarget { path, absolute: true, cfg })
+                        .collect())
                 } else {
                     Ok(vec![ImportTarget {
                         path: binding.path.clone(),
@@ -861,7 +902,8 @@ impl ImportScope {
             return Ok(vec![(out, query_cfg.clone())]);
         }
         if first == "self" {
-            return self.resolve_segments_in_scope(tail, query_cfg, false);
+            let target_scope = self.enclosing_module.as_deref().unwrap_or(self);
+            return target_scope.resolve_segments_in_scope(tail, query_cfg, false);
         }
         if first == "super" {
             if let Some(parent_scope) = &self.parent {

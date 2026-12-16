@@ -580,3 +580,74 @@ fn forwarded_ident_metavariables_in_macro_rules_fail_closed() -> Result<(), Stri
 
     Ok(())
 }
+
+#[test]
+fn function_local_type_shadowing_does_not_hide_enclosing_module_self_paths() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("block-local-self-shadowing")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    // Unqualified call to function-local shadowing struct stays allowed.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        "use demo_rt::SystemClock;\npub fn ok() {\n    struct SystemClock;\n    impl SystemClock { fn new() -> Self { Self } }\n    let _ = SystemClock::new();\n}\n",
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    for (label, snippet) in [
+        (
+            "direct self:: after local struct shadow",
+            "use demo_rt::SystemClock;\npub fn bad() { struct SystemClock; let _ = self::SystemClock::new(); }\n",
+        ),
+        (
+            "direct self:: after local type alias shadow",
+            "use demo_rt::SystemClock;\npub fn bad() { type SystemClock = u64; let _ = self::SystemClock::new(); }\n",
+        ),
+        (
+            "local use self:: alias alongside struct shadow",
+            "use demo_rt::SystemClock;\npub fn bad() { struct SystemClock; use self::SystemClock as RealClock; let _ = RealClock::new(); }\n",
+        ),
+        (
+            "nested block self:: after outer block shadow",
+            "use demo_rt::SystemClock;\npub fn bad() { struct SystemClock; { let _ = self::SystemClock::new(); } }\n",
+        ),
+        (
+            "nested block use self::* from enclosing module",
+            "use demo_rt::SystemClock as RealClock;\npub fn bad() { struct RealClock; { use self::*; let _ = self::RealClock::new(); } }\n",
+        ),
+        (
+            "inline mod inside fn resolves super:: to enclosing module",
+            "use demo_rt::SystemClock;\npub fn bad() { struct SystemClock; mod inner { pub fn nested() { use super::SystemClock; let _ = SystemClock::new(); } } }\n",
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    Ok(())
+}
