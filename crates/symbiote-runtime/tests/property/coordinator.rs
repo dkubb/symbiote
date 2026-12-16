@@ -1313,7 +1313,7 @@ pub(in crate::coordinator) mod coordinator {
         struct PropCollidingWorker {
             reports: VecDeque<WorkerReport<PropCollidingItem>>,
             unacked: Option<WorkerReport<PropCollidingItem>>,
-            session: WorkerSessionSlot,
+            session: crate::WorkerSessionContextSlot<PropCollidingItem>,
         }
 
         impl WorkerPort<PropCollidingItem> for PropCollidingWorker {
@@ -1363,8 +1363,100 @@ pub(in crate::coordinator) mod coordinator {
                 self.session.binding()
             }
 
+            fn session_initial_context(&self) -> Option<&Context<PropCollidingItem>> {
+                self.session.initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<PropCollidingItem>,
+            ) -> Result<(), WorkerSessionError> {
+                self.session.verify_with_state(expected, initial_context, self.retention_state())
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<PropCollidingItem>,
+            ) -> Result<(), WorkerSessionError> {
+                self.session.bind_or_verify_with_state(
+                    binding,
+                    initial_context,
+                    self.retention_state(),
+                )
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-                self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
+                self.session.bind_or_verify_binding_with_state(binding, self.retention_state())
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn rejects_colliding_initial_context_worker_transfer(
+                raw_sid in 1u64..=1_000,
+                a in any::<u32>(),
+                b in any::<u32>(),
+            ) {
+                prop_assume!(a != b);
+                let (Ok(sid), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
+                    SessionId::try_new(raw_sid),
+                    sequence(vec![CapabilityId::const_new::<1>()]),
+                    Context::try_new(vec![PropCollidingItem(a)]),
+                    Context::try_new(vec![PropCollidingItem(b)]),
+                ) else {
+                    return Err(TestCaseError::fail("valid test inputs"));
+                };
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut ca = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    PropCollidingWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<PropCollidingItem>::new(),
+                );
+                let mut cb = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    PropCollidingWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<PropCollidingItem>::new(),
+                );
+                prop_assert!(ca.start_session(sid, wf.clone(), ctx_a, tag).is_ok());
+                prop_assert!(cb.start_session(sid, wf, ctx_b, tag).is_ok());
+                prop_assert_eq!(ca.session_binding(), cb.session_binding());
+                let Some(binding) = ca.session_binding() else {
+                    return Err(TestCaseError::fail("expected binding"));
+                };
+                let mut worker_a = ca.worker().clone();
+                worker_a.unacked = Some(WorkerReport::Started { job: j1 });
+                let err = Coordinator::try_recover_with_context_sink(
+                    cb.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker_a,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    cb.contexts().clone(),
+                    crate::NoopContextSink,
+                )
+                .err();
+                let is_mismatch = matches!(
+                    err,
+                    Some((
+                        ref returned,
+                        RuntimeError::WorkerSessionMismatch {
+                            expected: Some(exp),
+                            actual: act,
+                        }
+                    )) if exp == binding && act == binding && returned.unacknowledged_report().is_some()
+                );
+                prop_assert!(is_mismatch);
             }
         }
 

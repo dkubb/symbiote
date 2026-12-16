@@ -2048,6 +2048,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
                 session_binding: None,
+                session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
                 persisted_report_metadata: BTreeMap::new(),
@@ -2323,6 +2324,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
                 session_binding: None,
+                session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
                 persisted_report_metadata: BTreeMap::new(),
@@ -2356,6 +2358,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
                 session_binding: None,
+                session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
                 persisted_report_metadata: BTreeMap::new(),
@@ -2388,6 +2391,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
                 session_binding: None,
+                session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
                 persisted_report_metadata: BTreeMap::new(),
@@ -2429,6 +2433,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
                 session_binding: None,
+                session_initial_context_id: None,
                 run_salt: None,
                 needs_cancel_redelivery: false,
                 persisted_report_metadata: BTreeMap::new(),
@@ -5280,10 +5285,14 @@ pub(in crate::coordinator) mod coordinator {
                 SessionOriginDigest::from_bytes(b"other-bind"),
             );
 
+            let empty_ctx = Context::<String>::empty();
             let mut already =
                 BindEdgeWorker { behavior: BindBehavior::AlreadyBound(other), bound: None };
             assert_eq!(
-                crate::coordinator::verify_or_bind_worker(&mut already, Some(expected)),
+                crate::coordinator::verify_or_bind_worker(
+                    &mut already,
+                    Some((expected, &empty_ctx))
+                ),
                 Err(RuntimeError::WorkerSessionMismatch {
                     expected: Some(expected),
                     actual: other,
@@ -5292,14 +5301,17 @@ pub(in crate::coordinator) mod coordinator {
 
             let mut dirty = BindEdgeWorker { behavior: BindBehavior::DirtyUnbound, bound: None };
             assert_eq!(
-                crate::coordinator::verify_or_bind_worker(&mut dirty, Some(expected)),
+                crate::coordinator::verify_or_bind_worker(&mut dirty, Some((expected, &empty_ctx))),
                 Err(RuntimeError::DirtyUnboundWorker { expected: Some(expected) })
             );
 
             let mut mismatched =
                 BindEdgeWorker { behavior: BindBehavior::MismatchedAfterBind(other), bound: None };
             assert_eq!(
-                crate::coordinator::verify_or_bind_worker(&mut mismatched, Some(expected)),
+                crate::coordinator::verify_or_bind_worker(
+                    &mut mismatched,
+                    Some((expected, &empty_ctx)),
+                ),
                 Err(RuntimeError::WorkerSessionMismatch {
                     expected: Some(expected),
                     actual: other,
@@ -6402,7 +6414,7 @@ pub(in crate::coordinator) mod coordinator {
         struct CollidingDurableWorker {
             reports: VecDeque<WorkerReport<CollidingItem>>,
             unacked: Option<WorkerReport<CollidingItem>>,
-            session: crate::domain::WorkerSessionSlot,
+            session: crate::WorkerSessionContextSlot<CollidingItem>,
         }
 
         impl WorkerPort<CollidingItem> for CollidingDurableWorker {
@@ -6449,14 +6461,145 @@ pub(in crate::coordinator) mod coordinator {
                 self.session.binding()
             }
 
+            fn session_initial_context(&self) -> Option<&Context<CollidingItem>> {
+                self.session.initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<CollidingItem>,
+            ) -> Result<(), crate::domain::WorkerSessionError> {
+                self.session.verify_with_state(expected, initial_context, self.retention_state())
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<CollidingItem>,
+            ) -> Result<(), crate::domain::WorkerSessionError> {
+                self.session.bind_or_verify_with_state(
+                    binding,
+                    initial_context,
+                    self.retention_state(),
+                )
+            }
+
             fn bind_session(
                 &mut self,
                 binding: SessionBinding,
             ) -> Result<(), crate::domain::WorkerSessionError> {
-                self.session
-                    .bind_or_verify(binding)
-                    .map_err(crate::domain::WorkerSessionError::AlreadyBound)
+                self.session.bind_or_verify_binding_with_state(binding, self.retention_state())
             }
+        }
+
+        type CollidingCoordinator = Coordinator<
+            CollidingItem,
+            InMemoryEventLogStore,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            CollidingDurableWorker,
+            DeterministicEnv,
+        >;
+
+        fn start_colliding_running_session(
+            sid: SessionId,
+            seed: u32,
+        ) -> Option<CollidingCoordinator> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                CollidingDurableWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<CollidingItem>::new(),
+            );
+            drop(
+                coord
+                    .start_session(sid, wf, Context::try_new(vec![CollidingItem(seed)]).ok()?, tag)
+                    .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            Some(coord)
+        }
+
+        #[test]
+        fn rejects_hash_colliding_initial_context_worker_transfer_between_sessions() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let sid = SessionId::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let session_a = start_colliding_running_session(sid, 1)?;
+                let mut session_b = start_colliding_running_session(sid, 2)?;
+                let binding = session_a.session_binding()?;
+                assert_eq!(session_b.session_binding(), Some(binding));
+
+                let mut foreign_worker = session_a.worker().clone();
+                foreign_worker.unacked = Some(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec![CollidingItem(99)],
+                    expansion: None,
+                });
+                let expected_err = RuntimeError::WorkerSessionMismatch {
+                    expected: Some(binding),
+                    actual: binding,
+                };
+
+                assert_eq!(
+                    Coordinator::<
+                        _,
+                        _,
+                        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                        _,
+                        DeterministicEnv,
+                    >::verify_worker_binding(
+                        session_b.store(),
+                        session_b.contexts(),
+                        &foreign_worker,
+                    ),
+                    Err(expected_err.clone())
+                );
+
+                let err = Coordinator::try_recover_with_context_sink(
+                    session_b.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    foreign_worker.clone(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    session_b.contexts().clone(),
+                    crate::event_store::NoopContextSink,
+                )
+                .err()?;
+                assert_eq!(err.1, expected_err);
+                assert!(err.0.unacknowledged_report().is_some());
+
+                *session_b.worker_mut() = foreign_worker.clone();
+                assert_eq!(session_b.tick(), Err(expected_err));
+                assert!(session_b.worker().unacknowledged_report().is_some());
+
+                let mut rec_a = Coordinator::try_recover_with_context_sink(
+                    session_a.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    foreign_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    session_a.contexts().clone(),
+                    crate::event_store::NoopContextSink,
+                )
+                .ok()?;
+                assert_eq!(rec_a.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(rec_a.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[cfg(feature = "serde")]
@@ -9509,6 +9652,7 @@ pub(in crate::coordinator) mod coordinator {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    session_initial_context_id: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
                     persisted_report_metadata: BTreeMap::new(),

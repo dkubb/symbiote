@@ -284,6 +284,226 @@ mod worker_port {
             assert_eq!(worker.unacknowledged_report_seq(), None);
         }
     }
+
+    mod session_initial_context {
+        use super::*;
+
+        #[test]
+        fn defaults_to_none_on_minimal_worker() {
+            let worker = MinimalWorker::default();
+            assert_eq!(worker.session_initial_context(), None);
+        }
+    }
+
+    mod verify_session_binding_with_context {
+        use super::*;
+        use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+        #[test]
+        fn checks_binding_and_initial_context_when_present() {
+            struct CtxWorker {
+                binding: Option<SessionBinding>,
+                ctx: Context<u8>,
+            }
+            impl WorkerPort<u8> for CtxWorker {
+                fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+                fn send_cancel(&mut self, _job: JobId) {}
+                fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                    None
+                }
+                fn producer_provenance(
+                    &self,
+                    _job: &DispatchedJob<u8>,
+                ) -> crate::ProducerProvenance {
+                    crate::ProducerProvenance::Synthetic
+                }
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.binding
+                }
+                fn session_initial_context(&self) -> Option<&Context<u8>> {
+                    Some(&self.ctx)
+                }
+            }
+            let binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"ctx-verify"),
+            );
+            let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
+            let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
+            let worker = CtxWorker { binding: Some(binding), ctx: ctx_a.clone() };
+            assert_eq!(worker.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
+            assert_eq!(
+                worker.verify_session_binding_with_context(binding, &ctx_b),
+                Err(WorkerSessionError::AlreadyBound(binding))
+            );
+        }
+    }
+
+    mod bind_session_with_context {
+        use super::*;
+        use crate::domain::SessionOriginDigest;
+
+        #[test]
+        fn delegates_to_verify_and_bind_session() {
+            let binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"ctx-bind"),
+            );
+            let ctx = Context::try_new(vec![7u8]).unwrap_or_else(|_| Context::empty());
+            let mut worker = MinimalWorker::default();
+            assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
+        }
+    }
+}
+
+mod worker_session_context_slot {
+    use super::*;
+    use crate::WorkerSessionContextSlot;
+    use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+    fn sample_binding(tag: &[u8]) -> SessionBinding {
+        SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            SessionOriginDigest::from_bytes(tag),
+        )
+    }
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn starts_unbound_matching_default() {
+            let slot = WorkerSessionContextSlot::<u8>::new();
+            assert_eq!(slot, WorkerSessionContextSlot::default());
+            assert_eq!(slot.binding(), None);
+            assert_eq!(slot.initial_context(), None);
+        }
+    }
+
+    mod binding {
+        use super::*;
+
+        #[test]
+        fn reflects_bound_session_binding() {
+            let b = sample_binding(b"bind");
+            let ctx = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
+            let mut slot = WorkerSessionContextSlot::new();
+            assert_eq!(slot.binding(), None);
+            assert_eq!(
+                slot.bind_or_verify_with_state(b, &ctx, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(slot.binding(), Some(b));
+        }
+    }
+
+    mod initial_context {
+        use super::*;
+
+        #[test]
+        fn returns_exact_bound_initial_context() {
+            let b = sample_binding(b"ctx");
+            let ctx = Context::try_new(vec![9u8]).unwrap_or_else(|_| Context::empty());
+            let mut slot = WorkerSessionContextSlot::new();
+            assert_eq!(slot.initial_context(), None);
+            assert_eq!(
+                slot.bind_or_verify_with_state(b, &ctx, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(slot.initial_context(), Some(&ctx));
+        }
+    }
+
+    mod verify_with_state {
+        use super::*;
+
+        #[test]
+        fn rejects_colliding_binding_with_distinct_initial_context_and_dirty_legacy_binding() {
+            let b = sample_binding(b"same-digest");
+            let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
+            let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
+            let mut slot = WorkerSessionContextSlot::new();
+            assert_eq!(
+                slot.verify_with_state(b, &ctx_a, WorkerRetentionState::RetainingWork),
+                Err(WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(
+                slot.bind_or_verify_with_state(b, &ctx_a, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(
+                slot.verify_with_state(b, &ctx_a, WorkerRetentionState::RetainingWork),
+                Ok(())
+            );
+            assert_eq!(
+                slot.verify_with_state(b, &ctx_b, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b))
+            );
+
+            // Legacy digest-only binding fails closed if dirty, succeeds if clean.
+            let mut legacy = WorkerSessionContextSlot::<u8>::new();
+            assert_eq!(
+                legacy.bind_or_verify_binding_with_state(b, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(
+                legacy.verify_with_state(b, &ctx_a, WorkerRetentionState::RetainingWork),
+                Err(WorkerSessionError::AlreadyBound(b))
+            );
+            assert_eq!(legacy.verify_with_state(b, &ctx_a, WorkerRetentionState::Clean), Ok(()));
+        }
+    }
+
+    mod bind_or_verify_with_state {
+        use super::*;
+
+        #[test]
+        fn adopts_initial_context_on_clean_legacy_binding_and_rejects_mismatch() {
+            let b = sample_binding(b"adopt");
+            let ctx_a = Context::try_new(vec![3u8]).unwrap_or_else(|_| Context::empty());
+            let ctx_b = Context::try_new(vec![4u8]).unwrap_or_else(|_| Context::empty());
+            let mut slot = WorkerSessionContextSlot::new();
+            assert_eq!(
+                slot.bind_or_verify_binding_with_state(b, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(
+                slot.bind_or_verify_with_state(b, &ctx_a, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(slot.initial_context(), Some(&ctx_a));
+            assert_eq!(
+                slot.bind_or_verify_with_state(b, &ctx_b, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b))
+            );
+            assert_eq!(slot.initial_context(), Some(&ctx_a));
+        }
+    }
+
+    mod bind_or_verify_binding_with_state {
+        use super::*;
+
+        #[test]
+        fn delegates_to_inner_worker_session_slot() {
+            let b1 = sample_binding(b"b1");
+            let b2 = sample_binding(b"b2");
+            let mut slot = WorkerSessionContextSlot::<u8>::new();
+            assert_eq!(
+                slot.bind_or_verify_binding_with_state(b1, WorkerRetentionState::RetainingWork),
+                Err(WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(
+                slot.bind_or_verify_binding_with_state(b1, WorkerRetentionState::Clean),
+                Ok(())
+            );
+            assert_eq!(
+                slot.bind_or_verify_binding_with_state(b2, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b1))
+            );
+        }
+    }
 }
 
 mod per_job_report_orderer {
@@ -1135,6 +1355,76 @@ mod ordered_worker_port {
                 assert_eq!(foreign_inner.bind_session(b_b), Ok(()));
                 *port.inner_mut() = foreign_inner;
                 assert_eq!(port.bind_session(b_a), Err(WorkerSessionError::AlreadyBound(b_b)));
+            }
+        }
+
+        mod session_initial_context {
+            use super::*;
+            use crate::domain::SessionOriginDigest;
+
+            #[test]
+            fn returns_wrapper_or_inner_initial_context() {
+                let b = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"ordered-ctx"),
+                );
+                let ctx = Context::try_new(vec![5u8]).unwrap_or_else(|_| Context::empty());
+                let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(port.session_initial_context(), None);
+                assert_eq!(port.bind_session_with_context(b, &ctx), Ok(()));
+                assert_eq!(port.session_initial_context(), Some(&ctx));
+            }
+        }
+
+        mod verify_session_binding_with_context {
+            use super::*;
+            use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+            #[test]
+            fn rejects_same_binding_with_distinct_initial_context() {
+                let b = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"ordered-collide"),
+                );
+                let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
+                let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
+                let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(port.bind_session_with_context(b, &ctx_a), Ok(()));
+                assert_eq!(port.verify_session_binding_with_context(b, &ctx_a), Ok(()));
+                assert_eq!(
+                    port.verify_session_binding_with_context(b, &ctx_b),
+                    Err(WorkerSessionError::AlreadyBound(b))
+                );
+            }
+        }
+
+        mod bind_session_with_context {
+            use super::*;
+            use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+            #[test]
+            fn binds_once_and_rejects_dirty_unbound_or_distinct_context() {
+                let b = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"ordered-bind-ctx"),
+                );
+                let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
+                let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
+
+                let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(
+                    dirty.bind_session_with_context(b, &ctx_a),
+                    Err(WorkerSessionError::DirtyUnbound)
+                );
+
+                let mut port = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(port.bind_session_with_context(b, &ctx_a), Ok(()));
+                assert_eq!(port.bind_session_with_context(b, &ctx_a), Ok(()));
+                assert_eq!(
+                    port.bind_session_with_context(b, &ctx_b),
+                    Err(WorkerSessionError::AlreadyBound(b))
+                );
             }
         }
 

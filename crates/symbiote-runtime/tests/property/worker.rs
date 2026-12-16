@@ -2,6 +2,7 @@ use proptest::prelude::*;
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
+use symbiote_context::Context;
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId};
 use symbiote_petri::GuardTag;
 
@@ -199,6 +200,221 @@ mod worker_port {
                 worker.restore_job_report_cursor(job, cursor);
                 prop_assert_eq!(worker.unacknowledged_report_seq(), None);
                 prop_assert_eq!(worker.poll_durable_report(), None);
+            }
+        }
+    }
+
+    mod session_initial_context {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn defaults_to_none_regardless_of_reports(raw_job in 1u64..=1_000) {
+                let Ok(job) = JobId::try_new(raw_job) else {
+                    return Err(TestCaseError::fail("valid job"));
+                };
+                let mut worker = PropMinimalWorker::default();
+                worker.reports.push_back(WorkerReport::Started { job });
+                prop_assert_eq!(worker.session_initial_context(), None);
+            }
+        }
+    }
+
+    mod verify_session_binding_with_context {
+        use super::*;
+        use crate::domain::SessionOriginDigest;
+
+        proptest! {
+            #[test]
+            fn accepts_clean_minimal_worker_for_any_context(item in any::<u8>()) {
+                let binding = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(&[item]),
+                );
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let worker = PropMinimalWorker::default();
+                prop_assert_eq!(worker.verify_session_binding_with_context(binding, &ctx), Ok(()));
+            }
+        }
+    }
+
+    mod bind_session_with_context {
+        use super::*;
+        use crate::domain::SessionOriginDigest;
+
+        proptest! {
+            #[test]
+            fn delegates_cleanly_on_minimal_worker(item in any::<u8>()) {
+                let binding = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(&[item]),
+                );
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let mut worker = PropMinimalWorker::default();
+                prop_assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
+            }
+        }
+    }
+}
+
+mod worker_session_context_slot {
+    use super::*;
+    use crate::WorkerSessionContextSlot;
+    use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+    fn make_binding(raw_sid: u64, tag: u8) -> Result<SessionBinding, TestCaseError> {
+        let Ok(sid) = symbiote_kernel::SessionId::try_new(raw_sid) else {
+            return Err(TestCaseError::fail("valid sid"));
+        };
+        Ok(SessionBinding::new(sid, SessionOriginDigest::from_bytes(&[tag])))
+    }
+
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_starts_unbound(_unit in any::<u8>()) {
+                let slot = WorkerSessionContextSlot::<u8>::new();
+                prop_assert_eq!(slot.binding(), None);
+                prop_assert_eq!(slot.initial_context(), None);
+            }
+        }
+    }
+
+    mod binding {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn tracks_bound_session(raw_sid in 1u64..=1_000, tag in any::<u8>(), item in any::<u8>()) {
+                let binding = make_binding(raw_sid, tag)?;
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let mut slot = WorkerSessionContextSlot::new();
+                prop_assert_eq!(slot.binding(), None);
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                prop_assert_eq!(slot.binding(), Some(binding));
+            }
+        }
+    }
+
+    mod initial_context {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn tracks_exact_bound_context(raw_sid in 1u64..=1_000, item in any::<u8>()) {
+                let binding = make_binding(raw_sid, item)?;
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let mut slot = WorkerSessionContextSlot::new();
+                prop_assert_eq!(slot.initial_context(), None);
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                prop_assert_eq!(slot.initial_context(), Some(&ctx));
+            }
+        }
+    }
+
+    mod verify_with_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn separates_same_binding_with_distinct_contexts(
+                raw_sid in 1u64..=1_000,
+                a in any::<u8>(),
+                b in any::<u8>(),
+            ) {
+                prop_assume!(a != b);
+                let binding = make_binding(raw_sid, 0)?;
+                let (Ok(ctx_a), Ok(ctx_b)) = (Context::try_new(vec![a]), Context::try_new(vec![b])) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let mut slot = WorkerSessionContextSlot::new();
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx_a, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    slot.verify_with_state(binding, &ctx_a, WorkerRetentionState::RetainingWork),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    slot.verify_with_state(binding, &ctx_b, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(binding))
+                );
+            }
+        }
+    }
+
+    mod bind_or_verify_with_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn rejects_dirty_unbound_and_colliding_context_without_overwriting(
+                raw_sid in 1u64..=1_000,
+                a in any::<u8>(),
+                b in any::<u8>(),
+            ) {
+                prop_assume!(a != b);
+                let binding = make_binding(raw_sid, 1)?;
+                let (Ok(ctx_a), Ok(ctx_b)) = (Context::try_new(vec![a]), Context::try_new(vec![b])) else {
+                    return Err(TestCaseError::fail("valid ctx"));
+                };
+                let mut slot = WorkerSessionContextSlot::new();
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx_a, WorkerRetentionState::RetainingWork),
+                    Err(WorkerSessionError::DirtyUnbound)
+                );
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx_a, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(binding, &ctx_b, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(binding))
+                );
+                prop_assert_eq!(slot.initial_context(), Some(&ctx_a));
+            }
+        }
+    }
+
+    mod bind_or_verify_binding_with_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_write_once_binding(
+                raw_sid in 1u64..=1_000,
+                tag_a in any::<u8>(),
+                tag_b in any::<u8>(),
+            ) {
+                prop_assume!(tag_a != tag_b);
+                let b_a = make_binding(raw_sid, tag_a)?;
+                let b_b = make_binding(raw_sid, tag_b)?;
+                let mut slot = WorkerSessionContextSlot::<u8>::new();
+                prop_assert_eq!(
+                    slot.bind_or_verify_binding_with_state(b_a, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    slot.bind_or_verify_binding_with_state(b_b, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(b_a))
+                );
             }
         }
     }
@@ -1081,6 +1297,90 @@ mod ordered_worker_port {
                             Err(WorkerSessionError::AlreadyBound(binding_b))
                         );
                     }
+                }
+            }
+        }
+
+        mod session_initial_context {
+            use super::*;
+            use crate::domain::SessionOriginDigest;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn returns_bound_initial_context(item in any::<u8>()) {
+                    let b = SessionBinding::new(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(&[item]),
+                    );
+                    let Ok(ctx) = Context::try_new(vec![item]) else {
+                        return Err(TestCaseError::fail("valid ctx"));
+                    };
+                    let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                    prop_assert_eq!(port.session_initial_context(), None);
+                    prop_assert_eq!(port.bind_session_with_context(b, &ctx), Ok(()));
+                    prop_assert_eq!(port.session_initial_context(), Some(&ctx));
+                }
+            }
+        }
+
+        mod verify_session_binding_with_context {
+            use super::*;
+            use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn rejects_colliding_binding_with_distinct_context(a in any::<u8>(), b in any::<u8>()) {
+                    prop_assume!(a != b);
+                    let binding = SessionBinding::new(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"same"),
+                    );
+                    let (Ok(ctx_a), Ok(ctx_b)) =
+                        (Context::try_new(vec![a]), Context::try_new(vec![b]))
+                    else {
+                        return Err(TestCaseError::fail("valid ctx"));
+                    };
+                    let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                    prop_assert_eq!(port.bind_session_with_context(binding, &ctx_a), Ok(()));
+                    prop_assert_eq!(port.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
+                    prop_assert_eq!(
+                        port.verify_session_binding_with_context(binding, &ctx_b),
+                        Err(WorkerSessionError::AlreadyBound(binding))
+                    );
+                }
+            }
+        }
+
+        mod bind_session_with_context {
+            use super::*;
+            use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn enforces_exact_context_identity_across_attachments(a in any::<u8>(), b in any::<u8>()) {
+                    prop_assume!(a != b);
+                    let binding = SessionBinding::new(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_bytes(b"same-bind"),
+                    );
+                    let (Ok(ctx_a), Ok(ctx_b)) =
+                        (Context::try_new(vec![a]), Context::try_new(vec![b]))
+                    else {
+                        return Err(TestCaseError::fail("valid ctx"));
+                    };
+                    let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
+                    prop_assert_eq!(port.bind_session_with_context(binding, &ctx_a), Ok(()));
+                    prop_assert_eq!(port.bind_session_with_context(binding, &ctx_a), Ok(()));
+                    prop_assert_eq!(
+                        port.bind_session_with_context(binding, &ctx_b),
+                        Err(WorkerSessionError::AlreadyBound(binding))
+                    );
                 }
             }
         }

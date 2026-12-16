@@ -4,7 +4,7 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
-use symbiote_context::EffectiveInput;
+use symbiote_context::{Context, EffectiveInput};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, EpochMillis, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId,
@@ -356,6 +356,70 @@ pub trait WorkerPort<Item> {
     /// different [`SessionBinding`].
     fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
         Ok(())
+    }
+
+    /// Return the exact initial [`Context`] of the `Session` currently bound to
+    /// this worker port, if recorded.
+    ///
+    /// Retaining workers that track exact initial-context identity via
+    /// [`WorkerSessionContextSlot`] override this so hash-colliding initial
+    /// contexts cannot transfer reports between distinct `Session`s (`@RT-22`).
+    #[must_use]
+    fn session_initial_context(&self) -> Option<&Context<Item>> {
+        None
+    }
+
+    /// Verify without mutating state whether this worker is compatible with
+    /// `expected` and the exact `initial_context` of that `Session`.
+    ///
+    /// Defaults to calling [`Self::verify_session_binding`] and checking exact
+    /// equality against [`Self::session_initial_context`] when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when bound to a different
+    /// [`SessionBinding`] or distinct initial [`Context`].
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<Item>,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: PartialEq,
+    {
+        self.verify_session_binding(expected)?;
+        if let Some(bound_ctx) = self.session_initial_context()
+            && bound_ctx != initial_context
+        {
+            return Err(WorkerSessionError::AlreadyBound(
+                self.session_binding().unwrap_or(expected),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bind this worker port to `(binding, initial_context)` on first clean
+    /// attachment, or verify that both already match identically.
+    ///
+    /// Defaults to verifying [`Self::verify_session_binding_with_context`] and
+    /// delegating to [`Self::bind_session`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when already bound to a
+    /// different [`SessionBinding`] or distinct initial [`Context`].
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<Item>,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: PartialEq,
+    {
+        self.verify_session_binding_with_context(binding, initial_context)?;
+        self.bind_session(binding)
     }
 
     /// Restore the durable per-job [`JobReportCursor`] during recovery
@@ -741,6 +805,130 @@ impl<Item> PerJobReportOrderer<Item> {
     }
 }
 
+/// Write-once durable session identity slot pairing [`WorkerSessionSlot`] with
+/// the exact initial [`Context<Item>`] of the bound `Session`.
+///
+/// Prevents hash-colliding initial [`Context`] values with identical
+/// [`SessionBinding`] digests from transferring retained worker reports across
+/// distinct `Session`s at the worker attachment boundary (`@RT-22`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSessionContextSlot<Item> {
+    session: WorkerSessionSlot,
+    initial_context: Option<Context<Item>>,
+}
+
+impl<Item> Default for WorkerSessionContextSlot<Item> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Item> WorkerSessionContextSlot<Item> {
+    /// Construct an unbound [`WorkerSessionContextSlot`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { session: WorkerSessionSlot::new(), initial_context: None }
+    }
+
+    /// Return the currently bound [`SessionBinding`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    /// Borrow the bound initial [`Context`], if recorded.
+    #[inline]
+    #[must_use]
+    pub const fn initial_context(&self) -> Option<&Context<Item>> {
+        self.initial_context.as_ref()
+    }
+
+    /// Verify without mutating state whether this slot is compatible with
+    /// `(expected, initial_context)` given `retention`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when bound to a different
+    /// [`SessionBinding`], a different initial [`Context`], or a legacy binding
+    /// without initial context while retaining work.
+    pub fn verify_with_state(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<Item>,
+        retention: WorkerRetentionState,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: PartialEq,
+    {
+        match (self.session.binding(), self.initial_context.as_ref()) {
+            (Some(actual), Some(bound_ctx)) => {
+                if actual == expected && bound_ctx == initial_context {
+                    Ok(())
+                } else {
+                    Err(WorkerSessionError::AlreadyBound(actual))
+                }
+            }
+            (Some(actual), None) => {
+                if actual != expected || retention.has_retained_work() {
+                    Err(WorkerSessionError::AlreadyBound(actual))
+                } else {
+                    Ok(())
+                }
+            }
+            (None, _) => {
+                if retention.has_retained_work() {
+                    Err(WorkerSessionError::DirtyUnbound)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Bind once to `(expected, initial_context)` when clean, succeeding
+    /// idempotently when both already match and failing closed otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when already bound to a
+    /// different `Session` or initial [`Context`].
+    pub fn bind_or_verify_with_state(
+        &mut self,
+        expected: SessionBinding,
+        initial_context: &Context<Item>,
+        retention: WorkerRetentionState,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: Clone + PartialEq,
+    {
+        self.verify_with_state(expected, initial_context, retention)?;
+        if self.session.binding().is_none() {
+            self.session.bind_or_verify_with_state(expected, retention)?;
+        }
+        if self.initial_context.is_none() {
+            self.initial_context = Some(initial_context.clone());
+        }
+        Ok(())
+    }
+
+    /// Bind or verify only the digest [`SessionBinding`] for legacy callers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`WorkerSessionError`] from [`WorkerSessionSlot::bind_or_verify_with_state`].
+    pub fn bind_or_verify_binding_with_state(
+        &mut self,
+        expected: SessionBinding,
+        retention: WorkerRetentionState,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.bind_or_verify_with_state(expected, retention)
+    }
+}
+
 /// [`WorkerPort`] decorator enforcing monotonic per-job report delivery via
 /// [`PerJobReportOrderer`] while preserving durable ownership and retention state
 /// across crash recovery.
@@ -748,14 +936,18 @@ impl<Item> PerJobReportOrderer<Item> {
 pub struct OrderedWorkerPort<W, Item> {
     inner: W,
     orderer: PerJobReportOrderer<Item>,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<Item>,
 }
 
 impl<W, Item> OrderedWorkerPort<W, Item> {
     /// Wrap `inner` with an empty [`PerJobReportOrderer`].
     #[must_use]
     pub const fn new(inner: W) -> Self {
-        Self { inner, orderer: PerJobReportOrderer::new(), session: WorkerSessionSlot::new() }
+        Self {
+            inner,
+            orderer: PerJobReportOrderer::new(),
+            session: WorkerSessionContextSlot::new(),
+        }
     }
 
     /// Borrow the wrapped [`WorkerPort`].
@@ -919,7 +1111,52 @@ where
             return Err(WorkerSessionError::DirtyUnbound);
         }
         self.inner.bind_session(binding)?;
-        self.session.bind_or_verify_with_state(binding, WorkerRetentionState::Clean)
+        self.session.bind_or_verify_binding_with_state(binding, WorkerRetentionState::Clean)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<Item>> {
+        if let Some(ctx) = self.session.initial_context() {
+            return Some(ctx);
+        }
+        if self.is_orderer_dirty() {
+            return None;
+        }
+        self.inner.session_initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<Item>,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: PartialEq,
+    {
+        let own_retention = if self.is_orderer_dirty() {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        };
+        self.session.verify_with_state(expected, initial_context, own_retention)?;
+        self.inner.verify_session_binding_with_context(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<Item>,
+    ) -> Result<(), WorkerSessionError>
+    where
+        Item: PartialEq,
+    {
+        let own_retention = if self.is_orderer_dirty() {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        };
+        self.session.verify_with_state(binding, initial_context, own_retention)?;
+        self.inner.bind_session_with_context(binding, initial_context)?;
+        self.session.bind_or_verify_with_state(binding, initial_context, own_retention)
     }
 
     fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {

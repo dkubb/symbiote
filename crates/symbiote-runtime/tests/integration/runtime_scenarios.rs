@@ -3252,6 +3252,148 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
     assert_eq!(checked, Some(()));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollidingScenarioItem(u32);
+
+impl core::hash::Hash for CollidingScenarioItem {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(0);
+    }
+}
+
+impl symbiote_context::ContextItemBytes for CollidingScenarioItem {
+    fn context_item_bytes(&self) -> usize {
+        4
+    }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&[0u8]);
+    }
+}
+
+#[derive(Default, Clone)]
+struct CollidingScenarioInnerWorker;
+
+impl WorkerPort<CollidingScenarioItem> for CollidingScenarioInnerWorker {
+    fn dispatch(&mut self, _job: DispatchedJob<CollidingScenarioItem>) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn poll_report(&mut self) -> Option<WorkerReport<CollidingScenarioItem>> {
+        None
+    }
+
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<CollidingScenarioItem>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-22`).
+#[test]
+fn rt_22_hash_colliding_initial_contexts_cannot_transfer_ordered_worker_reports() {
+    use symbiote_runtime::{JobReportSeq, OrderedWorkerPort, SequencedWorkerReport};
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let sid = SessionId::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        let make_session = |seed: u32| -> Option<_> {
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                OrderedWorkerPort::new(CollidingScenarioInnerWorker),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<CollidingScenarioItem>::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        sid,
+                        wf.clone(),
+                        Context::try_new(vec![CollidingScenarioItem(seed)]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            Some(coord)
+        };
+
+        let mut session_a = make_session(1)?;
+        let session_b = make_session(2)?;
+        let binding = session_a.session_binding()?;
+        assert_eq!(session_b.session_binding(), Some(binding));
+
+        assert_eq!(
+            session_a.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::INITIAL,
+                report: WorkerReport::Started { job: j1 },
+            }),
+            Ok(())
+        );
+        assert_eq!(session_a.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(
+            session_a.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec![CollidingScenarioItem(100)],
+                    expansion: None,
+                },
+            }),
+            Ok(())
+        );
+        let mut retained_a = session_a.worker().clone();
+        assert!(retained_a.poll_durable_report().is_some());
+
+        let err = Coordinator::try_recover(
+            session_b.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            retained_a,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            session_b.contexts().clone(),
+        )
+        .err()?;
+        assert_eq!(
+            err.1,
+            RuntimeError::WorkerSessionMismatch { expected: Some(binding), actual: binding }
+        );
+        assert!(err.0.unacknowledged_report().is_some());
+
+        let mut recovered_a = Coordinator::recover(
+            session_a.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            err.0,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            session_a.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered_a.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let TickOutcome::Completed(tokens) = recovered_a.tick().ok()? else {
+            return None;
+        };
+        assert_eq!(
+            recovered_a.contexts().get(*tokens.first()?.data())?.items(),
+            &[CollidingScenarioItem(1), CollidingScenarioItem(100)]
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 fn fan_out_terminal_branch_workflow(
     cap_split: CapabilityId,
     cap_main: CapabilityId,

@@ -480,6 +480,7 @@ pub struct Coordinator<
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
+    session_initial_context_id: Option<ContextId>,
     run_salt: Option<SessionRunSalt>,
     needs_cancel_redelivery: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
@@ -652,6 +653,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
             session_binding: None,
+            session_initial_context_id: None,
             run_salt: None,
             needs_cancel_redelivery: false,
             persisted_report_metadata: BTreeMap::new(),
@@ -677,6 +679,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             pending_dispatch_failure: self.pending_dispatch_failure,
             recovered_jobs: self.recovered_jobs,
             session_binding: self.session_binding,
+            session_initial_context_id: self.session_initial_context_id,
             run_salt: self.run_salt,
             needs_cancel_redelivery: self.needs_cancel_redelivery,
             persisted_report_metadata: self.persisted_report_metadata,
@@ -910,9 +913,12 @@ where
         W: WorkerPort<Item>,
     {
         let state = PersistedState::replay_store(store, contexts)?;
-        let expected = derive_session_binding(state.view(), contexts);
-        check_worker_binding_compatible(worker, expected)?;
-        Ok(expected)
+        let expected = derive_session_identity(state.view(), contexts);
+        check_worker_binding_compatible(
+            worker,
+            expected.map(|(binding, _id, ctx)| (binding, ctx)),
+        )?;
+        Ok(expected.map(|(binding, _, _)| binding))
     }
 
     /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`],
@@ -951,8 +957,13 @@ where
         {
             return Err((worker, err));
         }
-        let session_binding = derive_session_binding(persisted.view(), &contexts);
-        if let Err(err) = verify_or_bind_worker(&mut worker, session_binding) {
+        let session_identity = derive_session_identity(persisted.view(), &contexts);
+        let session_binding = session_identity.map(|(binding, _, _)| binding);
+        let session_initial_context_id = session_identity.map(|(_, ctx_id, _)| ctx_id);
+        if let Err(err) = verify_or_bind_worker(
+            &mut worker,
+            session_identity.map(|(binding, _, ctx)| (binding, ctx)),
+        ) {
             return Err((worker, err));
         }
         let run_salt = persisted.view().run_salt();
@@ -991,6 +1002,7 @@ where
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
+            session_initial_context_id,
             run_salt,
             needs_cancel_redelivery: false,
             persisted_report_metadata: BTreeMap::new(),
@@ -1062,6 +1074,16 @@ where
         Ok(id)
     }
 
+    fn verify_or_bind_current_worker(&mut self) -> Result<(), RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        let expected = self
+            .session_binding
+            .zip(self.session_initial_context_id.and_then(|id| self.contexts.get(id)));
+        verify_or_bind_worker(&mut self.worker, expected)
+    }
+
     /// Start a new `Session`, interning `initial_context`, persisting [`Fact::SessionStarted`],
     /// and binding [`WorkerPort`] to the resulting durable [`SessionBinding`].
     ///
@@ -1083,7 +1105,7 @@ where
         W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         self.persisted.ensure_empty_store_for_fresh_start()?;
         let run_salt = self.run_salt;
@@ -1097,8 +1119,10 @@ where
                     run_salt,
                 })
             })?;
-        self.session_binding = derive_session_binding(self.persisted.view(), &self.contexts);
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        let identity = derive_session_identity(self.persisted.view(), &self.contexts);
+        self.session_binding = identity.map(|(binding, _, _)| binding);
+        self.session_initial_context_id = identity.map(|(_, ctx_id, _)| ctx_id);
+        self.verify_or_bind_current_worker()?;
         Ok(accepted)
     }
 
@@ -1114,7 +1138,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RequestCancel { job })
             .inspect(|accepted| self.worker.send_cancel_with_token(job, accepted.id()))
@@ -1137,7 +1161,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
@@ -1167,7 +1191,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
@@ -1214,7 +1238,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
@@ -1240,7 +1264,7 @@ where
     where
         W: WorkerPort<Item>,
     {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(superseded).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(superseded));
@@ -1397,7 +1421,7 @@ where
     }
 
     fn tick_before_submission(&mut self) -> Result<Option<TickOutcome>, RuntimeError> {
-        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.verify_or_bind_current_worker()?;
         let mut dropped_capped = self.sync_worker_after_mut()?;
 
         if let Some(job) = self.pending_dispatch_failure {
@@ -2617,10 +2641,10 @@ fn encode_workflow_net(
     }
 }
 
-fn derive_session_binding<Item: ContextItemBytes>(
+fn derive_session_identity<'a, Item: ContextItemBytes>(
     view: ExecutionView<'_>,
-    contexts: &ContextStore<Item>,
-) -> Option<SessionBinding> {
+    contexts: &'a ContextStore<Item>,
+) -> Option<(SessionBinding, ContextId, &'a Context<Item>)> {
     for accepted in view.event_log().accepted() {
         if let Fact::SessionStarted {
             session,
@@ -2651,47 +2675,53 @@ fn derive_session_binding<Item: ContextItemBytes>(
                 Some(salt) => base_digest.with_run_salt(*salt),
                 None => base_digest,
             };
-            return Some(SessionBinding::new(*session, digest));
+            return Some((
+                SessionBinding::new(*session, digest),
+                *initial_context_id,
+                initial_context,
+            ));
         }
     }
     None
 }
 
-fn check_worker_binding_compatible<Item, W: WorkerPort<Item>>(
+fn check_worker_binding_compatible<Item: PartialEq, W: WorkerPort<Item>>(
     worker: &W,
-    expected: Option<SessionBinding>,
+    expected: Option<(SessionBinding, &Context<Item>)>,
 ) -> Result<(), RuntimeError> {
     match expected {
         None => match worker.session_binding() {
             Some(actual) => Err(RuntimeError::WorkerSessionMismatch { expected: None, actual }),
             None => {
-                if worker.retention_state().has_retained_work() {
+                if worker.retention_state().has_retained_work()
+                    || worker.session_initial_context().is_some()
+                {
                     Err(RuntimeError::DirtyUnboundWorker { expected: None })
                 } else {
                     Ok(())
                 }
             }
         },
-        Some(expected_binding) => {
-            worker.verify_session_binding(expected_binding).map_err(|err| match err {
+        Some((expected_binding, initial_context)) => worker
+            .verify_session_binding_with_context(expected_binding, initial_context)
+            .map_err(|err| match err {
                 WorkerSessionError::AlreadyBound(actual) => {
                     RuntimeError::WorkerSessionMismatch { expected: Some(expected_binding), actual }
                 }
                 WorkerSessionError::DirtyUnbound => {
                     RuntimeError::DirtyUnboundWorker { expected: Some(expected_binding) }
                 }
-            })
-        }
+            }),
     }
 }
 
-fn verify_or_bind_worker<Item, W: WorkerPort<Item>>(
+fn verify_or_bind_worker<Item: PartialEq, W: WorkerPort<Item>>(
     worker: &mut W,
-    expected: Option<SessionBinding>,
+    expected: Option<(SessionBinding, &Context<Item>)>,
 ) -> Result<(), RuntimeError> {
     check_worker_binding_compatible(worker, expected)?;
-    if let Some(expected_binding) = expected {
-        if let Err(err) = worker.bind_session(expected_binding) {
+    if let Some((expected_binding, initial_context)) = expected {
+        if let Err(err) = worker.bind_session_with_context(expected_binding, initial_context) {
             return Err(match err {
                 WorkerSessionError::AlreadyBound(actual) => {
                     RuntimeError::WorkerSessionMismatch { expected: Some(expected_binding), actual }
@@ -2707,6 +2737,14 @@ fn verify_or_bind_worker<Item, W: WorkerPort<Item>>(
             return Err(RuntimeError::WorkerSessionMismatch {
                 expected: Some(expected_binding),
                 actual,
+            });
+        }
+        if let Some(actual_ctx) = worker.session_initial_context()
+            && actual_ctx != initial_context
+        {
+            return Err(RuntimeError::WorkerSessionMismatch {
+                expected: Some(expected_binding),
+                actual: worker.session_binding().unwrap_or(expected_binding),
             });
         }
     }
