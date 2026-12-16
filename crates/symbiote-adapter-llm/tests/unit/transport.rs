@@ -3169,12 +3169,9 @@ mod threaded_http_transport_spawner {
             dropped: Arc::clone(&first_dropped),
         }));
 
-        adopt_orphan_http_with_spawner(
-            &pool,
-            first,
-            |_| {},
-            |_task| Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")),
-        );
+        adopt_orphan_http_with_spawner(&pool, first, |_| {}, &mut |_task| {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"))
+        });
         assert!(!first_dropped.load(AtomicOrdering::Acquire));
         assert_eq!(pool.pending_len(), 1);
         assert_eq!(first_polls.load(AtomicOrdering::Acquire), 1);
@@ -3188,22 +3185,97 @@ mod threaded_http_transport_spawner {
         }));
         let spawned_workers = Arc::new(AtomicUsize::new(0));
         let spawned_counter = Arc::clone(&spawned_workers);
-        adopt_orphan_http_with_spawner(
-            &pool,
-            second,
-            |_| {},
-            move |task| {
-                spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
-                task();
-                Ok(())
-            },
-        );
+        adopt_orphan_http_with_spawner(&pool, second, |_| {}, &mut move |task| {
+            spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
+            task();
+            Ok(())
+        });
         assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
         assert!(first_dropped.load(AtomicOrdering::Acquire));
         assert!(second_dropped.load(AtomicOrdering::Acquire));
         assert_eq!(pool.pending_len(), 0);
         assert_eq!(first_polls.load(AtomicOrdering::Acquire), 3);
         assert_eq!(second_polls.load(AtomicOrdering::Acquire), 2);
+    }
+
+    #[test]
+    fn http_orphan_reaper_pool_queues_additional_handle_without_spawning_duplicate_worker() {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::super::{
+            BoxedSpawnedHttpRequest, HttpOrphanReaperPool, HttpStopStatus,
+            adopt_orphan_http_with_spawner,
+        };
+
+        struct QueuedOrphanHttp {
+            polls: Arc<AtomicUsize>,
+            confirm_on_poll: usize,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for QueuedOrphanHttp {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        impl SpawnedHttpRequest for QueuedOrphanHttp {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                Ok(None)
+            }
+
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                Err(TransportError::IoFailed("EPERM".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> HttpStopStatus {
+                let count = self.polls.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                if count >= self.confirm_on_poll {
+                    HttpStopStatus::ConfirmedStopped
+                } else {
+                    HttpStopStatus::StillRunning
+                }
+            }
+        }
+
+        let pool = Arc::new(HttpOrphanReaperPool::new());
+        let spawned_workers = Arc::new(AtomicUsize::new(0));
+        let primary_dropped = Arc::new(AtomicBool::new(false));
+        let secondary_dropped = Arc::new(AtomicBool::new(false));
+        let primary = BoxedSpawnedHttpRequest::new(Box::new(QueuedOrphanHttp {
+            polls: Arc::new(AtomicUsize::new(0)),
+            confirm_on_poll: 1,
+            dropped: Arc::clone(&primary_dropped),
+        }));
+        let secondary = BoxedSpawnedHttpRequest::new(Box::new(QueuedOrphanHttp {
+            polls: Arc::new(AtomicUsize::new(0)),
+            confirm_on_poll: 2,
+            dropped: Arc::clone(&secondary_dropped),
+        }));
+
+        let mut deferred_task: Option<Box<dyn FnOnce() + Send + 'static>> = None;
+        adopt_orphan_http_with_spawner(&pool, primary, |_| {}, &mut |task| {
+            spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
+            deferred_task = Some(task);
+            Ok(())
+        });
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool.pending_len(), 1);
+
+        adopt_orphan_http_with_spawner(&pool, secondary, |_| {}, &mut |_task| {
+            spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
+            Ok(())
+        });
+        assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool.pending_len(), 2);
+
+        assert!(deferred_task.is_some());
+        if let Some(task) = deferred_task {
+            task();
+        }
+        assert!(primary_dropped.load(AtomicOrdering::Acquire));
+        assert!(secondary_dropped.load(AtomicOrdering::Acquire));
+        assert_eq!(pool.pending_len(), 0);
     }
 
     struct ControllableStopHandle {

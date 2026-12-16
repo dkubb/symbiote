@@ -937,7 +937,7 @@ impl HttpOrphanReaperPool {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sweep_pending_nonblocking(&self) -> bool {
+    fn sweep_pending_nonblocking(&self, clear_running_always: bool) -> bool {
         let batch = {
             let mut guard = self.lock_queue();
             core::mem::take(&mut guard.pending)
@@ -952,18 +952,15 @@ impl HttpOrphanReaperPool {
         for handle in remaining {
             guard.pending.push_back(handle);
         }
-        !guard.pending.is_empty()
+        let has_pending = !guard.pending.is_empty();
+        if clear_running_always || !has_pending {
+            guard.worker_running = false;
+        }
+        has_pending
     }
 
-    fn run_worker_loop(&self, sleep: impl Fn(core::time::Duration)) {
-        loop {
-            if !self.sweep_pending_nonblocking() {
-                let mut guard = self.lock_queue();
-                if guard.pending.is_empty() {
-                    guard.worker_running = false;
-                    return;
-                }
-            }
+    fn run_worker_loop(&self, sleep: fn(core::time::Duration)) {
+        while self.sweep_pending_nonblocking(false) {
             sleep(core::time::Duration::from_millis(ORPHAN_HTTP_REAPER_POLL_MS));
         }
     }
@@ -977,15 +974,12 @@ impl HttpOrphanReaperPool {
 static HTTP_ORPHAN_REAPER: LazyLock<Arc<HttpOrphanReaperPool>> =
     LazyLock::new(|| Arc::new(HttpOrphanReaperPool::new()));
 
-fn adopt_orphan_http_with_spawner<S, F>(
+fn adopt_orphan_http_with_spawner(
     pool: &Arc<HttpOrphanReaperPool>,
     handle: BoxedSpawnedHttpRequest,
-    sleep: S,
-    spawn_worker: F,
-) where
-    S: Fn(core::time::Duration) + Send + 'static,
-    F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
-{
+    sleep: fn(core::time::Duration),
+    spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+) {
     let should_spawn = {
         let mut guard = pool.lock_queue();
         guard.pending.push_back(handle);
@@ -1007,14 +1001,12 @@ fn adopt_orphan_http_with_spawner<S, F>(
         // Retain ownership of every still-unconfirmed handle in the shared
         // pool rather than dropping it when thread creation fails, and reset
         // `worker_running` so a subsequent adoption spawns the reaper.
-        let _ = pool.sweep_pending_nonblocking();
-        let mut guard = pool.lock_queue();
-        guard.worker_running = false;
+        let _ = pool.sweep_pending_nonblocking(true);
     }
 }
 
 fn adopt_orphan_http_stop_handle(handle: BoxedSpawnedHttpRequest) {
-    adopt_orphan_http_with_spawner(&HTTP_ORPHAN_REAPER, handle, thread::sleep, |task| {
+    adopt_orphan_http_with_spawner(&HTTP_ORPHAN_REAPER, handle, thread::sleep, &mut |task| {
         thread::Builder::new().name("symbiote-http-orphan-reaper".to_owned()).spawn(task).map(drop)
     });
 }
