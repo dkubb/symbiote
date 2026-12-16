@@ -152,5 +152,21 @@ mod file_artifact_store {
                 }
             }
         }
+
+        #[test]
+        fn temp_file_name_parser_round_trips_valid_names_and_rejects_unrelated_names(
+            payload in prop::collection::vec(any::<u8>(), 0..=64),
+            pid in 1u32..=u32::MAX,
+            seq in any::<u64>(),
+            bad_name in "[a-zA-Z0-9._-]{1,40}",
+        ) {
+            if let Ok(digest) = ArtifactDigest::from_bytes(&payload) {
+                let valid = format!(".tmp-{}-{pid}-{seq}", digest.as_str());
+                prop_assert_eq!(super::super::parse_artifact_temp_file_name(&valid), Some(pid));
+            }
+            if !bad_name.starts_with(".tmp-") {
+                prop_assert_eq!(super::super::parse_artifact_temp_file_name(&bad_name), None);
+            }
+        }
     }
 }

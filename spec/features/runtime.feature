@@ -338,3 +338,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then every artifact within bounds persists cleanly and deduplication hits for already-stored bytes still succeed at exact capacity
       And any fresh artifact exceeding the per-artifact byte ceiling fails closed with payload-too-large without creating files
       And any fresh artifact exceeding the aggregate file-count or total-byte ceiling fails closed without creating files, including after reopening a populated artifact directory
+
+  Rule: Durable ArtifactStore sweeps stale temporary crash leftovers safely on writable open
+
+    @RT-33
+    Scenario: Writable ArtifactStore sweeps dead-process temporary files on open while preserving live-process temps, symlinks, directories, unrelated files, and read-only immutability
+      Given an artifact directory containing a valid artifact, a stale dead-process temporary artifact file, a live-process temporary artifact file, a link using a temporary artifact name, a directory using a temporary artifact name, and unrelated sibling files
+      When opening the artifact directory read-only
+      Then zero files are removed or modified
+      When opening the artifact directory writable
+      Then only the stale dead-process regular temporary artifact file is removed before aggregate usage accounting
+      And the valid artifact, live-process temporary file, link target, link entry, directory entry, and unrelated files remain intact

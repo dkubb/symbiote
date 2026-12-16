@@ -6,7 +6,8 @@ use symbiote_kernel::ArtifactDigest;
 
 use super::{
     ARTIFACTS_DIR_NAME, AdmittedArtifactUsage, ArtifactAdmissionError, FileArtifactStore,
-    check_artifact_store_admission,
+    PidLiveness, check_artifact_store_admission, parse_artifact_temp_file_name,
+    sweep_stale_temp_files_with,
 };
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::ArtifactStatus;
@@ -471,6 +472,114 @@ mod file_artifact_store {
                 byte_store.put(b"x"),
                 Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("maximum 12 total bytes")
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn parses_temp_file_names_strictly_and_sweeps_only_dead_regular_temp_files() {
+        let dir = TempDir::new("sweep-temp-files");
+        let checked = (|| -> Option<()> {
+            let digest = ArtifactDigest::from_bytes(b"temp-target").ok()?;
+            let hex = digest.as_str();
+
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-7")), Some(42));
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-0-0")), None);
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-7-extra")), None);
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-+42-7")), None);
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}--7")), None);
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-")), None);
+            assert_eq!(parse_artifact_temp_file_name(".tmp-short-42-0"), None);
+            assert_eq!(parse_artifact_temp_file_name("README"), None);
+            assert_eq!(parse_artifact_temp_file_name(hex), None);
+
+            #[cfg(unix)]
+            {
+                assert_eq!(super::super::classify_kill_zero_output(true, ""), PidLiveness::Alive);
+                assert_eq!(
+                    super::super::classify_kill_zero_output(false, "kill: 99: No such process"),
+                    PidLiveness::Dead
+                );
+                assert_eq!(
+                    super::super::classify_kill_zero_output(
+                        false,
+                        "kill: 1: Operation not permitted"
+                    ),
+                    PidLiveness::Alive
+                );
+                assert_eq!(
+                    super::super::classify_kill_zero_output(false, "unexpected error"),
+                    PidLiveness::Unknown
+                );
+                assert_eq!(
+                    super::super::probe_pid_liveness(std::process::id()),
+                    PidLiveness::Alive
+                );
+            }
+
+            fs::create_dir_all(&dir.path).ok()?;
+            let dead_tmp = dir.path.join(format!(".tmp-{hex}-11111-0"));
+            let alive_tmp = dir.path.join(format!(".tmp-{hex}-22222-0"));
+            let unknown_tmp = dir.path.join(format!(".tmp-{hex}-33333-0"));
+            let dir_tmp = dir.path.join(format!(".tmp-{hex}-11111-1"));
+            let unrelated = dir.path.join(".tmp-unrelated");
+            let real_artifact = dir.path.join(hex);
+            fs::write(&dead_tmp, b"partial-crash").ok()?;
+            fs::write(&alive_tmp, b"in-flight").ok()?;
+            fs::write(&unknown_tmp, b"unknown-owner").ok()?;
+            fs::create_dir(&dir_tmp).ok()?;
+            fs::write(&unrelated, b"keep-me").ok()?;
+            fs::write(&real_artifact, b"temp-target").ok()?;
+
+            #[cfg(unix)]
+            let (symlink_tmp, symlink_target) = {
+                let target = dir.path.join("outside-target");
+                let link = dir.path.join(format!(".tmp-{hex}-11111-2"));
+                fs::write(&target, b"precious").ok()?;
+                std::os::unix::fs::symlink(&target, &link).ok()?;
+                (link, target)
+            };
+
+            let swept = sweep_stale_temp_files_with(
+                &dir.path,
+                &mut |pid| match pid {
+                    11111 => PidLiveness::Dead,
+                    22222 => PidLiveness::Alive,
+                    _ => PidLiveness::Unknown,
+                },
+                &mut |p| fs::remove_file(p),
+            )
+            .ok()?;
+            assert_eq!(swept, 1);
+            assert!(!dead_tmp.exists());
+            assert!(alive_tmp.is_file());
+            assert!(unknown_tmp.is_file());
+            assert!(dir_tmp.is_dir());
+            assert!(unrelated.is_file());
+            assert!(real_artifact.is_file());
+            #[cfg(unix)]
+            {
+                assert!(fs::symlink_metadata(&symlink_tmp).is_ok());
+                assert_eq!(fs::read(&symlink_target).ok().as_deref(), Some(b"precious".as_slice()));
+            }
+
+            // NotFound race during unlink is tolerated; real unlink error fails closed.
+            let race_tmp = dir.path.join(format!(".tmp-{hex}-11111-9"));
+            fs::write(&race_tmp, b"race").ok()?;
+            assert_eq!(
+                sweep_stale_temp_files_with(&dir.path, &mut |_| PidLiveness::Dead, &mut |_| Err(
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "raced")
+                ),)
+                .ok(),
+                Some(0)
+            );
+            assert!(
+                sweep_stale_temp_files_with(&dir.path, &mut |_| PidLiveness::Dead, &mut |_| Err(
+                    std::io::Error::other("simulated unlink failure")
+                ),)
+                .is_err()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

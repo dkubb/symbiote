@@ -7090,3 +7090,77 @@ fn rt_32_durable_artifact_store_enforces_calibrated_per_artifact_and_aggregate_b
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-33`).
+#[test]
+fn rt_33_writable_artifact_store_sweeps_dead_pid_temps_and_preserves_active_and_non_temp_files() {
+    use std::fs;
+
+    use symbiote_runtime::{ArtifactLookup, ArtifactStore, FileArtifactStore};
+
+    let checked = (|| -> Option<()> {
+        let base = std::env::temp_dir()
+            .join(format!("symbiote-rt33-artifact-sweep-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+
+        let artifacts_dir = base.join("artifacts");
+        let mut initial = FileArtifactStore::open(&artifacts_dir).ok()?;
+        let live_payload = b"persisted-artifact-payload";
+        let digest = initial.put(live_payload).ok()?;
+        let hex = digest.as_str();
+        drop(initial);
+
+        let own_pid = std::process::id();
+        let active_tmp = artifacts_dir.join(format!(".tmp-{hex}-{own_pid}-0"));
+        let dir_tmp = artifacts_dir.join(format!(".tmp-{hex}-{own_pid}-1"));
+        let unrelated = artifacts_dir.join("README.txt");
+        fs::write(&active_tmp, b"active-writer-temp").ok()?;
+        fs::create_dir(&dir_tmp).ok()?;
+        fs::write(&unrelated, b"do-not-delete").ok()?;
+
+        #[cfg(unix)]
+        let (dead_tmp, link_tmp, link_target) = {
+            // Spawn and reap a trivial subprocess to obtain a guaranteed-dead OS PID.
+            let mut child = std::process::Command::new("/bin/sh").args(["-c", ":"]).spawn().ok()?;
+            let dead_pid = child.id();
+            let _status = child.wait().ok()?;
+
+            let dead_file = artifacts_dir.join(format!(".tmp-{hex}-{dead_pid}-0"));
+            fs::write(&dead_file, b"abandoned-crash-temp").ok()?;
+
+            let target = base.join("external-target");
+            fs::write(&target, b"untouched-target").ok()?;
+            let link = artifacts_dir.join(format!(".tmp-{hex}-{dead_pid}-1"));
+            std::os::unix::fs::symlink(&target, &link).ok()?;
+            (dead_file, link, target)
+        };
+
+        // 1. Read-only open never deletes or mutates any file.
+        let ro = FileArtifactStore::open_readonly(&artifacts_dir);
+        assert_eq!(ro.get(&digest), ArtifactLookup::Available(live_payload.to_vec()));
+        #[cfg(unix)]
+        assert!(dead_tmp.is_file());
+
+        // 2. Writable open sweeps only the dead-PID regular temp file and preserves everything else.
+        let reopened = FileArtifactStore::open(&artifacts_dir).ok()?;
+        assert_eq!(reopened.get(&digest), ArtifactLookup::Available(live_payload.to_vec()));
+        assert!(active_tmp.is_file());
+        assert!(dir_tmp.is_dir());
+        assert!(unrelated.is_file());
+        #[cfg(unix)]
+        {
+            assert!(!dead_tmp.exists());
+            assert!(fs::symlink_metadata(&link_tmp).is_ok());
+            assert_eq!(
+                fs::read(&link_target).ok().as_deref(),
+                Some(b"untouched-target".as_slice())
+            );
+            // 5 remaining entries: real artifact, active_tmp, dir_tmp, unrelated, link_tmp.
+            assert_eq!(reopened.stored_artifacts(), 5);
+        }
+
+        drop(fs::remove_dir_all(&base));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

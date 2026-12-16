@@ -198,7 +198,6 @@ impl FileArtifactStore {
     ) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
-        sync_dir(&dir)?;
         let mut store = Self {
             dir,
             max_bytes,
@@ -211,6 +210,8 @@ impl FileArtifactStore {
             synced_digests: BTreeSet::new(),
         };
         store.check_directory_health()?;
+        let _swept = sweep_stale_temp_files(&store.dir)?;
+        sync_dir(&store.dir)?;
         let (stored_artifacts, stored_total_bytes) = scan_directory_usage(&store.dir)?;
         store.stored_artifacts = stored_artifacts;
         store.stored_total_bytes = stored_total_bytes;
@@ -521,6 +522,134 @@ impl FileArtifactStore {
         let _ = self.synced_digests.insert(digest.clone());
         Ok(digest)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+fn parse_artifact_temp_file_name(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(".tmp-")?;
+    let (digest_part, after_digest) = rest.split_once('-')?;
+    if ArtifactDigest::try_new(digest_part.to_owned()).is_err() {
+        return None;
+    }
+    let (pid_part, seq_part) = after_digest.split_once('-')?;
+    if pid_part.is_empty()
+        || !pid_part.bytes().all(|b| b.is_ascii_digit())
+        || seq_part.is_empty()
+        || !seq_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid = pid_part.parse::<u32>().ok()?;
+    let _seq = seq_part.parse::<u64>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(unix)]
+fn classify_kill_zero_output(success: bool, stderr: &str) -> PidLiveness {
+    if success {
+        return PidLiveness::Alive;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no such process") {
+        PidLiveness::Dead
+    } else if lower.contains("operation not permitted") {
+        PidLiveness::Alive
+    } else {
+        PidLiveness::Unknown
+    }
+}
+
+#[cfg(unix)]
+fn probe_pid_liveness(pid: u32) -> PidLiveness {
+    if pid == std::process::id() {
+        return PidLiveness::Alive;
+    }
+    if Path::new("/proc").is_dir() {
+        return match fs::symlink_metadata(format!("/proc/{pid}")) {
+            Ok(_) => PidLiveness::Alive,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => PidLiveness::Dead,
+            Err(_) => PidLiveness::Unknown,
+        };
+    }
+    match std::process::Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .args(["-0", &pid.to_string()])
+        .output()
+    {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            classify_kill_zero_output(out.status.success(), &stderr)
+        }
+        Err(_) => PidLiveness::Unknown,
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_pid_liveness(pid: u32) -> PidLiveness {
+    if pid == std::process::id() { PidLiveness::Alive } else { PidLiveness::Unknown }
+}
+
+fn sweep_stale_temp_files_with(
+    dir: &Path,
+    liveness_fn: &mut dyn FnMut(u32) -> PidLiveness,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<usize, StoreError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
+    })?;
+    let mut swept = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            StoreError::Backend(format!(
+                "failed to inspect entry in artifact directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(pid) = parse_artifact_temp_file_name(&name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to inspect temporary artifact `{}`: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if liveness_fn(pid) != PidLiveness::Dead {
+            continue;
+        }
+        match remove_fn(&path) {
+            Ok(()) => swept = swept.saturating_add(1),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to remove stale temporary artifact `{}`: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(swept)
+}
+
+fn sweep_stale_temp_files(dir: &Path) -> Result<usize, StoreError> {
+    sweep_stale_temp_files_with(dir, &mut probe_pid_liveness, &mut remove_path)
 }
 
 fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
