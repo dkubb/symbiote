@@ -172,8 +172,14 @@ Verus gates over time. Every ratified entry carries structured provenance
 ## 2. Architecture and Modularity
 
 - **Framework of deep libraries:** Design the harness as independently useful
-    deep modules assembled into a thin application binary.
-    - `origin_task`: `T-APP` (initial preferences ratification `20f0b849`).
+    deep library modules assembled into `apps/symbiote`, which owns CLI
+    parsing, operator output formatting, reconciliation and plan-runner
+    orchestration policy, and concrete composition-root wiring while keeping
+    reusable domain, scheduling, runtime, and adapter mechanics in library
+    crates.
+    - `origin_task`: `T-APP` (initial preferences ratification `20f0b849`;
+      `apps/symbiote` policy scope clarified in
+      `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
     - `enforcement_owner`: `xtask verify` (`check_architecture_doc_parity`,
       `check_crate_tier_dependencies`) and `prose/rubric` (`active`).
     - `Revisit when:` Symbiote stops targeting independently reusable library
@@ -276,15 +282,20 @@ Verus gates over time. Every ratified entry carries structured provenance
       workspace crates and `xtask` with zero exemptions.
 - **No silent fallback or error swallowing:** Never swallow a fallible `Result`
     (such as `EventLogStore::load_snapshot()` or domain `try_new` constructors)
-    with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
-    in production code or tests to bypass `clippy::unwrap_used` or mask invalid
-    state. Propagate errors with `?` or fail loudly.
+    with `.unwrap_or_default()`, `.unwrap_or(dummy)`, `.unwrap_or_else(...)`,
+    or `.ok().unwrap_or*(...)` in production code or tests to bypass
+    `clippy::unwrap_used` or mask invalid state; propagate errors with `?` or
+    fail loudly. By contrast, defaulting an `Option` when absence is a valid
+    domain state (such as optional configuration fields, optional CLI flags, or
+    expected map/cache misses) is permitted provided the `Option` did not arise
+    from discarding a `Result` error via `.ok()`.
     - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `421a89bb`, generalized in
-      `c3b3eec4`).
+      `c3b3eec4`, `Result` vs `Option` scope clarified in
+      `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
     - `enforcement_owner`: `xtask verify`
       (`check_no_load_snapshot_unwrap_or_default`) and `prose/rubric`
       (`active`).
-    - `Revisit when:` a custom `dylint` or Clippy lint mechanically bans
+    - `Revisit when:` a built-in Clippy or `ast-grep` rule mechanically bans
       fallible `Result` fallback swallowing across the entire workspace.
 - **Typed errors with `thiserror` (no `anyhow`) — planned
     (`T-REFACTOR-THISERROR`):** Model errors as explicit, exhaustive enums using
@@ -295,40 +306,54 @@ Verus gates over time. Every ratified entry carries structured provenance
       `anyhow` (`planned (T-REFACTOR-THISERROR)`).
     - `Revisit when:` all workspace crates adopt `thiserror` and
       `.cargo/deny.toml` blocks `anyhow` mechanically.
-- **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
-    and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
-    `verin` typed value parsers instead of hand-rolled argument loops.
-    - `origin_task`: `T-APP` (ratified in `07a941f3`).
+- **Use `clap` for user-facing CLI binaries:** Parse CLI arguments,
+    subcommands, `--help`, and flag validation in `apps/symbiote` with `clap`
+    (`derive`) paired with `verin` typed value parsers instead of hand-rolled
+    argument loops. Internal `xtask` automation keeps its lightweight
+    `#[verin::closed_set]` `TaskCommand` dispatcher (avoiding `clap` build
+    overhead in `xtask`).
+    - `origin_task`: `T-APP` (ratified in `07a941f3`; `apps/symbiote` vs `xtask`
+      scope clarified in `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
     - `enforcement_owner`: `type` (`apps/symbiote` `clap` parser) and
       `prose/rubric` (`active`).
     - `Revisit when:` `apps/symbiote` outgrows `clap` derive ergonomics or
-      migrates to an alternative typed CLI parser.
-- **Parsing and pattern-matching hierarchy (`regex-lite` in `xtask`):** Choose
-    the narrowest proper parsing tool so `xtask` checks do not regress into
-    bespoke string-scanning loops:
+      `xtask` CLI flags grow complex enough to justify `clap`.
+- **Parsing and pattern-matching hierarchy (`regex-lite` and `serde_json` in
+    `xtask`):** Choose the narrowest proper parsing tool so `xtask` checks and
+    library code do not regress into bespoke string-scanning loops:
     1. **Structured formats:** Always use a real parser (`syn` for Rust AST,
-       `toml` for `Cargo.toml`, `yaml-rust2` for YAML and frontmatter,
-       `serde_json` for JSON, and `clap` for CLI arguments). Never parse nested
-       or structured syntax with regular expressions or substring loops.
+       `toml` for `Cargo.toml`, `yaml-rust2` for YAML and frontmatter in
+       `xtask`, `serde_json` for JSON across workspace crates and `xtask`, and
+       `clap` for user-facing CLI arguments in `apps/symbiote`). Never parse
+       nested or structured syntax with regular expressions or ad-hoc substring
+       loops. Documented `#![no_std]` exception:
+       `crates/symbiote-plan/src/parser.rs` retains a bounded, deterministic
+       YAML subset parser because `yaml-rust2` requires `std` and Tier 1
+       libraries stay `#![no_std]` + `alloc`.
     1. **Regular token, line, or pattern extraction in `xtask`:** Default to
        `regex-lite` compiled once via `std::sync::LazyLock<Regex>` instead of
        hand-rolled `chars()`, `find()`, or `split()` scanning loops. Follow
        `regex-review` rules: use explicit ASCII classes (`[0-9]`,
        `[A-Za-z0-9_]`) instead of ambiguous Unicode shorthands, anchor
-       full-match validators (`^...$`), bound quantifiers where input has a
-       known maximum, and unit-test edge cases.
+       full-match validators (`^...$`), bound quantifiers (`{min,max}`)
+       wherever a domain or token has a known maximum (documenting intent
+       comments on intentionally unanchored extractors or open-ended prose line
+       scans), and unit-test edge cases.
     1. **Runtime crates (`crates/*`, `apps/symbiote`):** Keep free of `regex`
        and `regex-lite` dependencies to preserve lean binaries and transparent
        Verus proofs. Use hand-rolled byte or char loops only for trivial single
        predicates (`starts_with`, `strip_prefix`, `bytes().all`) or
        Verus-verified runtime parsers.
     - `origin_task`: `T-REFACTOR-XTASK-REGEX-LITE` (ratified by Dan for `xtask`
-      scanner maintainability).
+      scanner maintainability; `serde_json` in `xtask`, `#![no_std]` YAML
+      exception, and quantifier-bound scope clarified in
+      `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc` pre-context
-      and trailing review) and `xtask` `regex-lite` adoption (`active`).
-    - `Revisit when:` `xtask` migrates to a parser combinator or a custom
-      `dylint` rule mechanically flags multi-branch hand-rolled string scanners
-      in `xtask`.
+      and trailing review) and `xtask` `regex-lite`/`serde_json`/`syn` adoption
+      (`active`).
+    - `Revisit when:` a `#![no_std]` YAML parser replaces
+      `crates/symbiote-plan/src/parser.rs` or an `ast-grep` rule mechanically
+      flags multi-branch hand-rolled string scanners in `xtask`.
 - **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
     primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
@@ -415,6 +440,7 @@ Verus gates over time. Every ratified entry carries structured provenance
     type or proof makes it redundant.
     - `origin_task`: `T-DST-GEN-AND-ORACLE-HARDENING` (ratified in `b5c86507`).
     - `enforcement_owner`: `prose/rubric` and `test/proof` (`crates/symbiote-sim`
-      DST and Verus) (`active`).
+      DST and Verus) (`active`); `cargo xtask dst-mutants`
+      (`planned (T-DST-DIFF-MUTANTS)`).
     - `Revisit when:` DST oracles are synthesized automatically from formal
       specs rather than discovered empirically.
