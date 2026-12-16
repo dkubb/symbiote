@@ -866,11 +866,12 @@ mod execute_plan_with_spawner_and_clock {
     }
 
     fn drain_spawned_handle(mut handle: impl SpawnedProcess) -> bool {
-        for _ in 0..1_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
             if let Ok(Some(_)) = handle.try_wait() {
                 return true;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         false
     }
