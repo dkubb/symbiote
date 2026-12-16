@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,6 +9,7 @@ use symbiote_kernel::ArtifactDigest;
 use super::{
     ARTIFACTS_DIR_NAME, AdmittedArtifactUsage, ArtifactAdmissionError, FileArtifactStore,
     PidLiveness, check_artifact_store_admission, parse_artifact_temp_file_name,
+    scan_directory_entries_with, scan_directory_usage, sweep_stale_temp_entries_with,
     sweep_stale_temp_files_with,
 };
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
@@ -634,7 +637,217 @@ mod file_artifact_store {
                 store.get(&dangling_digest),
                 ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
             );
+
+            // Nonexistent path passed directly to the post-open nonblocking guard maps to NotFound.
+            assert!(matches!(
+                open_readonly_nonblocking_verified(&dir.path.join("never-existed")),
+                Err(OpenReadOnlyRegularError::NotFound)
+            ));
+
+            // Valid symlink to a regular file resolves cleanly through open_readonly_regular_file.
+            let real_file = dir.path.join("real-regular-target");
+            fs::write(&real_file, b"regular-target").ok()?;
+            let link_to_regular = dir.path.join("link-to-regular");
+            symlink(&real_file, &link_to_regular).ok()?;
+            assert!(open_readonly_regular_file(&link_to_regular).is_ok());
+
+            // Symlink loop makes metadata resolution fail with a non-NotFound IO error (ELOOP).
+            let loop_a = dir.path.join("symlink-loop-a");
+            let loop_b = dir.path.join("symlink-loop-b");
+            symlink(&loop_b, &loop_a).ok()?;
+            symlink(&loop_a, &loop_b).ok()?;
+            assert!(matches!(
+                open_readonly_regular_file(&loop_a),
+                Err(OpenReadOnlyRegularError::Io(_))
+            ));
+
             assert!(start.elapsed() < Duration::from_secs(2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn maps_admission_errors_and_handles_temp_name_read_and_liveness_faults() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated read fault"))
+            }
+        }
+
+        let dir = TempDir::new("helper-edge-cases");
+        let checked = (|| -> Option<()> {
+            let digest = ArtifactDigest::from_bytes(b"temp-overflow").ok()?;
+            let hex = digest.as_str();
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42")), None);
+            assert_eq!(
+                parse_artifact_temp_file_name(&format!(".tmp-{hex}-99999999999999-0")),
+                None
+            );
+            assert_eq!(
+                parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-99999999999999999999999999")),
+                None
+            );
+
+            let store = FileArtifactStore::open_with_limits(&dir.path, 16, 2, 32).ok()?;
+            assert_eq!(
+                store.map_admission_error(ArtifactAdmissionError::PayloadTooLarge, 17),
+                ArtifactStoreError::PayloadTooLarge { size: 17, max_bytes: 16 }
+            );
+            assert!(matches!(
+                store.map_admission_error(ArtifactAdmissionError::FileCountLimitExceeded, 4),
+                ArtifactStoreError::Backend(ref msg) if msg.contains("maximum 2 files")
+            ));
+            assert!(matches!(
+                store.map_admission_error(ArtifactAdmissionError::TotalBytesLimitExceeded, 4),
+                ArtifactStoreError::Backend(ref msg) if msg.contains("maximum 32 total bytes")
+            ));
+
+            assert_eq!(
+                FileArtifactStore::read_bounded_bytes(&mut FailingReader, 16),
+                Err(ArtifactStatus::TransientlyUnavailable)
+            );
+
+            // Missing directory fails both sweep and directory usage scan cleanly.
+            let missing_dir = dir.path.join("missing-dir");
+            assert!(
+                sweep_stale_temp_files_with(&missing_dir, &mut |_| PidLiveness::Dead, &mut |p| {
+                    fs::remove_file(p)
+                },)
+                .is_err()
+            );
+            assert!(scan_directory_usage(&missing_dir).is_err());
+
+            // Probe PID liveness across both fake `/proc` and `/bin/kill` fallback paths on Unix.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let fake_proc = dir.path.join("fake-proc");
+                fs::create_dir(&fake_proc).ok()?;
+                fs::create_dir(fake_proc.join("1234")).ok()?;
+                let missing_proc = dir.path.join("no-proc-dir");
+                let missing_kill = dir.path.join("no-such-kill");
+
+                assert_eq!(
+                    super::super::probe_pid_liveness_with(1234, 9999, &fake_proc, &missing_kill),
+                    PidLiveness::Alive
+                );
+                assert_eq!(
+                    super::super::probe_pid_liveness_with(5678, 9999, &fake_proc, &missing_kill),
+                    PidLiveness::Dead
+                );
+                fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o000)).ok()?;
+                let denied_probe =
+                    super::super::probe_pid_liveness_with(5678, 9999, &fake_proc, &missing_kill);
+                fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o700)).ok()?;
+                assert_eq!(denied_probe, PidLiveness::Unknown);
+
+                assert_eq!(
+                    super::super::probe_pid_liveness_with(
+                        std::process::id(),
+                        0,
+                        &missing_proc,
+                        std::path::Path::new("/bin/kill"),
+                    ),
+                    PidLiveness::Alive
+                );
+                assert_eq!(
+                    super::super::probe_pid_liveness_with(42, 0, &missing_proc, &missing_kill),
+                    PidLiveness::Unknown
+                );
+            }
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn handles_entry_and_metadata_io_faults_during_sweep_and_scan() {
+        let dir = TempDir::new("entry-metadata-faults");
+        let checked = (|| -> Option<()> {
+            let digest = ArtifactDigest::from_bytes(b"entry-faults").ok()?;
+            let hex = digest.as_str();
+            let tmp_name = OsString::from(format!(".tmp-{hex}-11111-0"));
+            let tmp_path = dir.path.join(&tmp_name);
+
+            // Sweep entry iterator IO error fails closed.
+            let mut err_entries =
+                vec![Err(io::Error::other("read_dir entry io error"))].into_iter();
+            assert!(
+                sweep_stale_temp_entries_with(
+                    &dir.path,
+                    &mut err_entries,
+                    &mut |p| fs::symlink_metadata(p),
+                    &mut |_| PidLiveness::Dead,
+                    &mut |p| fs::remove_file(p),
+                )
+                .is_err()
+            );
+
+            // Non-UTF-8 entry is skipped on Unix, and NotFound metadata race is skipped cleanly.
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt as _;
+                let bad_utf8 = OsString::from_vec(vec![0xFF, b't', b'm', b'p']);
+                let mut skip_entries = vec![
+                    Ok((bad_utf8, dir.path.join("non-utf8"))),
+                    Ok((tmp_name.clone(), tmp_path.clone())),
+                ]
+                .into_iter();
+                assert_eq!(
+                    sweep_stale_temp_entries_with(
+                        &dir.path,
+                        &mut skip_entries,
+                        &mut |_| Err(io::Error::new(io::ErrorKind::NotFound, "raced away")),
+                        &mut |_| PidLiveness::Dead,
+                        &mut |p| fs::remove_file(p),
+                    )
+                    .ok(),
+                    Some(0)
+                );
+            }
+
+            // Non-NotFound metadata error during sweep fails closed.
+            let mut meta_err_entries = vec![Ok((tmp_name, tmp_path.clone()))].into_iter();
+            assert!(
+                sweep_stale_temp_entries_with(
+                    &dir.path,
+                    &mut meta_err_entries,
+                    &mut |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+                    &mut |_| PidLiveness::Dead,
+                    &mut |p| fs::remove_file(p),
+                )
+                .is_err()
+            );
+
+            // Scan entry iterator IO error, NotFound race, and non-NotFound metadata error.
+            let mut scan_err_entries =
+                vec![Err(io::Error::other("scan read_dir entry io error"))].into_iter();
+            assert!(
+                scan_directory_entries_with(&dir.path, &mut scan_err_entries, &mut |p| {
+                    fs::symlink_metadata(p)
+                },)
+                .is_err()
+            );
+            let mut scan_not_found =
+                vec![Ok((OsString::from("raced"), tmp_path.clone()))].into_iter();
+            assert_eq!(
+                scan_directory_entries_with(&dir.path, &mut scan_not_found, &mut |_| Err(
+                    io::Error::new(io::ErrorKind::NotFound, "raced away")
+                ))
+                .ok(),
+                Some((0, 0))
+            );
+            let mut scan_meta_err = vec![Ok((OsString::from("denied"), tmp_path))].into_iter();
+            assert!(
+                scan_directory_entries_with(&dir.path, &mut scan_meta_err, &mut |_| Err(
+                    io::Error::new(io::ErrorKind::PermissionDenied, "denied")
+                ))
+                .is_err()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

@@ -1,6 +1,7 @@
 //! Durable content-addressed on-disk [`ArtifactStore`] backed by `<session_dir>/artifacts/<digest>`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -365,8 +366,24 @@ impl FileArtifactStore {
         matches!(self.mode, ArtifactStoreAccessMode::ReadOnly)
     }
 
+    fn read_bounded_bytes(
+        reader: &mut dyn Read,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ArtifactStatus> {
+        let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+        let mut buf = Vec::new();
+        reader
+            .take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|_| ArtifactStatus::TransientlyUnavailable)?;
+        if buf.len() > max_bytes {
+            return Err(ArtifactStatus::Invalid);
+        }
+        Ok(buf)
+    }
+
     fn read_bounded_file(&self, path: &Path) -> Result<Vec<u8>, ArtifactStatus> {
-        let file = match open_readonly_regular_file(path) {
+        let mut file = match open_readonly_regular_file(path) {
             Ok(file) => file,
             Err(
                 OpenReadOnlyRegularError::NotFound | OpenReadOnlyRegularError::DanglingSymlink(_),
@@ -378,13 +395,27 @@ impl FileArtifactStore {
                 return Err(ArtifactStatus::TransientlyUnavailable);
             }
         };
-        let cap = u64::try_from(self.max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-        let mut buf = Vec::new();
-        file.take(cap).read_to_end(&mut buf).map_err(|_| ArtifactStatus::TransientlyUnavailable)?;
-        if buf.len() > self.max_bytes {
-            return Err(ArtifactStatus::Invalid);
+        Self::read_bounded_bytes(&mut file, self.max_bytes)
+    }
+
+    fn map_admission_error(&self, err: ArtifactAdmissionError, size: usize) -> ArtifactStoreError {
+        match err {
+            ArtifactAdmissionError::PayloadTooLarge => {
+                ArtifactStoreError::PayloadTooLarge { size, max_bytes: self.max_bytes }
+            }
+            ArtifactAdmissionError::FileCountLimitExceeded => ArtifactStoreError::Backend(format!(
+                "artifact store `{}` reached maximum {} files",
+                self.dir.display(),
+                self.max_artifacts
+            )),
+            ArtifactAdmissionError::TotalBytesLimitExceeded => {
+                ArtifactStoreError::Backend(format!(
+                    "artifact store `{}` would exceed maximum {} total bytes",
+                    self.dir.display(),
+                    self.max_total_bytes
+                ))
+            }
         }
-        Ok(buf)
     }
 
     fn allocate_temp_path(&mut self, digest: &ArtifactDigest) -> PathBuf {
@@ -482,23 +513,7 @@ impl FileArtifactStore {
             self.max_artifacts,
             self.max_total_bytes,
         )
-        .map_err(|err| match err {
-            ArtifactAdmissionError::PayloadTooLarge => {
-                ArtifactStoreError::PayloadTooLarge { size: bytes.len(), max_bytes: self.max_bytes }
-            }
-            ArtifactAdmissionError::FileCountLimitExceeded => ArtifactStoreError::Backend(format!(
-                "artifact store `{}` reached maximum {} files",
-                self.dir.display(),
-                self.max_artifacts
-            )),
-            ArtifactAdmissionError::TotalBytesLimitExceeded => {
-                ArtifactStoreError::Backend(format!(
-                    "artifact store `{}` would exceed maximum {} total bytes",
-                    self.dir.display(),
-                    self.max_total_bytes
-                ))
-            }
-        })?;
+        .map_err(|err| self.map_admission_error(err, bytes.len()))?;
 
         let tmp_path = self.allocate_temp_path(&digest);
         let tmp_file =
@@ -567,18 +582,23 @@ fn classify_kill_zero_output(success: bool, stderr: &str) -> PidLiveness {
 }
 
 #[cfg(unix)]
-fn probe_pid_liveness(pid: u32) -> PidLiveness {
-    if pid == std::process::id() {
+fn probe_pid_liveness_with(
+    pid: u32,
+    self_pid: u32,
+    proc_dir: &Path,
+    kill_bin: &Path,
+) -> PidLiveness {
+    if pid == self_pid {
         return PidLiveness::Alive;
     }
-    if Path::new("/proc").is_dir() {
-        return match fs::symlink_metadata(format!("/proc/{pid}")) {
+    if proc_dir.is_dir() {
+        return match fs::symlink_metadata(proc_dir.join(pid.to_string())) {
             Ok(_) => PidLiveness::Alive,
             Err(err) if err.kind() == io::ErrorKind::NotFound => PidLiveness::Dead,
             Err(_) => PidLiveness::Unknown,
         };
     }
-    match std::process::Command::new("/bin/kill")
+    match std::process::Command::new(kill_bin)
         .env("LC_ALL", "C")
         .args(["-0", &pid.to_string()])
         .output()
@@ -591,35 +611,48 @@ fn probe_pid_liveness(pid: u32) -> PidLiveness {
     }
 }
 
+#[cfg(unix)]
+fn probe_pid_liveness(pid: u32) -> PidLiveness {
+    probe_pid_liveness_with(pid, std::process::id(), Path::new("/proc"), Path::new("/bin/kill"))
+}
+
 #[cfg(not(unix))]
 fn probe_pid_liveness(pid: u32) -> PidLiveness {
     if pid == std::process::id() { PidLiveness::Alive } else { PidLiveness::Unknown }
 }
 
-fn sweep_stale_temp_files_with(
+fn open_artifact_read_dir(dir: &Path) -> Result<fs::ReadDir, StoreError> {
+    fs::read_dir(dir).map_err(|err| {
+        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
+    })
+}
+
+fn map_read_dir_entry(entry: io::Result<fs::DirEntry>) -> io::Result<(OsString, PathBuf)> {
+    entry.map(|dir_entry| (dir_entry.file_name(), dir_entry.path()))
+}
+
+fn sweep_stale_temp_entries_with(
     dir: &Path,
+    entries: &mut dyn Iterator<Item = io::Result<(OsString, PathBuf)>>,
+    metadata_fn: &mut dyn FnMut(&Path) -> io::Result<fs::Metadata>,
     liveness_fn: &mut dyn FnMut(u32) -> PidLiveness,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<usize, StoreError> {
-    let entries = fs::read_dir(dir).map_err(|err| {
-        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
-    })?;
     let mut swept = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|err| {
+        let (file_name, path) = entry.map_err(|err| {
             StoreError::Backend(format!(
                 "failed to inspect entry in artifact directory `{}`: {err}",
                 dir.display()
             ))
         })?;
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+        let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        let Some(pid) = parse_artifact_temp_file_name(&name_str) else {
+        let Some(pid) = parse_artifact_temp_file_name(name_str) else {
             continue;
         };
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match metadata_fn(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -649,30 +682,50 @@ fn sweep_stale_temp_files_with(
     Ok(swept)
 }
 
+fn symlink_metadata_path(path: &Path) -> io::Result<fs::Metadata> {
+    fs::symlink_metadata(path)
+}
+
+fn sweep_stale_temp_files_with(
+    dir: &Path,
+    liveness_fn: &mut dyn FnMut(u32) -> PidLiveness,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<usize, StoreError> {
+    let mut entries = open_artifact_read_dir(dir)?.map(map_read_dir_entry);
+    sweep_stale_temp_entries_with(
+        dir,
+        &mut entries,
+        &mut symlink_metadata_path,
+        liveness_fn,
+        remove_fn,
+    )
+}
+
 fn sweep_stale_temp_files(dir: &Path) -> Result<usize, StoreError> {
     sweep_stale_temp_files_with(dir, &mut probe_pid_liveness, &mut remove_path)
 }
 
-fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
-    let entries = fs::read_dir(dir).map_err(|err| {
-        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
-    })?;
+fn scan_directory_entries_with(
+    dir: &Path,
+    entries: &mut dyn Iterator<Item = io::Result<(OsString, PathBuf)>>,
+    metadata_fn: &mut dyn FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> Result<(usize, u64), StoreError> {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     for entry in entries {
-        let entry = entry.map_err(|err| {
+        let (_file_name, path) = entry.map_err(|err| {
             StoreError::Backend(format!(
                 "failed to inspect entry in artifact directory `{}`: {err}",
                 dir.display()
             ))
         })?;
-        let meta = match fs::symlink_metadata(entry.path()) {
+        let meta = match metadata_fn(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(StoreError::Backend(format!(
                     "failed to inspect artifact entry `{}`: {err}",
-                    entry.path().display()
+                    path.display()
                 )));
             }
         };
@@ -682,6 +735,11 @@ fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
         }
     }
     Ok((file_count, total_bytes))
+}
+
+fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
+    let mut entries = open_artifact_read_dir(dir)?.map(map_read_dir_entry);
+    scan_directory_entries_with(dir, &mut entries, &mut symlink_metadata_path)
 }
 
 impl ArtifactStore for FileArtifactStore {
