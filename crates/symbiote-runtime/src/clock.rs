@@ -206,11 +206,15 @@ impl<C: ClockPort + ?Sized> ClockPort for Arc<C> {
 static PROCESS_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 /// Production [`ClockPort`] backed by the OS monotonic [`Instant`] and [`thread::sleep`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemClock;
 
 impl SystemClock {
     /// Construct a [`SystemClock`].
+    #[expect(
+        clippy::new_without_default,
+        reason = "concrete real-world ports intentionally omit Default so non-root modules cannot bypass composition-root isolation via Default::default() or #[derive(Default)]"
+    )]
     #[inline]
     #[must_use]
     pub const fn new() -> Self {

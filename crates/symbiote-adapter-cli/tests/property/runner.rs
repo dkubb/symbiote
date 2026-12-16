@@ -535,10 +535,11 @@ mod os_process_control {
 
     proptest! {
         #[test]
-        fn new_equals_default_and_never_falsely_claims_full_containment(seg in "[a-z0-9_-]{1,12}") {
-            prop_assert_eq!(OsProcessControl::new(), OsProcessControl::default());
+        fn new_starts_without_cgroup_root_and_never_falsely_claims_full_containment(seg in "[a-z0-9_-]{1,12}") {
+            let control = OsProcessControl::new();
+            prop_assert_eq!(control.cgroup_v2_root(), None);
             prop_assert_eq!(
-                OsProcessControl::new().containment_tier(),
+                control.containment_tier(),
                 ContainmentTier::ProcessGroupOnly
             );
             if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {

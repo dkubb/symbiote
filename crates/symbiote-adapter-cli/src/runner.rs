@@ -290,7 +290,7 @@ impl ManagedChildPort for OsManagedChild {
 ///   [`SessionEscapeStatus::UnverifiedProcessGroupOnly`]. Untrusted
 ///   daemon-spawning workloads on macOS require OS sandboxing or native API
 ///   providers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsProcessControl {
     cgroup_v2_root: Option<CgroupV2Root>,
 }
@@ -298,6 +298,10 @@ pub struct OsProcessControl {
 impl OsProcessControl {
     /// Construct the production [`OsProcessControl`] port using POSIX
     /// process-group containment ([`ContainmentTier::ProcessGroupOnly`]).
+    #[expect(
+        clippy::new_without_default,
+        reason = "concrete real-world ports intentionally omit Default so non-root modules cannot bypass composition-root isolation via Default::default() or #[derive(Default)]"
+    )]
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
@@ -408,17 +412,14 @@ pub struct StdProcessRunner<C = SystemClock, P = OsProcessControl> {
     env_policy: ChildEnvPolicy,
 }
 
-impl Default for StdProcessRunner<SystemClock, OsProcessControl> {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StdProcessRunner<SystemClock, OsProcessControl> {
     /// Construct a new [`StdProcessRunner`] using [`SystemClock`],
     /// [`OsProcessControl`], [`CliTimeoutSecs::DEFAULT`], and
     /// [`ChildEnvPolicy::minimal`].
+    #[expect(
+        clippy::new_without_default,
+        reason = "concrete real-world ports intentionally omit Default so non-root modules cannot bypass composition-root isolation via Default::default() or #[derive(Default)]"
+    )]
     #[inline]
     #[must_use]
     pub fn new() -> Self {

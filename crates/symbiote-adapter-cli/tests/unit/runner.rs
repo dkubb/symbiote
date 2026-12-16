@@ -1115,7 +1115,7 @@ mod os_process_control {
     #[test]
     fn spawns_child_and_takes_pipes_idempotently() {
         let mut control = OsProcessControl::new();
-        assert_eq!(control, OsProcessControl::default());
+        assert_eq!(control, OsProcessControl::new());
         assert_eq!(control.cgroup_v2_root(), None);
         assert_eq!(control.containment_tier(), ContainmentTier::ProcessGroupOnly);
 
@@ -1588,7 +1588,7 @@ mod std_process_runner {
         #[test]
         fn constructs_default_runner() {
             let runner = StdProcessRunner::new();
-            assert_eq!(runner, StdProcessRunner::default());
+            assert_eq!(runner, StdProcessRunner::new());
             assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
 
             let custom = runner.with_timeout(CliTimeoutSecs::const_new::<15>());
