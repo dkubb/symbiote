@@ -323,6 +323,7 @@ mod producer_descriptor {
                     br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":0}}"#,
                     br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":1}"#,
                     br#"{"format_version":2,"provider":"codex","extra":1}"#,
+                    br#"{"format_version":2,"provider":"codex"#,
                     br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":1},"extra":1}"#,
                 ];
                 for bad in bad_inputs {

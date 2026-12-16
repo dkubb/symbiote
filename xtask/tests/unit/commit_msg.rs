@@ -253,5 +253,36 @@ fn validates_commit_ranges_after_baseline_ignores_merges_and_fails_on_bad_commit
         .ok_or_else(|| "expected explicit range check to fail".to_owned())?;
     assert!(explicit_err.contains("missing a required `Task: <ID>`"));
 
+    // Explicit valid range through `run` exercises default/explicit runner output formatting.
+    assert_eq!(super::run(&dir.path, &[format!("{baseline}..HEAD~1")]), Ok(()));
+
+    // Invalid git revision range fails closed.
+    let bad_rev_err = super::run(&dir.path, &["not-a-real-ref..HEAD".to_owned()])
+        .err()
+        .ok_or_else(|| "expected invalid git range to fail".to_owned())?;
+    assert!(bad_rev_err.contains("`git log` failed"));
+
+    // Malformed plan.yaml manifests fail closed across every structural error path.
+    let bad_dir = CommitTempDir::new("commit-msg-bad-plans")?;
+    let missing_plan = run_with_baseline(&bad_dir.path, &["HEAD".to_owned()], &baseline)
+        .err()
+        .ok_or_else(|| "expected missing plan.yaml to fail".to_owned())?;
+    assert!(missing_plan.contains("missing plan manifest"));
+
+    for (yaml, needle) in [
+        (":::invalid:::\n  [", "failed to parse YAML"),
+        ("- bare_list\n", "expected top-level YAML mapping"),
+        ("other: []\n", "missing `tasks:` sequence"),
+        ("tasks:\n  - not_a_mapping\n", "is not a YAML mapping"),
+        ("tasks:\n  - title: missing id\n", "is missing string `id`"),
+        ("tasks:\n  - id: \"\"\n", "has invalid or empty `id`"),
+    ] {
+        bad_dir.write("plan.yaml", yaml)?;
+        let err = run_with_baseline(&bad_dir.path, &["HEAD".to_owned()], &baseline)
+            .err()
+            .ok_or_else(|| format!("expected `{needle}` error for YAML `{yaml}`"))?;
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+
     Ok(())
 }

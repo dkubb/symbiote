@@ -1210,8 +1210,11 @@ mod context_item_bytes {
         assert_eq!(collect_bytes(&(-5i128)), (-5i128).to_le_bytes());
         assert_eq!(collect_bytes(&6usize), 6u64.to_le_bytes());
         assert_eq!(collect_bytes(&(-6isize)), (-6i64).to_le_bytes());
+        assert_eq!((-6isize).context_item_bytes(), core::mem::size_of::<isize>());
         assert_eq!(collect_bytes(&true), [1u8]);
+        assert_eq!(true.context_item_bytes(), core::mem::size_of::<bool>());
         assert_eq!(collect_bytes(&'A'), u32::from('A').to_le_bytes());
+        assert_eq!('A'.context_item_bytes(), core::mem::size_of::<char>());
         assert_eq!(collect_bytes(&()), b"");
         assert_eq!(().context_item_bytes(), 0);
     }

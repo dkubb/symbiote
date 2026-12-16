@@ -302,6 +302,7 @@ mod plan_capacity {
 
         #[test]
         fn returns_default_plan_capacity_or_explicit_value() {
+            assert_eq!(PlanCapacity::default(), PlanCapacity::Default);
             assert_eq!(
                 PlanCapacity::Default.resolve_fresh(),
                 Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()
