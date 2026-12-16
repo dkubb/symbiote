@@ -373,27 +373,32 @@ impl CliFailureDiagnostic {
                     .ok_or(CliFailureDiagnosticError::SuccessfulProcessExit)?;
                 CliFailureKind::ProcessExit(failed)
             }
-            non_exit => {
-                if exit.is_some() {
-                    return Err(CliFailureDiagnosticError::UnexpectedProcessExit(non_exit));
-                }
-                match non_exit {
-                    CliFailureClass::UnroutedJob => CliFailureKind::UnroutedJob,
-                    CliFailureClass::PromptTooLarge => CliFailureKind::PromptTooLarge,
-                    CliFailureClass::SpawnFailed => CliFailureKind::SpawnFailed,
-                    CliFailureClass::PollFailed => CliFailureKind::PollFailed,
-                    CliFailureClass::ProviderError => CliFailureKind::ProviderError,
-                    CliFailureClass::EmptyOutput => CliFailureKind::EmptyOutput,
-                    CliFailureClass::MalformedOutput => CliFailureKind::MalformedOutput,
-                    CliFailureClass::MissingAssistantText => CliFailureKind::MissingAssistantText,
-                    CliFailureClass::ValidationRejected => CliFailureKind::ValidationRejected,
-                    CliFailureClass::Cancelled => CliFailureKind::Cancelled,
-                    CliFailureClass::TimedOut => CliFailureKind::TimedOut,
-                    CliFailureClass::ProcessExit => {
-                        return Err(CliFailureDiagnosticError::MissingFailedProcessExit);
-                    }
-                }
+            CliFailureClass::UnroutedJob
+            | CliFailureClass::PromptTooLarge
+            | CliFailureClass::SpawnFailed
+            | CliFailureClass::PollFailed
+            | CliFailureClass::ProviderError
+            | CliFailureClass::EmptyOutput
+            | CliFailureClass::MalformedOutput
+            | CliFailureClass::MissingAssistantText
+            | CliFailureClass::ValidationRejected
+            | CliFailureClass::Cancelled
+            | CliFailureClass::TimedOut
+                if exit.is_some() =>
+            {
+                return Err(CliFailureDiagnosticError::UnexpectedProcessExit(class));
             }
+            CliFailureClass::UnroutedJob => CliFailureKind::UnroutedJob,
+            CliFailureClass::PromptTooLarge => CliFailureKind::PromptTooLarge,
+            CliFailureClass::SpawnFailed => CliFailureKind::SpawnFailed,
+            CliFailureClass::PollFailed => CliFailureKind::PollFailed,
+            CliFailureClass::ProviderError => CliFailureKind::ProviderError,
+            CliFailureClass::EmptyOutput => CliFailureKind::EmptyOutput,
+            CliFailureClass::MalformedOutput => CliFailureKind::MalformedOutput,
+            CliFailureClass::MissingAssistantText => CliFailureKind::MissingAssistantText,
+            CliFailureClass::ValidationRejected => CliFailureKind::ValidationRejected,
+            CliFailureClass::Cancelled => CliFailureKind::Cancelled,
+            CliFailureClass::TimedOut => CliFailureKind::TimedOut,
         };
         Ok(Self { kind, detail })
     }
@@ -558,19 +563,18 @@ fn is_hex_nonce(s: &str) -> bool {
 
 fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<u32> {
     let rest = dir_name.strip_prefix(CODEX_SCHEMA_DIR_PREFIX)?;
-    let mut parts = rest.split('-');
-    let pid_str = parts.next()?;
-    let second = parts.next()?;
-    let third = parts.next();
-    if parts.next().is_some() || !is_ascii_digits(pid_str) {
+    let (pid_str, tail) = rest.split_once('-')?;
+    if !is_ascii_digits(pid_str) {
         return None;
     }
-    let valid_suffix = match third {
+    let valid_suffix = match tail.split_once('-') {
         // Legacy 2-part: `<pid>-<seq>`
-        None => is_ascii_digits(second),
+        None => is_ascii_digits(tail),
         // Current 3-part: `<pid>-<16hex-nonce>-<seq>` or legacy 3-part: `<pid>-<seq>-<nanos>`
-        Some(third_str) => {
-            (is_hex_nonce(second) || is_ascii_digits(second)) && is_ascii_digits(third_str)
+        Some((second, third_str)) => {
+            !third_str.contains('-')
+                && (is_hex_nonce(second) || is_ascii_digits(second))
+                && is_ascii_digits(third_str)
         }
     };
     if !valid_suffix {
@@ -686,26 +690,24 @@ fn sweep_stale_schema_dirs_with_cursor(
         *guard = None;
     }
 
-    if guard.is_none() {
+    let active = if let Some(active) = guard.as_mut() {
+        active
+    } else {
         let Ok(iter) = fs::read_dir(base) else {
             return stats;
         };
-        *guard = Some(ActiveSchemaSweep { base: base.to_path_buf(), iter });
-    }
-
-    let hit_eof = if let Some(active) = guard.as_mut() {
-        let mut mapped = (&mut active.iter)
-            .map(|entry| entry.map(|dir_entry| (dir_entry.file_name(), dir_entry.path())));
-        sweep_stale_schema_entries(
-            &mut mapped,
-            current_pid,
-            MAX_STALE_SCHEMA_SWEEP_ENTRIES,
-            &mut pid_dead_cache,
-            &mut stats,
-        )
-    } else {
-        true
+        guard.insert(ActiveSchemaSweep { base: base.to_path_buf(), iter })
     };
+
+    let mut mapped = (&mut active.iter)
+        .map(|entry| entry.map(|dir_entry| (dir_entry.file_name(), dir_entry.path())));
+    let hit_eof = sweep_stale_schema_entries(
+        &mut mapped,
+        current_pid,
+        MAX_STALE_SCHEMA_SWEEP_ENTRIES,
+        &mut pid_dead_cache,
+        &mut stats,
+    );
 
     if hit_eof {
         *guard = None;
@@ -1539,12 +1541,34 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         provider: CliProviderKind,
         clock: &C,
     ) -> Option<CompletedCliJob> {
-        match &self.state {
+        match &mut self.state {
             LiveProcessState::Running => self.poll_running(job_id, provider, clock),
-            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider, clock),
-            LiveProcessState::UnconfirmedStop { .. } => {
-                self.poll_unconfirmed_stop(job_id, provider, clock)
+            LiveProcessState::Stopping { reason, attempts_remaining } => {
+                let outcome = Self::poll_stopping(
+                    &mut self.handle,
+                    job_id,
+                    provider,
+                    reason,
+                    attempts_remaining,
+                    clock,
+                    self.deadline,
+                    self.deadline_epoch_ms,
+                );
+                if outcome.is_none() && *attempts_remaining == 0 {
+                    let parked_reason = reason.clone();
+                    self.state = LiveProcessState::UnconfirmedStop { reason: parked_reason };
+                }
+                outcome
             }
+            LiveProcessState::UnconfirmedStop { reason } => Self::poll_unconfirmed_stop(
+                &mut self.handle,
+                job_id,
+                provider,
+                reason,
+                clock,
+                self.deadline,
+                self.deadline_epoch_ms,
+            ),
         }
     }
 
@@ -1601,27 +1625,31 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "private poll helper forwards live process fields explicitly to avoid borrow conflicts with state transitions"
+    )]
     fn poll_stopping<C: ClockPort>(
-        &mut self,
+        handle: &mut H,
         job_id: JobId,
         provider: CliProviderKind,
+        reason: &StopReason,
+        attempts_remaining: &mut u16,
         clock: &C,
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> Option<CompletedCliJob> {
-        let LiveProcessState::Stopping { reason, attempts_remaining } = &mut self.state else {
-            return None;
-        };
-
-        if self.handle.kill().is_ok() {
+        if handle.kill().is_ok() {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
                 clock,
-                self.deadline,
-                self.deadline_epoch_ms,
+                deadline,
+                deadline_epoch_ms,
             ));
         }
 
-        match self.handle.poll_stop_status() {
+        match handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
@@ -1629,8 +1657,8 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     reason,
                     &output,
                     clock,
-                    self.deadline,
-                    self.deadline_epoch_ms,
+                    deadline,
+                    deadline_epoch_ms,
                 ));
             }
             ProcessStopStatus::ConfirmedStopped(_) => {
@@ -1638,32 +1666,27 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     job_id,
                     reason,
                     clock,
-                    self.deadline,
-                    self.deadline_epoch_ms,
+                    deadline,
+                    deadline_epoch_ms,
                 ));
             }
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {}
         }
 
         *attempts_remaining = attempts_remaining.saturating_sub(1);
-        if *attempts_remaining == 0 {
-            let parked_reason = reason.clone();
-            self.state = LiveProcessState::UnconfirmedStop { reason: parked_reason };
-        }
         None
     }
 
     fn poll_unconfirmed_stop<C: ClockPort>(
-        &mut self,
+        handle: &mut H,
         job_id: JobId,
         provider: CliProviderKind,
+        reason: &StopReason,
         clock: &C,
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
     ) -> Option<CompletedCliJob> {
-        let LiveProcessState::UnconfirmedStop { reason } = &self.state else {
-            return None;
-        };
-
-        match self.handle.poll_stop_status() {
+        match handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
@@ -1671,16 +1694,16 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     reason,
                     &output,
                     clock,
-                    self.deadline,
-                    self.deadline_epoch_ms,
+                    deadline,
+                    deadline_epoch_ms,
                 ))
             }
             ProcessStopStatus::ConfirmedStopped(_) => Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
                 clock,
-                self.deadline,
-                self.deadline_epoch_ms,
+                deadline,
+                deadline_epoch_ms,
             )),
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
         }

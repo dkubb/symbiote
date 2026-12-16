@@ -70,6 +70,7 @@ mod cli_failure_class {
         assert_eq!(CliFailureClass::TimedOut.failure_kind(), FailureKind::TimedOut);
         assert_eq!(CliFailureClass::verus_from_index(12), None);
         assert!(CliFailureClass::parse("unknown").is_err());
+        assert!(serde_json::from_str::<CliFailureClass>("123").is_err());
     }
 }
 
@@ -321,6 +322,18 @@ mod cli_failure_summary {
                 let from_owned = CliFailureSummary::try_from("  from string  ".to_owned());
                 assert_eq!(from_owned.as_ref().map(CliFailureSummary::as_str), Ok("from string"));
                 assert!(CliFailureSummary::try_from("bad\rline".to_owned()).is_err());
+
+                if let Err(err) = CliFailureSummary::try_new(String::new()) {
+                    assert!(err.to_string().contains("is outside 1..="));
+                }
+                assert!(
+                    serde_json::from_str::<crate::worker::SingleLineSummaryText>("\"ok\"").is_ok()
+                );
+                assert!(
+                    serde_json::from_str::<crate::worker::SingleLineSummaryText>("123").is_err()
+                );
+                assert_eq!(crate::worker::sanitize_single_line("\x01a\tb c", 16), "a b c");
+                assert_eq!(crate::worker::sanitize_single_line("abcdef", 3), "abc");
             }
         }
     }
@@ -1176,6 +1189,543 @@ mod cli_worker_port {
                 Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
             );
             assert_eq!(port.runner().invocations, 1);
+        }
+
+        struct MatrixSyncStop(
+            std::sync::Arc<
+                std::sync::Mutex<std::collections::VecDeque<crate::runner::ProcessStopStatus>>,
+            >,
+        );
+
+        impl crate::runner::SpawnedProcess for MatrixSyncStop {
+            fn try_wait(
+                &mut self,
+            ) -> Result<Option<crate::runner::ProcessOutput>, crate::runner::ProcessError>
+            {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), crate::runner::ProcessError> {
+                Err(crate::runner::ProcessError::IoFailed("busy".to_owned()))
+            }
+
+            fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+                self.0
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| q.pop_front())
+                    .unwrap_or(crate::runner::ProcessStopStatus::StillRunning)
+            }
+        }
+
+        enum SyncCliStep {
+            OkSome {
+                advance_ms: u64,
+                stdout: String,
+            },
+            OkNone,
+            Terminal(crate::runner::ProcessError),
+            Unconfirmed {
+                advance_ms: u64,
+                err: crate::runner::ProcessError,
+                statuses: Option<
+                    std::sync::Arc<
+                        std::sync::Mutex<
+                            std::collections::VecDeque<crate::runner::ProcessStopStatus>,
+                        >,
+                    >,
+                >,
+            },
+        }
+
+        struct MatrixCliRunner {
+            clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+            steps: std::collections::VecDeque<SyncCliStep>,
+        }
+
+        impl crate::runner::ProcessRunner for MatrixCliRunner {
+            fn run(
+                &mut self,
+                _spec: &crate::runner::CommandSpec,
+            ) -> Result<crate::runner::ProcessOutput, crate::runner::ProcessError> {
+                Err(crate::runner::ProcessError::NoScriptedResponse)
+            }
+
+            fn run_with_env_policy(
+                &mut self,
+                _spec: &crate::runner::CommandSpec,
+                _env_policy: &crate::ChildEnvPolicy,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<crate::runner::ProcessOutput>, crate::runner::ProcessFailure>
+            {
+                match self.steps.pop_front() {
+                    Some(SyncCliStep::OkSome { advance_ms, stdout }) => {
+                        if advance_ms > 0 {
+                            let _ = self.clock.advance_millis(advance_ms);
+                        }
+                        Ok(Some(crate::runner::ProcessOutput::new(
+                            crate::runner::ProcessExit::SUCCESS,
+                            stdout,
+                            "",
+                        )))
+                    }
+                    Some(SyncCliStep::OkNone) => Ok(None),
+                    Some(SyncCliStep::Terminal(err)) => {
+                        Err(crate::runner::ProcessFailure::Terminal(err))
+                    }
+                    Some(SyncCliStep::Unconfirmed { advance_ms, err, statuses }) => {
+                        if advance_ms > 0 {
+                            let _ = self.clock.advance_millis(advance_ms);
+                        }
+                        Err(crate::runner::ProcessFailure::Unconfirmed {
+                            error: err,
+                            stop_handle: statuses.map(|s| {
+                                crate::runner::BoxedSpawnedProcess::new(Box::new(MatrixSyncStop(s)))
+                            }),
+                        })
+                    }
+                    None => Err(crate::runner::ProcessFailure::Terminal(
+                        crate::runner::ProcessError::NoScriptedResponse,
+                    )),
+                }
+            }
+        }
+
+        fn build_sync_matrix_port(
+            clock: &std::sync::Arc<symbiote_runtime::ManualClock>,
+            steps: std::collections::VecDeque<SyncCliStep>,
+        ) -> CliWorkerPort<MatrixCliRunner, std::sync::Arc<symbiote_runtime::ManualClock>> {
+            use crate::routing::UnroutedJobPolicy;
+
+            let mut router =
+                CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+            drop(router.insert(
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<90>()),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            ));
+            drop(router.insert(
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
+                TaskRoute::Cli(CliTaskRoute::new(None, None)),
+            ));
+            let mut config = CliProviderConfig::agy();
+            config.timeout_secs = CliTimeoutSecs::const_new::<1>();
+            CliWorkerPort::with_clock(
+                config,
+                MatrixCliRunner { clock: std::sync::Arc::clone(clock), steps },
+                std::sync::Arc::clone(clock),
+                Vec::new(),
+            )
+            .with_task_router(router)
+        }
+
+        #[test]
+        fn covers_schema_dir_parsers_and_unconfirmed_slot_helpers() {
+            use std::fs;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            use super::super::super::{
+                CliFailureKind, CodexSchemaTempFile, SchemaSweepCursor, UnconfirmedCliStop,
+                UnconfirmedProcessSlot, effective_cli_timeout, is_ascii_digits,
+                parse_codex_schema_dir_pid, sweep_stale_schema_dirs_with_cursor,
+                try_remove_stale_schema_dir,
+            };
+
+            static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+            assert!(!is_ascii_digits(""));
+            assert_eq!(parse_codex_schema_dir_pid("symbiote-codex-schema-123"), None);
+            assert_eq!(parse_codex_schema_dir_pid("symbiote-codex-schema-1-2-3-4"), None);
+            assert_eq!(parse_codex_schema_dir_pid("symbiote-codex-schema-abc-1"), None);
+            assert_eq!(
+                effective_cli_timeout(
+                    CliTimeoutSecs::const_new::<10>(),
+                    Some(CliTimeoutSecs::const_new::<20>())
+                ),
+                CliTimeoutSecs::const_new::<10>()
+            );
+
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-worker-cov-a-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let created = fs::create_dir_all(&root).is_ok();
+            assert!(created);
+            if created {
+                assert!(!try_remove_stale_schema_dir(&root.join("missing")));
+                let regular = root.join("regular-file");
+                assert!(fs::write(&regular, b"x").is_ok());
+                assert!(!try_remove_stale_schema_dir(&regular));
+
+                let empty_dir = root.join("empty-dir");
+                assert!(fs::create_dir(&empty_dir).is_ok());
+                assert!(try_remove_stale_schema_dir(&empty_dir));
+
+                let dir_subdir = root.join("dir-subdir-schema");
+                assert!(
+                    fs::create_dir_all(dir_subdir.join("provider-response.schema.json")).is_ok()
+                );
+                assert!(!try_remove_stale_schema_dir(&dir_subdir));
+
+                let cursor = SchemaSweepCursor::new();
+                let missing_stats = sweep_stale_schema_dirs_with_cursor(
+                    &root.join("does-not-exist"),
+                    std::process::id(),
+                    &cursor,
+                );
+                assert_eq!(missing_stats.scanned, 0);
+
+                assert!(
+                    CodexSchemaTempFile::create_in_with_nonce(
+                        &root.join("no-such-parent"),
+                        "{}",
+                        std::process::id(),
+                        1,
+                    )
+                    .is_err()
+                );
+
+                drop(fs::remove_dir_all(&root));
+            }
+
+            let slot_none = UnconfirmedProcessSlot(None);
+            assert!(format!("{slot_none:?}").contains("false"));
+            let mut stop_none = UnconfirmedCliStop {
+                handle: slot_none,
+                diagnostic: CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, None),
+                _schema_file: None,
+            };
+            assert_eq!(stop_none.poll_confirmed(JobId::const_new::<1>()), None);
+        }
+
+        #[test]
+        fn covers_schema_sweep_unix_symlink_and_entry_budget_edges() {
+            use std::collections::BTreeMap;
+            use std::fs;
+            use std::io;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            use super::super::super::{
+                CodexSchemaTempFile, SchemaSweepStats, sweep_stale_schema_entries,
+                try_remove_stale_schema_dir,
+            };
+
+            static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-worker-cov-b-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let created = fs::create_dir_all(&root).is_ok();
+            assert!(created);
+            if created {
+                let regular = root.join("regular-file");
+                assert!(fs::write(&regular, b"x").is_ok());
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    use std::os::unix::fs::symlink;
+
+                    let sym = root.join("symlink-dir");
+                    assert!(symlink(&regular, &sym).is_ok());
+                    assert!(!try_remove_stale_schema_dir(&sym));
+
+                    let dir_sym_schema = root.join("dir-sym-schema");
+                    assert!(fs::create_dir(&dir_sym_schema).is_ok());
+                    assert!(
+                        symlink(&regular, dir_sym_schema.join("provider-response.schema.json"))
+                            .is_ok()
+                    );
+                    assert!(!try_remove_stale_schema_dir(&dir_sym_schema));
+                    drop(fs::remove_file(dir_sym_schema.join("provider-response.schema.json")));
+                    drop(fs::remove_dir(&dir_sym_schema));
+
+                    let stale_name = "symbiote-codex-schema-999999-1";
+                    let stale_dir = root.join(stale_name);
+                    assert!(fs::create_dir(&stale_dir).is_ok());
+                    let bad_name = std::ffi::OsString::from_vec(vec![0xff]);
+                    let mut iter = vec![
+                        Err(io::Error::other("read-dir-err")),
+                        Ok((bad_name, root.join("bad-utf8"))),
+                        Ok((std::ffi::OsString::from("unrelated"), root.join("unrelated"))),
+                        Ok((
+                            std::ffi::OsString::from(format!(
+                                "symbiote-codex-schema-{}-1",
+                                std::process::id()
+                            )),
+                            root.join("own"),
+                        )),
+                        Ok((std::ffi::OsString::from(stale_name), stale_dir)),
+                        Ok((std::ffi::OsString::from("extra"), root.join("extra"))),
+                    ]
+                    .into_iter();
+                    let mut cache = BTreeMap::new();
+                    let mut stats = SchemaSweepStats::default();
+                    assert!(!sweep_stale_schema_entries(
+                        &mut iter,
+                        std::process::id(),
+                        5,
+                        &mut cache,
+                        &mut stats,
+                    ));
+                    assert_eq!(stats.scanned, 5);
+                    assert_eq!(stats.inspected, 4);
+                    assert_eq!(stats.removed, 1);
+                    assert!(sweep_stale_schema_entries(
+                        &mut iter,
+                        std::process::id(),
+                        16,
+                        &mut cache,
+                        &mut stats,
+                    ));
+
+                    let non_utf8_dir = root.join("non-utf8-case");
+                    assert!(fs::create_dir(&non_utf8_dir).is_ok());
+                    let non_utf8_file =
+                        non_utf8_dir.join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
+                    let write_res = CodexSchemaTempFile::write_exclusive(
+                        non_utf8_dir.clone(),
+                        non_utf8_file,
+                        "{}",
+                    );
+                    assert!(write_res.is_err());
+                    drop(fs::remove_dir(&non_utf8_dir));
+                }
+
+                drop(fs::remove_dir_all(&root));
+            }
+        }
+
+        #[test]
+        fn covers_sync_worker_matrix_metadata_synthetic_and_pre_dispatch() {
+            use std::collections::VecDeque;
+            use std::sync::Arc;
+
+            use symbiote_kernel::SessionId;
+            use symbiote_runtime::{
+                EpochMillis, JobDeadlineTarget, ManualClock, MonotonicInstant, SessionBinding,
+                SessionOriginDigest, WorkerJobOwnership, WorkerRetentionState,
+            };
+
+            let origin = EpochMillis::from_millis(10_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let mut port = build_sync_matrix_port(&clock, VecDeque::new());
+            let syn_cap = CapabilityId::const_new::<90>();
+            let cli_cap = CapabilityId::const_new::<1>();
+            let unrouted_cap = CapabilityId::const_new::<91>();
+            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+
+            assert_eq!(port.clock().now(), MonotonicInstant::ZERO);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+            assert_eq!(port.job_ownership(JobId::const_new::<99>()), WorkerJobOwnership::Unknown);
+            assert_eq!(
+                port.next_job_deadline(JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: syn_cap,
+                }),
+                None
+            );
+            assert!(
+                port.next_job_deadline(JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: cli_cap,
+                })
+                .is_some()
+            );
+            let binding = SessionBinding::new(
+                SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"cli-1"),
+            );
+            assert_eq!(port.bind_session(binding), Ok(()));
+            assert_eq!(port.session_binding(), Some(binding));
+            assert_eq!(port.current_epoch_millis(), Some(origin));
+
+            let j_syn = jid(1);
+            assert_eq!(port.dispatch(make_job(j_syn, syn_cap, vec!["s"])), Ok(()));
+            assert_eq!(port.job_ownership(j_syn), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            let started_syn = port.poll_durable_report();
+            assert_eq!(started_syn, Some(WorkerReport::Started { job: j_syn }));
+            assert_eq!(port.unacknowledged_report(), started_syn);
+            assert_eq!(port.poll_durable_report(), started_syn);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.job_ownership(j_syn), WorkerJobOwnership::Owned);
+            port.acknowledge_report(jid(999));
+            assert!(port.unacknowledged_report().is_some());
+            port.acknowledge_report(j_syn);
+            assert_eq!(port.unacknowledged_report(), None);
+            assert!(
+                matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_syn)
+            );
+
+            let j_unr = jid(2);
+            assert_eq!(port.dispatch(make_job(j_unr, unrouted_cap, vec!["u"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_unr }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_unr, reason: FailureKind::ValidationRejected })
+            );
+
+            let j_pre = jid(3);
+            let mut job_pre = make_job(j_pre, cli_cap, vec!["p"]);
+            job_pre.deadline_epoch_ms = Some(origin);
+            assert_eq!(port.dispatch(job_pre), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_pre }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_pre, reason: FailureKind::TimedOut })
+            );
+        }
+
+        #[test]
+        fn covers_sync_worker_matrix_cancel_and_outcome_paths() {
+            use std::collections::VecDeque;
+            use std::sync::Arc;
+
+            use symbiote_runtime::{
+                EpochMillis, ManualClock, MonotonicInstant, WorkerJobOwnership,
+                WorkerRetentionState,
+            };
+
+            use crate::runner::ProcessError;
+
+            let origin = EpochMillis::from_millis(10_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let ok_receipt = serde_json::json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["ok"], "expansion": null }
+            })
+            .to_string();
+            let steps = VecDeque::from([
+                SyncCliStep::OkSome { advance_ms: 0, stdout: ok_receipt.clone() },
+                SyncCliStep::OkSome { advance_ms: 0, stdout: "not-json".to_owned() },
+                SyncCliStep::OkSome { advance_ms: 2_000, stdout: ok_receipt },
+                SyncCliStep::OkNone,
+                SyncCliStep::Terminal(ProcessError::IoFailed("term".to_owned())),
+            ]);
+            let mut port = build_sync_matrix_port(&clock, steps);
+            let cli_cap = CapabilityId::const_new::<1>();
+            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+
+            let j_keep = jid(4);
+            let j_can = jid(5);
+            assert_eq!(port.dispatch(make_job(j_keep, cli_cap, vec!["k"])), Ok(()));
+            assert_eq!(port.dispatch(make_job(j_can, cli_cap, vec!["c"])), Ok(()));
+            port.send_cancel(j_can);
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_keep }));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_can }));
+            assert_eq!(port.job_ownership(j_keep), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert!(
+                matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_keep)
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_can }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_can, reason: FailureKind::Cancelled })
+            );
+
+            for (id, deadline_opt, expected_reason) in [
+                (6, None, FailureKind::ValidationRejected),
+                (
+                    7,
+                    Some(clock.now_epoch_millis().saturating_add_millis(500)),
+                    FailureKind::TimedOut,
+                ),
+                (8, None, FailureKind::CapabilityError),
+                (9, None, FailureKind::CapabilityError),
+            ] {
+                let job_id = jid(id);
+                let mut job = make_job(job_id, cli_cap, vec!["x"]);
+                job.deadline_epoch_ms = deadline_opt;
+                assert_eq!(port.dispatch(job), Ok(()));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
+                );
+            }
+        }
+
+        #[test]
+        fn covers_sync_worker_matrix_unconfirmed_stops_and_unacked_drain() {
+            use std::collections::VecDeque;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{
+                EpochMillis, ManualClock, MonotonicInstant, WorkerJobOwnership,
+                WorkerRetentionState,
+            };
+
+            use crate::runner::{ConfirmedTermination, ProcessError, ProcessStopStatus};
+
+            let origin = EpochMillis::from_millis(10_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let s_non_exp = Arc::new(Mutex::new(VecDeque::from([
+                ProcessStopStatus::StillRunning,
+                ProcessStopStatus::ConfirmedStopped(
+                    ConfirmedTermination::from_threaded_worker_exit(),
+                ),
+            ])));
+            let s_exp =
+                Arc::new(Mutex::new(VecDeque::from([ProcessStopStatus::ConfirmedStopped(
+                    ConfirmedTermination::from_threaded_worker_exit(),
+                )])));
+            let steps = VecDeque::from([
+                SyncCliStep::Unconfirmed {
+                    advance_ms: 0,
+                    err: ProcessError::IoFailed("unconf-nonexp".to_owned()),
+                    statuses: Some(s_non_exp),
+                },
+                SyncCliStep::Unconfirmed {
+                    advance_ms: 2_000,
+                    err: ProcessError::IoFailed("unconf-exp".to_owned()),
+                    statuses: Some(s_exp),
+                },
+            ]);
+            let mut port = build_sync_matrix_port(&clock, steps);
+            let syn_cap = CapabilityId::const_new::<90>();
+            let cli_cap = CapabilityId::const_new::<1>();
+            let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+
+            let j_non_exp = jid(10);
+            assert_eq!(port.dispatch(make_job(j_non_exp, cli_cap, vec!["u1"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_non_exp }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.job_ownership(j_non_exp), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_non_exp, reason: FailureKind::CapabilityError })
+            );
+
+            let j_exp = jid(11);
+            let mut job_exp = make_job(j_exp, cli_cap, vec!["u2"]);
+            job_exp.deadline_epoch_ms = Some(clock.now_epoch_millis().saturating_add_millis(500));
+            assert_eq!(port.dispatch(job_exp), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exp }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_exp, reason: FailureKind::TimedOut })
+            );
+
+            let j_unack = jid(12);
+            assert_eq!(port.dispatch(make_job(j_unack, syn_cap, vec!["u3"])), Ok(()));
+            assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job: j_unack }));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_unack }));
+            assert!(
+                matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_unack)
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
         }
     }
 }
@@ -4581,5 +5131,595 @@ mod concurrent_cli_worker_port {
             })();
             assert_eq!(checked, Some(()));
         }
+    }
+
+    struct MatrixHandleState {
+        clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+        waits: std::collections::VecDeque<(
+            u64,
+            Result<Option<crate::runner::ProcessOutput>, crate::runner::ProcessError>,
+        )>,
+        kills: std::collections::VecDeque<Result<(), crate::runner::ProcessError>>,
+        stops: std::collections::VecDeque<crate::runner::ProcessStopStatus>,
+    }
+
+    impl MatrixHandleState {
+        fn new(clock: std::sync::Arc<symbiote_runtime::ManualClock>) -> Self {
+            Self {
+                clock,
+                waits: std::collections::VecDeque::new(),
+                kills: std::collections::VecDeque::new(),
+                stops: std::collections::VecDeque::new(),
+            }
+        }
+    }
+
+    struct MatrixCliHandle(std::sync::Arc<std::sync::Mutex<MatrixHandleState>>);
+
+    impl crate::runner::SpawnedProcess for MatrixCliHandle {
+        fn try_wait(
+            &mut self,
+        ) -> Result<Option<crate::runner::ProcessOutput>, crate::runner::ProcessError> {
+            let step = self.0.lock().ok().and_then(|mut s| {
+                s.waits.pop_front().map(|(adv, res)| {
+                    if adv > 0 {
+                        let _ = s.clock.advance_millis(adv);
+                    }
+                    res
+                })
+            });
+            step.unwrap_or(Ok(None))
+        }
+
+        fn kill(&mut self) -> Result<(), crate::runner::ProcessError> {
+            let step = self.0.lock().ok().and_then(|mut s| s.kills.pop_front());
+            step.unwrap_or(Ok(()))
+        }
+
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            let step = self.0.lock().ok().and_then(|mut s| s.stops.pop_front());
+            step.unwrap_or(crate::runner::ProcessStopStatus::StillRunning)
+        }
+    }
+
+    struct ScriptedInitStop(
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<crate::runner::ProcessStopStatus>>,
+        >,
+    );
+
+    impl crate::runner::SpawnedProcess for ScriptedInitStop {
+        fn try_wait(
+            &mut self,
+        ) -> Result<Option<crate::runner::ProcessOutput>, crate::runner::ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), crate::runner::ProcessError> {
+            Err(crate::runner::ProcessError::IoFailed("busy".to_owned()))
+        }
+
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            self.0
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(crate::runner::ProcessStopStatus::StillRunning)
+        }
+    }
+
+    enum SpawnStep {
+        Handle(MatrixCliHandle),
+        Terminal(crate::runner::ProcessError),
+        UnconfirmedInit(
+            std::sync::Arc<
+                std::sync::Mutex<std::collections::VecDeque<crate::runner::ProcessStopStatus>>,
+            >,
+        ),
+    }
+
+    struct MatrixCliSpawner {
+        steps: std::collections::VecDeque<SpawnStep>,
+    }
+
+    impl crate::runner::ProcessSpawner for MatrixCliSpawner {
+        type Handle = MatrixCliHandle;
+
+        fn spawn(
+            &mut self,
+            _spec: &crate::runner::CommandSpec,
+        ) -> Result<Self::Handle, crate::runner::ProcessError> {
+            Err(crate::runner::ProcessError::NoScriptedResponse)
+        }
+
+        fn spawn_with_env_policy(
+            &mut self,
+            _spec: &crate::runner::CommandSpec,
+            _env_policy: &crate::ChildEnvPolicy,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+            match self.steps.pop_front() {
+                Some(SpawnStep::Handle(h)) => Ok(h),
+                Some(SpawnStep::Terminal(err)) => Err(crate::runner::ProcessFailure::Terminal(err)),
+                Some(SpawnStep::UnconfirmedInit(statuses)) => {
+                    Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                        crate::runner::ProcessError::UnconfirmedTermination(
+                            "init-unconf".to_owned(),
+                        ),
+                        crate::runner::BoxedSpawnedProcess::new(Box::new(ScriptedInitStop(
+                            statuses,
+                        ))),
+                    ))
+                }
+                None => Err(crate::runner::ProcessFailure::Terminal(
+                    crate::runner::ProcessError::NoScriptedResponse,
+                )),
+            }
+        }
+    }
+
+    fn build_concurrent_matrix_port(
+        clock: &std::sync::Arc<symbiote_runtime::ManualClock>,
+    ) -> ConcurrentCliWorkerPort<MatrixCliSpawner, std::sync::Arc<symbiote_runtime::ManualClock>>
+    {
+        use crate::routing::UnroutedJobPolicy;
+
+        let mut router =
+            CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+        drop(router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<80>()),
+            TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+        ));
+        drop(router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
+            TaskRoute::Cli(CliTaskRoute::new(None, None)),
+        ));
+        let mut config = CliProviderConfig::agy();
+        config.timeout_secs = CliTimeoutSecs::const_new::<1>();
+        ConcurrentCliWorkerPort::with_clock(
+            config,
+            MatrixCliSpawner { steps: std::collections::VecDeque::new() },
+            std::sync::Arc::clone(clock),
+            Vec::new(),
+        )
+        .with_task_router(router)
+    }
+
+    fn matrix_ok_output() -> crate::runner::ProcessOutput {
+        let receipt = serde_json::json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["ok"], "expansion": null }
+        })
+        .to_string();
+        crate::runner::ProcessOutput::new(crate::runner::ProcessExit::SUCCESS, receipt, "")
+    }
+
+    fn push_matrix_handle(
+        port: &mut ConcurrentCliWorkerPort<
+            MatrixCliSpawner,
+            std::sync::Arc<symbiote_runtime::ManualClock>,
+        >,
+        st: MatrixHandleState,
+    ) {
+        port.spawner_mut().steps.push_back(SpawnStep::Handle(MatrixCliHandle(
+            std::sync::Arc::new(std::sync::Mutex::new(st)),
+        )));
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_metadata_and_synthetic_jobs() {
+        use std::sync::Arc;
+
+        use symbiote_kernel::SessionId;
+        use symbiote_runtime::{
+            EpochMillis, JobDeadlineTarget, ManualClock, MonotonicInstant, SessionBinding,
+            SessionOriginDigest, WorkerError, WorkerJobOwnership, WorkerRetentionState,
+        };
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let syn_cap = CapabilityId::const_new::<80>();
+        let cli_cap = CapabilityId::const_new::<1>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+
+        assert_eq!(port.current_epoch_millis(), Some(origin));
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+        assert_eq!(port.job_ownership(jid(999)), WorkerJobOwnership::Unknown);
+        assert_eq!(
+            port.next_job_deadline(JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: syn_cap,
+            }),
+            None
+        );
+        assert!(
+            port.next_job_deadline(JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: cli_cap,
+            })
+            .is_some()
+        );
+        let binding = SessionBinding::new(
+            SessionId::const_new::<2>(),
+            SessionOriginDigest::from_bytes(b"cli-2"),
+        );
+        assert_eq!(port.bind_session(binding), Ok(()));
+        assert_eq!(port.session_binding(), Some(binding));
+
+        let j_syn_c = jid(1);
+        assert_eq!(port.dispatch(make_job(j_syn_c, syn_cap, vec!["sc"])), Ok(()));
+        assert!(matches!(
+            port.dispatch(make_job(j_syn_c, syn_cap, vec!["dup"])),
+            Err(WorkerError::DispatchRejected(_))
+        ));
+        port.send_cancel(j_syn_c);
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_syn_c }));
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_syn_c }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_syn_c, reason: FailureKind::Cancelled })
+        );
+
+        let j_syn = jid(2);
+        assert_eq!(port.dispatch(make_job(j_syn, syn_cap, vec!["s"])), Ok(()));
+        let dur_syn = port.poll_durable_report();
+        assert_eq!(dur_syn, Some(WorkerReport::Started { job: j_syn }));
+        assert_eq!(port.unacknowledged_report(), dur_syn);
+        assert_eq!(port.poll_durable_report(), dur_syn);
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(port.job_ownership(j_syn), WorkerJobOwnership::Owned);
+        port.acknowledge_report(jid(999));
+        assert!(port.unacknowledged_report().is_some());
+        port.acknowledge_report(j_syn);
+        assert!(
+            matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_syn)
+        );
+
+        let j_unack = jid(20);
+        assert_eq!(port.dispatch(make_job(j_unack, syn_cap, vec!["ua"])), Ok(()));
+        assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job: j_unack }));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_unack }));
+        assert!(
+            matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_unack)
+        );
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_dispatch_errors_and_init_stops() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::{ConfirmedTermination, ProcessError, ProcessStopStatus};
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let cli_cap = CapabilityId::const_new::<1>();
+        let unrouted_cap = CapabilityId::const_new::<81>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let confirmed_stop =
+            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+
+        let j_unr = jid(3);
+        assert_eq!(port.dispatch(make_job(j_unr, unrouted_cap, vec!["u"])), Ok(()));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_unr, reason: FailureKind::ValidationRejected })
+        );
+
+        let j_pre = jid(4);
+        let mut job_pre = make_job(j_pre, cli_cap, vec!["p"]);
+        job_pre.deadline_epoch_ms = Some(clock.now_epoch_millis());
+        assert_eq!(port.dispatch(job_pre), Ok(()));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_pre, reason: FailureKind::TimedOut })
+        );
+
+        let j_term = jid(5);
+        port.spawner_mut()
+            .steps
+            .push_back(SpawnStep::Terminal(ProcessError::IoFailed("spawn-err".to_owned())));
+        assert_eq!(port.dispatch(make_job(j_term, cli_cap, vec!["t"])), Ok(()));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_term, reason: FailureKind::CapabilityError })
+        );
+
+        let j_init = jid(6);
+        let init_statuses =
+            Arc::new(Mutex::new(VecDeque::from([ProcessStopStatus::StillRunning, confirmed_stop])));
+        port.spawner_mut().steps.push_back(SpawnStep::UnconfirmedInit(init_statuses));
+        assert_eq!(port.dispatch(make_job(j_init, cli_cap, vec!["i"])), Ok(()));
+        port.send_cancel(j_init);
+        port.send_cancel(jid(9999));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_init }));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_init, reason: FailureKind::CapabilityError })
+        );
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_running_and_deadline_timeouts() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant, WorkerRetentionState};
+
+        use crate::runner::{
+            ConfirmedTermination, ContainmentTier, ProcessError, ProcessStopStatus,
+        };
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let cli_cap = CapabilityId::const_new::<1>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let ok_output = matrix_ok_output();
+        let confirmed_with_out = ProcessStopStatus::ConfirmedWithOutput {
+            output: ok_output.clone(),
+            termination: ConfirmedTermination::from_output_reaped(
+                ContainmentTier::ProcessGroupOnly,
+            ),
+        };
+
+        let mut st_ok = MatrixHandleState::new(Arc::clone(&clock));
+        st_ok.waits.push_back((0, Ok(None)));
+        st_ok.waits.push_back((0, Ok(Some(ok_output.clone()))));
+        push_matrix_handle(&mut port, st_ok);
+        let j_ok = jid(7);
+        let mut job_ok = make_job(j_ok, cli_cap, vec!["ok"]);
+        job_ok.deadline_epoch_ms = Some(clock.now_epoch_millis().saturating_add_millis(5_000));
+        assert_eq!(port.dispatch(job_ok), Ok(()));
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_ok }));
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+        assert_eq!(port.poll_report(), None);
+        assert!(
+            matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_ok)
+        );
+
+        let mut st_late = MatrixHandleState::new(Arc::clone(&clock));
+        st_late.waits.push_back((2_000, Ok(Some(ok_output))));
+        push_matrix_handle(&mut port, st_late);
+        let j_late = jid(8);
+        assert_eq!(port.dispatch(make_job(j_late, cli_cap, vec!["late"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_late }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_late, reason: FailureKind::TimedOut })
+        );
+
+        push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
+        let j_exp_ok = jid(9);
+        assert_eq!(port.dispatch(make_job(j_exp_ok, cli_cap, vec!["eo"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exp_ok }));
+        let _ = clock.advance_millis(2_000);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_exp_ok, reason: FailureKind::TimedOut })
+        );
+
+        let mut st_exp_err = MatrixHandleState::new(Arc::clone(&clock));
+        st_exp_err.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_exp_err.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_exp_err.stops.push_back(confirmed_with_out);
+        push_matrix_handle(&mut port, st_exp_err);
+        let j_exp_err = jid(10);
+        assert_eq!(port.dispatch(make_job(j_exp_err, cli_cap, vec!["ee"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exp_err }));
+        let _ = clock.advance_millis(2_000);
+        assert_eq!(port.poll_report(), None);
+        port.send_cancel(j_exp_err);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_exp_err, reason: FailureKind::TimedOut })
+        );
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_poll_errors() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::{ConfirmedTermination, ProcessError, ProcessStopStatus};
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let cli_cap = CapabilityId::const_new::<1>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let confirmed_stop =
+            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+
+        let mut st_io_ok = MatrixHandleState::new(Arc::clone(&clock));
+        st_io_ok.waits.push_back((0, Err(ProcessError::IoFailed("poll-err".to_owned()))));
+        push_matrix_handle(&mut port, st_io_ok);
+        let j_io_ok = jid(11);
+        assert_eq!(port.dispatch(make_job(j_io_ok, cli_cap, vec!["io"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_io_ok }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_io_ok, reason: FailureKind::CapabilityError })
+        );
+
+        let mut st_poll_fail = MatrixHandleState::new(Arc::clone(&clock));
+        st_poll_fail.waits.push_back((0, Err(ProcessError::IoFailed("poll-err-2".to_owned()))));
+        st_poll_fail.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_poll_fail.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_poll_fail.stops.push_back(confirmed_stop);
+        push_matrix_handle(&mut port, st_poll_fail);
+        let j_poll_fail = jid(12);
+        assert_eq!(port.dispatch(make_job(j_poll_fail, cli_cap, vec!["ie"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_poll_fail }));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_poll_fail, reason: FailureKind::CapabilityError })
+        );
+
+        let mut st_timed_out = MatrixHandleState::new(Arc::clone(&clock));
+        st_timed_out.waits.push_back((
+            0,
+            Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<1>() }),
+        ));
+        st_timed_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_timed_out.kills.push_back(Ok(()));
+        push_matrix_handle(&mut port, st_timed_out);
+        let j_timed_out = jid(13);
+        assert_eq!(port.dispatch(make_job(j_timed_out, cli_cap, vec!["te"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_timed_out }));
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_timed_out, reason: FailureKind::TimedOut })
+        );
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_cancel_and_retry_paths() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::ProcessError;
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let cli_cap = CapabilityId::const_new::<1>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+
+        push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
+        let j_cancel_ok = jid(14);
+        assert_eq!(port.dispatch(make_job(j_cancel_ok, cli_cap, vec!["co"])), Ok(()));
+        port.send_cancel(j_cancel_ok);
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_ok }));
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_cancel_ok }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_cancel_ok, reason: FailureKind::Cancelled })
+        );
+
+        push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
+        let j_cancel_expired = jid(15);
+        assert_eq!(port.dispatch(make_job(j_cancel_expired, cli_cap, vec!["ce"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_expired }));
+        let _ = clock.advance_millis(2_000);
+        port.send_cancel(j_cancel_expired);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_cancel_expired, reason: FailureKind::TimedOut })
+        );
+
+        let mut st_retry = MatrixHandleState::new(Arc::clone(&clock));
+        st_retry.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_retry.kills.push_back(Ok(()));
+        push_matrix_handle(&mut port, st_retry);
+        let j_retry = jid(16);
+        assert_eq!(port.dispatch(make_job(j_retry, cli_cap, vec!["cr"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_retry }));
+        port.send_cancel(j_retry);
+        port.send_cancel(j_retry);
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_retry }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_retry, reason: FailureKind::Cancelled })
+        );
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_retry_exhaustion_and_late_output() {
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::{
+            ConfirmedTermination, ContainmentTier, ProcessError, ProcessStopStatus,
+        };
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let cli_cap = CapabilityId::const_new::<1>();
+        let jid = |n: u64| JobId::try_new(n).unwrap_or(JobId::const_new::<1>());
+        let confirmed_stop =
+            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+        let confirmed_with_out = ProcessStopStatus::ConfirmedWithOutput {
+            output: matrix_ok_output(),
+            termination: ConfirmedTermination::from_output_reaped(
+                ContainmentTier::ProcessGroupOnly,
+            ),
+        };
+
+        let mut st_exhaust_cancel = MatrixHandleState::new(Arc::clone(&clock));
+        for _ in 0..20 {
+            st_exhaust_cancel.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        }
+        st_exhaust_cancel.stops.push_back(ProcessStopStatus::StillRunning);
+        st_exhaust_cancel.stops.push_back(confirmed_stop);
+        push_matrix_handle(&mut port, st_exhaust_cancel);
+        let j_exhaust_cancel = jid(17);
+        assert_eq!(port.dispatch(make_job(j_exhaust_cancel, cli_cap, vec!["cx"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_cancel }));
+        port.send_cancel(j_exhaust_cancel);
+        for _ in 0..16 {
+            port.send_cancel(j_exhaust_cancel);
+        }
+        port.send_cancel(j_exhaust_cancel);
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job: j_exhaust_cancel })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_exhaust_cancel, reason: FailureKind::Cancelled })
+        );
+
+        let mut st_exhaust_poll = MatrixHandleState::new(Arc::clone(&clock));
+        for _ in 0..20 {
+            st_exhaust_poll.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        }
+        for _ in 0..16 {
+            st_exhaust_poll.stops.push_back(ProcessStopStatus::StillRunning);
+        }
+        st_exhaust_poll.stops.push_back(confirmed_with_out.clone());
+        push_matrix_handle(&mut port, st_exhaust_poll);
+        let j_exhaust_poll = jid(18);
+        assert_eq!(port.dispatch(make_job(j_exhaust_poll, cli_cap, vec!["px"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_poll }));
+        port.send_cancel(j_exhaust_poll);
+        for _ in 0..16 {
+            assert_eq!(port.poll_report(), None);
+        }
+        assert!(
+            matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_exhaust_poll)
+        );
+
+        let mut st_late_out = MatrixHandleState::new(Arc::clone(&clock));
+        st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+        st_late_out.stops.push_back(confirmed_with_out);
+        push_matrix_handle(&mut port, st_late_out);
+        let j_late_out = jid(19);
+        assert_eq!(port.dispatch(make_job(j_late_out, cli_cap, vec!["cl"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_late_out }));
+        port.send_cancel(j_late_out);
+        let _ = clock.advance_millis(2_000);
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j_late_out, reason: FailureKind::TimedOut })
+        );
     }
 }
