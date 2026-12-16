@@ -962,24 +962,26 @@ fn build_cli_producer_provenance(
         ResolvedCliRoute::Cli(Some(cli_route)) => cli_route.instructions(),
         ResolvedCliRoute::Cli(None) => None,
     };
-    let Ok(provider) = ProviderName::try_new(config.provider.as_str().to_owned()) else {
-        return ProducerProvenance::Synthetic;
-    };
-    let Ok(prompt) = PromptText::try_new(render_routed_job_prompt_for_profile(
-        job,
-        catalog_ids,
-        instructions,
-        config.provider.schema_profile(),
-    )) else {
-        return ProducerProvenance::Synthetic;
-    };
-    let standing_instructions = instructions.map(|text| text.as_str().as_bytes().to_vec());
-    ProducerProvenance::Recorded(RecordedProducer::new(
-        provider,
-        config.model.clone(),
-        standing_instructions,
-        prompt.into_inner().into_bytes(),
-    ))
+    ProviderName::try_new(config.provider.as_str().to_owned()).map_or(
+        ProducerProvenance::Synthetic,
+        |provider| {
+            let Ok(prompt) = PromptText::try_new(render_routed_job_prompt_for_profile(
+                job,
+                catalog_ids,
+                instructions,
+                config.provider.schema_profile(),
+            )) else {
+                return ProducerProvenance::Synthetic;
+            };
+            let standing_instructions = instructions.map(|text| text.as_str().as_bytes().to_vec());
+            ProducerProvenance::Recorded(RecordedProducer::new(
+                provider,
+                config.model.clone(),
+                standing_instructions,
+                prompt.into_inner().into_bytes(),
+            ))
+        },
+    )
 }
 
 fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
