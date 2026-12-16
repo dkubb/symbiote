@@ -966,6 +966,317 @@ mod execute_plan_with_spawner_and_clock {
                 }
             }
         }
+
+        #[test]
+        fn budget_drain_covers_healthy_resumable_completion_hung_cancel_and_stranded_branches(
+            branch in 0u8..4,
+            poll_delay in 1usize..=2,
+            cap_raw in 2usize..=4,
+        ) {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicUsize;
+
+            use symbiote_adapter_cli::{
+                CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
+                SpawnedProcess,
+            };
+
+            struct ScriptedDrainHandle {
+                remaining_polls: usize,
+                hang_forever: bool,
+                kills: Arc<AtomicUsize>,
+                output: Option<ProcessOutput>,
+            }
+
+            impl SpawnedProcess for ScriptedDrainHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    if self.hang_forever {
+                        return Ok(None);
+                    }
+                    if self.remaining_polls > 0 {
+                        self.remaining_polls -= 1;
+                        return Ok(None);
+                    }
+                    Ok(self.output.take())
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    let _ = self.kills.fetch_add(1, Ordering::AcqRel);
+                    self.output = None;
+                    Ok(())
+                }
+            }
+
+            struct ScriptedDrainSpawner {
+                poll_delay: usize,
+                hang_forever: bool,
+                spawns: Arc<AtomicUsize>,
+                kills: Arc<AtomicUsize>,
+            }
+
+            impl ProcessSpawner for ScriptedDrainSpawner {
+                type Handle = ScriptedDrainHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    let n = self.spawns.fetch_add(1, Ordering::AcqRel) + 1;
+                    let stdout = serde_json::json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": [format!("ok-{n}")] }
+                    })
+                    .to_string();
+                    Ok(ScriptedDrainHandle {
+                        remaining_polls: self.poll_delay,
+                        hang_forever: self.hang_forever,
+                        kills: Arc::clone(&self.kills),
+                        output: Some(ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new())),
+                    })
+                }
+            }
+
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let state_path = tmp.0.join("state");
+            let Some(state_raw) = state_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 state path"));
+            };
+            let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid StateDirPath"));
+            };
+            let Ok(cap) = Capacity::try_new(cap_raw) else {
+                return Err(TestCaseError::fail("invalid Capacity"));
+            };
+
+            match branch {
+                // 0: Healthy drain at budget stop -> rc=3 (Resumable), plain --resume completes rc=0.
+                0 => {
+                    let yaml = "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n- id: T-3\n  title: C\n  status: pending\n  depends_on:\n  - T-1\n  - T-2\n";
+                    let file_path = tmp.0.join("healthy.yaml");
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    let Some(plan_raw) = file_path.to_str() else {
+                        return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                    };
+                    let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
+                        return Err(TestCaseError::fail("invalid PlanPath"));
+                    };
+                    let spawns = Arc::new(AtomicUsize::new(0));
+                    let kills = Arc::new(AtomicUsize::new(0));
+                    let part1 = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                        model: None,
+                        capacity: PlanCapacity::Explicit(cap),
+                        filter: PlanFilterMode::Runnable,
+                        catalog: crate::cli::CatalogMode::None,
+                        state_dir: Some(state_dir.clone()),
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::Execute,
+                        max_ticks: MaxTicks::const_new::<7>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        format: OutputFormat::Json,
+                    };
+                    let r1 = execute_plan_with_spawner(
+                        &part1,
+                        ScriptedDrainSpawner {
+                            poll_delay,
+                            hang_forever: false,
+                            spawns: Arc::clone(&spawns),
+                            kills: Arc::clone(&kills),
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    let is_resumable = matches!(
+                        r1,
+                        Err(crate::session::AppError::TickBudgetExceeded {
+                            resumability: crate::session::BudgetStopResumability::Resumable,
+                            ..
+                        })
+                    );
+                    prop_assert!(is_resumable);
+                    prop_assert_eq!(kills.load(Ordering::Acquire), 0);
+                    let resume_opts = RunPlanOptions {
+                        resume: ResumeMode::Resume,
+                        capacity: PlanCapacity::Default,
+                        max_ticks: MaxTicks::const_new::<64>(),
+                        ..part1
+                    };
+                    let r2 = execute_plan_with_spawner(
+                        &resume_opts,
+                        ScriptedDrainSpawner {
+                            poll_delay: 0,
+                            hang_forever: false,
+                            spawns: Arc::clone(&spawns),
+                            kills,
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    let is_done = matches!(
+                        r2,
+                        Ok(PlanExecutionOutput::Executed(ref s)) if s.capacity == cap
+                    );
+                    prop_assert!(is_done);
+                    prop_assert_eq!(spawns.load(Ordering::Acquire), 3);
+                }
+                // 1: Hung worker hits quiesce blocked-poll limit -> cancels worker and returns rc=4 (JobsInDoubt).
+                1 => {
+                    let yaml = "tasks:\n- id: T-1\n  title: Hung\n  status: pending\n";
+                    let file_path = tmp.0.join("hung.yaml");
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    let Some(plan_raw) = file_path.to_str() else {
+                        return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                    };
+                    let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
+                        return Err(TestCaseError::fail("invalid PlanPath"));
+                    };
+                    let spawns = Arc::new(AtomicUsize::new(0));
+                    let kills = Arc::new(AtomicUsize::new(0));
+                    let opts = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                        model: None,
+                        capacity: PlanCapacity::Explicit(cap),
+                        filter: PlanFilterMode::Runnable,
+                        catalog: crate::cli::CatalogMode::None,
+                        state_dir: Some(state_dir),
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::Execute,
+                        max_ticks: MaxTicks::const_new::<2>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+                        format: OutputFormat::Json,
+                    };
+                    let res = execute_plan_with_spawner(
+                        &opts,
+                        ScriptedDrainSpawner {
+                            poll_delay,
+                            hang_forever: true,
+                            spawns,
+                            kills: Arc::clone(&kills),
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    let is_in_doubt = matches!(
+                        res,
+                        Err(crate::session::AppError::JobsInDoubt(ref jobs)) if !jobs.is_empty()
+                    );
+                    prop_assert!(is_in_doubt);
+                    prop_assert!(kills.load(Ordering::Acquire) >= 1);
+                }
+                // 2: Single task finishes during drain -> returns Completed (rc=0), never rc=3.
+                2 => {
+                    let yaml = "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n";
+                    let file_path = tmp.0.join("complete-drain.yaml");
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    let Some(plan_raw) = file_path.to_str() else {
+                        return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                    };
+                    let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
+                        return Err(TestCaseError::fail("invalid PlanPath"));
+                    };
+                    let opts = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                        model: None,
+                        capacity: PlanCapacity::Explicit(cap),
+                        filter: PlanFilterMode::Runnable,
+                        catalog: crate::cli::CatalogMode::None,
+                        state_dir: Some(state_dir),
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::Execute,
+                        max_ticks: MaxTicks::const_new::<2>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        format: OutputFormat::Json,
+                    };
+                    let res = execute_plan_with_spawner(
+                        &opts,
+                        ScriptedDrainSpawner {
+                            poll_delay,
+                            hang_forever: false,
+                            spawns: Arc::new(AtomicUsize::new(0)),
+                            kills: Arc::new(AtomicUsize::new(0)),
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    prop_assert!(matches!(res, Ok(PlanExecutionOutput::Executed(_))));
+                }
+                // 3: Stranded external InDoubt job with spare capacity rejects rc=3 and returns rc=4 on resume.
+                _ => {
+                    let yaml = "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n- id: T-3\n  title: C\n  status: pending\n";
+                    let file_path = tmp.0.join("stranded.yaml");
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    let Some(plan_raw) = file_path.to_str() else {
+                        return Err(TestCaseError::fail("non-UTF-8 plan path"));
+                    };
+                    let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
+                        return Err(TestCaseError::fail("invalid PlanPath"));
+                    };
+                    let cap3 = Capacity::try_new(cap_raw.max(3)).unwrap_or(Capacity::const_new::<3>());
+                    let fresh = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                        model: None,
+                        capacity: PlanCapacity::Explicit(cap3),
+                        filter: PlanFilterMode::Runnable,
+                        catalog: crate::cli::CatalogMode::None,
+                        state_dir: Some(state_dir.clone()),
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::Execute,
+                        max_ticks: MaxTicks::const_new::<8>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+                        format: OutputFormat::Json,
+                    };
+                    // Tick 8 submits Job 2 (hung) while Jobs 3 & 4 stay Created; hung quiesce marks Job 2 InDoubt / halts rc=4.
+                    let first = execute_plan_with_spawner(
+                        &fresh,
+                        ScriptedDrainSpawner {
+                            poll_delay,
+                            hang_forever: true,
+                            spawns: Arc::new(AtomicUsize::new(0)),
+                            kills: Arc::new(AtomicUsize::new(0)),
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    prop_assert!(matches!(first, Err(crate::session::AppError::JobsInDoubt(_))));
+                    // Plain --resume with max_ticks=1 executes one tick while Job 2 remains unowned external InDoubt;
+                    // budget stop must return JobsInDoubt (rc=4), NEVER Resumable (rc=3).
+                    let resume_opts = RunPlanOptions {
+                        resume: ResumeMode::Resume,
+                        capacity: PlanCapacity::Default,
+                        max_ticks: MaxTicks::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<16>(),
+                        ..fresh
+                    };
+                    let resumed = execute_plan_with_spawner(
+                        &resume_opts,
+                        ScriptedDrainSpawner {
+                            poll_delay: 0,
+                            hang_forever: false,
+                            spawns: Arc::new(AtomicUsize::new(0)),
+                            kills: Arc::new(AtomicUsize::new(0)),
+                        },
+                        |_| {},
+                        |_| {},
+                    );
+                    let is_stranded = matches!(
+                        resumed,
+                        Err(crate::session::AppError::JobsInDoubt(ref jobs)) if !jobs.is_empty()
+                    );
+                    prop_assert!(is_stranded);
+                }
+            }
+        }
     }
 }
 

@@ -4161,3 +4161,244 @@ fn app_27_concurrent_writable_tasks_require_exclusive_working_directories() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option<()> {
+    let plan_file = tmp_dir.join("fork-two.yaml");
+    fs::write(
+        &plan_file,
+        "tasks:\n- id: T-A\n  title: Left\n  status: pending\n- id: T-B\n  title: Right\n  status: pending\n",
+    )
+    .ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+    let state_dir = StateDirPath::from_str(tmp_dir.join("state-fork").to_str()?).ok()?;
+    let fresh_opts = RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<1>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+        format: OutputFormat::Json,
+    };
+    assert_eq!(
+        execute_plan_with_spawner(
+            &fresh_opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Err(AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<1>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        })
+    );
+    // Simulate a crash while synthetic PlanFork (Job 1) is InDoubt.
+    let persistence = symbiote_runtime::SessionPersistence::open(state_dir.as_str()).ok()?;
+    let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+    let mut coord = symbiote_runtime::Coordinator::recover_with_context_sink(
+        store,
+        symbiote_atlas::InMemoryPatternCatalog::new(),
+        ScriptedCrashWorker {
+            emit_started_on_dispatch: false,
+            reports: std::collections::VecDeque::new(),
+        },
+        symbiote_runtime::DeterministicEnv::new(),
+        symbiote_scheduler::SchedulerPolicy::new(
+            Capacity::const_new::<2>(),
+            symbiote_scheduler::CausalFifoRanker,
+        ),
+        ctxs,
+        ctx_log,
+    )
+    .ok()?;
+    drop(coord.tick().ok()?);
+    drop(coord.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+    drop(coord);
+
+    // sym status must report Active (matching plan_runner auto-retry of synthetic PlanFork).
+    assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Active);
+
+    // Plain run-plan --resume auto-retries synthetic PlanFork and completes without reconcile!
+    let mut resume_fake = FakeProcessRunner::new();
+    resume_fake.push_stdout(agy_success_stdout("left-ok"));
+    resume_fake.push_stdout(agy_success_stdout("right-ok"));
+    let resume_opts = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        capacity: PlanCapacity::Default,
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..fresh_opts
+    };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(resume_fake),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Ok(PlanExecutionOutput::Executed(summary))
+            if summary.capacity == Capacity::const_new::<2>()
+    ));
+    Some(())
+}
+
+fn assert_app_28_damaged_bindings_fail_closed(
+    state_dir: &StateDirPath,
+    plain_resume: &RunPlanOptions,
+) -> Option<()> {
+    let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+    let reconcile_opts = symbiote::ReconcileOptions {
+        state_dir: state_dir.clone(),
+        target: symbiote::ReconcileTarget::All,
+        evidence: symbiote::ReconcileEvidence::try_new("verified offline".to_owned()).ok()?,
+        format: OutputFormat::Json,
+    };
+    for (payload, expected_field) in [
+        (r#"{"format_version":2,"filter":"runnable","bindings":[]}"#, "capacity"),
+        (r#"{"format_version":2,"filter":"runnable","capacity":3"#, "state_dir"),
+    ] {
+        fs::write(&bindings_path, payload).ok()?;
+        assert!(matches!(
+            inspect_session_status(state_dir),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+        assert!(matches!(
+            symbiote::reconcile_session_jobs(&reconcile_opts),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+        assert!(matches!(
+            execute_plan_with_spawner(
+                plain_resume,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+    }
+    Some(())
+}
+
+fn mark_two_external_jobs_in_doubt(state_dir: &StateDirPath) -> Option<()> {
+    simulate_mid_flight_crash(state_dir, Capacity::const_new::<3>(), false, 2)?;
+    let persistence = symbiote_runtime::SessionPersistence::open(state_dir.as_str()).ok()?;
+    let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+    let mut coord = symbiote_runtime::Coordinator::recover_with_context_sink(
+        store,
+        symbiote_atlas::InMemoryPatternCatalog::new(),
+        ScriptedCrashWorker {
+            emit_started_on_dispatch: false,
+            reports: std::collections::VecDeque::new(),
+        },
+        symbiote_runtime::DeterministicEnv::new(),
+        symbiote_scheduler::SchedulerPolicy::new(
+            Capacity::const_new::<3>(),
+            symbiote_scheduler::CausalFifoRanker,
+        ),
+        ctxs,
+        ctx_log,
+    )
+    .ok()?;
+    drop(coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
+    drop(coord.mark_in_doubt(JobId::const_new::<3>()).ok()?);
+    drop(coord);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-28`).
+#[test]
+fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity() {
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app28-pass69").ok()?;
+        let plan_file = tmp.0.join("three.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n- id: T-3\n  title: Three\n  status: pending\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+        let fresh_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: PlanCapacity::Explicit(Capacity::const_new::<3>()),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<7>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        assert_eq!(
+            execute_plan_with_spawner(
+                &fresh_opts,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                std::thread::sleep,
+                |_| {},
+            ),
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<7>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+
+        mark_two_external_jobs_in_doubt(&state_dir)?;
+        assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Active);
+
+        let mismatched = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
+            max_ticks: MaxTicks::const_new::<16>(),
+            ..fresh_opts.clone()
+        };
+        assert!(matches!(
+            execute_plan_with_spawner(
+                &mismatched,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field: "capacity", .. })
+        ));
+
+        let mut resume_fake = FakeProcessRunner::new();
+        resume_fake.push_stdout(agy_success_stdout("t3-ok"));
+        let resume_shared = SharedProcessRunner::new(resume_fake);
+        let plain_resume = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            capacity: PlanCapacity::Default,
+            max_ticks: MaxTicks::const_new::<1>(),
+            ..fresh_opts
+        };
+        let res = execute_plan_with_spawner(
+            &plain_resume,
+            ThreadedProcessSpawner::new(resume_shared.clone()),
+            std::thread::sleep,
+            |_| {},
+        );
+        assert!(matches!(
+            res,
+            Err(AppError::JobsInDoubt(ref jobs))
+                if jobs.iter().any(|j| j.job_id == JobId::const_new::<2>())
+                    && jobs.iter().any(|j| j.job_id == JobId::const_new::<3>())
+        ));
+        assert_eq!(resume_shared.inspect(|r| r.recorded().len()).ok(), Some(1));
+
+        assert_app_28_damaged_bindings_fail_closed(&state_dir, &plain_resume)?;
+        assert_app_28_synthetic_plan_fork_status_and_resume(&tmp.0)?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

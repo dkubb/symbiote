@@ -260,3 +260,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       When plan admission validates the compiled plan under workspace-write and read-only worker modes across capacity 1 and capacity 2
       Then workspace-write with capacity 2 fails closed with a configuration error naming the colliding Tasks and working directory
       And read-only with capacity 2, workspace-write with capacity 1, dependency-ordered Tasks sharing a directory, and concurrent Tasks with distinct worktrees are admitted cleanly
+
+  Rule: Plain --resume inherits persisted capacity, budget stops reject exit code 3 with external InDoubt Jobs, and status aligns synthetic recovery
+
+    @APP-28
+    Scenario: Plain --resume restores persisted capacity, rejects resumable exit code 3 when external InDoubt Jobs remain, and agrees with status on synthetic recovery and damaged bindings
+      Given a durable run-plan Session started with explicit capacity 3 and a parallel TaskGraph alongside a Session interrupted on a synthetic PlanFork Job
+      When two external Jobs become InDoubt while one Job remains Created and plain run-plan --resume runs without --capacity
+      Then plain run-plan --resume restores persisted capacity 3, submits the Created Job in agreement with sym status "active", and exits with code 4 instead of resumable code 3 because unowned external InDoubt Jobs remain
+      And resuming with an explicit mismatched --capacity fails closed without mutating the state directory
+      And sym status reports "active" for a non-cancelled InDoubt synthetic PlanFork Job that plain run-plan --resume retries automatically
+      And corrupt, truncated, or versioned bindings omitting capacity fail closed across sym status, sym reconcile, and run-plan --resume

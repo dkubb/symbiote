@@ -220,17 +220,99 @@ pub(super) enum LoopMode {
     Draining(BudgetTrigger),
 }
 
+mod budget_quiescence {
+    use crate::session::BudgetStopResumability;
+
+    verin::verus! {
+        /// Sealed quiescence proof witness certifying durable persistence,
+        /// zero in-flight `Job`s (`Submitted`, `Running`, `CancelObserved`),
+        /// and zero unowned external `InDoubt` `Job`s before admitting a
+        /// resumable budget stop (`exit 3`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct QuiescenceProofWitness {
+            _sealed: (),
+        }
+
+        /// Proof-carrying budget stop resumability carrying a sealed
+        /// [`QuiescenceProofWitness`] on [`Self::Resumable`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum VerifiedBudgetStop {
+            /// Transient in-memory stop (`exit 1`).
+            Transient,
+            /// Durable, quiescence-proven resumable stop (`exit 3`).
+            Resumable(QuiescenceProofWitness),
+        }
+
+        impl VerifiedBudgetStop {
+            /// Classify a non-terminal budget stop into a proof-carrying
+            /// [`VerifiedBudgetStop`], returning `None` whenever durable
+            /// execution still has in-flight or unowned external `InDoubt`
+            /// `Job`s that must halt with `exit 4` instead of `exit 3`.
+            #[inline]
+            #[must_use]
+            pub(super) const fn classify(
+                is_durable: bool,
+                in_flight_count: usize,
+                external_in_doubt_count: usize,
+            ) -> (out: Option<Self>)
+                ensures
+                    !is_durable ==> out == Some(Self::Transient),
+                    is_durable && in_flight_count == 0 && external_in_doubt_count == 0
+                        ==> match out {
+                            Some(Self::Resumable(_)) => true,
+                            _ => false,
+                        },
+                    is_durable && (in_flight_count > 0 || external_in_doubt_count > 0)
+                        ==> out.is_none(),
+            {
+                if !is_durable {
+                    Some(Self::Transient)
+                } else if in_flight_count == 0 && external_in_doubt_count == 0 {
+                    Some(Self::Resumable(QuiescenceProofWitness { _sealed: () }))
+                } else {
+                    None
+                }
+            }
+
+            /// Project this proof-carrying stop classification into the
+            /// public [`BudgetStopResumability`] wire enum.
+            #[inline]
+            #[must_use]
+            pub(crate) const fn resumability(self) -> (out: BudgetStopResumability)
+                ensures
+                    out == BudgetStopResumability::Transient
+                        <==> match self {
+                            Self::Transient => true,
+                            Self::Resumable(_) => false,
+                        },
+                    out == BudgetStopResumability::Resumable
+                        <==> match self {
+                            Self::Resumable(_) => true,
+                            Self::Transient => false,
+                        },
+            {
+                match self {
+                    Self::Transient => BudgetStopResumability::Transient,
+                    Self::Resumable(_) => BudgetStopResumability::Resumable,
+                }
+            }
+        }
+    }
+}
+
+pub(super) use self::budget_quiescence::VerifiedBudgetStop;
+
 /// Proof-carrying closed disposition at a tick or blocked-poll budget boundary.
 ///
-/// [`BudgetStopResumability::Resumable`] is only produced when durable
-/// `--state-dir` persistence is configured, zero `Submitted`, `Running`, or
-/// `CancelObserved` `Job`s remain in flight, and no unrecoverable `InDoubt`
-/// `Job`s block plain `--resume`.
+/// [`VerifiedBudgetStop::Resumable`] carries a sealed [`QuiescenceProofWitness`]
+/// constructible only when durable `--state-dir` persistence is configured,
+/// zero `Submitted`, `Running`, or `CancelObserved` `Job`s remain in flight,
+/// and zero unowned external `InDoubt` `Job`s remain admitted.
 pub(super) enum BudgetStopDisposition {
     Completed,
     Halted(HaltKind),
     Stranded(InDoubtJobList),
-    Stopped(BudgetStopResumability),
+    Stopped(VerifiedBudgetStop),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,17 +344,18 @@ pub(super) fn classify_budget_stop(
     if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy)? {
         return Ok(BudgetStopDisposition::Stranded(in_doubt));
     }
-    if persistence == StatePersistenceMode::Transient {
-        return Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Transient));
-    }
     let admitted = classify_admitted_jobs(view, compiled);
-    if !admitted.in_flight_jobs.is_empty() {
-        let mut stranded = admitted.in_flight_jobs;
-        stranded.extend(admitted.external_in_doubt);
-        stranded.sort_by_key(|job| job.job_id);
-        return bounded_in_doubt_list(stranded).map(BudgetStopDisposition::Stranded);
+    if let Some(verified_stop) = VerifiedBudgetStop::classify(
+        persistence == StatePersistenceMode::Durable,
+        admitted.in_flight_jobs.len(),
+        admitted.external_in_doubt.len(),
+    ) {
+        return Ok(BudgetStopDisposition::Stopped(verified_stop));
     }
-    Ok(BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable))
+    let mut stranded = admitted.in_flight_jobs;
+    stranded.extend(admitted.external_in_doubt);
+    stranded.sort_by_key(|job| job.job_id);
+    bounded_in_doubt_list(stranded).map(BudgetStopDisposition::Stranded)
 }
 
 pub(super) fn has_drain_work(
@@ -345,7 +428,9 @@ where
             progress(&format_in_doubt_halted_ndjson(&stranded));
             Err(AppError::JobsInDoubt(stranded))
         }
-        BudgetStopDisposition::Stopped(resumability) => Err(trigger.into_error(resumability)),
+        BudgetStopDisposition::Stopped(verified_stop) => {
+            Err(trigger.into_error(verified_stop.resumability()))
+        }
     }
 }
 

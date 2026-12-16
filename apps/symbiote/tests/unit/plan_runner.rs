@@ -5302,7 +5302,92 @@ tasks:
             .ok()?;
             assert!(matches!(
                 fork_stop,
-                super::super::BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable)
+                super::super::BudgetStopDisposition::Stopped(verified)
+                    if verified.resumability() == BudgetStopResumability::Resumable
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn durable_budget_stop_rejects_resumable_when_external_in_doubt_exists_despite_spare_capacity()
+    {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{JobId, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("budget-spare-ext-in-doubt").ok()?;
+            let policy3 = SchedulerPolicy::new(Capacity::const_new::<3>(), CausalFifoRanker);
+            let three_path = tmp.write_plan(
+                "three-ext-indoubt.yaml",
+                "tasks:\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n- id: T-3\n  title: Three\n  status: pending\n",
+            )?;
+            let three_compiled =
+                load_and_compile_plan(&three_path, PlanFilterMode::Runnable).ok()?;
+            let mut spare_coord: symbiote_runtime::Coordinator<
+                String,
+                symbiote_runtime::InMemoryEventLogStore,
+                symbiote_atlas::InMemoryPatternCatalog<
+                    symbiote_kernel::CapabilityId,
+                    symbiote_petri::GuardTag,
+                >,
+                ForkOnceWorker,
+                symbiote_runtime::DeterministicEnv,
+                CausalFifoRanker,
+                symbiote_runtime::NoopContextSink,
+                symbiote_runtime::InMemoryArtifactStore,
+            > = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                ForkOnceWorker { reports: std::collections::VecDeque::new() },
+                symbiote_runtime::DeterministicEnv::new(),
+                policy3,
+                ContextStore::<String>::new(),
+            );
+            drop(
+                spare_coord
+                    .start_session(
+                        SessionId::const_new::<3>(),
+                        three_compiled.workflow().clone(),
+                        Context::try_new(vec!["init".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            for _ in 0..8 {
+                drop(spare_coord.tick().ok()?);
+            }
+            drop(spare_coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
+            assert_eq!(
+                crate::status::classify_capacity_progress(spare_coord.view(), policy3.capacity()),
+                crate::status::CapacityProgressState::CanProgress
+            );
+            let spare_stop = super::super::classify_budget_stop(
+                spare_coord.view(),
+                &three_compiled,
+                policy3,
+                crate::plan_runner::execution::StatePersistenceMode::Durable,
+            )
+            .ok()?;
+            assert!(matches!(
+                spare_stop,
+                super::super::BudgetStopDisposition::Stranded(ref list)
+                    if list.len() == 1 && list[0].job_id == JobId::const_new::<2>()
+            ));
+            let transient_stop = super::super::classify_budget_stop(
+                spare_coord.view(),
+                &three_compiled,
+                policy3,
+                crate::plan_runner::execution::StatePersistenceMode::Transient,
+            )
+            .ok()?;
+            assert!(matches!(
+                transient_stop,
+                super::super::BudgetStopDisposition::Stopped(verified)
+                    if verified.resumability() == BudgetStopResumability::Transient
             ));
             Some(())
         })();
