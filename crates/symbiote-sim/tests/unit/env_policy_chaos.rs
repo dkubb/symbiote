@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, EnvVarName, ExitCode, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner,
+    ChildEnvPolicy, ChildEnvPolicyError, CliTimeoutSecs, CommandSpec, EnvVarName, ExitCode,
+    MAX_OPERATIONAL_ENV_PROFILES, MAX_OPERATIONAL_ENV_VARS, MAX_SECRET_ENV_VARS,
+    OperationalEnvProfile, OperationalEnvVarName, ProcessError, ProcessExit, ProcessFailure,
+    ProcessOutput, ProcessRunner, SecretEnvVarName,
 };
 
 use crate::oracle::OracleError;
@@ -11,8 +13,9 @@ use crate::rng::SimSeed;
 use crate::scenario::SimError;
 
 use super::{
-    ModelPolicy, check_child_env_map, run_env_policy_chaos, verify_child_env_with_runner,
-    verify_child_env_with_runner_and_dyld_policy,
+    EnvPolicyChaosReport, ModelPolicy, check_child_env_map, check_policy_against_model,
+    finish_oracle, implies, is_expected_policy_refusal, record_check, run_env_policy_chaos,
+    verify_child_env_with_runner, verify_child_env_with_runner_and_dyld_policy,
 };
 
 struct PolicyFilteringRunner {
@@ -119,6 +122,139 @@ mod run_env_policy_chaos {
 
         // Determinism: identical seeds return identical reports.
         assert_eq!(run_env_policy_chaos(42), run_env_policy_chaos(42));
+    }
+
+    #[test]
+    fn validates_implication_refusal_predicates_and_oracle_accumulator() {
+        // Implication truth table (secret-forwarding opt-in guard).
+        assert!(implies(false, false));
+        assert!(implies(false, true));
+        assert!(!implies(true, false));
+        assert!(implies(true, true));
+
+        // Expected vs spurious over-bound refusal classification across all three error variants.
+        assert!(is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManyProfiles { actual: MAX_OPERATIONAL_ENV_PROFILES + 1 },
+            MAX_OPERATIONAL_ENV_PROFILES + 1,
+            0,
+            0,
+        ));
+        assert!(!is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManyProfiles { actual: 1 },
+            1,
+            0,
+            0,
+        ));
+        assert!(is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManyOperationalVars { actual: MAX_OPERATIONAL_ENV_VARS + 1 },
+            0,
+            MAX_OPERATIONAL_ENV_VARS + 1,
+            0,
+        ));
+        assert!(!is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManyOperationalVars { actual: MAX_OPERATIONAL_ENV_VARS + 1 },
+            MAX_OPERATIONAL_ENV_PROFILES + 1,
+            MAX_OPERATIONAL_ENV_VARS + 1,
+            0,
+        ));
+        assert!(is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManySecretVars { actual: MAX_SECRET_ENV_VARS + 1 },
+            0,
+            0,
+            MAX_SECRET_ENV_VARS + 1,
+        ));
+        assert!(!is_expected_policy_refusal(
+            ChildEnvPolicyError::TooManySecretVars { actual: 1 },
+            0,
+            0,
+            1,
+        ));
+
+        // Oracle accumulator records the first failure and converts via finish_oracle.
+        let mut failure = None;
+        record_check(&mut failure, true, "ignored");
+        assert_eq!(finish_oracle(failure), Ok(()));
+        record_check(&mut failure, false, "first_failure");
+        record_check(&mut failure, false, "second_failure");
+        assert_eq!(
+            finish_oracle(failure),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "first_failure" }))
+        );
+    }
+
+    #[test]
+    fn rejects_secret_and_operational_model_drift() {
+        // Negative controls for model parity oracle checks.
+        let secret = SecretEnvVarName::try_new("OPENAI_API_KEY");
+        let op = OperationalEnvVarName::try_new("CUSTOM_OP_VAR");
+        assert!(secret.is_ok());
+        assert!(op.is_ok());
+        if let (Ok(sec), Ok(op_var)) = (secret, op) {
+            let policy_res = ChildEnvPolicy::try_new(
+                vec![OperationalEnvProfile::CodexConfig],
+                vec![op_var],
+                vec![sec],
+            );
+            assert!(policy_res.is_ok());
+            if let Ok(policy) = policy_res {
+                let pool = vec![
+                    "PATH".to_owned(),
+                    "CODEX_HOME".to_owned(),
+                    "CUSTOM_OP_VAR".to_owned(),
+                    "OPENAI_API_KEY".to_owned(),
+                    "INVALID=NAME".to_owned(),
+                ];
+                let mut report = EnvPolicyChaosReport {
+                    seed: SimSeed(99),
+                    policies_verified: 0,
+                    over_bound_refusals: 0,
+                    decisions_checked: 0,
+                    secret_decisions_checked: 0,
+                    sibling_isolation_checks: 0,
+                    worker_handoffs_verified: 0,
+                };
+                // Missing secret in model triggers secret-without-opt-in mismatch.
+                let missing_secret_model = ModelPolicy {
+                    profiles: vec![OperationalEnvProfile::CodexConfig],
+                    operational: vec!["CUSTOM_OP_VAR".to_owned()],
+                    secrets: Vec::new(),
+                };
+                let mut secret_failure = None;
+                check_policy_against_model(
+                    &policy,
+                    &missing_secret_model,
+                    &pool,
+                    &mut report,
+                    &mut secret_failure,
+                );
+                assert_eq!(
+                    finish_oracle(secret_failure),
+                    Err(SimError::Oracle(OracleError::StateMismatch {
+                        field: "env_secret_forwarded_without_opt_in"
+                    }))
+                );
+                // Missing operational var in model triggers policy decision mismatch.
+                let missing_op_model = ModelPolicy {
+                    profiles: vec![OperationalEnvProfile::CodexConfig],
+                    operational: Vec::new(),
+                    secrets: vec!["OPENAI_API_KEY".to_owned()],
+                };
+                let mut op_failure = None;
+                check_policy_against_model(
+                    &policy,
+                    &missing_op_model,
+                    &pool,
+                    &mut report,
+                    &mut op_failure,
+                );
+                assert_eq!(
+                    finish_oracle(op_failure),
+                    Err(SimError::Oracle(OracleError::StateMismatch {
+                        field: "env_policy_decision"
+                    }))
+                );
+            }
+        }
     }
 }
 
@@ -241,6 +377,25 @@ mod verify_child_env_with_runner {
             ),
             Err(SimError::Oracle(OracleError::StateMismatch { field: "env_real_unexpected_var" }))
         );
+
+        // Exercise explicitly opted-in secret forwarding through check_child_env_map.
+        let parent_with_secret = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-opted-in".to_owned()),
+        ]);
+        let model_allowing_secret = ModelPolicy {
+            profiles: Vec::new(),
+            operational: Vec::new(),
+            secrets: vec!["OPENAI_API_KEY".to_owned()],
+        };
+        let secret_ok = check_child_env_map(
+            &model_allowing_secret,
+            &parent_with_secret,
+            &parent_with_secret,
+            false,
+            SimSeed(9),
+        );
+        assert!(secret_ok.is_ok());
 
         // Exercise dyld policy helper directly via runner seam too.
         let mut runner = PolicyFilteringRunner::new(parent.clone());

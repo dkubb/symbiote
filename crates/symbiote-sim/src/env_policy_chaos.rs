@@ -25,6 +25,7 @@ use crate::oracle::OracleError;
 use crate::ports::SimClock;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
+use crate::store::all_true;
 
 /// Deterministic observation metrics returned by [`run_env_policy_chaos`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,42 @@ pub struct RealChildEnvReport {
 
 const fn state_mismatch(field: &'static str) -> SimError {
     SimError::Oracle(OracleError::StateMismatch { field })
+}
+
+const fn implies(antecedent: bool, consequent: bool) -> bool {
+    !antecedent || consequent
+}
+
+fn record_check(failure: &mut Option<&'static str>, ok: bool, field: &'static str) {
+    if failure.is_none() {
+        *failure = (!ok).then_some(field);
+    }
+}
+
+const fn finish_oracle(failure: Option<&'static str>) -> Result<(), SimError> {
+    match failure {
+        None => Ok(()),
+        Some(field) => Err(state_mismatch(field)),
+    }
+}
+
+fn is_expected_policy_refusal(err: ChildEnvPolicyError, np: usize, no: usize, ns: usize) -> bool {
+    match err {
+        ChildEnvPolicyError::TooManyProfiles { actual } => {
+            all_true(&[actual == np, np > MAX_OPERATIONAL_ENV_PROFILES])
+        }
+        ChildEnvPolicyError::TooManyOperationalVars { actual } => all_true(&[
+            actual == no,
+            np <= MAX_OPERATIONAL_ENV_PROFILES,
+            no > MAX_OPERATIONAL_ENV_VARS,
+        ]),
+        ChildEnvPolicyError::TooManySecretVars { actual } => all_true(&[
+            actual == ns,
+            np <= MAX_OPERATIONAL_ENV_PROFILES,
+            no <= MAX_OPERATIONAL_ENV_VARS,
+            ns > MAX_SECRET_ENV_VARS,
+        ]),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,9 +316,10 @@ fn generate_policy_inputs(
     let mut model =
         ModelPolicy { profiles: profiles.clone(), operational: Vec::new(), secrets: Vec::new() };
     let mut op = Vec::new();
-    let mut attempts = 0usize;
-    while op.len() < n_op && attempts < 400 {
-        attempts += 1;
+    for _ in 0..400 {
+        if op.len() == n_op {
+            break;
+        }
         let raw = if rng.chance_percent(20) {
             format!("OP_VAR_{}", rng.next_u64() % 256)
         } else {
@@ -294,9 +332,10 @@ fn generate_policy_inputs(
     }
 
     let mut sec = Vec::new();
-    attempts = 0;
-    while sec.len() < n_sec && attempts < 400 {
-        attempts += 1;
+    for _ in 0..400 {
+        if sec.len() == n_sec {
+            break;
+        }
         let raw = if rng.chance_percent(20) {
             format!("SEC_TOKEN_{}", rng.next_u64() % 256)
         } else {
@@ -315,76 +354,97 @@ fn generate_policy_inputs(
 // Oracle checks.
 // ---------------------------------------------------------------------------
 
-fn check_name_validation(pool: &[String]) -> Result<(), SimError> {
+fn check_name_validation(pool: &[String], failure: &mut Option<&'static str>) {
     for raw in pool {
         let valid = model_valid_posix_name(raw);
         let secret_like = model_secret_like(raw);
-        if EnvVarName::try_new(raw.clone()).is_ok() != valid {
-            return Err(state_mismatch("env_name_validation"));
-        }
-        if SecretEnvVarName::try_new(raw.clone()).is_ok() != valid {
-            return Err(state_mismatch("env_secret_name_validation"));
-        }
+        record_check(
+            failure,
+            EnvVarName::try_new(raw.clone()).is_ok() == valid,
+            "env_name_validation",
+        );
+        record_check(
+            failure,
+            SecretEnvVarName::try_new(raw.clone()).is_ok() == valid,
+            "env_secret_name_validation",
+        );
         match OperationalEnvVarName::try_new(raw.clone()) {
-            Ok(_) if !valid || secret_like => {
-                return Err(state_mismatch("env_operational_accepts_secret_or_invalid"));
+            Ok(_) => record_check(
+                failure,
+                all_true(&[valid, !secret_like]),
+                "env_operational_accepts_secret_or_invalid",
+            ),
+            Err(OperationalEnvVarNameError::SecretLikeName) => record_check(
+                failure,
+                all_true(&[valid, secret_like]),
+                "env_operational_secret_refusal",
+            ),
+            Err(OperationalEnvVarNameError::InvalidName(_)) => {
+                record_check(failure, !valid, "env_operational_invalid_refusal");
             }
-            Err(OperationalEnvVarNameError::SecretLikeName) if !(valid && secret_like) => {
-                return Err(state_mismatch("env_operational_secret_refusal"));
-            }
-            Err(OperationalEnvVarNameError::InvalidName(_)) if valid => {
-                return Err(state_mismatch("env_operational_invalid_refusal"));
-            }
-            Ok(_)
-            | Err(
-                OperationalEnvVarNameError::SecretLikeName
-                | OperationalEnvVarNameError::InvalidName(_),
-            ) => {}
         }
-        if valid
-            && let Ok(parsed) = EnvVarName::try_new(raw.clone())
-            && parsed.is_secret_like() != secret_like
-        {
-            return Err(state_mismatch("env_secret_like_classification"));
+        if let Ok(parsed) = EnvVarName::try_new(raw.clone()) {
+            record_check(
+                failure,
+                parsed.is_secret_like() == secret_like,
+                "env_secret_like_classification",
+            );
         }
     }
-    Ok(())
 }
 
-fn check_provider_defaults(pool: &[String]) -> Result<(), SimError> {
+fn check_provider_defaults(pool: &[String], failure: &mut Option<&'static str>) {
     let codex = CliProviderConfig::codex();
     let agy = CliProviderConfig::agy();
-    if codex.env_policy != CliProviderKind::Codex.default_env_policy()
-        || agy.env_policy != CliProviderKind::Agy.default_env_policy()
-    {
-        return Err(state_mismatch("env_provider_default_parity"));
-    }
-    if codex.env_policy.allows_any_secret() || agy.env_policy.allows_any_secret() {
-        return Err(state_mismatch("env_provider_default_secret"));
-    }
-    let Ok(codex_home) = EnvVarName::try_new("CODEX_HOME") else {
-        return Err(state_mismatch("env_provider_codex_home_name"));
-    };
-    if !codex.env_policy.allows_env_var(&codex_home) || agy.env_policy.allows_env_var(&codex_home) {
-        return Err(state_mismatch("env_provider_codex_home_isolation"));
-    }
+    record_check(
+        failure,
+        all_true(&[
+            codex.env_policy == CliProviderKind::Codex.default_env_policy(),
+            agy.env_policy == CliProviderKind::Agy.default_env_policy(),
+        ]),
+        "env_provider_default_parity",
+    );
+    record_check(
+        failure,
+        all_true(&[!codex.env_policy.allows_any_secret(), !agy.env_policy.allows_any_secret()]),
+        "env_provider_default_secret",
+    );
+    record_check(
+        failure,
+        EnvVarName::try_new("CODEX_HOME").is_ok_and(|codex_home| {
+            all_true(&[
+                codex.env_policy.allows_env_var(&codex_home),
+                !agy.env_policy.allows_env_var(&codex_home),
+            ])
+        }),
+        "env_provider_codex_home_isolation",
+    );
     for &key in MODEL_NETWORK_PROXY.iter().chain(MODEL_CA_BUNDLE.iter()) {
-        let Ok(name) = EnvVarName::try_new(key) else {
-            return Err(state_mismatch("env_provider_profile_name"));
-        };
-        if !codex.env_policy.allows_env_var(&name) || !agy.env_policy.allows_env_var(&name) {
-            return Err(state_mismatch("env_provider_default_missing_profile_var"));
-        }
+        record_check(
+            failure,
+            EnvVarName::try_new(key).is_ok_and(|name| {
+                all_true(&[
+                    codex.env_policy.allows_env_var(&name),
+                    agy.env_policy.allows_env_var(&name),
+                ])
+            }),
+            "env_provider_default_missing_profile_var",
+        );
     }
     for raw in pool {
         if let Ok(name) = EnvVarName::try_new(raw.clone())
             && model_secret_like(raw)
-            && (codex.env_policy.allows_env_var(&name) || agy.env_policy.allows_env_var(&name))
         {
-            return Err(state_mismatch("env_provider_default_forwards_secret"));
+            record_check(
+                failure,
+                all_true(&[
+                    !codex.env_policy.allows_env_var(&name),
+                    !agy.env_policy.allows_env_var(&name),
+                ]),
+                "env_provider_default_forwards_secret",
+            );
         }
     }
-    Ok(())
 }
 
 fn check_policy_against_model(
@@ -392,119 +452,117 @@ fn check_policy_against_model(
     model: &ModelPolicy,
     pool: &[String],
     report: &mut EnvPolicyChaosReport,
-) -> Result<(), SimError> {
+    failure: &mut Option<&'static str>,
+) {
     let cloned = policy.clone();
-    if &cloned != policy {
-        return Err(state_mismatch("env_policy_clone_equality"));
-    }
+    record_check(failure, &cloned == policy, "env_policy_clone_equality");
     for raw in pool {
         let Ok(name) = EnvVarName::try_new(raw.clone()) else { continue };
         report.decisions_checked += 1;
         let actual = policy.allows_env_var(&name);
         let cloned_actual = cloned.allows_env_var(&name);
         let expected = model.allows(raw);
-        if actual != cloned_actual {
-            return Err(state_mismatch("env_policy_clone_decision"));
-        }
+        record_check(failure, actual == cloned_actual, "env_policy_clone_decision");
         if model_secret_like(raw) {
             report.secret_decisions_checked += 1;
-            if actual && !model.secrets.iter().any(|s| s == raw) {
-                return Err(state_mismatch("env_secret_forwarded_without_opt_in"));
-            }
+            let opted_in = model.secrets.iter().any(|s| s == raw);
+            record_check(failure, implies(actual, opted_in), "env_secret_forwarded_without_opt_in");
         }
-        if actual != expected {
-            return Err(state_mismatch("env_policy_decision"));
-        }
+        record_check(failure, actual == expected, "env_policy_decision");
     }
-    if policy.allows_any_secret() == model.secrets.is_empty() {
-        return Err(state_mismatch("env_allows_any_secret"));
-    }
-    if policy.profiles() != model.canonical_profiles() {
-        return Err(state_mismatch("env_profiles_canonical"));
-    }
+    record_check(
+        failure,
+        policy.allows_any_secret() != model.secrets.is_empty(),
+        "env_allows_any_secret",
+    );
+    record_check(
+        failure,
+        policy.profiles() == model.canonical_profiles(),
+        "env_profiles_canonical",
+    );
     let actual_op: Vec<String> =
         policy.operational_vars().iter().map(|v| v.as_str().to_owned()).collect();
-    if actual_op != model.canonical_operational() {
-        return Err(state_mismatch("env_operational_vars_canonical"));
-    }
+    record_check(
+        failure,
+        actual_op == model.canonical_operational(),
+        "env_operational_vars_canonical",
+    );
     let actual_sec: Vec<String> =
         policy.secret_vars().iter().map(|v| v.as_str().to_owned()).collect();
-    if actual_sec != model.canonical_secrets() {
-        return Err(state_mismatch("env_secret_vars_canonical"));
-    }
-    Ok(())
+    record_check(failure, actual_sec == model.canonical_secrets(), "env_secret_vars_canonical");
 }
 
 fn check_sibling_provider_isolation(
     rng: &mut SimRng,
     report: &mut EnvPolicyChaosReport,
-) -> Result<(), SimError> {
+    failure: &mut Option<&'static str>,
+) {
     let secret_like_raw = SECRET_SHAPED_SAMPLES[rng.next_usize_below(SECRET_SHAPED_SAMPLES.len())];
     let custom_raw =
         CUSTOM_NON_SECRET_LIKE_SECRETS[rng.next_usize_below(CUSTOM_NON_SECRET_LIKE_SECRETS.len())];
-    let (Ok(sec_like), Ok(sec_custom), Ok(env_like), Ok(env_custom)) = (
-        SecretEnvVarName::try_new(secret_like_raw),
-        SecretEnvVarName::try_new(custom_raw),
-        EnvVarName::try_new(secret_like_raw),
-        EnvVarName::try_new(custom_raw),
-    ) else {
-        return Err(state_mismatch("env_sibling_secret_name"));
-    };
-
-    let Ok(provider_a) = ChildEnvPolicy::codex_operational()
-        .try_with_secret_var(sec_like)
-        .and_then(|p| p.try_with_secret_var(sec_custom))
-    else {
-        return Err(state_mismatch("env_sibling_provider_a_build"));
-    };
-    let provider_b = ChildEnvPolicy::network_proxy_and_ca();
-
+    let names = SecretEnvVarName::try_new(secret_like_raw)
+        .ok()
+        .zip(SecretEnvVarName::try_new(custom_raw).ok())
+        .zip(EnvVarName::try_new(secret_like_raw).ok())
+        .zip(EnvVarName::try_new(custom_raw).ok());
     report.sibling_isolation_checks += 2;
-    if !provider_a.allows_env_var(&env_like) || provider_b.allows_env_var(&env_like) {
-        return Err(state_mismatch("env_sibling_secret_like_isolation"));
-    }
-    if !provider_a.allows_env_var(&env_custom) || provider_b.allows_env_var(&env_custom) {
-        return Err(state_mismatch("env_sibling_custom_secret_isolation"));
-    }
-    Ok(())
+    let isolated = names.is_some_and(|(((sec_like, sec_custom), env_like), env_custom)| {
+        let provider_b = ChildEnvPolicy::network_proxy_and_ca();
+        ChildEnvPolicy::codex_operational()
+            .try_with_secret_var(sec_like)
+            .and_then(|p| p.try_with_secret_var(sec_custom))
+            .is_ok_and(|provider_a| {
+                all_true(&[
+                    provider_a.allows_env_var(&env_like),
+                    !provider_b.allows_env_var(&env_like),
+                    provider_a.allows_env_var(&env_custom),
+                    !provider_b.allows_env_var(&env_custom),
+                ])
+            })
+    });
+    record_check(failure, isolated, "env_sibling_secret_isolation");
 }
 
 fn check_serde_round_trip_and_bounds(
     policy: &ChildEnvPolicy,
     pool: &[String],
-) -> Result<(), SimError> {
-    let json = serde_json::to_string(policy).map_err(|_| state_mismatch("env_policy_serialize"))?;
-    let back: ChildEnvPolicy =
-        serde_json::from_str(&json).map_err(|_| state_mismatch("env_policy_deserialize"))?;
-    if &back != policy {
-        return Err(state_mismatch("env_policy_round_trip"));
-    }
-    for raw in pool {
-        if let Ok(name) = EnvVarName::try_new(raw.clone())
-            && back.allows_env_var(&name) != policy.allows_env_var(&name)
-        {
-            return Err(state_mismatch("env_policy_round_trip_decision"));
-        }
-    }
-    if let Some(prefix) = json.strip_suffix('}') {
-        let hostile = format!("{prefix},\"secret_passthrough\":true}}");
-        if serde_json::from_str::<ChildEnvPolicy>(&hostile).is_ok() {
-            return Err(state_mismatch("env_policy_unknown_field_accepted"));
-        }
-    }
-    if serde_json::from_str::<ChildEnvPolicy>(r#"{"operational_vars":["OPENAI_API_KEY"]}"#).is_ok()
-    {
-        return Err(state_mismatch("env_policy_json_secret_in_operational_accepted"));
-    }
+    failure: &mut Option<&'static str>,
+) {
+    let round_trip_ok = serde_json::to_string(policy).is_ok_and(|json| {
+        let back_ok = serde_json::from_str::<ChildEnvPolicy>(&json).is_ok_and(|back| {
+            let mut decisions_ok = &back == policy;
+            for raw in pool {
+                if let Ok(name) = EnvVarName::try_new(raw.clone()) {
+                    decisions_ok = all_true(&[
+                        decisions_ok,
+                        back.allows_env_var(&name) == policy.allows_env_var(&name),
+                    ]);
+                }
+            }
+            decisions_ok
+        });
+        let unknown_rejected = json.strip_suffix('}').is_some_and(|prefix| {
+            let hostile = format!("{prefix},\"secret_passthrough\":true}}");
+            serde_json::from_str::<ChildEnvPolicy>(&hostile).is_err()
+        });
+        all_true(&[back_ok, unknown_rejected])
+    });
+    record_check(failure, round_trip_ok, "env_policy_round_trip");
+    record_check(
+        failure,
+        serde_json::from_str::<ChildEnvPolicy>(r#"{"operational_vars":["OPENAI_API_KEY"]}"#)
+            .is_err(),
+        "env_policy_json_secret_in_operational_accepted",
+    );
     // Streaming bound check: excess element at `max + 1` is rejected before element decoding.
-    if serde_json::from_str::<ChildEnvPolicy>(
-        r#"{"profiles":["network-proxy","ca-bundle","codex-config",123]}"#,
-    )
-    .is_ok()
-    {
-        return Err(state_mismatch("env_policy_json_profile_bound_not_enforced"));
-    }
-    Ok(())
+    record_check(
+        failure,
+        serde_json::from_str::<ChildEnvPolicy>(
+            r#"{"profiles":["network-proxy","ca-bundle","codex-config",123]}"#,
+        )
+        .is_err(),
+        "env_policy_json_profile_bound_not_enforced",
+    );
 }
 
 fn make_dispatched_job(id: u64) -> DispatchedJob<String> {
@@ -523,7 +581,8 @@ fn make_dispatched_job(id: u64) -> DispatchedJob<String> {
 fn check_worker_policy_handoff(
     policy: &ChildEnvPolicy,
     provider: CliProviderKind,
-) -> Result<(), SimError> {
+    failure: &mut Option<&'static str>,
+) {
     let config = CliProviderConfig::new(provider).with_env_policy(policy.clone());
     let clock = Arc::new(SimClock::new());
     let mut runner = FakeProcessRunner::new();
@@ -533,19 +592,18 @@ fn check_worker_policy_handoff(
         String::new(),
     ));
     let mut worker = CliWorkerPort::with_clock(config, runner, clock, Vec::new());
-    if worker.dispatch(make_dispatched_job(1)).is_err() {
-        return Err(state_mismatch("env_worker_dispatch"));
-    }
+    record_check(failure, worker.dispatch(make_dispatched_job(1)).is_ok(), "env_worker_dispatch");
     for _ in 0..8 {
         if let Some(report) = worker.poll_report() {
             worker.acknowledge_report(report.job_id());
         }
     }
     let recorded = worker.runner().recorded_env_policies();
-    if recorded.len() != 1 || &recorded[0] != policy {
-        return Err(state_mismatch("env_worker_policy_handoff"));
-    }
-    Ok(())
+    record_check(
+        failure,
+        all_true(&[recorded.len() == 1, recorded.first() == Some(policy)]),
+        "env_worker_policy_handoff",
+    );
 }
 
 fn parse_nul_delimited_env(stdout: &str) -> BTreeMap<String, String> {
@@ -631,58 +689,48 @@ fn run_env_policy_chaos_inner(seed: u64) -> Result<EnvPolicyChaosReport, SimErro
     };
     let mut rng = SimRng::from_u64(seed ^ 0xE4F0_11C7);
     let pool = build_name_pool(&mut rng, &[]);
+    let mut failure = None;
 
-    check_name_validation(&pool)?;
-    check_provider_defaults(&pool)?;
-    check_sibling_provider_isolation(&mut rng, &mut report)?;
+    check_name_validation(&pool, &mut failure);
+    check_provider_defaults(&pool, &mut failure);
+    check_sibling_provider_isolation(&mut rng, &mut report, &mut failure);
 
     for idx in 0..8 {
         let (profiles, op, sec, model) = generate_policy_inputs(&mut rng, &pool, true);
         let (np, no, ns) = (profiles.len(), op.len(), sec.len());
         match ChildEnvPolicy::try_new(profiles, op, sec) {
             Ok(policy) => {
-                if np > MAX_OPERATIONAL_ENV_PROFILES
-                    || no > MAX_OPERATIONAL_ENV_VARS
-                    || ns > MAX_SECRET_ENV_VARS
-                {
-                    return Err(state_mismatch("env_policy_bound_not_enforced"));
-                }
+                record_check(
+                    &mut failure,
+                    all_true(&[
+                        np <= MAX_OPERATIONAL_ENV_PROFILES,
+                        no <= MAX_OPERATIONAL_ENV_VARS,
+                        ns <= MAX_SECRET_ENV_VARS,
+                    ]),
+                    "env_policy_bound_not_enforced",
+                );
                 report.policies_verified += 1;
-                check_policy_against_model(&policy, &model, &pool, &mut report)?;
-                check_serde_round_trip_and_bounds(&policy, &pool)?;
+                check_policy_against_model(&policy, &model, &pool, &mut report, &mut failure);
+                check_serde_round_trip_and_bounds(&policy, &pool, &mut failure);
                 if idx < 2 {
                     let provider =
                         if idx == 0 { CliProviderKind::Codex } else { CliProviderKind::Agy };
-                    check_worker_policy_handoff(&policy, provider)?;
+                    check_worker_policy_handoff(&policy, provider, &mut failure);
                     report.worker_handoffs_verified += 1;
                 }
             }
             Err(err) => {
                 report.over_bound_refusals += 1;
-                let expected_refusal = match err {
-                    ChildEnvPolicyError::TooManyProfiles { actual } => {
-                        actual == np && np > MAX_OPERATIONAL_ENV_PROFILES
-                    }
-                    ChildEnvPolicyError::TooManyOperationalVars { actual } => {
-                        actual == no
-                            && np <= MAX_OPERATIONAL_ENV_PROFILES
-                            && no > MAX_OPERATIONAL_ENV_VARS
-                    }
-                    ChildEnvPolicyError::TooManySecretVars { actual } => {
-                        actual == ns
-                            && np <= MAX_OPERATIONAL_ENV_PROFILES
-                            && no <= MAX_OPERATIONAL_ENV_VARS
-                            && ns > MAX_SECRET_ENV_VARS
-                    }
-                };
-                if !expected_refusal {
-                    return Err(state_mismatch("env_policy_spurious_refusal"));
-                }
+                record_check(
+                    &mut failure,
+                    is_expected_policy_refusal(err, np, no, ns),
+                    "env_policy_spurious_refusal",
+                );
             }
         }
     }
 
-    Ok(report)
+    finish_oracle(failure).map(|()| report)
 }
 
 /// Execute `/usr/bin/env -0` through an injectable [`ProcessRunner`] under a
@@ -720,18 +768,20 @@ fn verify_child_env_with_runner_and_dyld_policy<R: ProcessRunner>(
     let parent_keys: Vec<String> = parent_env.keys().cloned().collect();
     let pool = build_name_pool(&mut rng, &parent_keys);
     let (profiles, op, sec, model) = generate_policy_inputs(&mut rng, &pool, false);
-    let Ok(policy) = ChildEnvPolicy::try_new(profiles, op, sec) else {
-        return Err(state_mismatch("env_real_policy_build"));
-    };
-    let (Ok(program), Ok(args)) =
-        (ProgramName::try_new("/usr/bin/env"), CommandArgs::try_new(vec!["-0".to_owned()]))
-    else {
-        return Err(state_mismatch("env_real_command_spec"));
-    };
-    let command = CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: None };
-    let Ok(Some(output)) = runner.run_with_env_policy(&command, &policy, None, None, None) else {
-        return Err(state_mismatch("env_real_runner_failed"));
-    };
+    let output = ChildEnvPolicy::try_new(profiles, op, sec)
+        .ok()
+        .zip(ProgramName::try_new("/usr/bin/env").ok())
+        .zip(CommandArgs::try_new(vec!["-0".to_owned()]).ok())
+        .ok_or(state_mismatch("env_real_command_spec"))
+        .and_then(|((policy, program), args)| {
+            let command =
+                CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: None };
+            let Ok(Some(output)) = runner.run_with_env_policy(&command, &policy, None, None, None)
+            else {
+                return Err(state_mismatch("env_real_runner_failed"));
+            };
+            Ok(output)
+        })?;
     if output.exit != ProcessExit::SUCCESS {
         return Err(state_mismatch("env_real_non_zero_exit"));
     }
