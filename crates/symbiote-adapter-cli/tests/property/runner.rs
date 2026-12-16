@@ -96,15 +96,42 @@ mod process_exit {
 mod stdin_delivery_state {
     use super::*;
 
-    proptest! {
-        #[test]
-        fn partitions_complete_and_early_exit_for_every_member(idx in 0usize..3) {
-            let state = StdinDeliveryState::members()[idx];
-            prop_assert_ne!(state.is_complete(), state.was_interrupted_by_early_exit());
-            if state.was_interrupted_by_early_exit() {
-                prop_assert!(state.had_payload());
+    mod is_complete {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn partitions_complete_and_early_exit_for_every_member(idx in 0usize..3) {
+                let state = StdinDeliveryState::members()[idx];
+                prop_assert_ne!(state.is_complete(), state.was_interrupted_by_early_exit());
+                prop_assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
             }
-            prop_assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
+        }
+    }
+
+    mod was_interrupted_by_early_exit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn implies_had_payload_for_every_member(idx in 0usize..3) {
+                let state = StdinDeliveryState::members()[idx];
+                if state.was_interrupted_by_early_exit() {
+                    prop_assert!(state.had_payload());
+                }
+            }
+        }
+    }
+
+    mod had_payload {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn false_iff_not_provided(idx in 0usize..3) {
+                let state = StdinDeliveryState::members()[idx];
+                prop_assert_eq!(state.had_payload(), state != StdinDeliveryState::NotProvided);
+            }
         }
     }
 }
@@ -244,45 +271,59 @@ mod session_escape_status {
 mod termination_proof_basis {
     use super::*;
 
-    proptest! {
-        #[test]
-        fn matches_confirmed_termination_classification_for_every_member(idx in 0usize..5) {
-            let basis = TerminationProofBasis::members()[idx];
-            let witness = match basis {
-                TerminationProofBasis::CgroupV2Empty => {
-                    ConfirmedTermination::from_cgroup_v2_reaped()
-                }
-                TerminationProofBasis::LeaderAndGroupReaped => {
-                    ConfirmedTermination::from_reaped_group(
-                        ContainmentTier::ProcessGroupOnly,
-                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
-                    )
-                }
-                TerminationProofBasis::LeaderReapedGroupAbsent => {
-                    ConfirmedTermination::from_reaped_group_absent(
-                        ContainmentTier::ProcessGroupOnly,
-                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
-                    )
-                }
-                TerminationProofBasis::ThreadedWorkerExited => {
-                    ConfirmedTermination::from_threaded_worker_exit()
-                }
-                TerminationProofBasis::OutputReaped => {
-                    ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
-                }
-            };
-            prop_assert_eq!(witness.basis(), basis);
-            prop_assert_eq!(witness.is_os_group_confirmed(), basis.is_os_group_proof());
-            prop_assert_eq!(
-                witness.guarantees_full_tree_containment(),
-                basis.is_full_tree_containment_proof()
-            );
-            prop_assert!(
-                witness
-                    .containment_tier()
-                    .permits_escape_status(witness.escape_status())
-            );
-            prop_assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+    fn witness_for_basis(basis: TerminationProofBasis) -> ConfirmedTermination {
+        match basis {
+            TerminationProofBasis::CgroupV2Empty => ConfirmedTermination::from_cgroup_v2_reaped(),
+            TerminationProofBasis::LeaderAndGroupReaped => ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            ),
+            TerminationProofBasis::LeaderReapedGroupAbsent => {
+                ConfirmedTermination::from_reaped_group_absent(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+            }
+            TerminationProofBasis::ThreadedWorkerExited => {
+                ConfirmedTermination::from_threaded_worker_exit()
+            }
+            TerminationProofBasis::OutputReaped => {
+                ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
+            }
+        }
+    }
+
+    mod is_os_group_proof {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_confirmed_termination_classification_for_every_member(idx in 0usize..5) {
+                let basis = TerminationProofBasis::members()[idx];
+                let witness = witness_for_basis(basis);
+                prop_assert_eq!(witness.is_os_group_confirmed(), basis.is_os_group_proof());
+                prop_assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+            }
+        }
+    }
+
+    mod is_full_tree_containment_proof {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_cgroup_v2_empty(idx in 0usize..5) {
+                let basis = TerminationProofBasis::members()[idx];
+                let witness = witness_for_basis(basis);
+                prop_assert_eq!(
+                    basis.is_full_tree_containment_proof(),
+                    basis == TerminationProofBasis::CgroupV2Empty
+                );
+                prop_assert_eq!(
+                    witness.guarantees_full_tree_containment(),
+                    basis.is_full_tree_containment_proof()
+                );
+            }
         }
     }
 }
@@ -290,31 +331,108 @@ mod termination_proof_basis {
 mod confirmed_termination {
     use super::*;
 
-    proptest! {
-        #[test]
-        fn process_group_only_never_produces_contained_witness(
-            tier_idx in 0usize..2,
-            esc_idx in 0usize..3,
-        ) {
-            let tier = ContainmentTier::members()[tier_idx];
-            let status = SessionEscapeStatus::members()[esc_idx];
-            let group = ConfirmedTermination::from_reaped_group(tier, status);
-            prop_assert!(
-                group.containment_tier().permits_escape_status(group.escape_status())
-            );
-            if tier.is_process_group_only() {
-                prop_assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
-                prop_assert!(!group.escape_status().is_contained());
-                prop_assert!(!group.guarantees_full_tree_containment());
-            }
+    mod basis {
+        use super::*;
 
-            let absent = ConfirmedTermination::from_reaped_group_absent(tier, status);
-            prop_assert!(
-                absent.containment_tier().permits_escape_status(absent.escape_status())
-            );
-            if tier.is_process_group_only() {
-                prop_assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
-                prop_assert!(!absent.escape_status().is_contained());
+        proptest! {
+            #[test]
+            fn preserves_exact_construction_basis(idx in 0usize..5) {
+                let basis = TerminationProofBasis::members()[idx];
+                let witness = match basis {
+                    TerminationProofBasis::CgroupV2Empty => {
+                        ConfirmedTermination::from_cgroup_v2_reaped()
+                    }
+                    TerminationProofBasis::LeaderAndGroupReaped => {
+                        ConfirmedTermination::from_reaped_group(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        )
+                    }
+                    TerminationProofBasis::LeaderReapedGroupAbsent => {
+                        ConfirmedTermination::from_reaped_group_absent(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        )
+                    }
+                    TerminationProofBasis::ThreadedWorkerExited => {
+                        ConfirmedTermination::from_threaded_worker_exit()
+                    }
+                    TerminationProofBasis::OutputReaped => {
+                        ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
+                    }
+                };
+                prop_assert_eq!(witness.basis(), basis);
+            }
+        }
+    }
+
+    mod containment_tier {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn process_group_only_never_upgrades_tier(tier_idx in 0usize..2, esc_idx in 0usize..3) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let status = SessionEscapeStatus::members()[esc_idx];
+                let group = ConfirmedTermination::from_reaped_group(tier, status);
+                prop_assert!(
+                    group.containment_tier().permits_escape_status(group.escape_status())
+                );
+                if tier.is_process_group_only() {
+                    prop_assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
+            }
+        }
+    }
+
+    mod escape_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn process_group_only_never_produces_contained_status(
+                tier_idx in 0usize..2,
+                esc_idx in 0usize..3,
+            ) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let status = SessionEscapeStatus::members()[esc_idx];
+                let absent = ConfirmedTermination::from_reaped_group_absent(tier, status);
+                prop_assert!(
+                    absent.containment_tier().permits_escape_status(absent.escape_status())
+                );
+                if tier.is_process_group_only() {
+                    prop_assert!(!absent.escape_status().is_contained());
+                }
+            }
+        }
+    }
+
+    mod is_os_group_confirmed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_basis_predicate(tier_idx in 0usize..2, esc_idx in 0usize..3) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let status = SessionEscapeStatus::members()[esc_idx];
+                let group = ConfirmedTermination::from_reaped_group(tier, status);
+                prop_assert_eq!(group.is_os_group_confirmed(), group.basis().is_os_group_proof());
+            }
+        }
+    }
+
+    mod guarantees_full_tree_containment {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn false_for_process_group_only_witnesses(tier_idx in 0usize..2, esc_idx in 0usize..3) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let status = SessionEscapeStatus::members()[esc_idx];
+                let group = ConfirmedTermination::from_reaped_group(tier, status);
+                if tier.is_process_group_only() {
+                    prop_assert!(!group.guarantees_full_tree_containment());
+                }
             }
         }
     }
@@ -392,31 +510,63 @@ mod process_output {
 mod process_stop_status {
     use super::*;
 
-    proptest! {
-        #[test]
-        fn confirmed_iff_termination_witness_present(variant in 0u8..4, body in "[a-z]{0,8}") {
-            let status = match variant {
-                0 => ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
-                    ProcessExit::SUCCESS,
-                    body.clone(),
-                    String::new(),
-                )),
-                1 => ProcessStopStatus::ConfirmedStopped(
-                    ConfirmedTermination::from_reaped_group(
-                        ContainmentTier::ProcessGroupOnly,
-                        SessionEscapeStatus::UnverifiedProcessGroupOnly,
-                    ),
-                ),
-                2 => ProcessStopStatus::StillRunning,
-                _ => ProcessStopStatus::Inconclusive,
-            };
-            prop_assert_eq!(status.is_confirmed(), status.termination().is_some());
-            prop_assert_eq!(status.is_confirmed(), variant <= 1);
-            let out = status.into_output();
-            if variant == 0 {
-                prop_assert_eq!(out.map(|o| o.stdout), Some(body));
-            } else {
-                prop_assert_eq!(out, None);
+    fn status_for_variant(variant: u8, body: String) -> ProcessStopStatus {
+        match variant {
+            0 => ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                body,
+                String::new(),
+            )),
+            1 => ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            )),
+            2 => ProcessStopStatus::StillRunning,
+            _ => ProcessStopStatus::Inconclusive,
+        }
+    }
+
+    mod is_confirmed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn confirmed_iff_termination_witness_present(variant in 0u8..4, body in "[a-z]{0,8}") {
+                let status = status_for_variant(variant, body);
+                prop_assert_eq!(status.is_confirmed(), status.termination().is_some());
+                prop_assert_eq!(status.is_confirmed(), variant <= 1);
+            }
+        }
+    }
+
+    mod termination {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_some_iff_status_is_confirmed(variant in 0u8..4, body in "[a-z]{0,8}") {
+                let status = status_for_variant(variant, body);
+                prop_assert_eq!(status.termination().is_some(), variant <= 1);
+            }
+        }
+    }
+
+    mod into_output {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_output_iff_variant_is_confirmed_with_output(
+                variant in 0u8..4,
+                body in "[a-z]{0,8}",
+            ) {
+                let status = status_for_variant(variant, body.clone());
+                let out = status.into_output();
+                if variant == 0 {
+                    prop_assert_eq!(out.map(|o| o.stdout), Some(body));
+                } else {
+                    prop_assert_eq!(out, None);
+                }
             }
         }
     }
@@ -478,16 +628,35 @@ mod group_kill_outcome {
 
     use super::super::GroupKillOutcome;
 
-    proptest! {
-        #[test]
-        fn closed_set_predicates_partition_all_variants(idx in 0usize..GroupKillOutcome::COUNT) {
-            let outcome = GroupKillOutcome::members()[idx];
-            prop_assert_ne!(
-                outcome.requires_direct_child_kill(),
-                outcome.requires_zombie_probe()
-            );
-            prop_assert_eq!(outcome.index(), idx);
-            prop_assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+    mod requires_direct_child_kill {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn closed_set_predicates_partition_all_variants(idx in 0usize..GroupKillOutcome::COUNT) {
+                let outcome = GroupKillOutcome::members()[idx];
+                prop_assert_ne!(
+                    outcome.requires_direct_child_kill(),
+                    outcome.requires_zombie_probe()
+                );
+                prop_assert_eq!(outcome.index(), idx);
+                prop_assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+            }
+        }
+    }
+
+    mod requires_zombie_probe {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_permission_denied(idx in 0usize..GroupKillOutcome::COUNT) {
+                let outcome = GroupKillOutcome::members()[idx];
+                prop_assert_eq!(
+                    outcome.requires_zombie_probe(),
+                    outcome == GroupKillOutcome::PermissionDenied
+                );
+            }
         }
     }
 }
@@ -498,14 +667,33 @@ mod group_probe_status {
 
     use super::super::GroupProbeStatus;
 
-    proptest! {
-        #[test]
-        fn closed_set_predicates_are_mutually_exclusive(idx in 0usize..GroupProbeStatus::COUNT) {
-            let status = GroupProbeStatus::members()[idx];
-            prop_assert!(!(status.confirms_no_live_members()
-                && status.requires_post_reap_absence_probe()));
-            prop_assert_eq!(status.index(), idx);
-            prop_assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+    mod confirms_no_live_members {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn closed_set_predicates_are_mutually_exclusive(idx in 0usize..GroupProbeStatus::COUNT) {
+                let status = GroupProbeStatus::members()[idx];
+                prop_assert!(!(status.confirms_no_live_members()
+                    && status.requires_post_reap_absence_probe()));
+                prop_assert_eq!(status.index(), idx);
+                prop_assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+            }
+        }
+    }
+
+    mod requires_post_reap_absence_probe {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_restricted_visibility(idx in 0usize..GroupProbeStatus::COUNT) {
+                let status = GroupProbeStatus::members()[idx];
+                prop_assert_eq!(
+                    status.requires_post_reap_absence_probe(),
+                    status == GroupProbeStatus::RestrictedVisibility
+                );
+            }
         }
     }
 }
@@ -515,12 +703,42 @@ mod child_stdin_stream {
 
     use super::super::ChildStdinStream;
 
-    proptest! {
-        #[test]
-        fn ready_error_debug_never_exposes_pending_state(detail in "[a-z0-9 ]{1,24}") {
-            let stream = ChildStdinStream::ready(Err(std::io::Error::other(detail)));
-            let dbg = format!("{stream:?}");
-            prop_assert!(dbg.contains("Ready(Err)"));
+    mod from_writer {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn writes_arbitrary_ascii_payload(body in "[a-z0-9]{1,24}") {
+                let stream = ChildStdinStream::from_writer(Vec::<u8>::new(), body.into_bytes());
+                prop_assert!(stream.is_ok());
+            }
+        }
+    }
+
+    mod ready {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn ready_error_debug_never_exposes_pending_state(detail in "[a-z0-9 ]{1,24}") {
+                let stream = ChildStdinStream::ready(Err(std::io::Error::other(detail)));
+                let dbg = format!("{stream:?}");
+                prop_assert!(dbg.contains("Ready(Err)"));
+            }
+        }
+    }
+
+    mod pending {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn pending_debug_reports_pending_variant(_seed in any::<u8>()) {
+                let (_tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+                let stream = ChildStdinStream::pending(rx);
+                let dbg = format!("{stream:?}");
+                prop_assert!(dbg.contains("Pending"));
+            }
         }
     }
 }
@@ -530,24 +748,56 @@ mod child_output_sender {
 
     use super::super::{ChildOutputStream, ProcessError};
 
-    proptest! {
-        #[test]
-        fn channel_preserves_arbitrary_chunk_bytes(chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..=32), 0..=6)) {
-            let (tx, stream) = ChildOutputStream::paired();
-            let mut expected = Vec::new();
-            for chunk in chunks {
-                expected.extend_from_slice(&chunk);
-                prop_assert!(tx.send_bytes(chunk));
-            }
-            tx.finish();
-            let mut slot = stream.into_slot();
-            prop_assert_eq!(slot.poll("stdout"), Ok(true));
-            prop_assert_eq!(slot.take_bytes(), expected);
+    mod send_bytes {
+        use super::*;
 
-            let (err_tx, err_stream) = ChildOutputStream::paired();
-            err_tx.fail(std::io::Error::other("prop-err"));
-            let mut err_slot = err_stream.into_slot();
-            prop_assert!(matches!(err_slot.poll("stderr"), Err(ProcessError::IoFailed(_))));
+        proptest! {
+            #[test]
+            fn channel_preserves_arbitrary_chunk_bytes(chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..=32), 0..=6)) {
+                let (tx, stream) = ChildOutputStream::paired();
+                let mut expected = Vec::new();
+                for chunk in chunks {
+                    expected.extend_from_slice(&chunk);
+                    prop_assert!(tx.send_bytes(chunk));
+                }
+                tx.finish();
+                let mut slot = stream.into_slot();
+                prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                prop_assert_eq!(slot.take_bytes(), expected);
+            }
+        }
+    }
+
+    mod finish {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn signals_eof_without_error(bytes in prop::collection::vec(any::<u8>(), 0..=32)) {
+                let (tx, stream) = ChildOutputStream::paired();
+                prop_assert!(tx.send_bytes(bytes.clone()));
+                tx.finish();
+                let mut slot = stream.into_slot();
+                prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                prop_assert_eq!(slot.take_bytes(), bytes);
+            }
+        }
+    }
+
+    mod fail {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn propagates_io_error_detail(detail in "[a-z0-9-]{1,16}") {
+                let (err_tx, err_stream) = ChildOutputStream::paired();
+                err_tx.fail(std::io::Error::other(detail.clone()));
+                let mut err_slot = err_stream.into_slot();
+                prop_assert!(matches!(
+                    err_slot.poll("stderr"),
+                    Err(ProcessError::IoFailed(ref msg)) if msg.contains(&detail)
+                ));
+            }
         }
     }
 }
@@ -555,16 +805,69 @@ mod child_output_sender {
 mod child_output_stream {
     use proptest::prelude::*;
 
-    use super::super::ChildOutputStream;
+    use super::super::{ChildOutputStream, ProcessError};
 
-    proptest! {
-        #[test]
-        fn ready_stream_reports_exact_buffered_byte_count(bytes in prop::collection::vec(any::<u8>(), 0..=64)) {
-            let len = bytes.len();
-            let stream = ChildOutputStream::ready(bytes);
-            let dbg = format!("{stream:?}");
-            let expected = format!("buffered_bytes: {len}");
-            prop_assert!(dbg.contains(&expected));
+    mod from_reader {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn constructs_reader_stream_for_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..=32)) {
+                let stream = ChildOutputStream::from_reader(std::io::Cursor::new(bytes));
+                prop_assert!(stream.is_ok());
+            }
+        }
+    }
+
+    mod ready {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn ready_stream_reports_exact_buffered_byte_count(bytes in prop::collection::vec(any::<u8>(), 0..=64)) {
+                let len = bytes.len();
+                let stream = ChildOutputStream::ready(bytes);
+                let dbg = format!("{stream:?}");
+                let expected = format!("buffered_bytes: {len}");
+                prop_assert!(dbg.contains(&expected));
+            }
+        }
+    }
+
+    mod ready_error {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn marks_error_state_for_any_detail(detail in "[a-z0-9-]{1,16}") {
+                let stream = ChildOutputStream::ready_error(detail.clone());
+                let dbg = format!("{stream:?}");
+                prop_assert!(dbg.contains("has_error: true"));
+                let mut slot = stream.into_slot();
+                let is_io_failed = matches!(
+                    slot.poll("stderr"),
+                    Err(ProcessError::IoFailed(ref msg)) if msg.contains(&detail)
+                );
+                prop_assert!(is_io_failed);
+            }
+        }
+    }
+
+    mod paired {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_bytes_over_paired_channel(bytes in prop::collection::vec(any::<u8>(), 0..=32)) {
+                let (tx, stream) = ChildOutputStream::paired();
+                prop_assert!(tx.send_bytes(bytes.clone()));
+                tx.finish();
+                let mut slot = stream.into_slot();
+                prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                prop_assert_eq!(slot.take_bytes(), bytes);
+            }
         }
     }
 }
@@ -573,22 +876,168 @@ mod os_process_control {
     use proptest::prelude::*;
 
     use crate::cgroup::CgroupV2Root;
+    use crate::env_policy::ChildEnvPolicy;
 
-    use super::super::{ContainmentTier, OsProcessControl, ProcessControlPort as _};
+    use super::super::{
+        CommandArgs, CommandSpec, CommandStdin, ContainmentTier, OsProcessControl,
+        ProcessControlPort as _, ProgramName,
+    };
 
-    proptest! {
-        #[test]
-        fn new_starts_without_cgroup_root_and_never_falsely_claims_full_containment(seg in "[a-z0-9_-]{1,12}") {
-            let control = OsProcessControl::new();
-            prop_assert_eq!(control.cgroup_v2_root(), None);
-            prop_assert_eq!(
-                control.containment_tier(),
-                ContainmentTier::ProcessGroupOnly
-            );
-            if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {
-                let configured = OsProcessControl::with_cgroup_v2_root(root.clone());
-                prop_assert_eq!(configured.cgroup_v2_root(), Some(&root));
-                prop_assert_eq!(configured.containment_tier(), ContainmentTier::ProcessGroupOnly);
+    mod new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn starts_without_cgroup_root(_seed in any::<u8>()) {
+                let control = OsProcessControl::new();
+                prop_assert_eq!(control.cgroup_v2_root(), None);
+            }
+        }
+    }
+
+    mod with_cgroup_v2_root {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn retains_configured_cgroup_root(seg in "[a-z0-9_-]{1,12}") {
+                if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {
+                    let configured = OsProcessControl::with_cgroup_v2_root(root.clone());
+                    prop_assert_eq!(configured.cgroup_v2_root(), Some(&root));
+                }
+            }
+        }
+    }
+
+    mod cgroup_v2_root {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_some_when_configured_and_none_otherwise(seg in "[a-z0-9_-]{1,12}") {
+                let default_control = OsProcessControl::new();
+                prop_assert_eq!(default_control.cgroup_v2_root(), None);
+                if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {
+                    let configured = OsProcessControl::with_cgroup_v2_root(root.clone());
+                    prop_assert_eq!(configured.cgroup_v2_root(), Some(&root));
+                }
+            }
+        }
+    }
+
+    mod process_control_port {
+        use super::*;
+
+        fn true_spec() -> Option<CommandSpec> {
+            Some(CommandSpec {
+                program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
+                args: CommandArgs::try_new(vec!["-c".to_owned(), "printf ok".to_owned()]).ok()?,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
+
+        mod containment_tier {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn never_falsely_claims_full_containment_for_nonexistent_root(seg in "[a-z0-9_-]{1,12}") {
+                    prop_assert_eq!(
+                        OsProcessControl::new().containment_tier(),
+                        ContainmentTier::ProcessGroupOnly
+                    );
+                    if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {
+                        let configured = OsProcessControl::with_cgroup_v2_root(root);
+                        prop_assert_eq!(
+                            configured.containment_tier(),
+                            ContainmentTier::ProcessGroupOnly
+                        );
+                    }
+                }
+            }
+        }
+
+        mod spawn_child {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn spawns_and_reaps_child_cleanly(_seed in any::<u8>()) {
+                    let mut control = OsProcessControl::new();
+                    if let Some(spec) = true_spec() {
+                        let spawned = control.spawn_child(&spec, &ChildEnvPolicy::minimal());
+                        prop_assert!(spawned.is_ok());
+                        if let Ok(mut child) = spawned {
+                            let clock = symbiote_runtime::ManualClock::new();
+                            super::super::super::super::kill_and_reap(&mut child, &clock);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod start_stdin {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_none_for_empty_stdin(_seed in any::<u8>()) {
+                    let mut control = OsProcessControl::new();
+                    if let Some(spec) = true_spec()
+                        && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
+                    {
+                        prop_assert!(control.start_stdin(&mut child, &spec.stdin).ok().flatten().is_none());
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod start_stdout {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn takes_stdout_pipe_at_most_once(_seed in any::<u8>()) {
+                    let mut control = OsProcessControl::new();
+                    if let Some(spec) = true_spec()
+                        && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
+                    {
+                        prop_assert!(control.start_stdout(&mut child).ok().flatten().is_some());
+                        prop_assert!(control.start_stdout(&mut child).ok().flatten().is_none());
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod start_stderr {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn takes_stderr_pipe_at_most_once(_seed in any::<u8>()) {
+                    let mut control = OsProcessControl::new();
+                    if let Some(spec) = true_spec()
+                        && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
+                    {
+                        prop_assert!(control.start_stderr(&mut child).ok().flatten().is_some());
+                        prop_assert!(control.start_stderr(&mut child).ok().flatten().is_none());
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
             }
         }
     }
@@ -645,6 +1094,189 @@ mod os_process_control {
         fn kill_zero_non_esrch_failure_stderr_fails_closed(prefix in "[a-z0-9: -]{0,24}") {
             prop_assume!(!prefix.contains("No such process"));
             prop_assert!(super::super::classify_kill_zero_output(false, &prefix).is_err());
+        }
+    }
+}
+
+mod os_managed_child {
+    use proptest::prelude::*;
+
+    use crate::env_policy::ChildEnvPolicy;
+
+    use super::super::{
+        CommandArgs, CommandSpec, CommandStdin, ContainmentTier, GroupProbeStatus,
+        LeaderPollStatus, ManagedChildPort as _, OsManagedChild, OsProcessControl,
+        ProcessControlPort as _, ProgramName,
+    };
+
+    fn spawn_sleep_child() -> Option<OsManagedChild> {
+        let mut control = OsProcessControl::new();
+        let spec = CommandSpec {
+            program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
+            args: CommandArgs::try_new(vec!["-c".to_owned(), "exec sleep 30".to_owned()]).ok()?,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        control.spawn_child(&spec, &ChildEnvPolicy::minimal()).ok()
+    }
+
+    mod managed_child_port {
+        use super::*;
+
+        mod poll_leader_state {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn observes_running_while_active(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod try_wait_exit {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_none_while_active(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert_eq!(child.try_wait_exit().ok(), Some(None));
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod kill_process_group {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn signals_process_group_without_error(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert!(child.kill_process_group().is_ok());
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod kill_direct_child {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn kills_direct_child_without_error(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert!(child.kill_direct_child().is_ok());
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod probe_group_has_only_zombies {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_false_for_live_sleep_child(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod probe_group_stopped {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn confirms_no_live_members_after_reap(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert_eq!(
+                            child.probe_group_stopped().ok(),
+                            Some(GroupProbeStatus::NoLiveMembers)
+                        );
+                    }
+                }
+            }
+        }
+
+        mod probe_reaped_group_absent {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn reports_absent_after_reap(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
+                    }
+                }
+            }
+        }
+
+        mod containment_tier {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn reports_process_group_only_without_cgroup(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        prop_assert_eq!(child.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                    }
+                }
+            }
+        }
+
+        mod finalize_containment {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn succeeds_after_reap(_seed in any::<u8>()) {
+                    if let Some(mut child) = spawn_sleep_child() {
+                        let clock = symbiote_runtime::ManualClock::new();
+                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(child.finalize_containment().is_ok());
+                    }
+                }
+            }
         }
     }
 }
@@ -747,6 +1379,495 @@ mod std_process_runner {
         }
     }
 
+    mod new {
+        use proptest::prelude::*;
+
+        use super::super::super::{CliTimeoutSecs, StdProcessRunner};
+
+        proptest! {
+            #[test]
+            fn defaults_to_default_timeout(_seed in any::<u8>()) {
+                let runner = StdProcessRunner::new();
+                prop_assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+            }
+        }
+    }
+
+    mod with_clock {
+        use proptest::prelude::*;
+        use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+
+        use super::super::super::StdProcessRunner;
+
+        proptest! {
+            #[test]
+            fn preserves_injected_clock_instant(ms in 0u64..100_000) {
+                let clock = ManualClock::new();
+                let _ = clock.advance_millis(ms);
+                let runner = StdProcessRunner::with_clock(clock);
+                prop_assert_eq!(runner.clock().now(), MonotonicInstant::from_millis(ms));
+            }
+        }
+    }
+
+    mod with_clock_and_timeout {
+        use proptest::prelude::*;
+        use symbiote_runtime::ManualClock;
+
+        use super::super::super::{CliTimeoutSecs, MAX_CLI_TIMEOUT_SECS, StdProcessRunner};
+
+        proptest! {
+            #[test]
+            fn preserves_explicit_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                if let Some(nz) = core::num::NonZeroU16::new(secs)
+                    && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                {
+                    let runner =
+                        StdProcessRunner::with_clock_and_timeout(ManualClock::new(), timeout);
+                    prop_assert_eq!(runner.timeout(), timeout);
+                }
+            }
+        }
+    }
+
+    mod with_timeout {
+        use proptest::prelude::*;
+
+        use super::super::super::{CliTimeoutSecs, MAX_CLI_TIMEOUT_SECS, StdProcessRunner};
+
+        proptest! {
+            #[test]
+            fn updates_timeout_to_any_valid_value(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                if let Some(nz) = core::num::NonZeroU16::new(secs)
+                    && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                {
+                    let runner = StdProcessRunner::new().with_timeout(timeout);
+                    prop_assert_eq!(runner.timeout(), timeout);
+                }
+            }
+        }
+    }
+
+    mod with_env_policy {
+        use proptest::prelude::*;
+
+        use crate::env_policy::ChildEnvPolicy;
+
+        use super::super::super::StdProcessRunner;
+
+        proptest! {
+            #[test]
+            fn records_configured_env_policy(use_proxy in any::<bool>()) {
+                let policy = if use_proxy {
+                    ChildEnvPolicy::network_proxy_and_ca()
+                } else {
+                    ChildEnvPolicy::minimal()
+                };
+                let runner = StdProcessRunner::new().with_env_policy(policy.clone());
+                prop_assert_eq!(runner.env_policy(), &policy);
+            }
+        }
+    }
+
+    mod timeout {
+        use proptest::prelude::*;
+
+        use super::super::super::{CliTimeoutSecs, MAX_CLI_TIMEOUT_SECS, StdProcessRunner};
+
+        proptest! {
+            #[test]
+            fn returns_exact_configured_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                if let Some(nz) = core::num::NonZeroU16::new(secs)
+                    && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                {
+                    let runner = StdProcessRunner::new().with_timeout(timeout);
+                    prop_assert_eq!(runner.timeout(), timeout);
+                }
+            }
+        }
+    }
+
+    mod env_policy {
+        use proptest::prelude::*;
+
+        use crate::env_policy::ChildEnvPolicy;
+
+        use super::super::super::StdProcessRunner;
+
+        proptest! {
+            #[test]
+            fn defaults_to_minimal_zero_secret_policy(_seed in any::<u8>()) {
+                let runner = StdProcessRunner::new();
+                prop_assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+            }
+        }
+    }
+
+    mod clock {
+        use proptest::prelude::*;
+        use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+
+        use super::super::super::StdProcessRunner;
+
+        proptest! {
+            #[test]
+            fn exposes_current_clock_time(ms in 0u64..100_000) {
+                let clock = ManualClock::new();
+                let _ = clock.advance_millis(ms);
+                let runner = StdProcessRunner::with_clock(clock);
+                prop_assert_eq!(runner.clock().now(), MonotonicInstant::from_millis(ms));
+            }
+        }
+    }
+
+    mod process_runner {
+        use std::sync::atomic::AtomicBool;
+
+        use proptest::prelude::*;
+
+        use crate::env_policy::ChildEnvPolicy;
+
+        use super::super::super::{
+            CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, MAX_CLI_TIMEOUT_SECS,
+            ProcessError, ProcessRunner, ProgramName, StdProcessRunner,
+        };
+
+        fn echo_spec(token: &str) -> Option<CommandSpec> {
+            Some(CommandSpec {
+                program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
+                args: CommandArgs::try_new(vec!["-c".to_owned(), format!("printf '%s' '{token}'")])
+                    .ok()?,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
+
+        mod max_timeout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_configured_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                    {
+                        let runner = StdProcessRunner::new().with_timeout(timeout);
+                        prop_assert_eq!(ProcessRunner::max_timeout(&runner), Some(timeout));
+                    }
+                }
+            }
+        }
+
+        mod run {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn captures_stdout_for_alphanumeric_token(token in "[a-z0-9]{1,8}") {
+                    let mut runner = StdProcessRunner::new();
+                    if let Some(spec) = echo_spec(&token) {
+                        let out = runner.run(&spec);
+                        prop_assert_eq!(out.map(|o| o.stdout), Ok(token));
+                    }
+                }
+            }
+        }
+
+        mod run_with_timeout {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn captures_stdout_with_explicit_timeout(token in "[a-z0-9]{1,8}") {
+                    let mut runner = StdProcessRunner::new();
+                    if let Some(spec) = echo_spec(&token) {
+                        let out = runner.run_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
+                        prop_assert_eq!(out.map(|o| o.stdout), Ok(token));
+                    }
+                }
+            }
+        }
+
+        mod run_with_budget {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn zero_budget_always_times_out_before_spawn(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = echo_spec("ok")
+                    {
+                        let mut runner = StdProcessRunner::new();
+                        let timed_out = matches!(
+                            runner.run_with_budget(&spec, timeout, 0),
+                            Err(ProcessError::TimedOut { .. })
+                        );
+                        prop_assert!(timed_out);
+                    }
+                }
+            }
+        }
+
+        mod run_cancellable {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pre_cancelled_flag_returns_ok_none(_seed in any::<u8>()) {
+                    let mut runner = StdProcessRunner::new();
+                    if let Some(spec) = echo_spec("ok") {
+                        let cancelled = AtomicBool::new(true);
+                        prop_assert_eq!(runner.run_cancellable(&spec, &cancelled), Ok(None));
+                    }
+                }
+            }
+        }
+
+        mod run_cancellable_with_timeout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pre_cancelled_flag_returns_ok_none(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = echo_spec("ok")
+                    {
+                        let mut runner = StdProcessRunner::new();
+                        let cancelled = AtomicBool::new(true);
+                        prop_assert_eq!(
+                            runner.run_cancellable_with_timeout(&spec, timeout, &cancelled),
+                            Ok(None)
+                        );
+                    }
+                }
+            }
+        }
+
+        mod run_cancellable_with_budget {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pre_cancelled_flag_returns_ok_none(budget_ms in 0u64..10_000) {
+                    if let Some(spec) = echo_spec("ok") {
+                        let mut runner = StdProcessRunner::new();
+                        let cancelled = AtomicBool::new(true);
+                        prop_assert_eq!(
+                            runner.run_cancellable_with_budget(
+                                &spec,
+                                CliTimeoutSecs::const_new::<5>(),
+                                budget_ms,
+                                &cancelled,
+                            ),
+                            Ok(None)
+                        );
+                    }
+                }
+            }
+        }
+
+        mod run_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pre_cancelled_flag_returns_ok_none(budget_ms in 0u64..10_000) {
+                    if let Some(spec) = echo_spec("ok") {
+                        let mut runner = StdProcessRunner::new();
+                        let cancelled = AtomicBool::new(true);
+                        prop_assert!(matches!(
+                            runner.run_with_stop_handle(
+                                &spec,
+                                Some(CliTimeoutSecs::const_new::<5>()),
+                                Some(budget_ms),
+                                Some(&cancelled),
+                            ),
+                            Ok(None)
+                        ));
+                    }
+                }
+            }
+        }
+
+        mod run_with_env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pre_cancelled_flag_preserves_default_policy(_seed in any::<u8>()) {
+                    if let Some(spec) = echo_spec("ok") {
+                        let mut runner = StdProcessRunner::new();
+                        let cancelled = AtomicBool::new(true);
+                        let policy = ChildEnvPolicy::network_proxy_and_ca();
+                        prop_assert!(matches!(
+                            runner.run_with_env_policy(
+                                &spec,
+                                &policy,
+                                Some(CliTimeoutSecs::const_new::<5>()),
+                                Some(1_000),
+                                Some(&cancelled),
+                            ),
+                            Ok(None)
+                        ));
+                        prop_assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+                    }
+                }
+            }
+        }
+    }
+
+    mod process_spawner {
+        use proptest::prelude::*;
+
+        use crate::env_policy::ChildEnvPolicy;
+
+        use super::super::super::{
+            CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, MAX_CLI_TIMEOUT_SECS,
+            ProcessError, ProcessFailure, ProcessSpawner, ProgramName, SpawnedProcess as _,
+            StdProcessRunner,
+        };
+
+        fn echo_spec(token: &str) -> Option<CommandSpec> {
+            Some(CommandSpec {
+                program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
+                args: CommandArgs::try_new(vec!["-c".to_owned(), format!("printf '%s' '{token}'")])
+                    .ok()?,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
+
+        mod max_timeout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_configured_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                    {
+                        let spawner = StdProcessRunner::new().with_timeout(timeout);
+                        prop_assert_eq!(ProcessSpawner::max_timeout(&spawner), Some(timeout));
+                    }
+                }
+            }
+        }
+
+        mod spawn {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn spawns_handle_that_kills_cleanly(token in "[a-z0-9]{1,8}") {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = echo_spec(&token) {
+                        let spawned = spawner.spawn(&spec);
+                        prop_assert!(spawned.is_ok());
+                        if let Ok(mut handle) = spawned {
+                            prop_assert_eq!(handle.kill(), Ok(()));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_timeout {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn spawns_handle_under_timeout(token in "[a-z0-9]{1,8}") {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = echo_spec(&token) {
+                        let spawned =
+                            spawner.spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
+                        prop_assert!(spawned.is_ok());
+                        if let Ok(mut handle) = spawned {
+                            prop_assert_eq!(handle.kill(), Ok(()));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_budget {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn rejects_zero_budget_without_spawning(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = echo_spec("ok")
+                    {
+                        let mut spawner = StdProcessRunner::new();
+                        let timed_out = matches!(
+                            spawner.spawn_with_budget(&spec, timeout, 0),
+                            Err(ProcessError::TimedOut { .. })
+                        );
+                        prop_assert!(timed_out);
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_confirmed_timeout_on_zero_budget(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = echo_spec("ok")
+                    {
+                        let mut spawner = StdProcessRunner::new();
+                        let timed_out = matches!(
+                            spawner.spawn_with_stop_handle(&spec, Some(timeout), Some(0)),
+                            Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                        );
+                        prop_assert!(timed_out);
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_env_policy {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn rejects_zero_budget_without_mutating_default_policy(_seed in any::<u8>()) {
+                    if let Some(spec) = echo_spec("ok") {
+                        let mut spawner = StdProcessRunner::new();
+                        let policy = ChildEnvPolicy::network_proxy_and_ca();
+                        let timed_out = matches!(
+                            spawner.spawn_with_env_policy(
+                                &spec,
+                                &policy,
+                                Some(CliTimeoutSecs::const_new::<5>()),
+                                Some(0),
+                            ),
+                            Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                        );
+                        prop_assert!(timed_out);
+                        prop_assert_eq!(spawner.env_policy(), &ChildEnvPolicy::minimal());
+                    }
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn parse_proc_stat_pgid_handles_arbitrary_raw_comm_bytes(
@@ -790,7 +1911,279 @@ mod std_process_runner {
     }
 }
 
+mod std_spawned_process {
+    use proptest::prelude::*;
+
+    use super::super::{
+        CommandArgs, CommandSpec, CommandStdin, ProcessSpawner as _, ProgramName,
+        SpawnedProcess as _, StdProcessRunner,
+    };
+
+    fn sleep_spec() -> Option<CommandSpec> {
+        Some(CommandSpec {
+            program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
+            args: CommandArgs::try_new(vec!["-c".to_owned(), "exec sleep 30".to_owned()]).ok()?,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        })
+    }
+
+    mod spawned_process {
+        use super::*;
+
+        mod try_wait {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_none_while_sleep_is_running(_seed in any::<u8>()) {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = sleep_spec()
+                        && let Ok(mut handle) = spawner.spawn(&spec)
+                    {
+                        prop_assert_eq!(handle.try_wait(), Ok(None));
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                    }
+                }
+            }
+        }
+
+        mod kill {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn terminates_and_is_idempotent(_seed in any::<u8>()) {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = sleep_spec()
+                        && let Ok(mut handle) = spawner.spawn(&spec)
+                    {
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                    }
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn confirms_stop_after_kill(_seed in any::<u8>()) {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = sleep_spec()
+                        && let Ok(mut handle) = spawner.spawn(&spec)
+                    {
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                        prop_assert!(handle.poll_stop_status().is_confirmed());
+                    }
+                }
+            }
+        }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn returns_true_for_os_spawned_child(_seed in any::<u8>()) {
+                    let mut spawner = StdProcessRunner::new();
+                    if let Some(spec) = sleep_spec()
+                        && let Ok(mut handle) = spawner.spawn(&spec)
+                    {
+                        prop_assert!(handle.adopt_orphan_on_drop());
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod threaded_process_handle {
+    use proptest::prelude::*;
+
+    use super::super::{
+        CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner, ProcessSpawner as _,
+        ProgramName, SpawnedProcess as _, ThreadedProcessHandle, ThreadedProcessSpawner,
+    };
+
+    fn spawn_handle(stdout: String) -> Option<ThreadedProcessHandle> {
+        let mut fake = FakeProcessRunner::new();
+        fake.push_stdout(stdout);
+        let mut spawner = ThreadedProcessSpawner::new(fake);
+        let spec = CommandSpec {
+            program: ProgramName::try_new("cli".to_owned()).ok()?,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        spawner.spawn(&spec).ok()
+    }
+
+    mod is_cancelled {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn becomes_true_after_kill(stdout in "[a-z]{1,8}") {
+                if let Some(mut handle) = spawn_handle(stdout) {
+                    prop_assert!(!handle.is_cancelled());
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while handle.kill().is_err() {
+                        prop_assert!(std::time::Instant::now() < deadline);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    prop_assert!(handle.is_cancelled());
+                }
+            }
+        }
+    }
+
+    mod spawned_process {
+        use super::*;
+
+        mod try_wait {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn returns_scripted_stdout_once(stdout in "[a-z]{1,8}") {
+                    if let Some(mut handle) = spawn_handle(stdout.clone()) {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        let mut result = None;
+                        while std::time::Instant::now() < deadline {
+                            match handle.try_wait() {
+                                Ok(Some(out)) => {
+                                    result = Some(out.stdout);
+                                    break;
+                                }
+                                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                                Err(_) => break,
+                            }
+                        }
+                        prop_assert_eq!(result, Some(stdout));
+                        prop_assert!(handle.try_wait().is_err());
+                    }
+                }
+            }
+        }
+
+        mod kill {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn converges_to_ok(stdout in "[a-z]{1,8}") {
+                    if let Some(mut handle) = spawn_handle(stdout) {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.kill().is_err() {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        prop_assert_eq!(handle.kill(), Ok(()));
+                    }
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn reaches_confirmed_after_kill(stdout in "[a-z]{1,8}") {
+                    if let Some(mut handle) = spawn_handle(stdout) {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.kill().is_err() {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        prop_assert!(handle.poll_stop_status().is_confirmed());
+                    }
+                }
+            }
+        }
+
+        mod retain_resource {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn returns_resource_after_worker_stops(val in any::<u8>()) {
+                    if let Some(mut handle) = spawn_handle("ok".to_owned()) {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.kill().is_err() {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        prop_assert!(handle.retain_resource(Box::new(val)).is_some());
+                    }
+                }
+            }
+        }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn returns_true_for_running_threaded_handle(_seed in any::<u8>()) {
+                    if let Some(mut handle) = spawn_handle("ok".to_owned()) {
+                        prop_assert!(handle.adopt_orphan_on_drop());
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while handle.kill().is_err() {
+                            prop_assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod threaded_process_spawner {
+    mod new {
+        use proptest::prelude::*;
+
+        use super::super::super::{FakeProcessRunner, ThreadedProcessSpawner};
+
+        proptest! {
+            #[test]
+            fn wraps_runner_with_empty_recordings(_seed in any::<u8>()) {
+                let spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                prop_assert!(spawner.runner().recorded().is_empty());
+            }
+        }
+    }
+
     mod with_clock {
         use proptest::prelude::*;
         use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
@@ -809,6 +2202,35 @@ mod threaded_process_spawner {
         }
     }
 
+    mod runner {
+        use proptest::prelude::*;
+
+        use super::super::super::{FakeProcessRunner, ThreadedProcessSpawner};
+
+        proptest! {
+            #[test]
+            fn borrows_inner_runner(_seed in any::<u8>()) {
+                let spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                prop_assert!(spawner.runner().recorded().is_empty());
+            }
+        }
+    }
+
+    mod runner_mut {
+        use proptest::prelude::*;
+
+        use super::super::super::{FakeProcessRunner, ThreadedProcessSpawner};
+
+        proptest! {
+            #[test]
+            fn mutates_inner_runner_queue(stdout in "[a-z]{1,8}") {
+                let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                spawner.runner_mut().push_stdout(stdout);
+                prop_assert!(spawner.runner().recorded().is_empty());
+            }
+        }
+    }
+
     mod clock {
         use proptest::prelude::*;
         use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
@@ -823,6 +2245,204 @@ mod threaded_process_spawner {
                 let spawner =
                     ThreadedProcessSpawner::with_clock(FakeProcessRunner::new(), clock);
                 prop_assert_eq!(spawner.clock().now(), MonotonicInstant::from_millis(ms));
+            }
+        }
+    }
+
+    mod process_spawner {
+        use proptest::prelude::*;
+
+        use crate::env_policy::ChildEnvPolicy;
+
+        use super::super::super::{
+            CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner,
+            MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessSpawner as _, ProgramName,
+            SpawnedProcess as _, ThreadedProcessSpawner,
+        };
+
+        fn cli_spec() -> Option<CommandSpec> {
+            Some(CommandSpec {
+                program: ProgramName::try_new("cli".to_owned()).ok()?,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
+
+        mod max_timeout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn delegates_none_for_fake_runner(_seed in any::<u8>()) {
+                    let spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                    prop_assert_eq!(spawner.max_timeout(), None);
+                }
+            }
+        }
+
+        mod spawn {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn spawns_handle_that_stops_cleanly(stdout in "[a-z]{1,8}") {
+                    let mut fake = FakeProcessRunner::new();
+                    fake.push_stdout(stdout);
+                    let mut spawner = ThreadedProcessSpawner::new(fake);
+                    if let Some(spec) = cli_spec() {
+                        let spawned = spawner.spawn(&spec);
+                        prop_assert!(spawned.is_ok());
+                        if let Ok(mut handle) = spawned {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while handle.kill().is_err() {
+                                prop_assert!(std::time::Instant::now() < deadline);
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_timeout {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn spawns_handle_with_timeout(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = cli_spec()
+                    {
+                        let mut fake = FakeProcessRunner::new();
+                        fake.push_stdout("ok");
+                        let mut spawner = ThreadedProcessSpawner::new(fake);
+                        let spawned = spawner.spawn_with_timeout(&spec, timeout);
+                        prop_assert!(spawned.is_ok());
+                        if let Ok(mut handle) = spawned {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while handle.kill().is_err() {
+                                prop_assert!(std::time::Instant::now() < deadline);
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn poll_handle_done(
+            handle: &mut super::super::super::ThreadedProcessHandle,
+        ) -> Result<super::super::super::ProcessOutput, ProcessError> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match handle.try_wait() {
+                    Ok(Some(out)) => return Ok(out),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(ProcessError::IoFailed(
+                                "poll deadline exceeded".to_owned(),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        mod spawn_with_budget {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn times_out_zero_budget(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = cli_spec()
+                    {
+                        let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                        let launched = spawner.spawn_with_budget(&spec, timeout, 0);
+                        prop_assert!(launched.is_ok());
+                        if let Ok(mut handle) = launched {
+                            let timed_out = matches!(
+                                poll_handle_done(&mut handle),
+                                Err(ProcessError::TimedOut { .. })
+                            );
+                            prop_assert!(timed_out);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn times_out_zero_budget(secs in 1u16..=MAX_CLI_TIMEOUT_SECS) {
+                    if let Some(nz) = core::num::NonZeroU16::new(secs)
+                        && let Ok(timeout) = CliTimeoutSecs::try_new(nz)
+                        && let Some(spec) = cli_spec()
+                    {
+                        let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                        let launched = spawner.spawn_with_stop_handle(&spec, Some(timeout), Some(0));
+                        prop_assert!(launched.is_ok());
+                        if let Ok(mut handle) = launched {
+                            let timed_out = matches!(
+                                poll_handle_done(&mut handle),
+                                Err(ProcessError::TimedOut { .. })
+                            );
+                            prop_assert!(timed_out);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod spawn_with_env_policy {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn times_out_zero_budget_with_env_policy(use_proxy in any::<bool>()) {
+                    if let Some(spec) = cli_spec() {
+                        let policy = if use_proxy {
+                            ChildEnvPolicy::network_proxy_and_ca()
+                        } else {
+                            ChildEnvPolicy::minimal()
+                        };
+                        let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                        let launched = spawner.spawn_with_env_policy(
+                            &spec,
+                            &policy,
+                            Some(CliTimeoutSecs::const_new::<5>()),
+                            Some(0),
+                        );
+                        prop_assert!(launched.is_ok());
+                        if let Ok(mut handle) = launched {
+                            let timed_out = matches!(
+                                poll_handle_done(&mut handle),
+                                Err(ProcessError::TimedOut { .. })
+                            );
+                            prop_assert!(timed_out);
+                        }
+                    }
+                }
             }
         }
     }

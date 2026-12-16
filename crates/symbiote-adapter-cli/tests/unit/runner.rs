@@ -352,40 +352,60 @@ mod stdin_delivery_state {
 
     use super::*;
 
-    #[test]
-    fn partitions_closed_states_and_round_trips_wire_values() {
-        assert_eq!(StdinDeliveryState::default(), StdinDeliveryState::NotProvided);
-        assert_eq!(
-            StdinDeliveryState::members(),
-            &[
-                StdinDeliveryState::NotProvided,
-                StdinDeliveryState::Delivered,
-                StdinDeliveryState::ChildExitedEarly,
-            ]
-        );
-        assert!(StdinDeliveryState::NotProvided.is_complete());
-        assert!(!StdinDeliveryState::NotProvided.was_interrupted_by_early_exit());
-        assert!(!StdinDeliveryState::NotProvided.had_payload());
+    mod is_complete {
+        use super::*;
 
-        assert!(StdinDeliveryState::Delivered.is_complete());
-        assert!(!StdinDeliveryState::Delivered.was_interrupted_by_early_exit());
-        assert!(StdinDeliveryState::Delivered.had_payload());
-
-        assert!(!StdinDeliveryState::ChildExitedEarly.is_complete());
-        assert!(StdinDeliveryState::ChildExitedEarly.was_interrupted_by_early_exit());
-        assert!(StdinDeliveryState::ChildExitedEarly.had_payload());
-
-        for (idx, &state) in StdinDeliveryState::members().iter().enumerate() {
-            assert_eq!(state.index(), idx);
-            assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
-            let encoded = serde_json::to_string(&state).ok();
+        #[test]
+        fn returns_true_for_not_provided_and_delivered_and_round_trips_wire_values() {
+            assert_eq!(StdinDeliveryState::default(), StdinDeliveryState::NotProvided);
             assert_eq!(
-                encoded.as_deref().and_then(|s| serde_json::from_str::<StdinDeliveryState>(s).ok()),
-                Some(state)
+                StdinDeliveryState::members(),
+                &[
+                    StdinDeliveryState::NotProvided,
+                    StdinDeliveryState::Delivered,
+                    StdinDeliveryState::ChildExitedEarly,
+                ]
             );
+            assert!(StdinDeliveryState::NotProvided.is_complete());
+            assert!(StdinDeliveryState::Delivered.is_complete());
+            assert!(!StdinDeliveryState::ChildExitedEarly.is_complete());
+
+            for (idx, &state) in StdinDeliveryState::members().iter().enumerate() {
+                assert_eq!(state.index(), idx);
+                assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
+                let encoded = serde_json::to_string(&state).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<StdinDeliveryState>(s).ok()),
+                    Some(state)
+                );
+            }
+            assert!(serde_json::from_str::<StdinDeliveryState>("123").is_err());
+            assert!(schemars::schema_for!(StdinDeliveryState).as_object().is_some());
         }
-        assert!(serde_json::from_str::<StdinDeliveryState>("123").is_err());
-        assert!(schemars::schema_for!(StdinDeliveryState).as_object().is_some());
+    }
+
+    mod was_interrupted_by_early_exit {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_child_exited_early() {
+            assert!(!StdinDeliveryState::NotProvided.was_interrupted_by_early_exit());
+            assert!(!StdinDeliveryState::Delivered.was_interrupted_by_early_exit());
+            assert!(StdinDeliveryState::ChildExitedEarly.was_interrupted_by_early_exit());
+        }
+    }
+
+    mod had_payload {
+        use super::*;
+
+        #[test]
+        fn returns_true_for_delivered_and_child_exited_early() {
+            assert!(!StdinDeliveryState::NotProvided.had_payload());
+            assert!(StdinDeliveryState::Delivered.had_payload());
+            assert!(StdinDeliveryState::ChildExitedEarly.had_payload());
+        }
     }
 }
 
@@ -586,116 +606,228 @@ mod termination_proof_basis {
 
     use super::*;
 
-    #[test]
-    fn classifies_os_group_proofs_and_round_trips_wire_values() {
-        assert_eq!(
-            TerminationProofBasis::members(),
-            &[
-                TerminationProofBasis::CgroupV2Empty,
-                TerminationProofBasis::LeaderAndGroupReaped,
-                TerminationProofBasis::LeaderReapedGroupAbsent,
-                TerminationProofBasis::ThreadedWorkerExited,
-                TerminationProofBasis::OutputReaped,
-            ]
-        );
-        assert!(TerminationProofBasis::CgroupV2Empty.is_os_group_proof());
-        assert!(TerminationProofBasis::CgroupV2Empty.is_full_tree_containment_proof());
-        assert!(TerminationProofBasis::LeaderAndGroupReaped.is_os_group_proof());
-        assert!(!TerminationProofBasis::LeaderAndGroupReaped.is_full_tree_containment_proof());
-        assert!(TerminationProofBasis::LeaderReapedGroupAbsent.is_os_group_proof());
-        assert!(!TerminationProofBasis::LeaderReapedGroupAbsent.is_full_tree_containment_proof());
-        assert!(!TerminationProofBasis::ThreadedWorkerExited.is_os_group_proof());
-        assert!(!TerminationProofBasis::ThreadedWorkerExited.is_full_tree_containment_proof());
-        assert!(!TerminationProofBasis::OutputReaped.is_os_group_proof());
-        assert!(!TerminationProofBasis::OutputReaped.is_full_tree_containment_proof());
+    mod is_os_group_proof {
+        use super::*;
 
-        for (idx, &basis) in TerminationProofBasis::members().iter().enumerate() {
-            assert_eq!(basis.index(), idx);
-            assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
-            let encoded = serde_json::to_string(&basis).ok();
+        #[test]
+        fn classifies_os_group_proofs_and_round_trips_wire_values() {
             assert_eq!(
-                encoded
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<TerminationProofBasis>(s).ok()),
-                Some(basis)
+                TerminationProofBasis::members(),
+                &[
+                    TerminationProofBasis::CgroupV2Empty,
+                    TerminationProofBasis::LeaderAndGroupReaped,
+                    TerminationProofBasis::LeaderReapedGroupAbsent,
+                    TerminationProofBasis::ThreadedWorkerExited,
+                    TerminationProofBasis::OutputReaped,
+                ]
             );
+            assert!(TerminationProofBasis::CgroupV2Empty.is_os_group_proof());
+            assert!(TerminationProofBasis::LeaderAndGroupReaped.is_os_group_proof());
+            assert!(TerminationProofBasis::LeaderReapedGroupAbsent.is_os_group_proof());
+            assert!(!TerminationProofBasis::ThreadedWorkerExited.is_os_group_proof());
+            assert!(!TerminationProofBasis::OutputReaped.is_os_group_proof());
+
+            for (idx, &basis) in TerminationProofBasis::members().iter().enumerate() {
+                assert_eq!(basis.index(), idx);
+                assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+                let encoded = serde_json::to_string(&basis).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<TerminationProofBasis>(s).ok()),
+                    Some(basis)
+                );
+            }
+            assert!(serde_json::from_str::<TerminationProofBasis>("123").is_err());
+            assert!(schemars::schema_for!(TerminationProofBasis).as_object().is_some());
         }
-        assert!(serde_json::from_str::<TerminationProofBasis>("123").is_err());
-        assert!(schemars::schema_for!(TerminationProofBasis).as_object().is_some());
+    }
+
+    mod is_full_tree_containment_proof {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_cgroup_v2_empty() {
+            assert!(TerminationProofBasis::CgroupV2Empty.is_full_tree_containment_proof());
+            assert!(!TerminationProofBasis::LeaderAndGroupReaped.is_full_tree_containment_proof());
+            assert!(
+                !TerminationProofBasis::LeaderReapedGroupAbsent.is_full_tree_containment_proof()
+            );
+            assert!(!TerminationProofBasis::ThreadedWorkerExited.is_full_tree_containment_proof());
+            assert!(!TerminationProofBasis::OutputReaped.is_full_tree_containment_proof());
+        }
     }
 }
 
 mod confirmed_termination {
     use super::*;
 
-    #[test]
-    fn preserves_proof_basis_containment_tier_and_escape_status() {
-        let cgroup = ConfirmedTermination::from_cgroup_v2_reaped();
-        assert_eq!(cgroup.basis(), TerminationProofBasis::CgroupV2Empty);
-        assert!(cgroup.is_os_group_confirmed());
-        assert_eq!(cgroup.containment_tier(), ContainmentTier::FullContainment);
-        assert_eq!(cgroup.escape_status(), SessionEscapeStatus::Contained);
-        assert!(cgroup.guarantees_full_tree_containment());
+    mod basis {
+        use super::*;
 
-        let cgroup_via_group = ConfirmedTermination::from_reaped_group(
-            ContainmentTier::FullContainment,
-            SessionEscapeStatus::Contained,
-        );
-        assert_eq!(cgroup_via_group, cgroup);
+        #[test]
+        fn preserves_proof_basis_across_all_constructors() {
+            assert_eq!(
+                ConfirmedTermination::from_cgroup_v2_reaped().basis(),
+                TerminationProofBasis::CgroupV2Empty
+            );
+            assert_eq!(
+                ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::FullContainment,
+                    SessionEscapeStatus::Contained,
+                ),
+                ConfirmedTermination::from_cgroup_v2_reaped()
+            );
+            assert_eq!(
+                ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+                .basis(),
+                TerminationProofBasis::LeaderAndGroupReaped
+            );
+            assert_eq!(
+                ConfirmedTermination::from_reaped_group_absent(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+                .basis(),
+                TerminationProofBasis::LeaderReapedGroupAbsent
+            );
+            assert_eq!(
+                ConfirmedTermination::from_threaded_worker_exit().basis(),
+                TerminationProofBasis::ThreadedWorkerExited
+            );
+            assert_eq!(
+                ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly).basis(),
+                TerminationProofBasis::OutputReaped
+            );
+        }
+    }
 
-        let group = ConfirmedTermination::from_reaped_group(
-            ContainmentTier::ProcessGroupOnly,
-            SessionEscapeStatus::UnverifiedProcessGroupOnly,
-        );
-        assert_eq!(group.basis(), TerminationProofBasis::LeaderAndGroupReaped);
-        assert!(group.is_os_group_confirmed());
-        assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert_eq!(group.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
-        assert!(!group.guarantees_full_tree_containment());
+    mod containment_tier {
+        use super::*;
 
-        // ProcessGroupOnly can never claim Contained; it fails closed.
-        let clamped = ConfirmedTermination::from_reaped_group(
-            ContainmentTier::ProcessGroupOnly,
-            SessionEscapeStatus::Contained,
-        );
-        assert_eq!(clamped, group);
+        #[test]
+        fn enforces_fail_closed_containment_tier() {
+            let cgroup = ConfirmedTermination::from_cgroup_v2_reaped();
+            assert_eq!(cgroup.containment_tier(), ContainmentTier::FullContainment);
+            let group = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::Contained,
+            );
+            assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            let escaped = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::FullContainment,
+                SessionEscapeStatus::EscapeDetected,
+            );
+            assert_eq!(escaped.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            let absent = ConfirmedTermination::from_reaped_group_absent(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
+            assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(
+                ConfirmedTermination::from_threaded_worker_exit().containment_tier(),
+                ContainmentTier::ProcessGroupOnly
+            );
+            assert_eq!(
+                ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment)
+                    .containment_tier(),
+                ContainmentTier::FullContainment
+            );
+        }
+    }
 
-        let escaped = ConfirmedTermination::from_reaped_group(
-            ContainmentTier::ProcessGroupOnly,
-            SessionEscapeStatus::EscapeDetected,
-        );
-        assert_eq!(escaped.basis(), TerminationProofBasis::LeaderAndGroupReaped);
-        assert_eq!(escaped.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert_eq!(escaped.escape_status(), SessionEscapeStatus::EscapeDetected);
-        assert!(!escaped.guarantees_full_tree_containment());
+    mod escape_status {
+        use super::*;
 
-        let absent = ConfirmedTermination::from_reaped_group_absent(
-            ContainmentTier::ProcessGroupOnly,
-            SessionEscapeStatus::UnverifiedProcessGroupOnly,
-        );
-        assert_eq!(absent.basis(), TerminationProofBasis::LeaderReapedGroupAbsent);
-        assert!(absent.is_os_group_confirmed());
-        assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert_eq!(absent.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+        #[test]
+        fn forbids_contained_under_process_group_only() {
+            assert_eq!(
+                ConfirmedTermination::from_cgroup_v2_reaped().escape_status(),
+                SessionEscapeStatus::Contained
+            );
+            assert_eq!(
+                ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::Contained,
+                )
+                .escape_status(),
+                SessionEscapeStatus::UnverifiedProcessGroupOnly
+            );
+            assert_eq!(
+                ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::EscapeDetected,
+                )
+                .escape_status(),
+                SessionEscapeStatus::EscapeDetected
+            );
+            assert_eq!(
+                ConfirmedTermination::from_threaded_worker_exit().escape_status(),
+                SessionEscapeStatus::UnverifiedProcessGroupOnly
+            );
+            assert_eq!(
+                ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment)
+                    .escape_status(),
+                SessionEscapeStatus::Contained
+            );
+        }
+    }
 
-        let threaded = ConfirmedTermination::from_threaded_worker_exit();
-        assert_eq!(threaded.basis(), TerminationProofBasis::ThreadedWorkerExited);
-        assert!(!threaded.is_os_group_confirmed());
-        assert_eq!(threaded.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert_eq!(threaded.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+    mod is_os_group_confirmed {
+        use super::*;
 
-        let output_pg = ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly);
-        assert_eq!(output_pg.basis(), TerminationProofBasis::OutputReaped);
-        assert!(!output_pg.is_os_group_confirmed());
-        assert_eq!(output_pg.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert_eq!(output_pg.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+        #[test]
+        fn distinguishes_os_group_proofs_from_threaded_and_output_proofs() {
+            assert!(ConfirmedTermination::from_cgroup_v2_reaped().is_os_group_confirmed());
+            assert!(
+                ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+                .is_os_group_confirmed()
+            );
+            assert!(
+                ConfirmedTermination::from_reaped_group_absent(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+                .is_os_group_confirmed()
+            );
+            assert!(!ConfirmedTermination::from_threaded_worker_exit().is_os_group_confirmed());
+            assert!(
+                !ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
+                    .is_os_group_confirmed()
+            );
+        }
+    }
 
-        let output_full =
-            ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment);
-        assert_eq!(output_full.basis(), TerminationProofBasis::OutputReaped);
-        assert!(!output_full.is_os_group_confirmed());
-        assert_eq!(output_full.containment_tier(), ContainmentTier::FullContainment);
-        assert_eq!(output_full.escape_status(), SessionEscapeStatus::Contained);
+    mod guarantees_full_tree_containment {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_full_containment_witnesses() {
+            assert!(
+                ConfirmedTermination::from_cgroup_v2_reaped().guarantees_full_tree_containment()
+            );
+            assert!(
+                !ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                )
+                .guarantees_full_tree_containment()
+            );
+            assert!(
+                !ConfirmedTermination::from_threaded_worker_exit()
+                    .guarantees_full_tree_containment()
+            );
+            assert!(
+                ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment)
+                    .guarantees_full_tree_containment()
+            );
+        }
     }
 }
 
@@ -745,51 +877,79 @@ mod process_output {
 mod process_stop_status {
     use super::*;
 
-    #[test]
-    fn exposes_confirmed_witness_and_optional_output_across_all_variants() {
-        let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "");
-        let with_out = ProcessStopStatus::confirmed_with_output(out.clone());
-        assert!(with_out.is_confirmed());
-        assert_eq!(
-            with_out.termination().map(ConfirmedTermination::basis),
-            Some(TerminationProofBasis::OutputReaped)
-        );
-        assert_eq!(
-            with_out.termination().map(ConfirmedTermination::containment_tier),
-            Some(ContainmentTier::ProcessGroupOnly)
-        );
-        assert_eq!(with_out.into_output(), Some(out));
+    mod is_confirmed {
+        use super::*;
 
-        let full_out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")
-            .with_containment_tier(ContainmentTier::FullContainment);
-        let with_full = ProcessStopStatus::confirmed_with_output(full_out);
-        assert_eq!(
-            with_full.termination().map(ConfirmedTermination::containment_tier),
-            Some(ContainmentTier::FullContainment)
-        );
-        assert_eq!(
-            with_full.termination().map(ConfirmedTermination::escape_status),
-            Some(SessionEscapeStatus::Contained)
-        );
+        #[test]
+        fn returns_true_only_for_confirmed_variants() {
+            let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "");
+            assert!(ProcessStopStatus::confirmed_with_output(out).is_confirmed());
+            let witness = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
+            assert!(ProcessStopStatus::ConfirmedStopped(witness).is_confirmed());
+            assert!(!ProcessStopStatus::StillRunning.is_confirmed());
+            assert!(!ProcessStopStatus::Inconclusive.is_confirmed());
+        }
+    }
 
-        let witness = ConfirmedTermination::from_reaped_group(
-            ContainmentTier::ProcessGroupOnly,
-            SessionEscapeStatus::UnverifiedProcessGroupOnly,
-        );
-        let stopped = ProcessStopStatus::ConfirmedStopped(witness);
-        assert!(stopped.is_confirmed());
-        assert_eq!(stopped.termination(), Some(witness));
-        assert_eq!(stopped.into_output(), None);
+    mod termination {
+        use super::*;
 
-        let running = ProcessStopStatus::StillRunning;
-        assert!(!running.is_confirmed());
-        assert_eq!(running.termination(), None);
-        assert_eq!(running.into_output(), None);
+        #[test]
+        fn returns_witness_only_for_confirmed_variants() {
+            let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "");
+            let with_out = ProcessStopStatus::confirmed_with_output(out);
+            assert_eq!(
+                with_out.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::OutputReaped)
+            );
+            assert_eq!(
+                with_out.termination().map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::ProcessGroupOnly)
+            );
 
-        let inconclusive = ProcessStopStatus::Inconclusive;
-        assert!(!inconclusive.is_confirmed());
-        assert_eq!(inconclusive.termination(), None);
-        assert_eq!(inconclusive.into_output(), None);
+            let full_out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")
+                .with_containment_tier(ContainmentTier::FullContainment);
+            let with_full = ProcessStopStatus::confirmed_with_output(full_out);
+            assert_eq!(
+                with_full.termination().map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::FullContainment)
+            );
+            assert_eq!(
+                with_full.termination().map(ConfirmedTermination::escape_status),
+                Some(SessionEscapeStatus::Contained)
+            );
+
+            let witness = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
+            assert_eq!(ProcessStopStatus::ConfirmedStopped(witness).termination(), Some(witness));
+            assert_eq!(ProcessStopStatus::StillRunning.termination(), None);
+            assert_eq!(ProcessStopStatus::Inconclusive.termination(), None);
+        }
+    }
+
+    mod into_output {
+        use super::*;
+
+        #[test]
+        fn returns_captured_output_only_for_confirmed_with_output() {
+            let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "");
+            assert_eq!(
+                ProcessStopStatus::confirmed_with_output(out.clone()).into_output(),
+                Some(out)
+            );
+            let witness = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
+            assert_eq!(ProcessStopStatus::ConfirmedStopped(witness).into_output(), None);
+            assert_eq!(ProcessStopStatus::StillRunning.into_output(), None);
+            assert_eq!(ProcessStopStatus::Inconclusive.into_output(), None);
+        }
     }
 }
 
@@ -880,18 +1040,33 @@ mod group_kill_outcome {
 
     use super::*;
 
-    #[test]
-    fn predicates_partition_closed_set_and_round_trip_wire_names() {
-        assert_eq!(GroupKillOutcome::COUNT, 3);
-        for (idx, &outcome) in GroupKillOutcome::members().iter().enumerate() {
-            assert_ne!(outcome.requires_direct_child_kill(), outcome.requires_zombie_probe());
-            assert_eq!(outcome.index(), idx);
-            assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+    mod requires_direct_child_kill {
+        use super::*;
+
+        #[test]
+        fn returns_true_for_signaled_and_no_such_process_group() {
+            assert_eq!(GroupKillOutcome::COUNT, 3);
+            for (idx, &outcome) in GroupKillOutcome::members().iter().enumerate() {
+                assert_ne!(outcome.requires_direct_child_kill(), outcome.requires_zombie_probe());
+                assert_eq!(outcome.index(), idx);
+                assert_eq!(GroupKillOutcome::parse(outcome.as_str()), Ok(outcome));
+            }
+            assert!(GroupKillOutcome::Signaled.requires_direct_child_kill());
+            assert!(GroupKillOutcome::NoSuchProcessGroup.requires_direct_child_kill());
+            assert!(!GroupKillOutcome::PermissionDenied.requires_direct_child_kill());
+            assert!(serde_json::from_str::<GroupKillOutcome>("123").is_err());
         }
-        assert!(GroupKillOutcome::Signaled.requires_direct_child_kill());
-        assert!(GroupKillOutcome::NoSuchProcessGroup.requires_direct_child_kill());
-        assert!(GroupKillOutcome::PermissionDenied.requires_zombie_probe());
-        assert!(serde_json::from_str::<GroupKillOutcome>("123").is_err());
+    }
+
+    mod requires_zombie_probe {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_permission_denied() {
+            assert!(!GroupKillOutcome::Signaled.requires_zombie_probe());
+            assert!(!GroupKillOutcome::NoSuchProcessGroup.requires_zombie_probe());
+            assert!(GroupKillOutcome::PermissionDenied.requires_zombie_probe());
+        }
     }
 }
 
@@ -900,116 +1075,213 @@ mod group_probe_status {
 
     use super::*;
 
-    #[test]
-    fn predicates_separate_confirmed_and_restricted_states() {
-        assert_eq!(GroupProbeStatus::COUNT, 3);
-        for (idx, &status) in GroupProbeStatus::members().iter().enumerate() {
-            assert!(
-                !(status.confirms_no_live_members() && status.requires_post_reap_absence_probe())
-            );
-            assert_eq!(status.index(), idx);
-            assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+    mod confirms_no_live_members {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_no_live_members() {
+            assert_eq!(GroupProbeStatus::COUNT, 3);
+            for (idx, &status) in GroupProbeStatus::members().iter().enumerate() {
+                assert!(
+                    !(status.confirms_no_live_members()
+                        && status.requires_post_reap_absence_probe())
+                );
+                assert_eq!(status.index(), idx);
+                assert_eq!(GroupProbeStatus::parse(status.as_str()), Ok(status));
+            }
+            assert!(GroupProbeStatus::NoLiveMembers.confirms_no_live_members());
+            assert!(!GroupProbeStatus::LiveMembersRemain.confirms_no_live_members());
+            assert!(!GroupProbeStatus::RestrictedVisibility.confirms_no_live_members());
+            assert!(serde_json::from_str::<GroupProbeStatus>("123").is_err());
         }
-        assert!(GroupProbeStatus::NoLiveMembers.confirms_no_live_members());
-        assert!(!GroupProbeStatus::LiveMembersRemain.confirms_no_live_members());
-        assert!(GroupProbeStatus::RestrictedVisibility.requires_post_reap_absence_probe());
-        assert!(serde_json::from_str::<GroupProbeStatus>("123").is_err());
+    }
+
+    mod requires_post_reap_absence_probe {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_restricted_visibility() {
+            assert!(!GroupProbeStatus::NoLiveMembers.requires_post_reap_absence_probe());
+            assert!(!GroupProbeStatus::LiveMembersRemain.requires_post_reap_absence_probe());
+            assert!(GroupProbeStatus::RestrictedVisibility.requires_post_reap_absence_probe());
+        }
     }
 }
 
 mod child_stdin_stream {
     use super::*;
 
-    #[test]
-    fn constructs_from_writer_ready_and_pending_states_with_debug() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
-        let pending = ChildStdinStream::pending(rx);
-        assert!(format!("{pending:?}").contains("Pending"));
-        drop(tx);
+    mod from_writer {
+        use super::*;
 
-        let ready_ok = ChildStdinStream::ready(Ok(()));
-        assert!(format!("{ready_ok:?}").contains("Ready(Ok)"));
+        #[test]
+        fn spawns_background_writer_for_payload() {
+            let writer_stream = ChildStdinStream::from_writer(std::io::sink(), b"abc".to_vec());
+            assert!(writer_stream.is_ok());
+        }
+    }
 
-        let ready_err = ChildStdinStream::ready(Err(std::io::Error::other("boom")));
-        assert!(format!("{ready_err:?}").contains("Ready(Err)"));
+    mod ready {
+        use super::*;
 
-        let writer_stream = ChildStdinStream::from_writer(std::io::sink(), b"abc".to_vec());
-        assert!(writer_stream.is_ok());
+        #[test]
+        fn constructs_ready_ok_and_err_states() {
+            let ready_ok = ChildStdinStream::ready(Ok(()));
+            assert!(format!("{ready_ok:?}").contains("Ready(Ok)"));
+
+            let ready_err = ChildStdinStream::ready(Err(std::io::Error::other("boom")));
+            assert!(format!("{ready_err:?}").contains("Ready(Err)"));
+        }
+    }
+
+    mod pending {
+        use super::*;
+
+        #[test]
+        fn constructs_pending_receiver_stream() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+            let pending = ChildStdinStream::pending(rx);
+            assert!(format!("{pending:?}").contains("Pending"));
+            drop(tx);
+        }
     }
 }
 
 mod child_output_sender {
     use super::*;
 
-    #[test]
-    fn sends_bytes_finish_and_fail_to_paired_stream() {
-        let (tx, stream) = ChildOutputStream::paired();
-        assert!(tx.send_bytes(b"hello".to_vec()));
-        tx.finish();
-        let mut slot = stream.into_slot();
-        assert_eq!(slot.poll("stdout"), Ok(true));
-        assert_eq!(slot.take_bytes(), b"hello");
+    mod send_bytes {
+        use super::*;
 
-        let (err_tx, err_stream) = ChildOutputStream::paired();
-        err_tx.fail(std::io::Error::other("stream failed"));
-        let mut err_slot = err_stream.into_slot();
-        assert!(matches!(
-            err_slot.poll("stderr"),
-            Err(ProcessError::IoFailed(ref detail)) if detail.contains("stream failed")
-        ));
+        #[test]
+        fn returns_true_while_open_and_false_after_receiver_drop() {
+            let (tx, stream) = ChildOutputStream::paired();
+            assert!(tx.send_bytes(b"hello".to_vec()));
+            tx.finish();
+            let mut slot = stream.into_slot();
+            assert_eq!(slot.poll("stdout"), Ok(true));
+            assert_eq!(slot.take_bytes(), b"hello");
 
-        let (dropped_tx, dropped_stream) = ChildOutputStream::paired();
-        drop(dropped_stream);
-        assert!(!dropped_tx.send_bytes(b"closed".to_vec()));
+            let (dropped_tx, dropped_stream) = ChildOutputStream::paired();
+            drop(dropped_stream);
+            assert!(!dropped_tx.send_bytes(b"closed".to_vec()));
+        }
+    }
+
+    mod finish {
+        use super::*;
+
+        #[test]
+        fn closes_paired_stream_cleanly_with_eof() {
+            let (tx, stream) = ChildOutputStream::paired();
+            tx.finish();
+            let mut slot = stream.into_slot();
+            assert_eq!(slot.poll("stdout"), Ok(true));
+            assert_eq!(slot.take_bytes(), Vec::<u8>::new());
+        }
+    }
+
+    mod fail {
+        use super::*;
+
+        #[test]
+        fn delivers_io_error_to_paired_stream() {
+            let (err_tx, err_stream) = ChildOutputStream::paired();
+            err_tx.fail(std::io::Error::other("stream failed"));
+            let mut err_slot = err_stream.into_slot();
+            assert!(matches!(
+                err_slot.poll("stderr"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("stream failed")
+            ));
+        }
     }
 }
 
 mod child_output_stream {
     use super::*;
 
-    #[test]
-    fn constructs_ready_error_and_reader_streams_with_debug() {
-        let ready = ChildOutputStream::ready(b"ok".to_vec());
-        assert!(format!("{ready:?}").contains("buffered_bytes: 2"));
+    mod from_reader {
+        use super::*;
 
-        let err = ChildOutputStream::ready_error("read boom");
-        assert!(format!("{err:?}").contains("has_error: true"));
+        #[test]
+        fn reads_bounded_cursor_stream() {
+            let reader = ChildOutputStream::from_reader(std::io::Cursor::new(b"cursor".to_vec()));
+            assert!(reader.is_ok());
+            if let Ok(stream) = reader {
+                let mut slot = stream.into_slot();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while slot.poll("stdout") == Ok(false) {
+                    assert!(Instant::now() < deadline, "timed out reading cursor stream");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(slot.take_bytes(), b"cursor");
+            }
+        }
+    }
 
-        let reader = ChildOutputStream::from_reader(std::io::Cursor::new(b"cursor".to_vec()));
-        assert!(reader.is_ok());
+    mod ready {
+        use super::*;
 
-        // Exact MAX_PROCESS_OUTPUT_BYTES succeeds on both ready and paired streams.
-        let exact_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES]);
-        assert!(format!("{exact_ready:?}").contains("has_error: false"));
-        let mut exact_ready_slot = exact_ready.into_slot();
-        assert_eq!(exact_ready_slot.poll("stdout"), Ok(true));
-        assert_eq!(exact_ready_slot.take_bytes().len(), MAX_PROCESS_OUTPUT_BYTES);
+        #[test]
+        fn buffers_within_limit_and_fails_closed_above_limit() {
+            let ready = ChildOutputStream::ready(b"ok".to_vec());
+            assert!(format!("{ready:?}").contains("buffered_bytes: 2"));
 
-        // Oversized ready stream fails closed without retaining oversized bytes.
-        let over_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1]);
-        assert!(format!("{over_ready:?}").contains("has_error: true"));
-        assert!(format!("{over_ready:?}").contains("buffered_bytes: 0"));
-        let mut over_ready_slot = over_ready.into_slot();
-        assert!(matches!(
-            over_ready_slot.poll("stdout"),
-            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
-        ));
+            // Exact MAX_PROCESS_OUTPUT_BYTES succeeds.
+            let exact_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES]);
+            assert!(format!("{exact_ready:?}").contains("has_error: false"));
+            let mut exact_ready_slot = exact_ready.into_slot();
+            assert_eq!(exact_ready_slot.poll("stdout"), Ok(true));
+            assert_eq!(exact_ready_slot.take_bytes().len(), MAX_PROCESS_OUTPUT_BYTES);
 
-        // Paired sender exceeding MAX_PROCESS_OUTPUT_BYTES across chunks fails closed,
-        // closes the receiver, and latches the error on repeated polls.
-        let (tx, paired) = ChildOutputStream::paired();
-        assert!(tx.send_bytes(vec![b'b'; MAX_PROCESS_OUTPUT_BYTES]));
-        assert!(tx.send_bytes(vec![b'c']));
-        let mut paired_slot = paired.into_slot();
-        assert!(matches!(
-            paired_slot.poll("stderr"),
-            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
-        ));
-        assert!(!tx.send_bytes(vec![b'd']));
-        assert!(matches!(
-            paired_slot.poll("stderr"),
-            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
-        ));
+            // Oversized ready stream fails closed without retaining oversized bytes.
+            let over_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1]);
+            assert!(format!("{over_ready:?}").contains("has_error: true"));
+            assert!(format!("{over_ready:?}").contains("buffered_bytes: 0"));
+            let mut over_ready_slot = over_ready.into_slot();
+            assert!(matches!(
+                over_ready_slot.poll("stdout"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+            ));
+        }
+    }
+
+    mod ready_error {
+        use super::*;
+
+        #[test]
+        fn marks_stream_as_failed_with_detail() {
+            let err = ChildOutputStream::ready_error("read boom");
+            assert!(format!("{err:?}").contains("has_error: true"));
+            let mut slot = err.into_slot();
+            assert!(matches!(
+                slot.poll("stderr"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("read boom")
+            ));
+        }
+    }
+
+    mod paired {
+        use super::*;
+
+        #[test]
+        fn enforces_max_output_bytes_across_paired_chunks() {
+            // Paired sender exceeding MAX_PROCESS_OUTPUT_BYTES across chunks fails closed,
+            // closes the receiver, and latches the error on repeated polls.
+            let (tx, paired) = ChildOutputStream::paired();
+            assert!(tx.send_bytes(vec![b'b'; MAX_PROCESS_OUTPUT_BYTES]));
+            assert!(tx.send_bytes(vec![b'c']));
+            let mut paired_slot = paired.into_slot();
+            assert!(matches!(
+                paired_slot.poll("stderr"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+            ));
+            assert!(!tx.send_bytes(vec![b'd']));
+            assert!(matches!(
+                paired_slot.poll("stderr"),
+                Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+            ));
+        }
     }
 
     #[test]
@@ -1165,6 +1437,135 @@ mod os_process_control {
             _child: &mut Self::Child,
         ) -> std::io::Result<Option<ChildOutputStream>> {
             Ok(None)
+        }
+    }
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn constructs_default_os_process_control_without_cgroup_root() {
+            let control = OsProcessControl::new();
+            assert_eq!(control, OsProcessControl::new());
+            assert_eq!(control.cgroup_v2_root(), None);
+        }
+    }
+
+    mod with_cgroup_v2_root {
+        use super::*;
+
+        #[test]
+        fn configures_explicit_cgroup_v2_root() {
+            if let Ok(root) = crate::cgroup::CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test") {
+                let with_root = OsProcessControl::with_cgroup_v2_root(root.clone());
+                assert_eq!(with_root.cgroup_v2_root(), Some(&root));
+            }
+        }
+    }
+
+    mod cgroup_v2_root {
+        use super::*;
+
+        #[test]
+        fn returns_none_by_default_and_some_when_configured() {
+            assert_eq!(OsProcessControl::new().cgroup_v2_root(), None);
+            if let Ok(root) = crate::cgroup::CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test") {
+                let with_root = OsProcessControl::with_cgroup_v2_root(root.clone());
+                assert_eq!(with_root.cgroup_v2_root(), Some(&root));
+            }
+        }
+    }
+
+    mod process_control_port {
+        use super::*;
+
+        mod containment_tier {
+            use super::*;
+
+            #[test]
+            fn reports_process_group_only_without_active_linux_cgroup() {
+                assert_eq!(
+                    OsProcessControl::new().containment_tier(),
+                    ContainmentTier::ProcessGroupOnly
+                );
+                if let Ok(root) =
+                    crate::cgroup::CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test")
+                {
+                    let with_root = OsProcessControl::with_cgroup_v2_root(root);
+                    assert_eq!(with_root.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
+            }
+        }
+
+        mod spawn_child {
+            use super::*;
+
+            #[test]
+            fn spawns_os_managed_child_and_reaps_cleanly() {
+                let mut control = OsProcessControl::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+                    assert!(format!("{child:?}").contains("OsManagedChild"));
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    Ok::<(), std::io::Error>(())
+                });
+                assert!(matches!(checked, Some(Ok(()))));
+            }
+        }
+
+        mod start_stdin {
+            use super::*;
+
+            #[test]
+            fn returns_none_for_empty_stdin_idempotently() {
+                let mut control = OsProcessControl::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+                    assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
+                    assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    Ok::<(), std::io::Error>(())
+                });
+                assert!(matches!(checked, Some(Ok(()))));
+            }
+        }
+
+        mod start_stdout {
+            use super::*;
+
+            #[test]
+            fn takes_stdout_pipe_once_idempotently() {
+                let mut control = OsProcessControl::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+                    assert!(control.start_stdout(&mut child)?.is_some());
+                    assert!(control.start_stdout(&mut child)?.is_none());
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    Ok::<(), std::io::Error>(())
+                });
+                assert!(matches!(checked, Some(Ok(()))));
+            }
+        }
+
+        mod start_stderr {
+            use super::*;
+
+            #[test]
+            fn takes_stderr_pipe_once_idempotently() {
+                let mut control = OsProcessControl::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+                    assert!(control.start_stderr(&mut child)?.is_some());
+                    assert!(control.start_stderr(&mut child)?.is_none());
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    Ok::<(), std::io::Error>(())
+                });
+                assert!(matches!(checked, Some(Ok(()))));
+            }
         }
     }
 
@@ -1386,6 +1787,174 @@ mod os_process_control {
             Some(MAX_POSIX_PID)
         );
         assert_eq!(PosixPid::MAX.as_u32(), MAX_POSIX_PID);
+    }
+}
+
+mod os_managed_child {
+    use super::*;
+
+    fn spawn_sleep_child() -> Option<crate::runner::OsManagedChild> {
+        let mut control = OsProcessControl::new();
+        let spec = sample_spec("/bin/sh", &["-c", "exec sleep 30"], "")?;
+        control.spawn_child(&spec, &ChildEnvPolicy::minimal()).ok()
+    }
+
+    mod managed_child_port {
+        use super::*;
+
+        mod poll_leader_state {
+            use super::*;
+
+            #[test]
+            fn observes_running_while_active_and_reaps_cleanly() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
+                }
+            }
+        }
+
+        mod try_wait_exit {
+            use super::*;
+
+            #[test]
+            fn returns_none_while_running_and_exit_after_kill() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(child.try_wait_exit().ok(), Some(None));
+                    drop(child.kill_direct_child());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut exited = None;
+                    while Instant::now() < deadline {
+                        if let Ok(Some(exit)) = child.try_wait_exit() {
+                            exited = Some(exit);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(exited.is_some());
+                }
+            }
+        }
+
+        mod kill_process_group {
+            use super::*;
+
+            #[test]
+            fn signals_active_process_group() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    let outcome = child.kill_process_group();
+                    assert!(outcome.is_ok());
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                }
+            }
+        }
+
+        mod kill_direct_child {
+            use super::*;
+
+            #[test]
+            fn kills_direct_child_without_error() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert!(child.kill_direct_child().is_ok());
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                }
+            }
+        }
+
+        mod probe_group_has_only_zombies {
+            use super::*;
+
+            #[test]
+            fn probes_running_group_without_claiming_only_zombies() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                }
+            }
+        }
+
+        mod probe_group_stopped {
+            use super::*;
+
+            #[test]
+            fn observes_live_members_then_no_live_members_after_reap() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(
+                        child.probe_group_stopped().ok(),
+                        Some(GroupProbeStatus::LiveMembersRemain)
+                    );
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    assert_eq!(
+                        child.probe_group_stopped().ok(),
+                        Some(GroupProbeStatus::NoLiveMembers)
+                    );
+                }
+            }
+        }
+
+        mod probe_reaped_group_absent {
+            use super::*;
+
+            #[test]
+            fn reports_present_while_running_and_absent_after_reap() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(child.probe_reaped_group_absent().ok(), Some(false));
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
+                }
+            }
+        }
+
+        mod containment_tier {
+            use super::*;
+
+            #[test]
+            fn reports_process_group_only_without_cgroup_leaf() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    assert_eq!(child.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                }
+            }
+        }
+
+        mod finalize_containment {
+            use super::*;
+
+            #[test]
+            fn succeeds_for_process_group_only_child() {
+                let child = spawn_sleep_child();
+                assert!(child.is_some());
+                if let Some(mut child) = child {
+                    let clock = ManualClock::new();
+                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    assert!(child.finalize_containment().is_ok());
+                }
+            }
+        }
     }
 }
 
@@ -1652,17 +2221,65 @@ mod std_process_runner {
             let runner = StdProcessRunner::new();
             assert_eq!(runner, StdProcessRunner::new());
             assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+            assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+        }
+    }
 
-            let custom = runner.with_timeout(CliTimeoutSecs::const_new::<15>());
-            assert_eq!(custom.timeout(), CliTimeoutSecs::const_new::<15>());
+    mod with_clock {
+        use super::*;
 
-            let manual = StdProcessRunner::with_clock_and_timeout(
+        #[test]
+        fn wires_custom_clock_with_default_timeout() {
+            let runner = StdProcessRunner::with_clock(ManualClock::new());
+            assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+            assert_eq!(runner.clock().now(), MonotonicInstant::ZERO);
+        }
+    }
+
+    mod with_clock_and_timeout {
+        use super::*;
+
+        #[test]
+        fn wires_custom_clock_and_explicit_timeout() {
+            let runner = StdProcessRunner::with_clock_and_timeout(
                 ManualClock::new(),
                 CliTimeoutSecs::const_new::<5>(),
             );
-            assert_eq!(manual.timeout(), CliTimeoutSecs::const_new::<5>());
-            assert_eq!(manual.clock().now(), MonotonicInstant::ZERO);
-            assert_eq!(manual.env_policy(), &ChildEnvPolicy::minimal());
+            assert_eq!(runner.timeout(), CliTimeoutSecs::const_new::<5>());
+            assert_eq!(runner.clock().now(), MonotonicInstant::ZERO);
+            assert_eq!(runner.env_policy(), &ChildEnvPolicy::minimal());
+        }
+    }
+
+    mod with_timeout {
+        use super::*;
+
+        #[test]
+        fn overrides_default_timeout() {
+            let custom = StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<15>());
+            assert_eq!(custom.timeout(), CliTimeoutSecs::const_new::<15>());
+        }
+    }
+
+    mod timeout {
+        use super::*;
+
+        #[test]
+        fn returns_configured_timeout() {
+            let runner = StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<11>());
+            assert_eq!(runner.timeout(), CliTimeoutSecs::const_new::<11>());
+        }
+    }
+
+    mod clock {
+        use super::*;
+
+        #[test]
+        fn borrows_configured_clock() {
+            let clock = ManualClock::new();
+            let _ = clock.advance_millis(99);
+            let runner = StdProcessRunner::with_clock(clock);
+            assert_eq!(runner.clock().now(), MonotonicInstant::from_millis(99));
         }
     }
 
@@ -2172,12 +2789,259 @@ mod std_process_runner {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod max_timeout {
+            use super::*;
+
+            #[test]
+            fn returns_configured_runner_timeout() {
+                let runner =
+                    StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<12>());
+                assert_eq!(
+                    ProcessRunner::max_timeout(&runner),
+                    Some(CliTimeoutSecs::const_new::<12>())
+                );
+            }
+        }
+
+        mod run_with_timeout {
+            use super::*;
+
+            #[test]
+            fn runs_command_under_explicit_timeout() {
+                let mut runner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let out = runner.run_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
+                    assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod run_with_budget {
+            use super::*;
+
+            #[test]
+            fn fails_closed_on_zero_budget_and_succeeds_within_budget() {
+                let mut runner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    assert!(matches!(
+                        runner.run_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 0),
+                        Err(ProcessError::TimedOut { .. })
+                    ));
+                    let out =
+                        runner.run_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 5_000);
+                    assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod run_cancellable {
+            use std::sync::atomic::AtomicBool;
+
+            use super::*;
+
+            #[test]
+            fn skips_spawn_when_already_cancelled() {
+                let mut runner = StdProcessRunner::new();
+                let cancelled = AtomicBool::new(true);
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    assert_eq!(runner.run_cancellable(&spec, &cancelled), Ok(None));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod run_cancellable_with_timeout {
+            use std::sync::atomic::AtomicBool;
+
+            use super::*;
+
+            #[test]
+            fn runs_command_when_not_cancelled() {
+                let mut runner = StdProcessRunner::new();
+                let cancelled = AtomicBool::new(false);
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let out = runner.run_cancellable_with_timeout(
+                        &spec,
+                        CliTimeoutSecs::const_new::<5>(),
+                        &cancelled,
+                    );
+                    assert!(
+                        out.as_ref()
+                            .is_ok_and(|opt| opt.as_ref().is_some_and(|o| o.stdout == "ok"))
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod run_cancellable_with_budget {
+            use std::sync::atomic::AtomicBool;
+
+            use super::*;
+
+            #[test]
+            fn skips_spawn_when_cancelled_and_enforces_zero_budget() {
+                let mut runner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    assert_eq!(
+                        runner.run_cancellable_with_budget(
+                            &spec,
+                            CliTimeoutSecs::const_new::<5>(),
+                            5_000,
+                            &AtomicBool::new(true),
+                        ),
+                        Ok(None)
+                    );
+                    assert!(matches!(
+                        runner.run_cancellable_with_budget(
+                            &spec,
+                            CliTimeoutSecs::const_new::<5>(),
+                            0,
+                            &AtomicBool::new(false),
+                        ),
+                        Err(ProcessError::TimedOut { .. })
+                    ));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod run_with_stop_handle {
+            use super::*;
+
+            #[test]
+            fn runs_command_and_returns_output_on_success() {
+                let mut runner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let out = runner.run_with_stop_handle(
+                        &spec,
+                        Some(CliTimeoutSecs::const_new::<5>()),
+                        Some(5_000),
+                        None,
+                    );
+                    assert!(
+                        out.as_ref()
+                            .is_ok_and(|opt| opt.as_ref().is_some_and(|o| o.stdout == "ok"))
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 
     mod process_spawner {
         use crate::runner::ManagedLifecycle;
 
         use super::*;
+
+        mod max_timeout {
+            use super::*;
+
+            #[test]
+            fn returns_configured_spawner_timeout() {
+                let spawner =
+                    StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<14>());
+                assert_eq!(
+                    ProcessSpawner::max_timeout(&spawner),
+                    Some(CliTimeoutSecs::const_new::<14>())
+                );
+            }
+        }
+
+        mod spawn {
+            use super::*;
+
+            #[test]
+            fn spawns_non_blocking_handle_that_completes() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_timeout {
+            use super::*;
+
+            #[test]
+            fn spawns_handle_under_explicit_timeout() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let launched =
+                        spawner.spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_budget {
+            use super::*;
+
+            #[test]
+            fn rejects_zero_budget_and_spawns_within_budget() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    assert!(matches!(
+                        spawner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 0),
+                        Err(ProcessError::TimedOut { .. })
+                    ));
+                    let launched =
+                        spawner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 5_000);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use crate::ProcessFailure;
+
+            use super::*;
+
+            #[test]
+            fn returns_process_failure_on_zero_budget_and_handle_otherwise() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    assert!(matches!(
+                        spawner.spawn_with_stop_handle(
+                            &spec,
+                            Some(CliTimeoutSecs::const_new::<5>()),
+                            Some(0),
+                        ),
+                        Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                    ));
+                    let launched = spawner.spawn_with_stop_handle(
+                        &spec,
+                        Some(CliTimeoutSecs::const_new::<5>()),
+                        Some(5_000),
+                    );
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
 
         #[test]
         fn spawns_non_blocking_children_captures_streams_and_kills_running_process() {
@@ -4740,73 +5604,79 @@ mod std_process_runner {
             assert!(managed_fully_poll.poll_stop_status().is_confirmed());
         }
 
+        struct GroupCheckedReapedChild {
+            polls: std::collections::VecDeque<std::io::Result<LeaderPollStatus>>,
+            probes: std::collections::VecDeque<std::io::Result<GroupProbeStatus>>,
+            absent: std::collections::VecDeque<std::io::Result<bool>>,
+            group_kills: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl ManagedChildPort for GroupCheckedReapedChild {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                self.polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Err(std::io::Error::other("leader was already reaped"))
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                let _ = self.group_kills.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(GroupKillOutcome::Signaled)
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+                self.probes.pop_front().unwrap_or(Ok(GroupProbeStatus::LiveMembersRemain))
+            }
+            fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+                self.absent.pop_front().unwrap_or(Ok(false))
+            }
+            fn adopt_orphan_on_drop(&self) -> bool {
+                false
+            }
+        }
+
+        fn make_reaped_managed(
+            active: super::super::super::ActiveChild<GroupCheckedReapedChild>,
+            streams: super::super::super::StreamSlots,
+        ) -> super::super::super::ManagedProcess<GroupCheckedReapedChild, ManualClock> {
+            super::super::super::ManagedProcess {
+                lifecycle: super::super::super::ManagedLifecycle::Active(active),
+                streams,
+                clock: ManualClock::new(),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: super::super::super::POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            }
+        }
+
         #[test]
         fn leader_poll_reaped_requires_explicit_group_termination_confirmation() {
             use std::collections::VecDeque;
             use std::io;
             use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-            use super::super::super::{
-                ActiveChild, ChildReapState, ManagedLifecycle, ManagedProcess, OutputStreamSlot,
-                POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
-            };
-
-            struct GroupCheckedReapedChild {
-                polls: VecDeque<io::Result<LeaderPollStatus>>,
-                probes: VecDeque<io::Result<GroupProbeStatus>>,
-                absent: VecDeque<io::Result<bool>>,
-                group_kills: Arc<AtomicUsize>,
-            }
-
-            impl ManagedChildPort for GroupCheckedReapedChild {
-                fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
-                    self.polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
-                }
-                fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
-                    Err(io::Error::other("leader was already reaped"))
-                }
-                fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
-                    let _ = self.group_kills.fetch_add(1, AtomicOrdering::AcqRel);
-                    Ok(GroupKillOutcome::Signaled)
-                }
-                fn kill_direct_child(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
-                    self.probes.pop_front().unwrap_or(Ok(GroupProbeStatus::LiveMembersRemain))
-                }
-                fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
-                    self.absent.pop_front().unwrap_or(Ok(false))
-                }
-                fn adopt_orphan_on_drop(&self) -> bool {
-                    false
-                }
-            }
+            use super::super::super::{ActiveChild, ChildReapState, OutputStreamSlot, StreamSlots};
 
             // 1. poll_stop_status must NOT confirm LeaderPollStatus::Reaped while live members remain,
             //    or under RestrictedVisibility without prior group kill, or on probe error.
             let kills_1 = Arc::new(AtomicUsize::new(0));
-            let child_1 = GroupCheckedReapedChild {
-                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
-                probes: VecDeque::from([
-                    Ok(GroupProbeStatus::LiveMembersRemain),
-                    Ok(GroupProbeStatus::RestrictedVisibility),
-                    Err(io::Error::other("probe glitch")),
-                    Ok(GroupProbeStatus::NoLiveMembers),
-                ]),
-                absent: VecDeque::new(),
-                group_kills: Arc::clone(&kills_1),
-            };
-            let mut managed_1 = ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child_1)),
-                streams: StreamSlots::empty(),
-                clock: ManualClock::new(),
-                deadline: MonotonicInstant::from_millis(60_000),
-                timeout: CliTimeoutSecs::DEFAULT,
-                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                leader_probe_interval_ms: 0,
-                last_leader_probe: None,
-            };
+            let mut managed_1 = make_reaped_managed(
+                ActiveChild::Running(GroupCheckedReapedChild {
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                    probes: VecDeque::from([
+                        Ok(GroupProbeStatus::LiveMembersRemain),
+                        Ok(GroupProbeStatus::RestrictedVisibility),
+                        Err(io::Error::other("probe glitch")),
+                        Ok(GroupProbeStatus::NoLiveMembers),
+                    ]),
+                    absent: VecDeque::new(),
+                    group_kills: Arc::clone(&kills_1),
+                }),
+                StreamSlots::empty(),
+            );
             assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::StillRunning);
             assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::Inconclusive);
             assert_eq!(managed_1.poll_stop_status(), ProcessStopStatus::Inconclusive);
@@ -4819,29 +5689,22 @@ mod std_process_runner {
 
             // 2. RunningAfterGroupKill + LeaderPollStatus::Reaped honors RestrictedVisibility -> probe_reaped_group_absent.
             let kills_2 = Arc::new(AtomicUsize::new(0));
-            let child_2 = GroupCheckedReapedChild {
-                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))]),
-                probes: VecDeque::from([
-                    Ok(GroupProbeStatus::LiveMembersRemain),
-                    Ok(GroupProbeStatus::RestrictedVisibility),
-                ]),
-                absent: VecDeque::from([
-                    Ok(false),
-                    Err(io::Error::other("absent glitch")),
-                    Ok(true),
-                ]),
-                group_kills: Arc::clone(&kills_2),
-            };
-            let mut managed_2 = ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child_2)),
-                streams: StreamSlots::empty(),
-                clock: ManualClock::new(),
-                deadline: MonotonicInstant::from_millis(60_000),
-                timeout: CliTimeoutSecs::DEFAULT,
-                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                leader_probe_interval_ms: 0,
-                last_leader_probe: None,
-            };
+            let mut managed_2 = make_reaped_managed(
+                ActiveChild::RunningAfterGroupKill(GroupCheckedReapedChild {
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))]),
+                    probes: VecDeque::from([
+                        Ok(GroupProbeStatus::LiveMembersRemain),
+                        Ok(GroupProbeStatus::RestrictedVisibility),
+                    ]),
+                    absent: VecDeque::from([
+                        Ok(false),
+                        Err(io::Error::other("absent glitch")),
+                        Ok(true),
+                    ]),
+                    group_kills: Arc::clone(&kills_2),
+                }),
+                StreamSlots::empty(),
+            );
             assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::StillRunning);
             assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::StillRunning);
             assert_eq!(managed_2.poll_stop_status(), ProcessStopStatus::Inconclusive);
@@ -4853,29 +5716,22 @@ mod std_process_runner {
 
             // 3. try_wait on LeaderPollStatus::Reaped sends group kill and refuses completion while members remain.
             let kills_3 = Arc::new(AtomicUsize::new(0));
-            let child_3 = GroupCheckedReapedChild {
-                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
-                probes: VecDeque::from([
-                    Ok(GroupProbeStatus::LiveMembersRemain),
-                    Ok(GroupProbeStatus::RestrictedVisibility),
-                ]),
-                absent: VecDeque::from([Ok(false), Ok(true)]),
-                group_kills: Arc::clone(&kills_3),
-            };
-            let mut managed_3 = ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child_3)),
-                streams: StreamSlots {
+            let mut managed_3 = make_reaped_managed(
+                ActiveChild::Running(GroupCheckedReapedChild {
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                    probes: VecDeque::from([
+                        Ok(GroupProbeStatus::LiveMembersRemain),
+                        Ok(GroupProbeStatus::RestrictedVisibility),
+                    ]),
+                    absent: VecDeque::from([Ok(false), Ok(true)]),
+                    group_kills: Arc::clone(&kills_3),
+                }),
+                StreamSlots {
                     stdin: None,
                     stdout: Some(OutputStreamSlot::ready_ok(b"done".to_vec())),
                     stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
                 },
-                clock: ManualClock::new(),
-                deadline: MonotonicInstant::from_millis(60_000),
-                timeout: CliTimeoutSecs::DEFAULT,
-                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                leader_probe_interval_ms: 0,
-                last_leader_probe: None,
-            };
+            );
             assert_eq!(
                 managed_3.try_wait(),
                 Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "done", "")))
@@ -4884,26 +5740,19 @@ mod std_process_runner {
 
             // 4. Live members across entire reap window fail try_wait instead of claiming confirmed.
             let kills_4 = Arc::new(AtomicUsize::new(0));
-            let child_4 = GroupCheckedReapedChild {
-                polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
-                probes: VecDeque::new(),
-                absent: VecDeque::new(),
-                group_kills: Arc::clone(&kills_4),
-            };
-            let mut managed_4 = ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child_4)),
-                streams: StreamSlots {
+            let mut managed_4 = make_reaped_managed(
+                ActiveChild::RunningAfterGroupKill(GroupCheckedReapedChild {
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                    probes: VecDeque::new(),
+                    absent: VecDeque::new(),
+                    group_kills: Arc::clone(&kills_4),
+                }),
+                StreamSlots {
                     stdin: None,
                     stdout: Some(OutputStreamSlot::ready_ok(Vec::new())),
                     stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
                 },
-                clock: ManualClock::new(),
-                deadline: MonotonicInstant::from_millis(60_000),
-                timeout: CliTimeoutSecs::DEFAULT,
-                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                leader_probe_interval_ms: 0,
-                last_leader_probe: None,
-            };
+            );
             assert!(matches!(managed_4.try_wait(), Err(ProcessError::IoFailed(_))));
             assert_eq!(kills_4.load(AtomicOrdering::Acquire), 1);
             assert!(matches!(
@@ -6013,8 +6862,219 @@ mod std_process_runner {
     }
 }
 
+mod std_spawned_process {
+    use super::*;
+
+    mod spawned_process {
+        use super::*;
+
+        mod try_wait {
+            use super::*;
+
+            #[test]
+            fn polls_non_blocking_until_output_is_ready() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("ok"));
+                        assert!(handle.try_wait().is_err());
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod kill {
+            use super::*;
+
+            #[test]
+            fn terminates_running_child_and_is_idempotent() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "exec sleep 30"], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert_eq!(handle.kill(), Ok(()));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            #[test]
+            fn reports_still_running_before_kill_and_confirmed_after_kill() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "exec sleep 30"], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        assert_eq!(handle.poll_stop_status(), ProcessStopStatus::StillRunning);
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(handle.poll_stop_status().is_confirmed());
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            #[test]
+            fn forwards_child_orphan_adoption_preference() {
+                let mut spawner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        assert!(handle.adopt_orphan_on_drop());
+                        drop(poll_until_done(&mut handle, Duration::from_secs(5)));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+}
+
+mod threaded_process_handle {
+    use crate::ThreadedProcessHandle;
+
+    use super::*;
+
+    fn spawn_fast_threaded_handle() -> Option<ThreadedProcessHandle> {
+        let mut fake = FakeProcessRunner::new();
+        fake.push_stdout("threaded-ok");
+        let mut spawner = ThreadedProcessSpawner::new(fake);
+        let spec = sample_spec("cli", &[], "")?;
+        spawner.spawn(&spec).ok()
+    }
+
+    mod is_cancelled {
+        use super::*;
+
+        #[test]
+        fn starts_false_and_turns_true_after_kill() {
+            let handle = spawn_fast_threaded_handle();
+            assert!(handle.is_some());
+            if let Some(mut handle) = handle {
+                assert!(!handle.is_cancelled());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while handle.kill().is_err() {
+                    assert!(Instant::now() < deadline, "timed out waiting for kill");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(handle.is_cancelled());
+            }
+        }
+    }
+
+    mod spawned_process {
+        use super::*;
+
+        mod try_wait {
+            use super::*;
+
+            #[test]
+            fn returns_output_once_and_errors_on_repoll() {
+                let handle = spawn_fast_threaded_handle();
+                assert!(handle.is_some());
+                if let Some(mut handle) = handle {
+                    let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                    assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("threaded-ok"));
+                    assert!(handle.try_wait().is_err());
+                }
+            }
+        }
+
+        mod kill {
+            use super::*;
+
+            #[test]
+            fn confirms_termination_once_worker_thread_exits() {
+                let handle = spawn_fast_threaded_handle();
+                assert!(handle.is_some());
+                if let Some(mut handle) = handle {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while handle.kill().is_err() {
+                        assert!(Instant::now() < deadline, "timed out waiting for kill");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(handle.kill(), Ok(()));
+                }
+            }
+        }
+
+        mod poll_stop_status {
+            use super::*;
+
+            #[test]
+            fn reports_confirmed_once_handle_completes_or_stops() {
+                let handle = spawn_fast_threaded_handle();
+                assert!(handle.is_some());
+                if let Some(mut handle) = handle {
+                    let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                    assert!(out.is_ok());
+                    assert!(handle.poll_stop_status().is_confirmed());
+                }
+            }
+        }
+
+        mod retain_resource {
+            use super::*;
+
+            #[test]
+            fn returns_resource_after_worker_completion() {
+                let handle = spawn_fast_threaded_handle();
+                assert!(handle.is_some());
+                if let Some(mut handle) = handle {
+                    drop(poll_until_done(&mut handle, Duration::from_secs(5)));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !handle.poll_stop_status().is_confirmed() {
+                        assert!(Instant::now() < deadline, "timed out confirming stop");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(handle.retain_resource(Box::new(7u8)).is_some());
+                }
+            }
+        }
+
+        mod adopt_orphan_on_drop {
+            use super::*;
+
+            #[test]
+            fn returns_true_while_worker_handle_is_running() {
+                let handle = spawn_fast_threaded_handle();
+                assert!(handle.is_some());
+                if let Some(mut handle) = handle {
+                    assert!(handle.adopt_orphan_on_drop());
+                    drop(poll_until_done(&mut handle, Duration::from_secs(5)));
+                }
+            }
+        }
+    }
+}
+
 mod threaded_process_spawner {
     use super::*;
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn wraps_runner_with_system_clock() {
+            let fake = FakeProcessRunner::new();
+            let spawner = ThreadedProcessSpawner::new(fake);
+            assert_eq!(spawner.runner().recorded(), []);
+        }
+    }
 
     mod with_clock {
         use super::*;
@@ -6029,6 +7089,37 @@ mod threaded_process_spawner {
         }
     }
 
+    mod runner {
+        use super::*;
+
+        #[test]
+        fn borrows_underlying_runner() {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("borrowed");
+            let spawner = ThreadedProcessSpawner::new(fake);
+            assert_eq!(spawner.runner().recorded(), []);
+        }
+    }
+
+    mod runner_mut {
+        use super::*;
+
+        #[test]
+        fn mutably_borrows_underlying_runner() {
+            let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+            spawner.runner_mut().push_stdout("mutated");
+            let checked = sample_spec("cli", &[], "").map(|spec| {
+                let launched = spawner.spawn(&spec);
+                assert!(launched.is_ok());
+                if let Ok(mut handle) = launched {
+                    let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                    assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("mutated"));
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
     mod clock {
         use super::*;
 
@@ -6039,6 +7130,164 @@ mod threaded_process_spawner {
             let spawner =
                 ThreadedProcessSpawner::with_clock(FakeProcessRunner::new(), Arc::clone(&clock));
             assert_eq!(spawner.clock().now(), MonotonicInstant::from_millis(42));
+        }
+    }
+
+    mod process_spawner {
+        use super::*;
+
+        mod max_timeout {
+            use super::*;
+
+            #[test]
+            fn delegates_max_timeout_to_inner_runner() {
+                let spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                assert_eq!(spawner.max_timeout(), None);
+            }
+        }
+
+        mod spawn {
+            use super::*;
+
+            #[test]
+            fn spawns_worker_thread_and_returns_output() {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("spawned");
+                let mut spawner = ThreadedProcessSpawner::new(fake);
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let launched = spawner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("spawned"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_timeout {
+            use super::*;
+
+            #[test]
+            fn spawns_worker_with_explicit_timeout() {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("timed");
+                let mut spawner = ThreadedProcessSpawner::new(fake);
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let launched =
+                        spawner.spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("timed"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_budget {
+            use crate::SharedProcessRunner;
+
+            use super::*;
+
+            #[test]
+            fn times_out_zero_budget_and_succeeds_on_positive_budget() {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("budgeted");
+                let mut spawner = ThreadedProcessSpawner::new(SharedProcessRunner::new(fake));
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let zero =
+                        spawner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 0);
+                    assert!(zero.is_ok());
+                    if let Ok(mut handle) = zero {
+                        assert!(matches!(
+                            poll_until_done(&mut handle, Duration::from_secs(5)),
+                            Err(ProcessError::TimedOut { .. })
+                        ));
+                    }
+                    let launched =
+                        spawner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<5>(), 5_000);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("budgeted"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_stop_handle {
+            use crate::SharedProcessRunner;
+
+            use super::*;
+
+            #[test]
+            fn times_out_zero_budget_and_succeeds_otherwise() {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("stop-handle");
+                let mut spawner = ThreadedProcessSpawner::new(SharedProcessRunner::new(fake));
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let zero = spawner.spawn_with_stop_handle(
+                        &spec,
+                        Some(CliTimeoutSecs::const_new::<5>()),
+                        Some(0),
+                    );
+                    assert!(zero.is_ok());
+                    if let Ok(mut handle) = zero {
+                        assert!(matches!(
+                            poll_until_done(&mut handle, Duration::from_secs(5)),
+                            Err(ProcessError::TimedOut { .. })
+                        ));
+                    }
+                    let launched = spawner.spawn_with_stop_handle(
+                        &spec,
+                        Some(CliTimeoutSecs::const_new::<5>()),
+                        Some(5_000),
+                    );
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("stop-handle"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spawn_with_env_policy {
+            use crate::SharedProcessRunner;
+
+            use super::*;
+
+            #[test]
+            fn forwards_env_policy_to_inner_runner() {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout("env-ok");
+                let shared = SharedProcessRunner::new(fake);
+                let mut spawner = ThreadedProcessSpawner::new(shared.clone());
+                let policy = ChildEnvPolicy::network_proxy_and_ca();
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let launched = spawner.spawn_with_env_policy(
+                        &spec,
+                        &policy,
+                        Some(CliTimeoutSecs::const_new::<5>()),
+                        Some(5_000),
+                    );
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("env-ok"));
+                    }
+                });
+                assert_eq!(checked, Some(()));
+                assert_eq!(
+                    shared.inspect(|r| r.recorded_env_policies().to_vec()),
+                    Ok(vec![policy])
+                );
+            }
         }
     }
 
@@ -7371,6 +8620,52 @@ mod threaded_process_spawner {
         }
     }
 
+    struct NonAdoptingFailureHandle {
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl SpawnedProcess for NonAdoptingFailureHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            let _ = self.kills.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Err(ProcessError::IoFailed("simulated unkillable".to_owned()))
+        }
+        fn adopt_orphan_on_drop(&self) -> bool {
+            false
+        }
+    }
+    impl Drop for NonAdoptingFailureHandle {
+        fn drop(&mut self) {
+            self.dropped.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn verify_contradictory_kill_retains_stop_handle(
+        h: &mut super::super::ThreadedProcessHandle,
+        stop_fallback: &Arc<Mutex<ProcessStopStatus>>,
+    ) {
+        assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+        assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+        assert_eq!(h.poll_stop_status(), ProcessStopStatus::StillRunning);
+        if let Ok(mut guard) = stop_fallback.lock() {
+            *guard = ProcessStopStatus::Inconclusive;
+        }
+        assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+        assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+        assert_eq!(h.poll_stop_status(), ProcessStopStatus::Inconclusive);
+        let real_witness = ConfirmedTermination::from_reaped_group(
+            ContainmentTier::ProcessGroupOnly,
+            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+        );
+        if let Ok(mut guard) = stop_fallback.lock() {
+            *guard = ProcessStopStatus::ConfirmedStopped(real_witness);
+        }
+        assert_eq!(h.kill(), Ok(()));
+        assert_eq!(h.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(real_witness));
+    }
+
     #[test]
     fn covers_orphan_reaper_loop_and_adopt_failure_without_stop_handle() {
         use std::sync::Arc;
@@ -7400,28 +8695,6 @@ mod threaded_process_spawner {
         assert!(clock.now() > MonotonicInstant::ZERO);
 
         // Non-adopting simulated handle must NEVER spawn a real SystemClock orphan-reaper thread.
-        struct NonAdoptingFailureHandle {
-            kills: Arc<std::sync::atomic::AtomicUsize>,
-            dropped: Arc<std::sync::atomic::AtomicBool>,
-        }
-        impl SpawnedProcess for NonAdoptingFailureHandle {
-            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-                Ok(None)
-            }
-            fn kill(&mut self) -> Result<(), ProcessError> {
-                let _ = self.kills.fetch_add(1, AtomicOrdering::AcqRel);
-                Err(ProcessError::IoFailed("simulated unkillable".to_owned()))
-            }
-            fn adopt_orphan_on_drop(&self) -> bool {
-                false
-            }
-        }
-        impl Drop for NonAdoptingFailureHandle {
-            fn drop(&mut self) {
-                self.dropped.store(true, AtomicOrdering::Release);
-            }
-        }
-
         let sim_kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sim_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sim_boxed = BoxedSpawnedProcess::new(Box::new(NonAdoptingFailureHandle {
@@ -7518,25 +8791,7 @@ mod threaded_process_spawner {
             }
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
-                // Contradictory kill()==Ok(()) with StillRunning/Inconclusive must retain stop handle.
-                assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
-                assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
-                assert_eq!(h.poll_stop_status(), ProcessStopStatus::StillRunning);
-                if let Ok(mut guard) = stop_fallback.lock() {
-                    *guard = ProcessStopStatus::Inconclusive;
-                }
-                assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
-                assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
-                assert_eq!(h.poll_stop_status(), ProcessStopStatus::Inconclusive);
-                let real_witness = ConfirmedTermination::from_reaped_group(
-                    ContainmentTier::ProcessGroupOnly,
-                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
-                );
-                if let Ok(mut guard) = stop_fallback.lock() {
-                    *guard = ProcessStopStatus::ConfirmedStopped(real_witness);
-                }
-                assert_eq!(h.kill(), Ok(()));
-                assert_eq!(h.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(real_witness));
+                verify_contradictory_kill_retains_stop_handle(&mut h, &stop_fallback);
             }
             if let Ok(mut h) = spawner.spawn(&spec) {
                 assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
@@ -8544,59 +9799,59 @@ mod spawned_process {
     mod adopt_orphan_on_drop {
         use super::*;
 
+        struct SimChild;
+        impl ManagedChildPort for SimChild {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                Ok(LeaderPollStatus::Running)
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Ok(None)
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                Err(std::io::Error::other("sim unkillable"))
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn adopt_orphan_on_drop(&self) -> bool {
+                false
+            }
+        }
+        struct SimCtrl;
+        impl ProcessControlPort for SimCtrl {
+            type Child = SimChild;
+            fn spawn_child(
+                &mut self,
+                _spec: &CommandSpec,
+                _env_policy: &ChildEnvPolicy,
+            ) -> std::io::Result<Self::Child> {
+                Ok(SimChild)
+            }
+            fn start_stdin(
+                &mut self,
+                _child: &mut Self::Child,
+                _stdin: &CommandStdin,
+            ) -> std::io::Result<Option<ChildStdinStream>> {
+                Ok(None)
+            }
+            fn start_stdout(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+            fn start_stderr(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+        }
+
         #[test]
         fn default_returns_true_for_real_handles_and_false_for_non_adopting_std_handle() {
             let handle = DefaultStopHandle { try_wait_calls: 0 };
             assert!(handle.adopt_orphan_on_drop());
-
-            struct SimChild;
-            impl ManagedChildPort for SimChild {
-                fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
-                    Ok(LeaderPollStatus::Running)
-                }
-                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
-                    Ok(None)
-                }
-                fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
-                    Err(std::io::Error::other("sim unkillable"))
-                }
-                fn kill_direct_child(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-                fn adopt_orphan_on_drop(&self) -> bool {
-                    false
-                }
-            }
-            struct SimCtrl;
-            impl ProcessControlPort for SimCtrl {
-                type Child = SimChild;
-                fn spawn_child(
-                    &mut self,
-                    _spec: &CommandSpec,
-                    _env_policy: &ChildEnvPolicy,
-                ) -> std::io::Result<Self::Child> {
-                    Ok(SimChild)
-                }
-                fn start_stdin(
-                    &mut self,
-                    _child: &mut Self::Child,
-                    _stdin: &CommandStdin,
-                ) -> std::io::Result<Option<ChildStdinStream>> {
-                    Ok(None)
-                }
-                fn start_stdout(
-                    &mut self,
-                    _child: &mut Self::Child,
-                ) -> std::io::Result<Option<ChildOutputStream>> {
-                    Ok(None)
-                }
-                fn start_stderr(
-                    &mut self,
-                    _child: &mut Self::Child,
-                ) -> std::io::Result<Option<ChildOutputStream>> {
-                    Ok(None)
-                }
-            }
             if let Some(spec) = sample_spec("sim-no-orphan", &[], "") {
                 let mut runner = StdProcessRunner::with_clock_control_and_timeout(
                     Arc::new(ManualClock::new()),
