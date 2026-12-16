@@ -3,11 +3,10 @@
 use core::ops::Deref;
 use std::collections::BTreeSet;
 
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::Context;
 use symbiote_event_log::DEFAULT_MAX_EVENTS;
 use symbiote_kernel::{
-    ArtifactDigest, CapabilityId, ExecutionState, ExecutionView, Fact, JobId, JobPhase,
-    ScopeInstanceId, SessionId,
+    ArtifactDigest, CapabilityId, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::TransitionId;
 use symbiote_runtime::{
@@ -261,7 +260,7 @@ pub struct SessionStatusSummary {
     pub final_context: Option<Context<String>>,
 }
 
-fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
+pub(crate) fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -654,105 +653,15 @@ fn collect_job_summaries<A: ArtifactStore>(
     checked_job_status_list(jobs)
 }
 
-enum LoadedContextLog {
-    Present(ContextStore<String>, ContextLogTailHealth),
-    Missing,
-    Unreadable(symbiote_runtime::StoreError),
-}
-
-fn load_readonly_context_log(
-    state_dir: &StateDirPath,
-    persistence: &SessionPersistence,
-) -> LoadedContextLog {
-    let path = persistence.context_log_path();
-    match open_readonly_regular_file(&path) {
-        Err(OpenReadOnlyRegularError::NotFound) => LoadedContextLog::Missing,
-        Err(OpenReadOnlyRegularError::NonRegular) => {
-            LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
-                "open context log `{}`: path is not a regular file",
-                path.display()
-            )))
-        }
-        Err(OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err)) => {
-            LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
-                "open context log `{}`: {err}",
-                path.display()
-            )))
-        }
-        Ok(_file) => {
-            match symbiote_runtime::FileContextLog::<String>::load_readonly_with_health(
-                state_dir.as_str(),
-            ) {
-                Ok((loaded_contexts, ctx_tail_health)) => LoadedContextLog::Present(
-                    loaded_contexts,
-                    ContextLogTailHealth::from(ctx_tail_health),
-                ),
-                Err(store_err) => LoadedContextLog::Unreadable(store_err),
-            }
-        }
-    }
-}
-
-struct ReplayedStatusContexts {
-    state: ExecutionState,
-    contexts: ContextStore<String>,
-    context_status: ContextRecoveryStatus,
-    context_warning: Option<StatusDiagnostic>,
-    context_log_tail_health: ContextLogTailHealth,
-}
-
-fn replay_with_context_fallback(
-    accepted: &[symbiote_event_log::Accepted<Fact>],
-    loaded_contexts: ContextStore<String>,
-    ctx_tail_health: ContextLogTailHealth,
-) -> Result<ReplayedStatusContexts, AppError> {
-    match ExecutionState::replay_with_contexts(accepted, &loaded_contexts) {
-        Ok(state) => Ok(ReplayedStatusContexts {
-            state,
-            contexts: loaded_contexts,
-            context_status: ContextRecoveryStatus::Verified,
-            context_warning: None,
-            context_log_tail_health: ctx_tail_health,
-        }),
-        Err(
-            err @ (symbiote_kernel::KernelError::MissingContext(_)
-            | symbiote_kernel::KernelError::Context(_)
-            | symbiote_kernel::KernelError::JobOutputNotMonotonic { .. }
-            | symbiote_kernel::KernelError::CompositeEntryContextMismatch { .. }
-            | symbiote_kernel::KernelError::CompositeEntryStillAdmissible { .. }),
-        ) => {
-            let state = ExecutionState::replay(accepted).map_err(RuntimeError::Kernel)?;
-            Ok(ReplayedStatusContexts {
-                state,
-                contexts: ContextStore::new(),
-                context_status: ContextRecoveryStatus::Unavailable,
-                context_warning: bound_diagnostic(&format!("context replay mismatch: {err}")),
-                context_log_tail_health: ctx_tail_health,
-            })
-        }
-        Err(err) => Err(AppError::Runtime(RuntimeError::Kernel(err))),
-    }
-}
-
-fn restore_rejected_ids(
-    state: &mut ExecutionState,
-    rejected: &[symbiote_event_log::EventId],
-) -> Result<(), AppError> {
-    for &rejected_id in rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
-    Ok(())
-}
-
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
 ///
-/// Replays `ExecutionState::replay_with_contexts` against `event_log.jsonl` and
-/// `contexts.jsonl`. When contexts are missing, truncated, or corrupt relative
-/// to accepted `Fact`s, falls back to `ExecutionState::replay`, reports
-/// [`ContextRecoveryStatus::Unavailable`] alongside a diagnostic note, and
-/// classifies the session as [`StatusDisposition::Corrupt`].
+/// Shares [`crate::plan_runner::validate_session_state_readonly`] with
+/// `run-plan --resume` and `sym reconcile` so `event_log.jsonl` replay,
+/// rejected-`EventId` restoration, and `contexts.jsonl` verification cannot
+/// diverge across readers. When contexts are missing, truncated, or corrupt
+/// relative to accepted `Fact`s, reports [`ContextRecoveryStatus::Unavailable`]
+/// alongside a diagnostic note and classifies the session as
+/// [`StatusDisposition::Corrupt`].
 ///
 /// # Errors
 ///
@@ -762,56 +671,22 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let persistence =
         SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let writer_lock = probe_writer_lock_state(&persistence.event_log_path());
-    let (snapshot, event_log_tail_health) =
-        persistence.load_readonly_event_log_snapshot_with_health().map_err(RuntimeError::Store)?;
-
-    let ReplayedStatusContexts {
-        mut state,
-        contexts,
-        context_status,
-        context_warning,
-        context_log_tail_health,
-    } = match load_readonly_context_log(state_dir, &persistence) {
-        LoadedContextLog::Present(loaded_contexts, ctx_tail_health) => {
-            replay_with_context_fallback(&snapshot.accepted, loaded_contexts, ctx_tail_health)?
-        }
-        LoadedContextLog::Missing => replay_with_context_fallback(
-            &snapshot.accepted,
-            ContextStore::new(),
-            ContextLogTailHealth::Missing,
-        )?,
-        LoadedContextLog::Unreadable(
-            err @ symbiote_runtime::StoreError::UnsupportedFormatVersion(_),
-        ) => {
-            return Err(AppError::Runtime(RuntimeError::Store(err)));
-        }
-        LoadedContextLog::Unreadable(store_err) => {
-            let state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-            ReplayedStatusContexts {
-                state,
-                contexts: ContextStore::new(),
-                context_status: ContextRecoveryStatus::Unavailable,
-                context_warning: bound_diagnostic(&format!("failed to load contexts: {store_err}")),
-                context_log_tail_health: ContextLogTailHealth::Unknown,
-            }
-        }
-    };
-
-    restore_rejected_ids(&mut state, &snapshot.rejected)?;
-
-    let view = state.view();
-    let artifact_store = persistence.open_readonly_artifact_store();
+    let validated = crate::plan_runner::validate_session_state_readonly(state_dir, persistence)?;
+    let view = validated.state().view();
+    let artifact_store = validated.persistence().open_readonly_artifact_store();
     artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
-    let jobs = collect_job_summaries(&snapshot.accepted, view, Some(&artifact_store))?;
+    let jobs = collect_job_summaries(&validated.snapshot().accepted, view, Some(&artifact_store))?;
     let plan =
         crate::plan_runner::load_persisted_status_plan(std::path::Path::new(state_dir.as_str()))?;
+    let context_status = validated.context_status();
     let disposition =
         classify_status_disposition(view, jobs.as_slice(), writer_lock, &plan, context_status);
     let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
-    let final_context = if disposition == StatusDisposition::Completed {
-        Some(derive_final_context(&contexts, &view.root_exit_tokens())?)
-    } else {
-        None
+    let final_context = match (disposition, validated.verified_contexts()) {
+        (StatusDisposition::Completed, Some(contexts)) => {
+            Some(derive_final_context(contexts, &view.root_exit_tokens())?)
+        }
+        _ => None,
     };
 
     Ok(SessionStatusSummary {
@@ -819,11 +694,17 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         session_id: view.session_id(),
         disposition,
         context_status,
-        context_warning,
-        event_log_tail_health,
-        context_log_tail_health,
-        accepted_events: checked_event_count("accepted_events", snapshot.accepted.len())?,
-        rejected_events: checked_event_count("rejected_events", snapshot.rejected.len())?,
+        context_warning: validated.context_warning(),
+        event_log_tail_health: validated.event_log_tail_health(),
+        context_log_tail_health: validated.context_log_tail_health(),
+        accepted_events: checked_event_count(
+            "accepted_events",
+            validated.snapshot().accepted.len(),
+        )?,
+        rejected_events: checked_event_count(
+            "rejected_events",
+            validated.snapshot().rejected.len(),
+        )?,
         admission_count: checked_event_count("admission_count", view.admission_count())?,
         scope_rollup,
         jobs,

@@ -1150,6 +1150,134 @@ mod execute_plan_with_spawner_and_clock {
         }
 
         #[test]
+        fn shared_validated_resume_state_agrees_with_status_across_context_damage_modes(
+            damage_mode in 0u8..4,
+        ) {
+            use symbiote_runtime::CONTEXT_LOG_FILE_NAME;
+
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let plan_file = tmp.0.join("seq.yaml");
+            prop_assert!(
+                fs::write(
+                    &plan_file,
+                    "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n  depends_on:\n  - T-1\n",
+                )
+                .is_ok()
+            );
+            let Some(plan_raw) = plan_file.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 plan path"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let state_path = tmp.0.join("state");
+            let Some(state_raw) = state_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 state path"));
+            };
+            let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid StateDirPath"));
+            };
+            let fresh = RunPlanOptions {
+                plan_path,
+                provider: CliProviderChoice::Agy,
+                worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                model: None,
+                capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+                filter: PlanFilterMode::Runnable,
+                catalog: crate::cli::CatalogMode::None,
+                state_dir: Some(state_dir.clone()),
+                resume: ResumeMode::Fresh,
+                execution_mode: ExecutionMode::Execute,
+                max_ticks: MaxTicks::const_new::<4>(),
+                poll_ms: PollIntervalMs::const_new::<1>(),
+                max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                format: OutputFormat::Json,
+            };
+            let mut r1 = FakeProcessRunner::new();
+            r1.push_stdout(
+                serde_json::json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 1, "context_delta": ["ok-1"] }
+                })
+                .to_string(),
+            );
+            let first = execute_plan_with_spawner(
+                &fresh,
+                ThreadedProcessSpawner::new(r1),
+                |_| {},
+                |_| {},
+            );
+            let is_resumable = matches!(
+                first,
+                Err(crate::session::AppError::TickBudgetExceeded {
+                    resumability: crate::session::BudgetStopResumability::Resumable,
+                    ..
+                })
+            );
+            prop_assert!(is_resumable);
+
+            let ctx_path = state_path.join(CONTEXT_LOG_FILE_NAME);
+            let Ok(orig_ctx) = fs::read_to_string(&ctx_path) else {
+                return Err(TestCaseError::fail("failed to read contexts.jsonl"));
+            };
+            match damage_mode {
+                0 => prop_assert!(fs::remove_file(&ctx_path).is_ok()),
+                1 => prop_assert!(fs::write(&ctx_path, "").is_ok()),
+                2 => {
+                    let wrote = fs::write(&ctx_path, "not-json\n").is_ok();
+                    prop_assert!(wrote);
+                }
+                _ => {
+                    let mut lines: Vec<String> = orig_ctx.lines().map(ToOwned::to_owned).collect();
+                    let Some(last) = lines.last_mut() else {
+                        return Err(TestCaseError::fail("empty contexts.jsonl"));
+                    };
+                    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(last) else {
+                        return Err(TestCaseError::fail("invalid context JSON line"));
+                    };
+                    val["context"] = serde_json::json!(["non-monotonic"]);
+                    let Ok(rewritten) = serde_json::to_string(&val) else {
+                        return Err(TestCaseError::fail("failed to serialize context line"));
+                    };
+                    *last = rewritten;
+                    let body = format!("{}\n", lines.join("\n"));
+                    let wrote = fs::write(&ctx_path, body).is_ok();
+                    prop_assert!(wrote);
+                }
+            }
+
+            let Ok(validated) = super::super::load_validated_resume_state_readonly(&state_dir)
+            else {
+                return Err(TestCaseError::fail("shared pre-validation unexpectedly errored"));
+            };
+            prop_assert_eq!(
+                validated.context_status(),
+                crate::status::ContextRecoveryStatus::Unavailable
+            );
+            prop_assert!(validated.require_verified_contexts().is_err());
+
+            let Ok(status) = crate::status::inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("status unexpectedly errored"));
+            };
+            prop_assert_eq!(status.disposition, crate::status::StatusDisposition::Corrupt);
+
+            let resume_opts = RunPlanOptions {
+                resume: ResumeMode::Resume,
+                max_ticks: MaxTicks::const_new::<32>(),
+                ..fresh
+            };
+            let resumed = execute_plan_with_spawner(
+                &resume_opts,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            );
+            prop_assert!(resumed.is_err());
+        }
+
+        #[test]
         fn budget_drain_covers_healthy_resumable_completion_hung_cancel_and_stranded_branches(
             branch in 0u8..4,
             poll_delay in 1usize..=2,

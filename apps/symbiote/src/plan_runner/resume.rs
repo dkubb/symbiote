@@ -4,13 +4,18 @@ use core::fmt;
 use std::path::{Path, PathBuf};
 
 use symbiote_context::{Context, ContextStore};
-use symbiote_event_log::Accepted;
-use symbiote_kernel::{ExecutionState, Fact, SessionId};
+use symbiote_event_log::{Accepted, EventId};
+use symbiote_kernel::{ExecutionState, Fact, KernelError, SessionId};
 use symbiote_plan::CompiledPlan;
-use symbiote_runtime::RuntimeError;
+use symbiote_runtime::{
+    EventLogSnapshot, LogTailHealth, RuntimeError, SessionPersistence, StoreError,
+};
 
 use crate::cli::{PlanCapacity, StateDirPath};
 use crate::session::AppError;
+use crate::status::{
+    ContextLogTailHealth, ContextRecoveryStatus, StatusDiagnostic, bound_diagnostic,
+};
 
 use super::bindings::{PersistedPlanBindings, SessionRunConfig, load_plan_bindings};
 use super::routing::validate_concurrent_write_workdirs;
@@ -64,10 +69,208 @@ pub(super) fn verify_resumed_plan(
     Ok((session_id, resolved_config))
 }
 
-/// Proof witness produced only by read-only pre-validation of a durable state
-/// directory before any writable log, context log, or lock file is opened.
-pub(super) struct ValidatedResumeState {
-    pub(super) _private: (),
+/// Closed context verification outcome carried inside [`ValidatedResumeState`].
+pub(crate) enum ContextReplayOutcome {
+    /// Every referenced `ContextId` was verified against `contexts.jsonl` by
+    /// `ExecutionState::replay_with_contexts`.
+    Verified { contexts: ContextStore<String>, tail_health: ContextLogTailHealth },
+    /// `contexts.jsonl` was missing, unreadable, or inconsistent with accepted
+    /// `Fact`s; `ExecutionState::replay` succeeded so read-only status callers
+    /// can report `StatusDisposition::Corrupt`, while mutating `--resume` and
+    /// `reconcile` callers fail closed with `error`.
+    Unavailable {
+        error: AppError,
+        warning: Option<StatusDiagnostic>,
+        tail_health: ContextLogTailHealth,
+    },
+}
+
+/// Read-only validation witness produced exclusively by
+/// [`load_validated_resume_state_readonly`] before any writable event log,
+/// context log, or lock file is opened.
+///
+/// Shared by `run-plan --resume`, `sym status`, and `sym reconcile` so
+/// event-log loading, `ExecutionState` replay, rejected-`EventId` restoration,
+/// and missing/truncated/corrupt `contexts.jsonl` detection cannot diverge
+/// between twin readers.
+pub(crate) struct ValidatedResumeState {
+    persistence: SessionPersistence,
+    snapshot: EventLogSnapshot,
+    event_log_tail_health: LogTailHealth,
+    state: ExecutionState,
+    context_replay: ContextReplayOutcome,
+}
+
+impl ValidatedResumeState {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn persistence(&self) -> &SessionPersistence {
+        &self.persistence
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn snapshot(&self) -> &EventLogSnapshot {
+        &self.snapshot
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn event_log_tail_health(&self) -> LogTailHealth {
+        self.event_log_tail_health
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn state(&self) -> &ExecutionState {
+        &self.state
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn context_status(&self) -> ContextRecoveryStatus {
+        match self.context_replay {
+            ContextReplayOutcome::Verified { .. } => ContextRecoveryStatus::Verified,
+            ContextReplayOutcome::Unavailable { .. } => ContextRecoveryStatus::Unavailable,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn context_warning(&self) -> Option<StatusDiagnostic> {
+        match &self.context_replay {
+            ContextReplayOutcome::Verified { .. } => None,
+            ContextReplayOutcome::Unavailable { warning, .. } => warning.clone(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn context_log_tail_health(&self) -> ContextLogTailHealth {
+        match self.context_replay {
+            ContextReplayOutcome::Verified { tail_health, .. }
+            | ContextReplayOutcome::Unavailable { tail_health, .. } => tail_health,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn verified_contexts(&self) -> Option<&ContextStore<String>> {
+        match &self.context_replay {
+            ContextReplayOutcome::Verified { contexts, .. } => Some(contexts),
+            ContextReplayOutcome::Unavailable { .. } => None,
+        }
+    }
+
+    pub(crate) fn require_verified_contexts(&self) -> Result<(), AppError> {
+        match &self.context_replay {
+            ContextReplayOutcome::Verified { .. } => Ok(()),
+            ContextReplayOutcome::Unavailable { error, .. } => Err(error.clone()),
+        }
+    }
+}
+
+pub(super) enum LoadedContextLog {
+    Present(ContextStore<String>, ContextLogTailHealth),
+    Missing,
+    Unreadable(StoreError),
+}
+
+pub(crate) struct ReplayedSessionContexts {
+    state: ExecutionState,
+    context_replay: ContextReplayOutcome,
+}
+
+pub(crate) fn replay_with_context_fallback(
+    accepted: &[Accepted<Fact>],
+    loaded_contexts: ContextStore<String>,
+    ctx_tail_health: ContextLogTailHealth,
+) -> Result<ReplayedSessionContexts, AppError> {
+    match ExecutionState::replay_with_contexts(accepted, &loaded_contexts) {
+        Ok(state) => Ok(ReplayedSessionContexts {
+            state,
+            context_replay: ContextReplayOutcome::Verified {
+                contexts: loaded_contexts,
+                tail_health: ctx_tail_health,
+            },
+        }),
+        Err(
+            err @ (KernelError::MissingContext(_)
+            | KernelError::Context(_)
+            | KernelError::JobOutputNotMonotonic { .. }
+            | KernelError::CompositeEntryContextMismatch { .. }
+            | KernelError::CompositeEntryStillAdmissible { .. }),
+        ) => {
+            let state = ExecutionState::replay(accepted).map_err(RuntimeError::Kernel)?;
+            let warning = bound_diagnostic(&format!("context replay mismatch: {err}"));
+            let error = match err {
+                KernelError::MissingContext(ctx_id) => {
+                    AppError::Runtime(RuntimeError::IncompleteContextRecovery(ctx_id))
+                }
+                other => AppError::Runtime(RuntimeError::Kernel(other)),
+            };
+            Ok(ReplayedSessionContexts {
+                state,
+                context_replay: ContextReplayOutcome::Unavailable {
+                    error,
+                    warning,
+                    tail_health: ctx_tail_health,
+                },
+            })
+        }
+        Err(err) => Err(AppError::Runtime(RuntimeError::Kernel(err))),
+    }
+}
+
+pub(crate) fn restore_rejected_ids(
+    state: &mut ExecutionState,
+    rejected: &[EventId],
+) -> Result<(), AppError> {
+    for &rejected_id in rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    Ok(())
+}
+
+/// Construct a [`ValidatedResumeState`] witness from read-only snapshot and
+/// context-log inputs opened by the composition root.
+pub(super) fn build_validated_resume_state(
+    persistence: SessionPersistence,
+    snapshot: EventLogSnapshot,
+    event_log_tail_health: LogTailHealth,
+    loaded_contexts: LoadedContextLog,
+) -> Result<ValidatedResumeState, AppError> {
+    let ReplayedSessionContexts { mut state, context_replay } = match loaded_contexts {
+        LoadedContextLog::Present(contexts, ctx_tail_health) => {
+            replay_with_context_fallback(&snapshot.accepted, contexts, ctx_tail_health)?
+        }
+        LoadedContextLog::Missing => replay_with_context_fallback(
+            &snapshot.accepted,
+            ContextStore::new(),
+            ContextLogTailHealth::Missing,
+        )?,
+        LoadedContextLog::Unreadable(err @ StoreError::UnsupportedFormatVersion(_)) => {
+            return Err(AppError::Runtime(RuntimeError::Store(err)));
+        }
+        LoadedContextLog::Unreadable(store_err) => {
+            let state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+            let warning = bound_diagnostic(&format!("failed to load contexts: {store_err}"));
+            ReplayedSessionContexts {
+                state,
+                context_replay: ContextReplayOutcome::Unavailable {
+                    error: AppError::Runtime(RuntimeError::Store(store_err)),
+                    warning,
+                    tail_health: ContextLogTailHealth::Unknown,
+                },
+            }
+        }
+    };
+
+    restore_rejected_ids(&mut state, &snapshot.rejected)?;
+
+    Ok(ValidatedResumeState { persistence, snapshot, event_log_tail_health, state, context_replay })
 }
 
 pub(super) fn verify_snapshot_contexts_present(
@@ -192,11 +395,7 @@ pub(super) fn validate_resume_event_snapshot(
         });
     }
     let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
+    restore_rejected_ids(&mut state, &snapshot.rejected)?;
     verify_resumed_plan(dir, state.view(), compiled, steps, expected_bindings, requested_capacity)
 }
 

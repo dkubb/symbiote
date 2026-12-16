@@ -22,9 +22,9 @@ use symbiote_kernel::{
     RetrySafetyEvidence, RetryWitnessId, SessionId,
 };
 use symbiote_runtime::{
-    COORDINATOR_PRODUCER, Coordinator, DeterministicEnv, DispatchedJob, FileContextLog,
-    RuntimeEnv as _, RuntimeError, SessionBinding, SessionPersistence, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerSessionError,
+    COORDINATOR_PRODUCER, Coordinator, DeterministicEnv, DispatchedJob, RuntimeEnv as _,
+    RuntimeError, SessionBinding, SessionPersistence, WorkerError, WorkerJobOwnership, WorkerPort,
+    WorkerReport, WorkerSessionError,
 };
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
@@ -457,11 +457,7 @@ fn validate_reconcile_event_snapshot(
         });
     }
     let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    for &rejected_id in &snapshot.rejected {
-        if state.restore_rejected(rejected_id).is_err() {
-            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
-        }
-    }
+    crate::plan_runner::restore_rejected_ids(&mut state, &snapshot.rejected)?;
     let session_id = require_reconcile_session_id(state.view())?;
     Ok((state, session_id))
 }
@@ -509,12 +505,25 @@ fn validate_reconcile_readonly(
             ),
         });
     }
-    let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    let (state, session_id) = validate_reconcile_event_snapshot(options, &snapshot)?;
-    let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
-    validate_reconcile_contexts_and_targets(
-        options, &state, session_id, &snapshot, &contexts, max_events,
-    )
+    let validated =
+        crate::plan_runner::validate_session_state_readonly(&options.state_dir, readonly)?;
+    if validated.snapshot().is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile empty state directory `{}` with zero persisted events",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let view = validated.state().view();
+    let session_id = require_reconcile_session_id(view)?;
+    validated.require_verified_contexts()?;
+    drop(crate::plan_runner::load_persisted_status_plan(dir)?);
+    let targets = select_target_jobs(view, options.target)?;
+    validate_retry_evidence_headroom(view, session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(view, session_id, &targets, &options.evidence, max_events)?;
+    Ok(())
 }
 
 /// Reconcile targeted `InDoubt` (or orphaned `Submitted`/`Running`) `Job`s in

@@ -6636,6 +6636,150 @@ tasks:
     }
 
     #[test]
+    fn resume_fails_closed_on_zero_byte_event_log_via_shared_witness() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("empty-ev-log").ok()?;
+            let plan_path = tmp
+                .write_plan("solo.yaml", "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n")?;
+            let empty_state_dir = tmp.state_dir("state")?;
+            fs::create_dir_all(empty_state_dir.as_str()).ok()?;
+            fs::write(
+                Path::new(empty_state_dir.as_str()).join(symbiote_runtime::EVENT_LOG_FILE_NAME),
+                b"",
+            )
+            .ok()?;
+            let empty_resume = RunPlanOptions {
+                state_dir: Some(empty_state_dir),
+                resume: ResumeMode::Resume,
+                ..base_options(plan_path)
+            };
+            assert!(matches!(
+                execute_plan_with_spawner(
+                    &empty_resume,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn shared_validated_resume_state_witness_matches_status_and_resume_on_context_damage() {
+        use symbiote_runtime::{CONTEXT_LOG_FILE_NAME, LogTailHealth};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("shared-validated-resume").ok()?;
+            let plan_path = tmp.write_plan(
+                "seq.yaml",
+                "tasks:\n- id: T-1\n  title: First\n  status: pending\n- id: T-2\n  title: Second\n  status: pending\n  depends_on:\n  - T-1\n",
+            )?;
+            let run_resume = |opts: &RunPlanOptions| {
+                execute_plan_with_spawner(
+                    opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                )
+            };
+
+            let state_dir = tmp.state_dir("paused")?;
+            let fresh = RunPlanOptions {
+                state_dir: Some(state_dir.clone()),
+                max_ticks: MaxTicks::const_new::<4>(),
+                ..base_options(plan_path)
+            };
+            let mut f1 = FakeProcessRunner::new();
+            f1.push_stdout(agy_ok("step-1"));
+            assert_eq!(
+                execute_plan_with_spawner(&fresh, ThreadedProcessSpawner::new(f1), |_| {}, |_| {}),
+                Err(AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<4>(),
+                    resumability: BudgetStopResumability::Resumable,
+                })
+            );
+
+            let intact = super::super::load_validated_resume_state_readonly(&state_dir).ok()?;
+            assert_eq!(intact.context_status(), crate::status::ContextRecoveryStatus::Verified);
+            assert_eq!(intact.context_warning(), None);
+            assert_eq!(intact.event_log_tail_health(), LogTailHealth::Clean);
+            assert_eq!(
+                intact.context_log_tail_health(),
+                crate::status::ContextLogTailHealth::Clean
+            );
+            assert!(intact.verified_contexts().is_some());
+            assert_eq!(intact.require_verified_contexts(), Ok(()));
+            assert!(intact.state().view().session_id().is_some());
+
+            let ctx_path = Path::new(state_dir.as_str()).join(CONTEXT_LOG_FILE_NAME);
+            let orig_ctx = fs::read_to_string(&ctx_path).ok()?;
+            let resume_opts = RunPlanOptions {
+                resume: ResumeMode::Resume,
+                max_ticks: MaxTicks::const_new::<32>(),
+                ..fresh
+            };
+
+            let mut lines: Vec<String> = orig_ctx.lines().map(ToOwned::to_owned).collect();
+            let last_line = lines.last_mut()?;
+            let mut entry: Value = serde_json::from_str(last_line).ok()?;
+            entry["context"] = serde_json::json!(["tampered-non-monotonic"]);
+            *last_line = serde_json::to_string(&entry).ok()?;
+            fs::write(&ctx_path, format!("{}\n", lines.join("\n"))).ok()?;
+
+            let non_mono = super::super::load_validated_resume_state_readonly(&state_dir).ok()?;
+            assert_eq!(
+                non_mono.context_status(),
+                crate::status::ContextRecoveryStatus::Unavailable
+            );
+            assert!(non_mono.verified_contexts().is_none());
+            assert!(non_mono.context_warning().is_some());
+            assert!(matches!(
+                non_mono.require_verified_contexts(),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::JobOutputNotMonotonic { .. }
+                )))
+            ));
+            assert_eq!(
+                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
+                crate::status::StatusDisposition::Corrupt
+            );
+            assert!(matches!(
+                run_resume(&resume_opts),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::JobOutputNotMonotonic { .. }
+                )))
+            ));
+
+            fs::remove_file(&ctx_path).ok()?;
+            assert_eq!(
+                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
+                crate::status::StatusDisposition::Corrupt
+            );
+            assert!(matches!(
+                run_resume(&resume_opts),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::IncompleteContextRecovery(
+                    _
+                )))
+            ));
+
+            fs::write(&ctx_path, b"not-json\n").ok()?;
+            assert_eq!(
+                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
+                crate::status::StatusDisposition::Corrupt
+            );
+            assert!(matches!(
+                run_resume(&resume_opts),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn plain_resume_restores_persisted_capacity_and_explicit_mismatch_or_over_max_fails_closed() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("resume-persisted-cap").ok()?;

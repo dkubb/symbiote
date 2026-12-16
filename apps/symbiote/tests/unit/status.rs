@@ -923,7 +923,7 @@ mod inspect_session_status {
                     )
                     .ok()?,
             );
-            let kernel_err = super::super::replay_with_context_fallback(
+            let kernel_err = crate::plan_runner::replay_with_context_fallback(
                 raw_log.accepted(),
                 ContextStore::new(),
                 ContextLogTailHealth::Clean,
@@ -989,7 +989,7 @@ mod inspect_session_status {
 
             let mut replay_state = symbiote_kernel::ExecutionState::replay(&[started]).ok()?;
             assert_eq!(
-                super::super::restore_rejected_ids(&mut replay_state, &[conflict_id]),
+                crate::plan_runner::restore_rejected_ids(&mut replay_state, &[conflict_id]),
                 Err(AppError::Runtime(RuntimeError::SnapshotConflict(conflict_id)))
             );
             Some(())
