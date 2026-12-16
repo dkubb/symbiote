@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
 
-use super::catalog::{ConcretePortCatalog, ConcretePortInfo};
+use super::catalog::{ConcretePortCatalog, ConcretePortInfo, peel_type_parens_and_groups};
 use super::{ConcreteRealWorldPort, normalize_repo_rel_path};
 use crate::verify_checks::cfg_resolver::{
     CfgExpr, conjoin_attrs_cfg, resolve_include_macro_file_strict, resolve_inline_mod_dirs,
@@ -373,7 +373,7 @@ fn scan_impl_items_for_concrete_ports(
             }
         }
     }
-    let impl_self_port = match item_impl.self_ty.as_ref() {
+    let impl_self_port = match peel_type_parens_and_groups(item_impl.self_ty.as_ref()) {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             ctx.match_type_path(&tp.path, scope, self_port, item_cfg)?
         }
@@ -736,7 +736,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
             return;
         }
         if let Some(qself) = &expr_path.qself {
-            if let syn::Type::Path(tp) = qself.ty.as_ref()
+            if let syn::Type::Path(tp) = peel_type_parens_and_groups(qself.ty.as_ref())
                 && tp.qself.is_none()
             {
                 let matched_port = match self.ctx.match_type_path(

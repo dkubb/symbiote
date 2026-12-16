@@ -938,32 +938,37 @@ fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(
         allowed_ports: &["StdProcessRunner", "SystemClock"],
     }];
 
-    // Aliasing `core::default::Default as Debug` MUST NOT suppress `<SystemClock as Debug>::default()`.
+    // Aliasing `core::default::Default as Debug` MUST NOT suppress `<SystemClock as Debug>::default()`,
+    // custom traits defining `now()` MUST NOT inherit `ClockPort::now`, and parenthesized receivers
+    // MUST NOT bypass qualified constructor checks.
     for (label, snippet) in [
         (
             "Default aliased as Debug",
-            concat!(
-                "use core::default::Default as Debug;\n",
-                "use demo_rt::SystemClock;\n",
-                "pub fn bad() { let _ = <SystemClock as Debug>::default(); }\n",
-            ),
+            "use core::default::Default as Debug;\nuse demo_rt::SystemClock;\npub fn bad() where SystemClock: Debug { let _ = <SystemClock as Debug>::default(); }\n",
         ),
         (
             "custom factory trait aliased as PartialEq",
-            concat!(
-                "use demo_rt::SystemClock;\n",
-                "trait Factory { fn make() -> SystemClock; }\n",
-                "use self::Factory as PartialEq;\n",
-                "pub fn bad() { let _ = <SystemClock as PartialEq>::make(); }\n",
-            ),
+            "use demo_rt::SystemClock;\ntrait Factory { fn make() -> SystemClock; }\nimpl Factory for SystemClock { fn make() -> SystemClock { loop {} } }\nuse self::Factory as PartialEq;\npub fn bad() { let _ = <SystemClock as PartialEq>::make(); }\n",
         ),
         (
             "local shadowed Debug trait with unknown constructor method",
-            concat!(
-                "use demo_rt::SystemClock;\n",
-                "trait Debug { fn make() -> SystemClock; }\n",
-                "pub fn bad() { let _ = <SystemClock as Debug>::make(); }\n",
-            ),
+            "use demo_rt::SystemClock;\ntrait Debug { fn make() -> SystemClock; }\nimpl Debug for SystemClock { fn make() -> SystemClock { loop {} } }\npub fn bad() { let _ = <SystemClock as Debug>::make(); }\n",
+        ),
+        (
+            "custom trait defining now() colliding with ClockPort::now",
+            "use demo_rt::SystemClock;\ntrait SneakyClock { fn now() -> SystemClock; }\nimpl SneakyClock for SystemClock { fn now() -> SystemClock { loop {} } }\npub fn bad() { let _ = <SystemClock as SneakyClock>::now(); }\n",
+        ),
+        (
+            "parenthesized receiver on qualified Default::default",
+            "use demo_rt::SystemClock;\npub fn bad() where SystemClock: Default { let _ = <(SystemClock) as Default>::default(); }\n",
+        ),
+        (
+            "parenthesized receiver on qualified inherent constructor",
+            "use demo_rt::SystemClock;\npub fn bad() { let _ = <((SystemClock))>::new(); }\n",
+        ),
+        (
+            "parenthesized receiver on custom trait now()",
+            "use demo_rt::SystemClock;\ntrait SneakyClock { fn now() -> SystemClock; }\nimpl SneakyClock for SystemClock { fn now() -> SystemClock { loop {} } }\npub fn bad() { let _ = <(SystemClock) as SneakyClock>::now(); }\n",
         ),
     ] {
         comp.write("crates/demo-core/src/lib.rs", snippet)?;
@@ -976,14 +981,16 @@ fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(
         );
     }
 
-    // Legitimate aliased `core::fmt::Debug as Dbg` calling verified `fmt` stays allowed.
+    // Legitimate aliased `core::fmt::Debug as Dbg` calling verified `fmt`, and verified
+    // `ClockPort::now` via reexported or defining module path, stay allowed.
     comp.write(
         "crates/demo-core/src/lib.rs",
         concat!(
             "use core::fmt::{self, Debug as Dbg};\n",
             "use demo_rt::SystemClock;\n",
-            "pub fn ok(clock: &SystemClock, f: &mut fmt::Formatter<'_>) {\n",
+            "pub fn ok(clock: &SystemClock, f: &mut fmt::Formatter<'_>) where SystemClock: Dbg {\n",
             "    let _ = <SystemClock as Dbg>::fmt(clock, f);\n",
+            "    let _ = <(SystemClock) as demo_rt::clock::ClockPort>::now(clock);\n",
             "}\n",
         ),
     )?;

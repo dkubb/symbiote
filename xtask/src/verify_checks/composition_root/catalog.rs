@@ -9,7 +9,7 @@ use crate::verify_checks::cfg_resolver::{
     CfgExpr, conjoin_attrs_cfg, item_is_cfg_test, parse_cfg_attr_args,
     resolve_include_macro_file_strict, resolve_inline_mod_dirs, resolve_out_of_line_mod_files_all,
 };
-use crate::verify_checks::import_resolver::CrateExportGraph;
+use crate::verify_checks::import_resolver::{CrateExportGraph, ImportScope};
 use crate::verify_checks::port_parity::{CfgPathCatalog, insert_cfg_path_entry};
 use crate::verify_checks::syn_helpers::{
     SynUseBinding, collect_item_use_bindings, item_attrs, module_search_dirs_for_known_root,
@@ -26,11 +26,22 @@ pub(in crate::verify_checks) enum AssocCallKind {
     Unresolved,
 }
 
+pub(super) fn peel_type_parens_and_groups(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Paren(tp) => ty = tp.elem.as_ref(),
+            syn::Type::Group(tg) => ty = tg.elem.as_ref(),
+            _ => return ty,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::verify_checks) struct ConcretePortInfo {
     pub(super) port: ConcreteRealWorldPort,
     pub(super) constructors: BTreeSet<String>,
     pub(super) non_constructors: BTreeSet<String>,
+    pub(super) trait_non_constructors: BTreeMap<Vec<String>, BTreeSet<String>>,
 }
 
 fn is_std_constructor_trait_path(path: &[String]) -> bool {
@@ -94,6 +105,14 @@ impl ConcretePortInfo {
         AssocCallKind::Unresolved
     }
 
+    fn is_verified_non_constructor_trait_method(&self, path: &[String], item_name: &str) -> bool {
+        is_verified_std_non_constructor_trait_method(path, item_name)
+            || self
+                .trait_non_constructors
+                .get(path)
+                .is_some_and(|methods| methods.contains(item_name))
+    }
+
     fn classify_qualified_trait_item(
         &self,
         raw_trait_segs: &[String],
@@ -106,11 +125,13 @@ impl ConcretePortInfo {
             }
             if resolved_traits
                 .iter()
-                .all(|path| is_verified_std_non_constructor_trait_method(path, item_name))
+                .all(|path| self.is_verified_non_constructor_trait_method(path, item_name))
             {
                 return AssocCallKind::KnownNonConstructor;
             }
-        } else if let [single] = raw_trait_segs {
+            return AssocCallKind::Unresolved;
+        }
+        if let [single] = raw_trait_segs {
             if is_prelude_constructor_trait_name(single) {
                 return AssocCallKind::KnownConstructor;
             }
@@ -118,7 +139,7 @@ impl ConcretePortInfo {
                 return AssocCallKind::KnownNonConstructor;
             }
         }
-        self.classify_assoc(item_name)
+        AssocCallKind::Unresolved
     }
 
     pub(super) fn is_constructing_assoc(&self, assoc_name: &str) -> bool {
@@ -321,7 +342,7 @@ fn collect_concrete_port_exports_in_items(
 pub(super) fn build_concrete_port_catalog(
     repo_root: &Path,
     all_packages: &[(String, PathBuf)],
-    port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
+    mut port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
     ports_by_crate_name: &BTreeMap<&str, Vec<ConcreteRealWorldPort>>,
 ) -> Result<ConcretePortCatalog, String> {
     let mut public_paths = CfgPathCatalog::new();
@@ -370,6 +391,31 @@ pub(super) fn build_concrete_port_catalog(
                         {
                             let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
                             insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
+                        }
+                    }
+                    if entry.kind == CrateTargetKind::Lib
+                        && let Some(info) = port_by_key.get_mut(&key)
+                    {
+                        let existing: Vec<(Vec<String>, BTreeSet<String>)> = info
+                            .trait_non_constructors
+                            .iter()
+                            .filter(|(p, _)| {
+                                p.first().map(String::as_str) == Some(crate_ident.as_str())
+                            })
+                            .map(|(p, m)| (p.clone(), m.clone()))
+                            .collect();
+                        for (trait_path, methods) in existing {
+                            if trait_path.len() < 2 {
+                                continue;
+                            }
+                            for (exported, _) in
+                                reexports.public_export_paths_for(&crate_ident, &trait_path[1..])?
+                            {
+                                info.trait_non_constructors
+                                    .entry(exported)
+                                    .or_default()
+                                    .extend(methods.iter().cloned());
+                            }
                         }
                     }
                 }
@@ -588,6 +634,7 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
     }
     let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
+    let mut trait_non_constructors: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
     let mut derives_default = false;
     let crate_ident = entry.crate_name.replace('-', "_");
     let base_mod_paths = discover_defining_file_mod_paths(repo_root, entry)?;
@@ -599,16 +646,27 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
             entry.type_name,
             &CfgExpr::True,
         )?;
+        let scope = ImportScope::from_items(
+            &crate_ident,
+            base_mod_path,
+            None,
+            false,
+            &CfgExpr::True,
+            &parsed.items,
+        )?;
         collect_type_associated_api(
             &parsed.items,
+            &crate_ident,
             base_mod_path,
+            &scope,
             entry.type_name,
             &self_aliases,
             &CfgExpr::True,
             &mut constructors,
             &mut non_constructors,
+            &mut trait_non_constructors,
             &mut derives_default,
-        );
+        )?;
     }
     if derives_default {
         return Err(format!(
@@ -621,7 +679,7 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
             constructors.insert(std_ctor.to_owned());
         }
     }
-    Ok(ConcretePortInfo { port: entry, constructors, non_constructors })
+    Ok(ConcretePortInfo { port: entry, constructors, non_constructors, trait_non_constructors })
 }
 
 fn record_derived_trait_methods(
@@ -940,7 +998,7 @@ fn impl_targets_type_name(
     type_name: &str,
     self_aliases: &SelfAliasTable,
 ) -> bool {
-    match self_ty {
+    match peel_type_parens_and_groups(self_ty) {
         syn::Type::Path(tp) if tp.qself.is_none() => {
             if tp.path.segments.last().is_some_and(|seg| unraw_ident(&seg.ident) == type_name) {
                 return true;
@@ -956,18 +1014,79 @@ fn impl_targets_type_name(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive AST pass threads module path, target type, alias table, cfg, constructor/non-constructor sets, and Default-derive flag"
+    reason = "impl associated-API collector threads module path, scope, target type, alias table, cfg, constructor/non-constructor sets, and trait method map"
+)]
+fn collect_impl_associated_api(
+    item_impl: &syn::ItemImpl,
+    mod_path: &[String],
+    scope: &ImportScope,
+    type_name: &str,
+    self_aliases: &SelfAliasTable,
+    item_cfg: &CfgExpr,
+    constructors: &mut BTreeSet<String>,
+    non_constructors: &mut BTreeSet<String>,
+    trait_non_constructors: &mut BTreeMap<Vec<String>, BTreeSet<String>>,
+) -> Result<(), String> {
+    let resolved_trait_paths: Vec<Vec<String>> = if let Some((trait_path, _)) = &item_impl.trait_ {
+        scope.resolve_path(trait_path, item_cfg)?.into_iter().map(|(p, _)| p).collect()
+    } else {
+        Vec::new()
+    };
+    for impl_item in &item_impl.items {
+        match impl_item {
+            syn::ImplItem::Fn(method) if conjoin_attrs_cfg(item_cfg, &method.attrs).is_some() => {
+                let name = unraw_ident(&method.sig.ident);
+                let has_receiver =
+                    method.sig.inputs.iter().any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
+                let returns_self = match &method.sig.output {
+                    syn::ReturnType::Default => false,
+                    syn::ReturnType::Type(_, ret_ty) => {
+                        type_mentions_self_or_name(ret_ty, mod_path, type_name, self_aliases)
+                    }
+                };
+                if !has_receiver && returns_self {
+                    constructors.insert(name);
+                } else {
+                    for tp in &resolved_trait_paths {
+                        trait_non_constructors.entry(tp.clone()).or_default().insert(name.clone());
+                    }
+                    non_constructors.insert(name);
+                }
+            }
+            syn::ImplItem::Const(c) if conjoin_attrs_cfg(item_cfg, &c.attrs).is_some() => {
+                let name = unraw_ident(&c.ident);
+                if type_mentions_self_or_name(&c.ty, mod_path, type_name, self_aliases) {
+                    constructors.insert(name);
+                } else {
+                    for tp in &resolved_trait_paths {
+                        trait_non_constructors.entry(tp.clone()).or_default().insert(name.clone());
+                    }
+                    non_constructors.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive AST pass threads crate ident, module path, scope, target type, alias table, cfg, constructor/non-constructor sets, trait methods, and Default-derive flag"
 )]
 fn collect_type_associated_api(
     items: &[syn::Item],
+    crate_ident: &str,
     mod_path: &[String],
+    scope: &ImportScope,
     type_name: &str,
     self_aliases: &SelfAliasTable,
     inherited_cfg: &CfgExpr,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
+    trait_non_constructors: &mut BTreeMap<Vec<String>, BTreeSet<String>>,
     derives_default: &mut bool,
-) {
+) -> Result<(), String> {
     for item in items {
         let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
@@ -1003,66 +1122,49 @@ fn collect_type_associated_api(
                     self_aliases,
                 ) =>
             {
-                for impl_item in &item_impl.items {
-                    match impl_item {
-                        syn::ImplItem::Fn(method)
-                            if conjoin_attrs_cfg(&item_cfg, &method.attrs).is_some() =>
-                        {
-                            let name = unraw_ident(&method.sig.ident);
-                            let has_receiver = method
-                                .sig
-                                .inputs
-                                .iter()
-                                .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
-                            let returns_self = match &method.sig.output {
-                                syn::ReturnType::Default => false,
-                                syn::ReturnType::Type(_, ret_ty) => type_mentions_self_or_name(
-                                    ret_ty,
-                                    mod_path,
-                                    type_name,
-                                    self_aliases,
-                                ),
-                            };
-                            if !has_receiver && returns_self {
-                                constructors.insert(name);
-                            } else {
-                                non_constructors.insert(name);
-                            }
-                        }
-                        syn::ImplItem::Const(c)
-                            if conjoin_attrs_cfg(&item_cfg, &c.attrs).is_some() =>
-                        {
-                            let name = unraw_ident(&c.ident);
-                            if type_mentions_self_or_name(&c.ty, mod_path, type_name, self_aliases)
-                            {
-                                constructors.insert(name);
-                            } else {
-                                non_constructors.insert(name);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                collect_impl_associated_api(
+                    item_impl,
+                    mod_path,
+                    scope,
+                    type_name,
+                    self_aliases,
+                    &item_cfg,
+                    constructors,
+                    non_constructors,
+                    trait_non_constructors,
+                )?;
             }
             syn::Item::Mod(m) => {
                 if let Some((_, mod_items)) = &m.content {
                     let mut child_mod_path = mod_path.to_vec();
                     child_mod_path.push(unraw_ident(&m.ident));
+                    let child_scope = ImportScope::from_items(
+                        crate_ident,
+                        &child_mod_path,
+                        Some(scope),
+                        false,
+                        &item_cfg,
+                        mod_items,
+                    )?;
                     collect_type_associated_api(
                         mod_items,
+                        crate_ident,
                         &child_mod_path,
+                        &child_scope,
                         type_name,
                         self_aliases,
                         &item_cfg,
                         constructors,
                         non_constructors,
+                        trait_non_constructors,
                         derives_default,
-                    );
+                    )?;
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
