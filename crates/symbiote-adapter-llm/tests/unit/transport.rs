@@ -3278,6 +3278,47 @@ mod threaded_http_transport_spawner {
         assert_eq!(pool.pending_len(), 0);
     }
 
+    #[test]
+    fn threaded_http_spawner_maps_reaper_and_worker_thread_spawn_failures_to_io_failed() {
+        use std::io;
+        use std::sync::mpsc;
+
+        let req = sample_request(vec![], r#"{"input":"hi"}"#);
+        assert!(req.is_some());
+        if let Some(req) = req {
+            let mut fake = FakeHttpTransport::new();
+            push_ok_body(&mut fake, r#"{"output_text":"ok"}"#);
+            push_ok_body(&mut fake, r#"{"output_text":"ok"}"#);
+            let mut spawner = ThreadedHttpTransportSpawner::new(fake);
+
+            let reaper_err =
+                spawner.spawn_inner_with_thread_spawner(&req, None, None, &mut |_task| {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "http-reaper-eagain"))
+                });
+            assert_eq!(
+                reaper_err.err(),
+                Some(TransportError::IoFailed("http-reaper-eagain".to_owned()))
+            );
+
+            let (join_tx, join_rx) = mpsc::sync_channel::<()>(1);
+            let mut attempt = 0usize;
+            let worker_err =
+                spawner.spawn_inner_with_thread_spawner(&req, None, Some(join_tx), &mut |task| {
+                    attempt += 1;
+                    if attempt == 1 {
+                        thread::Builder::new().spawn(task)
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "http-worker-eagain"))
+                    }
+                });
+            assert_eq!(
+                worker_err.err(),
+                Some(TransportError::IoFailed("http-worker-eagain".to_owned()))
+            );
+            assert_eq!(join_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        }
+    }
+
     struct ControllableStopHandle {
         cancel_ok: Arc<AtomicBool>,
         status: Arc<Mutex<super::super::HttpStopStatus>>,

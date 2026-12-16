@@ -2498,6 +2498,24 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         budget_ms: Option<u64>,
         #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
     ) -> Result<ThreadedHttpHandle, TransportError> {
+        self.spawn_inner_with_thread_spawner(
+            request,
+            budget_ms,
+            #[cfg(test)]
+            join_done_tx,
+            &mut |task| thread::Builder::new().spawn(task),
+        )
+    }
+
+    fn spawn_inner_with_thread_spawner(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        #[cfg(test)] join_done_tx: Option<mpsc::SyncSender<()>>,
+        spawn_thread: &mut dyn FnMut(
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> io::Result<thread::JoinHandle<()>>,
+    ) -> Result<ThreadedHttpHandle, TransportError> {
         let started_at = std::time::Instant::now();
         let limit_ms = shortest_http_budget_ms(
             request.timeout_secs,
@@ -2512,45 +2530,43 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
         let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
-        let _reaper = thread::Builder::new()
-            .spawn(move || {
-                reap_joined_http_worker_with_signal(
-                    &handle_rx,
-                    &exited_tx,
-                    #[cfg(test)]
-                    join_done_tx,
-                );
-            })
-            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        let _reaper = spawn_thread(Box::new(move || {
+            reap_joined_http_worker_with_signal(
+                &handle_rx,
+                &exited_tx,
+                #[cfg(test)]
+                join_done_tx,
+            );
+        }))
+        .map_err(|err| TransportError::IoFailed(err.to_string()))?;
 
-        let worker_handle = thread::Builder::new()
-            .spawn(move || {
-                if cancelled_worker.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                let remaining_ms = remaining_budget_ms(started_at, limit_ms);
-                let call_result = if remaining_ms == 0 {
-                    Err(TransportFailure::from_error(TransportError::TimedOut(
-                        "request deadline budget exhausted".to_owned(),
-                    )))
-                } else {
-                    transport.post_json_with_stop_handle(
-                        &owned_request,
-                        Some(remaining_ms),
-                        Some(&cancelled_worker),
-                    )
-                };
-                let outcome = match call_result {
-                    Ok(Some(response)) => Ok(response),
-                    Ok(None) => return,
-                    Err(failure) => Err(failure),
-                };
-                let must_deliver = matches!(outcome, Err(TransportFailure::Unconfirmed { .. }));
-                if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(ThreadedHttpOutcome { result: outcome }));
-                }
-            })
-            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        let worker_handle = spawn_thread(Box::new(move || {
+            if cancelled_worker.load(AtomicOrdering::Acquire) {
+                return;
+            }
+            let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+            let call_result = if remaining_ms == 0 {
+                Err(TransportFailure::from_error(TransportError::TimedOut(
+                    "request deadline budget exhausted".to_owned(),
+                )))
+            } else {
+                transport.post_json_with_stop_handle(
+                    &owned_request,
+                    Some(remaining_ms),
+                    Some(&cancelled_worker),
+                )
+            };
+            let outcome = match call_result {
+                Ok(Some(response)) => Ok(response),
+                Ok(None) => return,
+                Err(failure) => Err(failure),
+            };
+            let must_deliver = matches!(outcome, Err(TransportFailure::Unconfirmed { .. }));
+            if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
+                drop(tx.send(ThreadedHttpOutcome { result: outcome }));
+            }
+        }))
+        .map_err(|err| TransportError::IoFailed(err.to_string()))?;
         drop(handle_tx.send(worker_handle));
 
         Ok(ThreadedHttpHandle {
