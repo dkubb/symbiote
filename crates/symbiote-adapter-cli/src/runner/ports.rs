@@ -393,6 +393,20 @@ pub trait SpawnedProcess: Send {
         ProcessStopStatus::Inconclusive
     }
 
+    /// Non-destructively probe termination confirmation after all kill retries
+    /// have been exhausted.
+    ///
+    /// Defaults to [`Self::poll_stop_status`]. Handles backed by an exited
+    /// process-group leader under restricted `/proc` visibility may reap the
+    /// already-exited leader once kill retries are exhausted and transition to
+    /// group-absence probing (`ESRCH`) so an exited process tree is not
+    /// permanently stranded while still holding capacity if any descendant
+    /// remains alive.
+    #[must_use]
+    fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+        self.poll_stop_status()
+    }
+
     /// Transfer ownership of an auxiliary execution resource (such as a
     /// temporary schema file guard) to the background execution lifetime when
     /// cancellation does not wait synchronously for execution to stop.
@@ -452,6 +466,10 @@ impl SpawnedProcess for BoxedSpawnedProcess {
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         self.0.poll_stop_status()
+    }
+
+    fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+        self.0.poll_stop_status_after_kill_exhaustion()
     }
 
     fn retain_resource(

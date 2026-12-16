@@ -223,7 +223,7 @@ struct UnconfirmedHttpStop {
 impl UnconfirmedHttpStop {
     fn poll_confirmed(&mut self, job_id: JobId) -> Option<WorkerReport<String>> {
         let handle = self.handle.0.as_mut()?;
-        match handle.poll_stop_status() {
+        match handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
                 Some(WorkerReport::Failed { job: job_id, reason: self.reason })
             }
@@ -747,7 +747,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         reason: HttpStopReason,
         clock: &C,
     ) -> Option<CompletedHttpJob> {
-        match self.handle.poll_stop_status() {
+        match self.handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
                 Some(Self::complete_after_confirmed_exit(
                     job_id,

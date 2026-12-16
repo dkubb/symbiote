@@ -3201,6 +3201,37 @@ mod boxed_spawned_http_request {
                 assert_eq!(boxed.poll_stop_status(), HttpStopStatus::Inconclusive);
             }
         }
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use super::*;
+
+            struct DistinctExhaustionHttpHandle;
+            impl SpawnedHttpRequest for DistinctExhaustionHttpHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    Ok(None)
+                }
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    Ok(())
+                }
+                fn poll_stop_status(&mut self) -> HttpStopStatus {
+                    HttpStopStatus::Inconclusive
+                }
+                fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+                    HttpStopStatus::ConfirmedStopped
+                }
+            }
+
+            #[test]
+            fn delegates_post_exhaustion_poll_to_inner_handle() {
+                let mut boxed =
+                    BoxedSpawnedHttpRequest::new(Box::new(DistinctExhaustionHttpHandle));
+                assert_eq!(boxed.poll_stop_status(), HttpStopStatus::Inconclusive);
+                assert_eq!(
+                    boxed.poll_stop_status_after_cancel_exhaustion(),
+                    HttpStopStatus::ConfirmedStopped
+                );
+            }
+        }
     }
 }
 
@@ -3807,6 +3838,168 @@ mod threaded_http_handle {
                     ));
                 }
             }
+        }
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use crate::BoxedSpawnedHttpRequest;
+
+            use super::*;
+
+            #[test]
+            fn delegates_post_exhaustion_poll_to_retained_stop_handle() {
+                struct ExhaustionConfirmingHttpHandle;
+                impl SpawnedHttpRequest for ExhaustionConfirmingHttpHandle {
+                    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                        Ok(None)
+                    }
+                    fn cancel(&mut self) -> Result<(), TransportError> {
+                        Err(TransportError::IoFailed("EPERM".to_owned()))
+                    }
+                    fn poll_stop_status(&mut self) -> HttpStopStatus {
+                        HttpStopStatus::Inconclusive
+                    }
+                    fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+                        HttpStopStatus::ConfirmedStopped
+                    }
+                }
+
+                #[derive(Clone)]
+                struct UnconfirmedWithStopHandleHttpTransport;
+                impl HttpTransport for UnconfirmedWithStopHandleHttpTransport {
+                    fn post_json(
+                        &mut self,
+                        _req: &HttpRequest,
+                    ) -> Result<HttpResponse, TransportError> {
+                        Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
+                    }
+                    fn post_json_with_stop_handle(
+                        &mut self,
+                        _req: &HttpRequest,
+                        _budget_ms: Option<u64>,
+                        _cancelled: Option<&AtomicBool>,
+                    ) -> Result<Option<HttpResponse>, TransportFailure> {
+                        Err(TransportFailure::with_unconfirmed_stop(
+                            TransportError::UnconfirmedTermination("EPERM".to_owned()),
+                            BoxedSpawnedHttpRequest::new(Box::new(ExhaustionConfirmingHttpHandle)),
+                        ))
+                    }
+                }
+
+                if let Some(req) = sample_request(Vec::new(), r#"{"job":9}"#) {
+                    let mut spawner =
+                        ThreadedHttpTransportSpawner::new(UnconfirmedWithStopHandleHttpTransport);
+                    if let Ok(mut handle) = spawner.spawn_post_json(&req) {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                            assert!(Instant::now() < deadline, "timed out waiting for HTTP worker");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                        assert_eq!(
+                            handle.poll_stop_status_after_cancel_exhaustion(),
+                            HttpStopStatus::ConfirmedStopped
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod curl_spawned_request {
+    use symbiote_adapter_cli::{
+        CommandSpec, ProcessError, ProcessOutput, ProcessSpawner, ProcessStopStatus, SpawnedProcess,
+    };
+
+    use super::super::HttpStopStatus;
+    use super::*;
+
+    struct DistinctCurlProcessHandle;
+
+    impl SpawnedProcess for DistinctCurlProcessHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Err(ProcessError::IoFailed("EPERM".to_owned()))
+        }
+        fn poll_stop_status(&mut self) -> ProcessStopStatus {
+            ProcessStopStatus::Inconclusive
+        }
+        fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+            ProcessStopStatus::StillRunning
+        }
+    }
+
+    struct DistinctCurlProcessSpawner;
+
+    impl ProcessSpawner for DistinctCurlProcessSpawner {
+        type Handle = DistinctCurlProcessHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(DistinctCurlProcessHandle)
+        }
+    }
+
+    mod spawned_http_request {
+        use super::*;
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use super::*;
+
+            #[test]
+            fn forwards_post_exhaustion_poll_to_underlying_process_handle() {
+                let mut curl = CurlHttpTransport::new(DistinctCurlProcessSpawner);
+                let checked = sample_request(Vec::new(), r#"{"req":"exhaust"}"#).map(|req| {
+                    let spawned = curl.spawn_post_json(&req);
+                    assert!(spawned.is_ok());
+                    if let Ok(mut handle) = spawned {
+                        assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                        assert_eq!(
+                            handle.poll_stop_status_after_cancel_exhaustion(),
+                            HttpStopStatus::StillRunning
+                        );
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+}
+
+mod spawned_http_request {
+    use super::super::HttpStopStatus;
+    use super::*;
+
+    struct CustomPollHttpHandle(HttpStopStatus);
+
+    impl SpawnedHttpRequest for CustomPollHttpHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn poll_stop_status(&mut self) -> HttpStopStatus {
+            self.0.clone()
+        }
+    }
+
+    mod poll_stop_status_after_cancel_exhaustion {
+        use super::*;
+
+        #[test]
+        fn default_delegates_to_poll_stop_status() {
+            let mut running = CustomPollHttpHandle(HttpStopStatus::StillRunning);
+            let mut inconclusive = CustomPollHttpHandle(HttpStopStatus::Inconclusive);
+            assert_eq!(
+                running.poll_stop_status_after_cancel_exhaustion(),
+                HttpStopStatus::StillRunning
+            );
+            assert_eq!(
+                inconclusive.poll_stop_status_after_cancel_exhaustion(),
+                HttpStopStatus::Inconclusive
+            );
         }
     }
 }

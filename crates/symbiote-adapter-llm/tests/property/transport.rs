@@ -293,6 +293,45 @@ mod boxed_spawned_http_request {
                 }
             }
         }
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_post_exhaustion_stop_status(confirmed in any::<bool>()) {
+                    struct PropDistinctHttpExhaustion(bool);
+                    impl SpawnedHttpRequest for PropDistinctHttpExhaustion {
+                        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                            Ok(None)
+                        }
+                        fn cancel(&mut self) -> Result<(), TransportError> {
+                            Ok(())
+                        }
+                        fn poll_stop_status(&mut self) -> HttpStopStatus {
+                            HttpStopStatus::Inconclusive
+                        }
+                        fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+                            if self.0 {
+                                HttpStopStatus::ConfirmedStopped
+                            } else {
+                                HttpStopStatus::StillRunning
+                            }
+                        }
+                    }
+
+                    let mut boxed =
+                        BoxedSpawnedHttpRequest::new(Box::new(PropDistinctHttpExhaustion(confirmed)));
+                    prop_assert_eq!(boxed.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    let expected = if confirmed {
+                        HttpStopStatus::ConfirmedStopped
+                    } else {
+                        HttpStopStatus::StillRunning
+                    };
+                    prop_assert_eq!(boxed.poll_stop_status_after_cancel_exhaustion(), expected);
+                }
+            }
+        }
     }
 }
 
@@ -880,6 +919,211 @@ mod threaded_http_handle {
                         prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
                     }
                 }
+            }
+        }
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use crate::{BoxedSpawnedHttpRequest, SpawnedHttpRequest};
+
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn delegates_post_exhaustion_poll_for_retained_handle(confirm_after in any::<bool>()) {
+                    struct PropHttpExhaustionHandle(bool);
+                    impl SpawnedHttpRequest for PropHttpExhaustionHandle {
+                        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                            Ok(None)
+                        }
+                        fn cancel(&mut self) -> Result<(), TransportError> {
+                            Err(TransportError::IoFailed("EPERM".to_owned()))
+                        }
+                        fn poll_stop_status(&mut self) -> HttpStopStatus {
+                            HttpStopStatus::Inconclusive
+                        }
+                        fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+                            if self.0 {
+                                HttpStopStatus::ConfirmedStopped
+                            } else {
+                                HttpStopStatus::StillRunning
+                            }
+                        }
+                    }
+
+                    #[derive(Clone)]
+                    struct PropHttpExhaustionTransport(bool);
+                    impl HttpTransport for PropHttpExhaustionTransport {
+                        fn post_json(
+                            &mut self,
+                            _req: &HttpRequest,
+                        ) -> Result<HttpResponse, TransportError> {
+                            Err(TransportError::UnconfirmedTermination("EPERM".to_owned()))
+                        }
+                        fn post_json_with_stop_handle(
+                            &mut self,
+                            _req: &HttpRequest,
+                            _budget_ms: Option<u64>,
+                            _cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<HttpResponse>, TransportFailure> {
+                            Err(TransportFailure::with_unconfirmed_stop(
+                                TransportError::UnconfirmedTermination("EPERM".to_owned()),
+                                BoxedSpawnedHttpRequest::new(Box::new(PropHttpExhaustionHandle(
+                                    self.0,
+                                ))),
+                            ))
+                        }
+                    }
+
+                    if let (Ok(url), Ok(body)) = (
+                        EndpointUrl::from_str("https://api.example.com/v1/responses"),
+                        HttpBody::from_str("{}"),
+                    ) {
+                        let req = HttpRequest {
+                            url,
+                            headers: HttpHeaders::empty(),
+                            body,
+                            timeout_secs: TimeoutSecs::const_new::<10>(),
+                        };
+                        let mut spawner = ThreadedHttpTransportSpawner::new(
+                            PropHttpExhaustionTransport(confirm_after),
+                        );
+                        if let Ok(mut handle) = spawner.spawn_post_json(&req) {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while handle.poll_stop_status() == HttpStopStatus::StillRunning {
+                                prop_assert!(Instant::now() < deadline);
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                            let expected = if confirm_after {
+                                HttpStopStatus::ConfirmedStopped
+                            } else {
+                                HttpStopStatus::StillRunning
+                            };
+                            prop_assert_eq!(
+                                handle.poll_stop_status_after_cancel_exhaustion(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod curl_spawned_request {
+    use symbiote_adapter_cli::{
+        CommandSpec, ProcessError, ProcessOutput, ProcessSpawner, ProcessStopStatus, SpawnedProcess,
+    };
+
+    use super::super::{
+        CurlHttpTransport, HttpStopStatus, HttpTransportSpawner as _, SpawnedHttpRequest as _,
+    };
+    use super::*;
+
+    mod spawned_http_request {
+        use super::*;
+
+        mod poll_stop_status_after_cancel_exhaustion {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn forwards_post_exhaustion_poll_to_underlying_process_handle(running in any::<bool>()) {
+                    struct PropCurlProcessHandle(bool);
+                    impl SpawnedProcess for PropCurlProcessHandle {
+                        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                            Ok(None)
+                        }
+                        fn kill(&mut self) -> Result<(), ProcessError> {
+                            Err(ProcessError::IoFailed("EPERM".to_owned()))
+                        }
+                        fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                            ProcessStopStatus::Inconclusive
+                        }
+                        fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+                            if self.0 {
+                                ProcessStopStatus::StillRunning
+                            } else {
+                                ProcessStopStatus::Inconclusive
+                            }
+                        }
+                    }
+
+                    struct PropCurlSpawner(bool);
+                    impl ProcessSpawner for PropCurlSpawner {
+                        type Handle = PropCurlProcessHandle;
+                        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                            Ok(PropCurlProcessHandle(self.0))
+                        }
+                    }
+
+                    if let (Ok(url), Ok(body)) = (
+                        EndpointUrl::from_str("https://api.example.com/v1/responses"),
+                        HttpBody::from_str("{}"),
+                    ) {
+                        let req = HttpRequest {
+                            url,
+                            headers: HttpHeaders::empty(),
+                            body,
+                            timeout_secs: TimeoutSecs::const_new::<10>(),
+                        };
+                        let mut curl = CurlHttpTransport::new(PropCurlSpawner(running));
+                        if let Ok(mut handle) = curl.spawn_post_json(&req) {
+                            prop_assert_eq!(handle.poll_stop_status(), HttpStopStatus::Inconclusive);
+                            let expected = if running {
+                                HttpStopStatus::StillRunning
+                            } else {
+                                HttpStopStatus::Inconclusive
+                            };
+                            prop_assert_eq!(
+                                handle.poll_stop_status_after_cancel_exhaustion(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod spawned_http_request {
+    use super::super::{HttpStopStatus, SpawnedHttpRequest};
+    use super::*;
+
+    mod poll_stop_status_after_cancel_exhaustion {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_delegates_to_poll_stop_status(running in any::<bool>()) {
+                struct PropCustomHttpPoll(bool);
+                impl SpawnedHttpRequest for PropCustomHttpPoll {
+                    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                        Ok(None)
+                    }
+                    fn cancel(&mut self) -> Result<(), TransportError> {
+                        Ok(())
+                    }
+                    fn poll_stop_status(&mut self) -> HttpStopStatus {
+                        if self.0 {
+                            HttpStopStatus::StillRunning
+                        } else {
+                            HttpStopStatus::Inconclusive
+                        }
+                    }
+                }
+
+                let mut handle = PropCustomHttpPoll(running);
+                let expected = if running {
+                    HttpStopStatus::StillRunning
+                } else {
+                    HttpStopStatus::Inconclusive
+                };
+                prop_assert_eq!(handle.poll_stop_status_after_cancel_exhaustion(), expected);
             }
         }
     }

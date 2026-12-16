@@ -1117,6 +1117,19 @@ pub trait SpawnedHttpRequest: Send {
             Err(_) => HttpStopStatus::Inconclusive,
         }
     }
+
+    /// Non-destructively probe termination confirmation after all cancellation
+    /// retries have been exhausted.
+    ///
+    /// Defaults to [`Self::poll_stop_status`]. Subprocess-backed handles such
+    /// as [`CurlSpawnedRequest`] delegate to
+    /// [`symbiote_adapter_cli::SpawnedProcess::poll_stop_status_after_kill_exhaustion`]
+    /// so an already-exited `curl` leader under restricted `/proc` is not
+    /// permanently stranded.
+    #[must_use]
+    fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+        self.poll_stop_status()
+    }
 }
 
 /// Owned dynamic [`SpawnedHttpRequest`] wrapper with a concrete nominal type for
@@ -1149,6 +1162,10 @@ impl SpawnedHttpRequest for BoxedSpawnedHttpRequest {
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
         self.0.poll_stop_status()
+    }
+
+    fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+        self.0.poll_stop_status_after_cancel_exhaustion()
     }
 }
 
@@ -1971,6 +1988,16 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     }
 }
 
+fn map_curl_stop_status(status: ProcessStopStatus) -> HttpStopStatus {
+    match status {
+        ProcessStopStatus::ConfirmedWithOutput { output, .. } => interpret_curl_output(&output)
+            .map_or(HttpStopStatus::ConfirmedStopped, HttpStopStatus::ConfirmedWithResponse),
+        ProcessStopStatus::ConfirmedStopped(_) => HttpStopStatus::ConfirmedStopped,
+        ProcessStopStatus::StillRunning => HttpStopStatus::StillRunning,
+        ProcessStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
+    }
+}
+
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a spawned `curl` child process.
 #[derive(Debug)]
 pub struct CurlSpawnedRequest<H> {
@@ -1990,13 +2017,11 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
     }
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
-        match self.handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedWithOutput { output, .. } => interpret_curl_output(&output)
-                .map_or(HttpStopStatus::ConfirmedStopped, HttpStopStatus::ConfirmedWithResponse),
-            ProcessStopStatus::ConfirmedStopped(_) => HttpStopStatus::ConfirmedStopped,
-            ProcessStopStatus::StillRunning => HttpStopStatus::StillRunning,
-            ProcessStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
-        }
+        map_curl_stop_status(self.handle.poll_stop_status())
+    }
+
+    fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+        map_curl_stop_status(self.handle.poll_stop_status_after_kill_exhaustion())
     }
 }
 
@@ -2132,6 +2157,36 @@ impl ThreadedHttpHandle {
             }
         }
     }
+
+    fn poll_stop_status_with_policy(&mut self, after_cancel_exhaustion: bool) -> HttpStopStatus {
+        if matches!(self.state, ThreadedHttpStopState::Running) {
+            if !self.check_thread_exited() {
+                return HttpStopStatus::StillRunning;
+            }
+            drop(self.absorb_outcome_from_receiver());
+        }
+        match &mut self.state {
+            ThreadedHttpStopState::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
+            ThreadedHttpStopState::UnconfirmedWithHandle(stop) => {
+                let status = if after_cancel_exhaustion {
+                    stop.poll_stop_status_after_cancel_exhaustion()
+                } else {
+                    stop.poll_stop_status()
+                };
+                match status {
+                    HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
+                        self.state = ThreadedHttpStopState::ConfirmedStopped;
+                        HttpStopStatus::ConfirmedStopped
+                    }
+                    HttpStopStatus::StillRunning => HttpStopStatus::StillRunning,
+                    HttpStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
+                }
+            }
+            ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {
+                HttpStopStatus::Inconclusive
+            }
+        }
+    }
 }
 
 impl SpawnedHttpRequest for ThreadedHttpHandle {
@@ -2187,26 +2242,11 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
     }
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
-        if matches!(self.state, ThreadedHttpStopState::Running) {
-            if !self.check_thread_exited() {
-                return HttpStopStatus::StillRunning;
-            }
-            drop(self.absorb_outcome_from_receiver());
-        }
-        match &mut self.state {
-            ThreadedHttpStopState::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
-            ThreadedHttpStopState::UnconfirmedWithHandle(stop) => match stop.poll_stop_status() {
-                HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
-                    self.state = ThreadedHttpStopState::ConfirmedStopped;
-                    HttpStopStatus::ConfirmedStopped
-                }
-                HttpStopStatus::StillRunning => HttpStopStatus::StillRunning,
-                HttpStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
-            },
-            ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {
-                HttpStopStatus::Inconclusive
-            }
-        }
+        self.poll_stop_status_with_policy(false)
+    }
+
+    fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+        self.poll_stop_status_with_policy(true)
     }
 }
 

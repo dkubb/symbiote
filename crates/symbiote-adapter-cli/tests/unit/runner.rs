@@ -4182,6 +4182,33 @@ mod std_process_runner {
             assert_eq!(direct_managed.kill(), Ok(()));
             assert_eq!(kills_direct.load(Ordering::Acquire), 2);
             assert_eq!(reaps_direct.load(Ordering::Acquire), 1);
+
+            // When all MAX_SYNC_CLEANUP_RETRIES + 1 kill attempts fail under restricted
+            // /proc while the leader already exited and descendants are gone, the final
+            // post-exhaustion probe reaps the leader and confirms termination cleanly.
+            let reaps_exhausted = Arc::new(AtomicUsize::new(0));
+            let kills_exhausted = Arc::new(AtomicUsize::new(0));
+            let total_attempts = super::super::super::MAX_SYNC_CLEANUP_RETRIES + 1;
+            let exhausted_child = FakeManagedChild::new(
+                (0..total_attempts + 2).map(|_| Ok(LeaderPollStatus::ExitedUnreaped)).collect(),
+                vec![Ok(Some(ProcessExit::Signaled))],
+                (0..total_attempts)
+                    .map(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")))
+                    .collect(),
+                Arc::clone(&reaps_exhausted),
+            )
+            .with_kill_counter(Arc::clone(&kills_exhausted))
+            .with_group_checks(
+                (0..total_attempts + 2)
+                    .map(|_| Ok(GroupProbeStatus::RestrictedVisibility))
+                    .collect(),
+            )
+            .with_reaped_group_absent_checks(vec![Ok(true)]);
+            let mut exhausted_managed = managed_for_test(exhausted_child);
+            assert_eq!(confirm_managed_abort(&mut exhausted_managed, None), Ok(()));
+            assert!(!exhausted_managed.is_active());
+            assert_eq!(kills_exhausted.load(Ordering::Acquire), total_attempts);
+            assert_eq!(reaps_exhausted.load(Ordering::Acquire), 1);
         }
 
         #[test]
@@ -7111,6 +7138,150 @@ mod std_spawned_process {
             }
         }
 
+        mod poll_stop_status_after_kill_exhaustion {
+            use std::io;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::*;
+            use crate::{
+                ChildOutputStream, ChildStdinStream, GroupKillOutcome, GroupProbeStatus,
+                LeaderPollStatus, ManagedChildPort, ProcessControlPort,
+            };
+
+            struct RestrictedProcChild {
+                reaps: Arc<AtomicUsize>,
+                kills: Arc<AtomicUsize>,
+                descendant_alive: Arc<AtomicBool>,
+                reaped: bool,
+            }
+
+            impl ManagedChildPort for RestrictedProcChild {
+                fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                    if self.reaped {
+                        Ok(LeaderPollStatus::Reaped(ProcessExit::Signaled))
+                    } else {
+                        Ok(LeaderPollStatus::ExitedUnreaped)
+                    }
+                }
+
+                fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                    self.reaps.fetch_add(1, Ordering::AcqRel);
+                    self.reaped = true;
+                    Ok(Some(ProcessExit::Signaled))
+                }
+
+                fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                    self.kills.fetch_add(1, Ordering::AcqRel);
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))
+                }
+
+                fn kill_direct_child(&mut self) -> io::Result<()> {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))
+                }
+
+                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                    Ok(GroupProbeStatus::RestrictedVisibility)
+                }
+
+                fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+                    Ok(!self.descendant_alive.load(Ordering::Acquire))
+                }
+
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+
+            struct RestrictedProcControl {
+                reaps: Arc<AtomicUsize>,
+                kills: Arc<AtomicUsize>,
+                descendant_alive: Arc<AtomicBool>,
+            }
+
+            impl ProcessControlPort for RestrictedProcControl {
+                type Child = RestrictedProcChild;
+
+                fn spawn_child(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _env_policy: &ChildEnvPolicy,
+                ) -> io::Result<Self::Child> {
+                    Ok(RestrictedProcChild {
+                        reaps: Arc::clone(&self.reaps),
+                        kills: Arc::clone(&self.kills),
+                        descendant_alive: Arc::clone(&self.descendant_alive),
+                        reaped: false,
+                    })
+                }
+
+                fn start_stdin(
+                    &mut self,
+                    _child: &mut Self::Child,
+                    _stdin: &CommandStdin,
+                ) -> io::Result<Option<ChildStdinStream>> {
+                    Ok(None)
+                }
+
+                fn start_stdout(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+
+                fn start_stderr(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+            }
+
+            #[test]
+            fn reaps_exited_leader_under_restricted_proc_and_confirms_once_descendants_exit() {
+                let reaps = Arc::new(AtomicUsize::new(0));
+                let kills = Arc::new(AtomicUsize::new(0));
+                let descendant_alive = Arc::new(AtomicBool::new(true));
+                let mut runner = StdProcessRunner::with_clock_and_control(
+                    Arc::new(ManualClock::new()),
+                    RestrictedProcControl {
+                        reaps: Arc::clone(&reaps),
+                        kills: Arc::clone(&kills),
+                        descendant_alive: Arc::clone(&descendant_alive),
+                    },
+                );
+                let checked = sample_spec("cli", &[], "").map(|spec| {
+                    let launched = runner.spawn(&spec);
+                    assert!(launched.is_ok());
+                    if let Ok(mut handle) = launched {
+                        assert!(handle.kill().is_err());
+                        assert_eq!(kills.load(Ordering::Acquire), 1);
+                        // Pre-exhaustion poll keeps leader unreaped for future kill retries.
+                        assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                        assert_eq!(reaps.load(Ordering::Acquire), 0);
+
+                        // Post-exhaustion poll reaps the exited leader without extra kills,
+                        // still reporting StillRunning while a descendant lives.
+                        assert_eq!(
+                            handle.poll_stop_status_after_kill_exhaustion(),
+                            ProcessStopStatus::StillRunning
+                        );
+                        assert_eq!(reaps.load(Ordering::Acquire), 1);
+                        assert_eq!(kills.load(Ordering::Acquire), 1);
+
+                        // Once descendants exit (ESRCH), post-exhaustion poll confirms stop.
+                        descendant_alive.store(false, Ordering::Release);
+                        let confirmed = handle.poll_stop_status_after_kill_exhaustion();
+                        assert!(confirmed.is_confirmed());
+                        assert_eq!(kills.load(Ordering::Acquire), 1);
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod adopt_orphan_on_drop {
             use super::*;
 
@@ -7350,6 +7521,73 @@ mod threaded_process_handle {
                     }
                     assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
                     assert!(matches!(handle.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+                }
+            }
+        }
+
+        mod poll_stop_status_after_kill_exhaustion {
+            use crate::BoxedSpawnedProcess;
+
+            use super::*;
+
+            #[test]
+            fn delegates_post_exhaustion_poll_to_retained_stop_handle() {
+                #[derive(Clone)]
+                struct ExhaustionConfirmingHandle;
+                impl SpawnedProcess for ExhaustionConfirmingHandle {
+                    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                        Ok(None)
+                    }
+                    fn kill(&mut self) -> Result<(), ProcessError> {
+                        Err(ProcessError::IoFailed("EPERM".to_owned()))
+                    }
+                    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                        ProcessStopStatus::Inconclusive
+                    }
+                    fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+                        ProcessStopStatus::ConfirmedStopped(
+                            super::super::super::super::ConfirmedTermination::from_reaped_group(
+                                ContainmentTier::ProcessGroupOnly,
+                                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                            ),
+                        )
+                    }
+                    fn adopt_orphan_on_drop(&self) -> bool {
+                        false
+                    }
+                }
+
+                #[derive(Clone)]
+                struct UnconfirmedWithStopHandleRunner;
+                impl ProcessRunner for UnconfirmedWithStopHandleRunner {
+                    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                        Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+                    }
+                    fn run_with_stop_handle(
+                        &mut self,
+                        _spec: &CommandSpec,
+                        _timeout: Option<CliTimeoutSecs>,
+                        _budget_ms: Option<u64>,
+                        _cancelled: Option<&AtomicBool>,
+                    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                        Err(ProcessFailure::with_unconfirmed_stop(
+                            ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+                            BoxedSpawnedProcess::new(Box::new(ExhaustionConfirmingHandle)),
+                        ))
+                    }
+                }
+
+                if let Some(spec) = sample_spec("cli", &[], "") {
+                    let mut spawner = ThreadedProcessSpawner::new(UnconfirmedWithStopHandleRunner);
+                    if let Ok(mut handle) = spawner.spawn(&spec) {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while handle.poll_stop_status() == ProcessStopStatus::StillRunning {
+                            assert!(Instant::now() < deadline, "timed out waiting for worker");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(handle.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                        assert!(handle.poll_stop_status_after_kill_exhaustion().is_confirmed());
+                    }
                 }
             }
         }
@@ -9324,6 +9562,36 @@ mod boxed_spawned_process {
             }
         }
 
+        mod poll_stop_status_after_kill_exhaustion {
+            use super::*;
+
+            struct DistinctExhaustionHandle;
+            impl SpawnedProcess for DistinctExhaustionHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+                fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                    ProcessStopStatus::Inconclusive
+                }
+                fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+                    ProcessStopStatus::StillRunning
+                }
+            }
+
+            #[test]
+            fn delegates_post_exhaustion_poll_to_inner_handle() {
+                let mut boxed = BoxedSpawnedProcess::new(Box::new(DistinctExhaustionHandle));
+                assert_eq!(boxed.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                assert_eq!(
+                    boxed.poll_stop_status_after_kill_exhaustion(),
+                    ProcessStopStatus::StillRunning
+                );
+            }
+        }
+
         mod retain_resource {
             use super::*;
 
@@ -10109,6 +10377,39 @@ mod spawned_process {
             assert!(!status.is_confirmed());
             assert_eq!(status.termination(), None);
             assert_eq!(handle.try_wait_calls, 0);
+        }
+    }
+
+    mod poll_stop_status_after_kill_exhaustion {
+        use super::*;
+
+        #[test]
+        fn default_delegates_to_poll_stop_status() {
+            struct CustomPollHandle;
+            impl SpawnedProcess for CustomPollHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+                fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                    ProcessStopStatus::StillRunning
+                }
+            }
+
+            let mut default_handle = DefaultStopHandle { try_wait_calls: 0 };
+            assert_eq!(
+                default_handle.poll_stop_status_after_kill_exhaustion(),
+                ProcessStopStatus::Inconclusive
+            );
+            assert_eq!(default_handle.try_wait_calls, 0);
+
+            let mut custom_handle = CustomPollHandle;
+            assert_eq!(
+                custom_handle.poll_stop_status_after_kill_exhaustion(),
+                ProcessStopStatus::StillRunning
+            );
         }
     }
 

@@ -1088,7 +1088,7 @@ impl UnconfirmedCliStop {
         job_id: JobId,
     ) -> Option<(WorkerReport<String>, CliFailureDiagnostic)> {
         let handle = self.handle.0.as_mut()?;
-        match handle.poll_stop_status() {
+        match handle.poll_stop_status_after_kill_exhaustion() {
             ProcessStopStatus::ConfirmedStopped(_)
             | ProcessStopStatus::ConfirmedWithOutput { .. } => {
                 let diag = self.diagnostic.clone();
@@ -1722,7 +1722,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> Option<CompletedCliJob> {
-        match handle.poll_stop_status() {
+        match handle.poll_stop_status_after_kill_exhaustion() {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 Some(Self::complete_after_confirmed_exit(
                     job_id,

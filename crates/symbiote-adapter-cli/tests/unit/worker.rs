@@ -4700,6 +4700,162 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.in_flight_count(), 1);
     }
 
+    struct RestrictedProcChild {
+        reaps: Arc<std::sync::atomic::AtomicUsize>,
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+        descendant_alive: Arc<std::sync::atomic::AtomicBool>,
+        reaped: bool,
+    }
+
+    impl crate::ManagedChildPort for RestrictedProcChild {
+        fn poll_leader_state(&mut self) -> std::io::Result<crate::LeaderPollStatus> {
+            if self.reaped {
+                Ok(crate::LeaderPollStatus::Reaped(crate::ProcessExit::Signaled))
+            } else {
+                Ok(crate::LeaderPollStatus::ExitedUnreaped)
+            }
+        }
+
+        fn try_wait_exit(&mut self) -> std::io::Result<Option<crate::ProcessExit>> {
+            self.reaps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.reaped = true;
+            Ok(Some(crate::ProcessExit::Signaled))
+        }
+
+        fn kill_process_group(&mut self) -> std::io::Result<crate::GroupKillOutcome> {
+            self.kills.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM"))
+        }
+
+        fn kill_direct_child(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM"))
+        }
+
+        fn probe_group_stopped(&mut self) -> std::io::Result<crate::GroupProbeStatus> {
+            Ok(crate::GroupProbeStatus::RestrictedVisibility)
+        }
+
+        fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+            Ok(!self.descendant_alive.load(std::sync::atomic::Ordering::Acquire))
+        }
+
+        fn adopt_orphan_on_drop(&self) -> bool {
+            false
+        }
+    }
+
+    struct RestrictedProcControl {
+        reaps: Arc<std::sync::atomic::AtomicUsize>,
+        kills: Arc<std::sync::atomic::AtomicUsize>,
+        descendant_alive: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::ProcessControlPort for RestrictedProcControl {
+        type Child = RestrictedProcChild;
+
+        fn spawn_child(
+            &mut self,
+            _spec: &CommandSpec,
+            _env_policy: &crate::ChildEnvPolicy,
+        ) -> std::io::Result<Self::Child> {
+            Ok(RestrictedProcChild {
+                reaps: Arc::clone(&self.reaps),
+                kills: Arc::clone(&self.kills),
+                descendant_alive: Arc::clone(&self.descendant_alive),
+                reaped: false,
+            })
+        }
+
+        fn start_stdin(
+            &mut self,
+            _child: &mut Self::Child,
+            _stdin: &crate::CommandStdin,
+        ) -> std::io::Result<Option<crate::ChildStdinStream>> {
+            Ok(None)
+        }
+
+        fn start_stdout(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> std::io::Result<Option<crate::ChildOutputStream>> {
+            Ok(None)
+        }
+
+        fn start_stderr(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> std::io::Result<Option<crate::ChildOutputStream>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn concurrent_cli_worker_confirms_restricted_proc_exited_leader_after_kill_exhaustion() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use symbiote_runtime::WorkerRetentionState;
+
+        use crate::StdProcessRunner;
+
+        let reaps = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let descendant_alive = Arc::new(AtomicBool::new(true));
+        let clock = Arc::new(ManualClock::new());
+        let spawner = StdProcessRunner::with_clock_and_control(
+            Arc::clone(&clock),
+            RestrictedProcControl {
+                reaps: Arc::clone(&reaps),
+                kills: Arc::clone(&kills),
+                descendant_alive: Arc::clone(&descendant_alive),
+            },
+        );
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy(),
+            spawner,
+            clock,
+            Vec::new(),
+        );
+        let job = JobId::const_new::<8>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // Cancel triggers initial kill + MAX_STOPPING_KILL_ATTEMPTS retries.
+        port.send_cancel(job);
+        for _ in 0..super::super::MAX_STOPPING_KILL_ATTEMPTS {
+            assert_eq!(port.poll_report(), None);
+        }
+        assert_eq!(
+            kills.load(Ordering::Acquire),
+            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(reaps.load(Ordering::Acquire), 0);
+
+        // First post-exhaustion poll reaps the exited leader and retains capacity while
+        // the descendant remains alive, issuing zero additional kills.
+        assert_eq!(port.poll_report(), None);
+        assert_eq!(reaps.load(Ordering::Acquire), 1);
+        assert_eq!(
+            kills.load(Ordering::Acquire),
+            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+        );
+        assert_eq!(port.in_flight_count(), 1);
+        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+
+        // Once the descendant exits (ESRCH), the next poll confirms stop and releases capacity.
+        descendant_alive.store(false, Ordering::Release);
+        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(port.in_flight_count(), 0);
+        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+        assert_eq!(
+            kills.load(Ordering::Acquire),
+            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+        );
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ClockReadKind {
         Mono,

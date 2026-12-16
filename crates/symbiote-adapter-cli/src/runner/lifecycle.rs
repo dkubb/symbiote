@@ -458,6 +458,17 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     pub(super) fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        self.poll_stop_status_with_policy(false)
+    }
+
+    pub(super) fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+        self.poll_stop_status_with_policy(true)
+    }
+
+    fn poll_stop_status_with_policy(
+        &mut self,
+        allow_reap_without_group_kill: bool,
+    ) -> ProcessStopStatus {
         let mut newly_reaped: Option<ChildReapState> = None;
         let confirmed = match &mut self.lifecycle {
             ManagedLifecycle::Confirmed(witness) => ProcessStopStatus::ConfirmedStopped(*witness),
@@ -471,7 +482,12 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 child,
                 reap_state: ChildReapState::LeaderReapedUnkilled(exit),
                 ..
-            }) => probe_reaped_leader_stop(child, *exit, false, &mut newly_reaped),
+            }) => probe_reaped_leader_stop(
+                child,
+                *exit,
+                allow_reap_without_group_kill,
+                &mut newly_reaped,
+            ),
             ManagedLifecycle::Active(ActiveChild::Draining {
                 child,
                 reap_state: ChildReapState::LeaderReapedAfterGroupKill(exit),
@@ -487,14 +503,15 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 Err(_) => ProcessStopStatus::Inconclusive,
             },
             ManagedLifecycle::Active(active) => {
-                let can_reap_restricted = matches!(
-                    active,
-                    ActiveChild::RunningAfterGroupKill(_)
-                        | ActiveChild::Draining {
-                            reap_state: ChildReapState::GroupKillSentUnreaped,
-                            ..
-                        }
-                );
+                let can_reap_restricted = allow_reap_without_group_kill
+                    || matches!(
+                        active,
+                        ActiveChild::RunningAfterGroupKill(_)
+                            | ActiveChild::Draining {
+                                reap_state: ChildReapState::GroupKillSentUnreaped,
+                                ..
+                            }
+                    );
                 let child = active.child_mut();
                 match child.poll_leader_state() {
                     Ok(LeaderPollStatus::Running) => ProcessStopStatus::StillRunning,
@@ -683,6 +700,9 @@ pub(super) fn confirm_managed_abort<C: ManagedChildPort, Clk: ClockPort>(
                     return Ok(());
                 }
                 if attempt == MAX_SYNC_CLEANUP_RETRIES {
+                    if managed.poll_stop_status_after_kill_exhaustion().is_confirmed() {
+                        return Ok(());
+                    }
                     return Err(format!("cleanup retries exhausted: {err}"));
                 }
                 managed.clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));

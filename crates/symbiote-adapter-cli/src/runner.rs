@@ -701,6 +701,10 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
         self.inner.poll_stop_status()
     }
 
+    fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+        self.inner.poll_stop_status_after_kill_exhaustion()
+    }
+
     fn adopt_orphan_on_drop(&self) -> bool {
         self.inner.lifecycle.as_active().is_some_and(|active| active.child().adopt_orphan_on_drop())
     }
@@ -989,6 +993,39 @@ impl ThreadedProcessHandle {
             }
         }
     }
+
+    fn poll_stop_status_with_policy(&mut self, after_kill_exhaustion: bool) -> ProcessStopStatus {
+        if matches!(self.state, ThreadedStopState::Running) {
+            if !self.check_thread_exited() {
+                return ProcessStopStatus::StillRunning;
+            }
+            drop(self.absorb_outcome_from_receiver());
+        }
+        match &mut self.state {
+            ThreadedStopState::ConfirmedStopped(witness) => {
+                ProcessStopStatus::ConfirmedStopped(*witness)
+            }
+            ThreadedStopState::UnconfirmedWithHandle(stop) => {
+                let status = if after_kill_exhaustion {
+                    stop.poll_stop_status_after_kill_exhaustion()
+                } else {
+                    stop.poll_stop_status()
+                };
+                match status {
+                    ProcessStopStatus::ConfirmedStopped(witness)
+                    | ProcessStopStatus::ConfirmedWithOutput { termination: witness, .. } => {
+                        self.state = ThreadedStopState::ConfirmedStopped(witness);
+                        ProcessStopStatus::ConfirmedStopped(witness)
+                    }
+                    ProcessStopStatus::StillRunning => ProcessStopStatus::StillRunning,
+                    ProcessStopStatus::Inconclusive => ProcessStopStatus::Inconclusive,
+                }
+            }
+            ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
+                ProcessStopStatus::Inconclusive
+            }
+        }
+    }
 }
 
 impl SpawnedProcess for ThreadedProcessHandle {
@@ -1051,29 +1088,11 @@ impl SpawnedProcess for ThreadedProcessHandle {
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        if matches!(self.state, ThreadedStopState::Running) {
-            if !self.check_thread_exited() {
-                return ProcessStopStatus::StillRunning;
-            }
-            drop(self.absorb_outcome_from_receiver());
-        }
-        match &mut self.state {
-            ThreadedStopState::ConfirmedStopped(witness) => {
-                ProcessStopStatus::ConfirmedStopped(*witness)
-            }
-            ThreadedStopState::UnconfirmedWithHandle(stop) => match stop.poll_stop_status() {
-                ProcessStopStatus::ConfirmedStopped(witness)
-                | ProcessStopStatus::ConfirmedWithOutput { termination: witness, .. } => {
-                    self.state = ThreadedStopState::ConfirmedStopped(witness);
-                    ProcessStopStatus::ConfirmedStopped(witness)
-                }
-                ProcessStopStatus::StillRunning => ProcessStopStatus::StillRunning,
-                ProcessStopStatus::Inconclusive => ProcessStopStatus::Inconclusive,
-            },
-            ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
-                ProcessStopStatus::Inconclusive
-            }
-        }
+        self.poll_stop_status_with_policy(false)
+    }
+
+    fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+        self.poll_stop_status_with_policy(true)
     }
 
     fn retain_resource(
