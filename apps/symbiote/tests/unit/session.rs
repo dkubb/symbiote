@@ -277,10 +277,12 @@ mod app_error {
                 assert_eq!(err.cli_exit_code(), expected_code);
                 assert_eq!(err.exit_code(), expected_byte);
             }
-            if let Err(ver_err) = symbiote_runtime::FormatVersion::decode_optional(
+            let ver_err = symbiote_runtime::FormatVersion::decode_optional(
                 symbiote_runtime::PersistedArtifactKind::PlanBindings,
-                Some(2),
-            ) {
+                Some(99),
+            );
+            assert!(ver_err.is_err());
+            if let Err(ver_err) = ver_err {
                 let err = AppError::UnsupportedFormatVersion(ver_err);
                 assert_eq!(err.cli_exit_code(), CliExitCode::Failure);
                 assert_eq!(err.exit_code(), EXIT_CODE_FAILURE);
@@ -1211,6 +1213,17 @@ mod execute_session_with_worker {
 
     #[test]
     fn domain_validation_helpers_propagate_errors_without_fallback() {
+        struct FailAfterFmt(usize);
+        impl core::fmt::Write for FailAfterFmt {
+            fn write_str(&mut self, _s: &str) -> core::fmt::Result {
+                if self.0 == 0 {
+                    return Err(core::fmt::Error);
+                }
+                self.0 -= 1;
+                Ok(())
+            }
+        }
+
         assert!(checked_context(vec!["goal".to_owned()]).is_ok());
         assert_eq!(
             checked_context(vec!["item".to_owned(); symbiote_context::MAX_CONTEXT_ITEMS + 1]),
@@ -1239,14 +1252,100 @@ mod execute_session_with_worker {
             Err(AppError::InvalidConfig { field: "rejected_events", .. })
         ));
 
-        if let Err(ver_err) = symbiote_runtime::FormatVersion::decode_optional(
+        assert_eq!(EventCount::from_str("0"), Ok(EventCount::const_new::<0>()));
+        assert_eq!(EventCount::from_str("1000000"), Ok(EventCount::const_new::<1_000_000>()));
+        assert!(EventCount::from_str("1000001").is_err());
+        assert!(EventCount::from_str("bad").is_err());
+
+        assert_eq!(
+            super::super::derive_final_context(&ContextStore::new(), &[]),
+            Ok(symbiote_context::Context::empty())
+        );
+
+        let sample_rollup = ScopeRollup {
+            scope_id: ROOT_SCOPE_ID,
+            parent: None,
+            revision: RevisionId::const_new::<1>(),
+            open_jobs: 0,
+            completed_jobs: 0,
+            output_state: symbiote_kernel::ScopeOutputState::Pending,
+            drain_state: symbiote_kernel::ScopeDrainState::Drained,
+        };
+        assert!(super::super::checked_scope_rollup(vec![sample_rollup]).is_ok());
+        assert!(matches!(
+            super::super::checked_scope_rollup(vec![sample_rollup; MAX_SCOPE_ROLLUPS + 1]),
+            Err(AppError::InvalidConfig { field: "scope_rollup", .. })
+        ));
+
+        let ver_err = symbiote_runtime::FormatVersion::decode_optional(
             symbiote_runtime::PersistedArtifactKind::PlanBindings,
-            Some(2),
-        ) {
+            Some(99),
+        );
+        assert!(ver_err.is_err());
+        if let Err(ver_err) = ver_err {
             let app_err = AppError::UnsupportedFormatVersion(ver_err);
             assert_eq!(app_err.exit_code(), EXIT_CODE_FAILURE);
-            assert!(app_err.to_string().contains("unsupported format_version 2"));
+            assert!(app_err.to_string().contains("unsupported format_version 99"));
             assert!(app_err.to_string().contains("plan_bindings.json"));
         }
+
+        let in_doubt_err = AppError::JobsInDoubt(
+            crate::plan_runner::InDoubtJobList::try_new(vec![
+                crate::plan_runner::InDoubtJobSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope_id: ROOT_SCOPE_ID,
+                    transition_id: TransitionId::const_new::<1>(),
+                    task_id: symbiote_plan::TaskId::try_new("T-1".to_owned()).ok(),
+                },
+                crate::plan_runner::InDoubtJobSummary {
+                    job_id: JobId::const_new::<2>(),
+                    scope_id: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                    transition_id: TransitionId::const_new::<2>(),
+                    task_id: None,
+                },
+            ])
+            .unwrap_or_default(),
+        );
+        for fail_at in 0..32 {
+            use core::fmt::Write as _;
+            let mut w = FailAfterFmt(fail_at);
+            let _ = write!(w, "{in_doubt_err}");
+        }
+    }
+
+    #[test]
+    fn round_trips_session_closed_sets_serde_and_rejects_invalid_or_non_string() {
+        for &kind in HaltKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json_str) = encoded {
+                assert_eq!(serde_json::from_str::<HaltKind>(&json_str).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<HaltKind>("\"blocked\"").is_err());
+        assert!(serde_json::from_str::<HaltKind>("123").is_err());
+
+        for &resumability in BudgetStopResumability::members() {
+            let encoded = serde_json::to_string(&resumability);
+            assert!(encoded.is_ok());
+            if let Ok(json_str) = encoded {
+                assert_eq!(
+                    serde_json::from_str::<BudgetStopResumability>(&json_str).ok(),
+                    Some(resumability)
+                );
+            }
+        }
+        assert!(serde_json::from_str::<BudgetStopResumability>("\"other\"").is_err());
+        assert!(serde_json::from_str::<BudgetStopResumability>("123").is_err());
+
+        for &code in crate::CliExitCode::members() {
+            let encoded = serde_json::to_string(&code);
+            assert!(encoded.is_ok());
+            if let Ok(json_str) = encoded {
+                assert_eq!(serde_json::from_str::<crate::CliExitCode>(&json_str).ok(), Some(code));
+            }
+        }
+        assert!(serde_json::from_str::<crate::CliExitCode>("\"bogus\"").is_err());
+        assert!(serde_json::from_str::<crate::CliExitCode>("123").is_err());
     }
 }

@@ -368,6 +368,53 @@ mod execute_command_with {
     }
 
     #[test]
+    fn dyn_process_runner_and_sync_spawner_forward_run_and_timeout_methods() {
+        use std::sync::atomic::AtomicBool;
+        use symbiote_adapter_cli::{
+            CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessExit, ProcessOutput,
+            ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
+        };
+
+        let timeout = CliTimeoutSecs::const_new::<9>();
+        let spec = CommandSpec {
+            program: ProgramName::AGY,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let mut fake = FakeProcessRunner::new();
+        fake.push_stdout("r1");
+        fake.push_stdout("r2");
+        fake.push_stdout("r3");
+        fake.push_stdout("s1");
+
+        let mut dyn_runner = super::super::DynProcessRunner(&mut fake);
+        assert_eq!(
+            dyn_runner.run(&spec),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "r1".to_owned(), String::new()))
+        );
+        assert_eq!(
+            dyn_runner.run_with_timeout(&spec, timeout),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "r2".to_owned(), String::new()))
+        );
+        let not_cancelled = AtomicBool::new(false);
+        assert_eq!(
+            dyn_runner.run_cancellable_with_timeout(&spec, timeout, &not_cancelled),
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "r3".to_owned(), String::new())))
+        );
+
+        let mut sync_spawner = super::super::SyncRunnerSpawner(&mut fake);
+        let spawned = sync_spawner.spawn_with_timeout(&spec, timeout);
+        assert!(spawned.is_ok());
+        if let Ok(mut handle) = spawned {
+            assert_eq!(
+                handle.try_wait().as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                Ok(Some("s1"))
+            );
+        }
+    }
+
+    #[test]
     fn dyn_process_runner_forwards_ceiling_budget_and_stop_handle() {
         use core::str::FromStr;
         use std::sync::atomic::AtomicBool;
@@ -796,6 +843,16 @@ mod run_cli {
             run_cli(Vec::<String>::new()),
             Err(AppError::Parse(CliParseError::MissingSubcommand))
         );
+
+        // Exercises system_env_var lookup path in run_cli_os_with_progress without network I/O.
+        let env_lookup = run_cli(["run", "--provider", "openresponses", "--goal", "probe"]);
+        assert!(matches!(
+            env_lookup,
+            Err(AppError::MissingConfig(_) | AppError::InvalidConfig { .. } | AppError::Runtime(_))
+        ));
+
+        // Exercises system_clock_sleep with a minimal 0ms sleep.
+        super::super::system_clock_sleep(core::time::Duration::ZERO);
     }
 }
 

@@ -223,6 +223,17 @@ mod format_plan_execution_output {
         PlanRunSummary, SyntheticStepPresence,
     };
 
+    #[test]
+    fn parses_cli_output_format_version_from_str_bounds() {
+        assert_eq!(
+            super::super::CliOutputFormatVersion::from_str("1"),
+            Ok(super::super::CliOutputFormatVersion::CURRENT)
+        );
+        assert!(super::super::CliOutputFormatVersion::from_str("0").is_err());
+        assert!(super::super::CliOutputFormatVersion::from_str("2").is_err());
+        assert!(super::super::CliOutputFormatVersion::from_str("invalid").is_err());
+    }
+
     fn sample_compiled_steps() -> Option<CompiledStepList> {
         let t_id1 = TaskId::from_str("T-1").ok()?;
         let t_id2 = TaskId::from_str("T-2").ok()?;
@@ -560,6 +571,64 @@ mod format_session_status {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn formats_minimal_resolved_job_producer_without_optional_fields() {
+        let checked = (|| -> Option<()> {
+            let state_dir = StateDirPath::from_str(".symbiote/prov-min").ok()?;
+            let desc = symbiote_runtime::ProducerDescriptor::new(
+                symbiote_runtime::ProviderName::try_new("agy".to_owned()).ok()?,
+                None,
+                None,
+                None,
+            );
+            let digest = desc.content_digest().ok()?;
+            let jobs = JobStatusList::try_new(vec![JobStatusSummary {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1001>(),
+                phase: JobPhase::Succeeded,
+                cancel_state: CancelRequestState::None,
+                producer: JobProducerProvenance::Resolved {
+                    descriptor_id: digest.clone(),
+                    descriptor: desc,
+                },
+            }])
+            .ok()?;
+            let summary = SessionStatusSummary {
+                state_dir,
+                session_id: Some(SessionId::const_new::<1>()),
+                disposition: StatusDisposition::Completed,
+                context_status: ContextRecoveryStatus::Verified,
+                context_warning: None,
+                event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                accepted_events: EventCount::const_new::<2>(),
+                rejected_events: EventCount::const_new::<0>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: ScopeRollupList::empty(),
+                jobs,
+                final_context: None,
+            };
+            let text = super::super::format_session_status(&summary, OutputFormat::Text);
+            assert!(text.contains("producer=agy "));
+            assert!(!text.contains("instruction_digest="));
+            assert!(!text.contains("prompt_digest="));
+            assert!(!text.contains("pattern="));
+            assert!(text.contains(&format!("producer_digest={}", digest.as_str())));
+
+            let json_str = super::super::format_session_status(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["jobs"][0]["producer"]["provider"], "agy");
+            assert!(val["jobs"][0]["producer"]["model"].is_null());
+            assert!(val["jobs"][0]["producer"]["instruction_digest"].is_null());
+            assert!(val["jobs"][0]["producer"]["prompt_digest"].is_null());
+            assert!(val["jobs"][0]["producer"]["pattern"].is_null());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod format_plan_dry_run {
@@ -660,6 +729,11 @@ mod format_plan_run_summary {
             assert_eq!(val["format_version"], 1);
             assert_eq!(val["mode"], "execute");
             assert_eq!(val["session_id"], 1);
+
+            let transient = PlanRunSummary { state_dir: None, ..summary };
+            let transient_text =
+                super::super::format_plan_run_summary(&transient, OutputFormat::Text);
+            assert!(!transient_text.contains("state_dir:"));
             Some(())
         })();
         assert_eq!(checked, Some(()));

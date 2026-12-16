@@ -171,7 +171,9 @@ mod cli_parse_error {
             CliParseError::MissingPositionalArgument("<plan.yaml>"),
             CliParseError::UnexpectedArgument("extra".to_owned()),
             CliParseError::UnknownFlag("--bogus".to_owned()),
+            CliParseError::DuplicateFlag("--seed"),
             CliParseError::SecretFlagForbidden("--api-key"),
+            CliParseError::InvalidUtf8Argument,
             CliParseError::MissingFlagValue("--seed"),
             CliParseError::InvalidFlagValue {
                 flag: "--seed",
@@ -1041,5 +1043,312 @@ mod parse_cli_args {
             ]),
             Err(CliParseError::InvalidFlagValue { flag: "--job", .. })
         ));
+        assert!(matches!(
+            parse_cli_args([
+                "reconcile",
+                "--state-dir",
+                ".symbiote/s1",
+                "--job",
+                "abc",
+                "--evidence",
+                "dead",
+            ]),
+            Err(CliParseError::InvalidFlagValue { flag: "--job", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args([
+                "reconcile",
+                "--state-dir",
+                ".symbiote/s1",
+                "--all",
+                "--evidence",
+                "   ",
+            ]),
+            Err(CliParseError::InvalidFlagValue { flag: "--evidence", .. })
+        ));
+    }
+
+    #[test]
+    fn covers_option_defaults_and_closed_set_or_domain_serde_paths() {
+        fn assert_closed_set_serde<T>(members: &[T])
+        where
+            T: Copy + Eq + core::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+        {
+            for &m in members {
+                let encoded = serde_json::to_string(&m);
+                assert!(encoded.is_ok());
+                if let Ok(json_str) = encoded {
+                    assert_eq!(serde_json::from_str::<T>(&json_str).ok(), Some(m));
+                }
+            }
+            assert!(serde_json::from_str::<T>("\"__invalid__\"").is_err());
+            assert!(serde_json::from_str::<T>("123").is_err());
+        }
+
+        assert_eq!(
+            DemoOptions::default(),
+            DemoOptions {
+                seed: SimSeed::new(DEFAULT_SEED),
+                mode: DemoMode::Clean,
+                format: OutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            DstOptions::default(),
+            DstOptions {
+                start_seed: SimSeed::new(DEFAULT_SEED),
+                seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
+                format: OutputFormat::Text,
+            }
+        );
+
+        assert_closed_set_serde(AppCommand::members());
+        assert_closed_set_serde(ProviderChoice::members());
+        assert_closed_set_serde(CliProviderChoice::members());
+        assert_closed_set_serde(PlanFilterMode::members());
+        assert_closed_set_serde(ResumeMode::members());
+        assert_closed_set_serde(ExecutionMode::members());
+        assert_closed_set_serde(OutputFormat::members());
+        assert_closed_set_serde(DemoMode::members());
+
+        assert_eq!(
+            serde_json::from_str::<PlanPath>("\"plan.yaml\"").ok().as_ref().map(PlanPath::as_str),
+            Some("plan.yaml")
+        );
+        assert!(serde_json::from_str::<PlanPath>("\"\"").is_err());
+        assert!(serde_json::from_str::<PlanPath>("123").is_err());
+
+        assert_eq!(
+            serde_json::from_str::<StateDirPath>("\".symbiote/s1\"")
+                .ok()
+                .as_ref()
+                .map(StateDirPath::as_str),
+            Some(".symbiote/s1")
+        );
+        assert!(serde_json::from_str::<StateDirPath>("\"\"").is_err());
+        assert!(serde_json::from_str::<StateDirPath>("123").is_err());
+
+        assert_eq!(
+            serde_json::from_str::<super::super::CliInfoText>("\"Usage: sym\"")
+                .ok()
+                .as_ref()
+                .map(super::super::CliInfoText::as_str),
+            Some("Usage: sym")
+        );
+        assert!(serde_json::from_str::<super::super::CliInfoText>("\"\"").is_err());
+        assert!(serde_json::from_str::<super::super::CliInfoText>("123").is_err());
+
+        assert_eq!(
+            serde_json::from_str::<ReconcileEvidence>("\"exited\"")
+                .ok()
+                .as_ref()
+                .map(ReconcileEvidence::as_str),
+            Some("exited")
+        );
+        assert!(serde_json::from_str::<ReconcileEvidence>("\"\"").is_err());
+        assert!(serde_json::from_str::<ReconcileEvidence>("123").is_err());
+
+        assert_eq!(
+            serde_json::from_str::<GoalText>("\"ship it\"").ok().as_ref().map(GoalText::as_str),
+            Some("ship it")
+        );
+        assert!(serde_json::from_str::<GoalText>("\"\"").is_err());
+        assert!(serde_json::from_str::<GoalText>("123").is_err());
+    }
+
+    #[test]
+    fn covers_missing_values_duplicate_flags_and_scanner_helpers() {
+        assert_eq!(
+            parse_cli_args(["demo", "--seed", "--help"]),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
+        assert_eq!(
+            parse_cli_args(["demo", "--seed", "--version"]),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
+        assert_eq!(
+            parse_cli_args(["demo", "--seed", "-xz"]),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
+        assert_eq!(
+            parse_cli_args(["dst", "--start-seed", "--bogus"]),
+            Err(CliParseError::MissingFlagValue("--start-seed"))
+        );
+        assert_eq!(
+            parse_cli_args(["dst", "--seeds", "--bogus"]),
+            Err(CliParseError::MissingFlagValue("--seeds"))
+        );
+        assert_eq!(
+            parse_cli_args(["run", "--provider", "agy", "--goal", "--bogus"]),
+            Err(CliParseError::MissingFlagValue("--goal"))
+        );
+        assert_eq!(
+            parse_cli_args([
+                "run",
+                "--provider",
+                "openresponses",
+                "--goal",
+                "g",
+                "--base-url",
+                "--bogus"
+            ]),
+            Err(CliParseError::MissingFlagValue("--base-url"))
+        );
+        assert_eq!(
+            parse_cli_args(["reconcile", "--state-dir", "d", "--job", "--bogus"]),
+            Err(CliParseError::MissingFlagValue("--job"))
+        );
+        assert_eq!(
+            parse_cli_args(["reconcile", "--state-dir", "d", "--all", "--evidence", "--bogus"]),
+            Err(CliParseError::MissingFlagValue("--evidence"))
+        );
+
+        assert_eq!(
+            parse_cli_args(["demo", "--chaos", "--chaos"]),
+            Err(CliParseError::DuplicateFlag("--chaos"))
+        );
+        assert_eq!(
+            parse_cli_args(["demo", "--json", "--json"]),
+            Err(CliParseError::DuplicateFlag("--json"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "p.yaml", "--resume", "--resume", "--state-dir", "d"]),
+            Err(CliParseError::DuplicateFlag("--resume"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "p.yaml", "--dry-run", "--dry-run"]),
+            Err(CliParseError::DuplicateFlag("--dry-run"))
+        );
+        assert_eq!(
+            parse_cli_args(["reconcile", "--state-dir", "d", "--all", "--all", "--evidence", "e"]),
+            Err(CliParseError::DuplicateFlag("--all"))
+        );
+        assert_eq!(
+            parse_cli_args([
+                "reconcile",
+                "--state-dir",
+                "d",
+                "--all",
+                "--evidence",
+                "a",
+                "--evidence",
+                "b"
+            ]),
+            Err(CliParseError::DuplicateFlag("--evidence"))
+        );
+        assert_eq!(super::super::canonical_flag_name("--unknown-xyz"), "<argument>");
+    }
+
+    #[test]
+    fn covers_cli_info_text_bounds_and_flag_scanner_helpers() {
+        assert_eq!(
+            super::super::bound_cli_info_text(String::new())
+                .as_ref()
+                .map(super::super::CliInfoText::as_str),
+            Ok(usage_text())
+        );
+        assert_eq!(
+            super::super::bound_cli_info_text("a".repeat(20_000))
+                .as_ref()
+                .map(|t| t.as_str().len()),
+            Ok(16_384)
+        );
+        assert!(matches!(
+            super::super::try_cli_info_text(String::new()),
+            Err(CliParseError::UnexpectedArgument(_))
+        ));
+
+        let argv_dd = vec!["sym".to_owned(), "--".to_owned(), "--seed".to_owned(), "-x".to_owned()];
+        assert_eq!(super::super::preceding_value_flag(&argv_dd, "-x"), None);
+        assert_eq!(super::super::value_flag_missing_before_flag_token(&argv_dd), None);
+        let argv_non_cluster =
+            vec!["sym".to_owned(), "--seed".to_owned(), "plain".to_owned(), "--other".to_owned()];
+        assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "-x"), None);
+        assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "plain"), Some("--seed"));
+        assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "-xyz"), None);
+        let argv_long = vec!["sym".to_owned(), "--seed".to_owned(), "--other".to_owned()];
+        assert_eq!(super::super::preceding_value_flag(&argv_long, "-x"), None);
+        let argv_short_miss = vec!["sym".to_owned(), "--seed".to_owned(), "-yz".to_owned()];
+        assert_eq!(super::super::preceding_value_flag(&argv_short_miss, "-x"), None);
+    }
+
+    #[test]
+    fn covers_capacity_bounds_and_direct_map_clap_error_variants() {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+        assert!(matches!(
+            parse_cli_args(["run-plan", "p.yaml", "--capacity", "2000"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--capacity", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["run-plan", "p.yaml", "--capacity", "65"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--capacity", .. })
+        ));
+
+        let mut too_many_val = clap::Error::new(ErrorKind::TooManyValues);
+        too_many_val.insert(ContextKind::InvalidValue, ContextValue::String("extra".to_owned()));
+        assert_eq!(
+            super::super::map_clap_error(&too_many_val, &[]),
+            Err(CliParseError::UnexpectedArgument("extra".to_owned()))
+        );
+        let mut too_many_arg = clap::Error::new(ErrorKind::TooManyValues);
+        too_many_arg.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        assert_eq!(
+            super::super::map_clap_error(&too_many_arg, &[]),
+            Err(CliParseError::UnexpectedArgument("--seed".to_owned()))
+        );
+
+        let mut inv_none = clap::Error::new(ErrorKind::InvalidValue);
+        inv_none.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        assert_eq!(
+            super::super::map_clap_error(&inv_none, &[]),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
+        let mut inv_some = clap::Error::new(ErrorKind::InvalidValue);
+        inv_some.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        inv_some.insert(ContextKind::InvalidValue, ContextValue::String("nope".to_owned()));
+        assert!(matches!(
+            super::super::map_clap_error(&inv_some, &[]),
+            Err(CliParseError::InvalidFlagValue { flag: "--seed", value, .. }) if value == "nope"
+        ));
+
+        let mut val_no_src = clap::Error::new(ErrorKind::ValueValidation);
+        val_no_src.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        val_no_src.insert(ContextKind::InvalidValue, ContextValue::String("bad".to_owned()));
+        assert!(matches!(
+            super::super::map_clap_error(&val_no_src, &[]),
+            Err(CliParseError::InvalidFlagValue { flag: "--seed", value, .. }) if value == "bad"
+        ));
+
+        let mut missing_str = clap::Error::new(ErrorKind::MissingRequiredArgument);
+        missing_str.insert(ContextKind::InvalidArg, ContextValue::String("--goal".to_owned()));
+        assert_eq!(
+            super::super::map_clap_error(&missing_str, &[]),
+            Err(CliParseError::MissingRequiredFlag("--goal"))
+        );
+        let missing_empty = clap::Error::new(ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            super::super::map_clap_error(&missing_empty, &[]),
+            Err(CliParseError::MissingRequiredFlag("<argument>"))
+        );
+
+        let fallback = clap::Error::raw(ErrorKind::Io, "simulated clap io error");
+        assert!(matches!(
+            super::super::map_clap_error(&fallback, &[]),
+            Err(CliParseError::UnexpectedArgument(_))
+        ));
+
+        let argv_help =
+            vec!["sym".to_owned(), "demo".to_owned(), "--seed".to_owned(), "--help".to_owned()];
+        assert_eq!(
+            super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayHelp), &argv_help),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
+        let argv_ver =
+            vec!["sym".to_owned(), "demo".to_owned(), "--seed".to_owned(), "--version".to_owned()];
+        assert_eq!(
+            super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayVersion), &argv_ver),
+            Err(CliParseError::MissingFlagValue("--seed"))
+        );
     }
 }
