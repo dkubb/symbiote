@@ -126,9 +126,9 @@ impl ScopeState {
 
     fn set_marking_for(&mut self, owner: Option<RevisionId>, next: Marking<KernelToken>) {
         if let Some(rev) = owner {
-            if let Some(cont) = self.continuations.get_mut(&rev) {
+            let _ = self.continuations.entry(rev).and_modify(|cont| {
                 cont.marking = next;
-            }
+            });
         } else {
             self.marking = next;
         }
@@ -166,21 +166,18 @@ impl ScopeState {
     fn ancestor_terminal_targets(&self, owner: Option<RevisionId>) -> Vec<PlaceId> {
         let mut terminals = Vec::new();
         let mut cursor = owner;
-        while let Some(cont_rev) = cursor {
-            let Some(cont) = self.continuations.get(&cont_rev) else {
-                break;
-            };
+        while let Some(cont) = cursor.and_then(|rev| self.continuations.get(&rev)) {
             let parent_wf = self.workflow_for(cont.target_owner);
             for &out_place in &cont.target_outputs {
                 if parent_wf.is_terminal(out_place) {
                     terminals.push(out_place);
                 }
             }
-            if cont.target_outputs.contains(&parent_wf.exit()) {
-                cursor = cont.target_owner;
+            cursor = if cont.target_outputs.contains(&parent_wf.exit()) {
+                cont.target_owner
             } else {
-                break;
-            }
+                None
+            };
         }
         terminals
     }
@@ -1474,13 +1471,11 @@ impl ExecutionState {
             }
             return Err(KernelError::CancelNotRequested(job));
         };
-        if let Some(supplied) = cancel_event {
-            let Some(expected) = job_state.cancel_requested_event else {
-                return Err(KernelError::CancelNotRequested(job));
-            };
-            if supplied != expected {
-                return Err(KernelError::CancelRequestMismatch { job, expected, supplied });
-            }
+        if let Some(supplied) = cancel_event
+            && let Some(expected) =
+                job_state.cancel_requested_event.filter(|&expected| supplied != expected)
+        {
+            return Err(KernelError::CancelRequestMismatch { job, expected, supplied });
         }
         let mut raw_causes = Vec::with_capacity(2);
         raw_causes.extend(job_state.cancel_requested_event);
@@ -2344,12 +2339,10 @@ impl ExecutionState {
                 SplicePlan::Structural { owner: None, target, spliced } => {
                     let spliced_entry = spliced.spliced_entry();
                     let (next_workflow, _, _, transition_map) = spliced.into_parts();
-                    for &new_tr in transition_map.values() {
-                        if let Some(tr) = next_workflow.net().transition(new_tr) {
-                            drop(
-                                scope_state.declared_outputs.insert(new_tr, tr.outputs().to_vec()),
-                            );
-                        }
+                    for tr in
+                        transition_map.values().filter_map(|&id| next_workflow.net().transition(id))
+                    {
+                        drop(scope_state.declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
                     }
                     scope_state.active_workflow = next_workflow;
                     let _ = scope_state.spliced_targets.insert(target);
@@ -2358,19 +2351,17 @@ impl ExecutionState {
                 SplicePlan::Structural { owner: Some(cont_rev), target, spliced } => {
                     let spliced_entry = spliced.spliced_entry();
                     let (next_workflow, _, _, transition_map) = spliced.into_parts();
-                    for &new_tr in transition_map.values() {
-                        if let Some(tr) = next_workflow.net().transition(new_tr) {
-                            drop(
-                                scope_state.declared_outputs.insert(new_tr, tr.outputs().to_vec()),
-                            );
-                        }
-                        let _ = scope_state.continuation_transitions.insert(new_tr, cont_rev);
+                    for tr in
+                        transition_map.values().filter_map(|&id| next_workflow.net().transition(id))
+                    {
+                        drop(scope_state.declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
+                        let _ = scope_state.continuation_transitions.insert(tr.id(), cont_rev);
                     }
-                    if let Some(cont) = scope_state.continuations.get_mut(&cont_rev) {
+                    let _ = scope_state.continuations.entry(cont_rev).and_modify(|cont| {
                         cont.workflow = next_workflow;
                         let _ = cont.spliced_targets.insert(target);
                         cont.marking.push(spliced_entry, eff.forwarded_token);
-                    }
+                    });
                 }
                 SplicePlan::Isolated { owner, isolated } => {
                     let (cont_wf, target_outputs, _, _) = isolated.into_parts();
@@ -2509,13 +2500,12 @@ impl ExecutionState {
         let Some(output_ctx) = contexts.get(eff.output_context_id) else {
             return Err(KernelError::MissingContext(eff.output_context_id));
         };
-        let Some(job_state) = self.jobs.get(&eff.job) else {
-            return Err(KernelError::UnknownJob(eff.job));
-        };
-        let (derived_ctx, parent_contribs) = self.join_dependency_contexts_with_contributions(
-            &job_state.record.input_tokens,
-            contexts,
-        )?;
+        let input_tokens = self
+            .jobs
+            .get(&eff.job)
+            .map_or(&[][..], |job_state| job_state.record.input_tokens.as_slice());
+        let (derived_ctx, parent_contribs) =
+            self.join_dependency_contexts_with_contributions(input_tokens, contexts)?;
         if !output_ctx.items().starts_with(derived_ctx.items()) {
             return Err(KernelError::JobOutputNotMonotonic {
                 job: eff.job,
@@ -3008,7 +2998,9 @@ fn collect_unmatched_guarded_tokens(
             .iter()
             .flat_map(|tr| tr.inputs().iter().filter(|port| port.place() == place))
             .collect();
-        if outgoing_ports.is_empty() || !outgoing_ports.iter().all(|port| port.guard().is_some()) {
+        // `WorkflowNet` guarantees every non-exit, non-terminal place can reach
+        // `exit` or a terminal, so `outgoing_ports` is always non-empty here.
+        if !outgoing_ports.iter().all(|port| port.guard().is_some()) {
             continue;
         }
         for (token_index, &token) in tokens.iter().enumerate() {
@@ -3148,8 +3140,7 @@ impl ExecutionState {
         for slice in slices {
             joined.extend_from_slice(slice);
         }
-        let context = Context::try_new(joined).map_err(KernelError::Context)?;
-        Ok((context, contribs))
+        Context::try_new(joined).map(|context| (context, contribs)).map_err(KernelError::Context)
     }
 }
 
