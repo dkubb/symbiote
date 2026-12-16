@@ -1977,4 +1977,45 @@ tasks:
             Some("hello world")
         );
     }
+
+    #[test]
+    fn accepts_valid_evidence_waived_and_rejects_empty_or_duplicate() -> TestResult {
+        let with_waiver = TaskGraph::from_str(
+            "\
+tasks:
+- id: T-WAIVED
+  title: Docs-only migration
+  status: completed
+  git_head_revision: 0123456789abcdef0123456789abcdef01234567
+  evidence_waived: 'docs-only migration'
+",
+        )?;
+        assert_eq!(with_waiver.len(), 1);
+        assert_eq!(with_waiver.tasks()[0].id().as_str(), "T-WAIVED");
+
+        let with_null_waiver = TaskGraph::from_str(
+            "\
+tasks:
+- id: T-WAIVED
+  title: Docs-only migration
+  status: completed
+  evidence_waived: null
+",
+        )?;
+        assert_eq!(with_null_waiver, with_waiver);
+
+        assert!(matches!(
+            TaskGraph::from_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: completed\n  evidence_waived: ''\n"
+            ),
+            Err(PlanParseError::InvalidFieldValue { line: 5, field: "evidence_waived", .. })
+        ));
+        assert!(matches!(
+            TaskGraph::from_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: completed\n  evidence_waived: 'first'\n  evidence_waived: 'second'\n"
+            ),
+            Err(PlanParseError::DuplicateField { line: 6, ref field }) if field == "evidence_waived"
+        ));
+        Ok(())
+    }
 }

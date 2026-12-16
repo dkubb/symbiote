@@ -153,10 +153,10 @@ impl FromStr for TaskGraph {
 /// Enforces strict fail-closed parsing over the `dag-chart` `tasks:` schema:
 /// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
 /// scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
-/// metadata (`decision`, `error`, `evidence`, `git_base_revision`,
-/// `git_head_revision`, and `git_prerequisites`) while rejecting unknown keys,
-/// duplicate fields, missing required fields, malformed syntax, and task or
-/// dependency overflows.
+/// metadata (`decision`, `error`, `evidence`, `evidence_waived`,
+/// `git_base_revision`, `git_head_revision`, and `git_prerequisites`) while
+/// rejecting unknown keys, duplicate fields, missing required fields, malformed
+/// syntax, and task or dependency overflows.
 /// Execution fields are retained on each [`PlanTask`]; auxiliary audit fields
 /// are validated and not carried into `WorkflowNet` execution.
 ///
@@ -597,6 +597,7 @@ fn canonical_field_name(key: &str) -> Option<&'static str> {
         "decision" => Some("decision"),
         "error" => Some("error"),
         "evidence" => Some("evidence"),
+        "evidence_waived" => Some("evidence_waived"),
         "git_base_revision" => Some("git_base_revision"),
         "git_head_revision" => Some("git_head_revision"),
         "git_prerequisites" => Some("git_prerequisites"),
@@ -637,7 +638,7 @@ fn parse_optional_scalar_field(
             builder.assignee =
                 Some(TaskAssignee::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
-        "error" | "evidence" => {
+        "error" | "evidence" | "evidence_waived" => {
             let _validated = TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?;
         }
         _ => {
