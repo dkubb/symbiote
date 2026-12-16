@@ -76,3 +76,52 @@ or specialized mirror, bridged to runtime code via tests and DST).
     runs `symbiote-sim` `sim_scenarios` via `cargo llvm-cov nextest`.
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.
+
+## 5. Clean-Room Specification Rebuild Drill
+
+To audit specification completeness, a bounded clean-room rebuild drill was
+executed on `crates/symbiote-provider-contract` inside an isolated throwaway
+`/tmp` clone (deleted immediately after verification). With
+`crates/symbiote-provider-contract/src/` deleted and withheld without prior
+inspection, `src/lib.rs`, `src/prompt.rs`, and `src/envelope.rs` were rebuilt
+from `docs/architecture.md`, `docs/verification.md`, `spec/GLOSSARY.md`,
+`spec/features/adapter-cli.feature`, `spec/features/adapter-llm.feature`,
+`crates/symbiote-provider-contract/Cargo.toml`, and the crate's existing test
+suite (`crates/symbiote-provider-contract/tests/`).
+
+- **Observed test outcomes:** The initial rebuild passed 26 of 27 unit and
+    property tests in `symbiote-provider-contract` (failing only on recursive
+    schema `$ref` normalization below); after adding the `#` ->
+    `#/$defs/WorkflowNet` rewrite, 27 of 27 passed and both downstream adapters
+    (`symbiote-adapter-cli`, `symbiote-adapter-llm`) compiled cleanly. Running
+    downstream `symbiote-adapter-cli` tests passed 439 of 440 tests, exposing
+    one undocumented error-summary substring dependency.
+- **Specification and test-boundary gaps discovered:**
+    - **No dedicated Gherkin feature file:** `spec/features/` contains no
+        feature file for `symbiote-provider-contract`; its observable contracts
+        are currently split across `spec/features/adapter-cli.feature` and
+        `spec/features/adapter-llm.feature`.
+    - **Glossary and constant omissions:** `PromptText`,
+        `ResponseSchemaProfile`, `ProviderResponseDto`, `ExpansionDto`,
+        `ParsedProviderOutput`, and `ParseError` are absent from
+        `spec/GLOSSARY.md`, and neither `MAX_PROMPT_BYTES` (`131_072`) nor the
+        canonical wire names of `ResponseSchemaProfile` are stated in normative
+        architecture or glossary docs.
+    - **White-box unit-test coupling:** `crates/symbiote-provider-contract/tests/`
+        has no black-box integration suite and directly imports internal
+        helpers (`StrictJsonValue`, `strip_null_inline_workflow_guards`,
+        `validate_workflow_net_object_shapes`, `normalize_openai_strict_node`,
+        `schema_allows_null`, `json_error_category_label`) via `super::` and
+        `crate::envelope::`.
+    - **Recursive `$ref` rewriting in strict JSON Schema:** Embedding
+        `WorkflowNet` under `#/$defs/WorkflowNet` requires rewriting
+        `schemars`'s self-referential `$ref: "#"` inside
+        `TransitionBody::Composite` to `#/$defs/WorkflowNet` so OpenAI strict
+        validation resolves every `$ref` under `#/$defs/`.
+    - **Undocumented verbatim formatting and redaction contracts:** Exact
+        `render_job_prompt` header lines, fenced-block acceptance (`json` or
+        bare triple-backtick fences, rejecting other language tags and multiple
+        fences), `ParseError::redacted_summary()` allowlist grammar, and the
+        downstream `symbiote-adapter-cli` assertion expecting
+        `"invalid pattern identifier"` were only discoverable from unit tests
+        rather than external specs.

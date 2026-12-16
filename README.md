@@ -1,0 +1,114 @@
+# Symbiote
+
+Symbiote is a Rust-based agentic workflow harness assembled as a framework of
+deep, decoupled libraries. Models and humans build, compose, and dynamically
+splice externalized hierarchical workflow nets on demand to accomplish a goal.
+
+## Architecture
+
+Symbiote separates pure sans-I/O workflow semantics from external effects
+across six strictly layered tiers (`dep.tier < pkg.tier`, verified mechanically
+by `cargo xtask verify`). See [docs/architecture.md](docs/architecture.md) for
+the full dependency DAG and injectable port inventory.
+
+| Tier | Crate / Package | Role |
+| --- | --- | --- |
+| 0 | `crates/symbiote-petri` | Generic constrained Colored Petri Net, hierarchical `WorkflowNet`, and safe `splice`. |
+| 0 | `crates/symbiote-event-log` | Timestamp-free causal `EventLog`, sealed `Accepted` facts, and permanent rejected-ID consumption. |
+| 0 | `crates/symbiote-context` | Immutable bounded `Context`, longest-common-prefix `join`, and content-addressed `EffectiveInput`. |
+| 1 | `crates/symbiote-atlas` | Externalized `WorkflowNet` `Pattern` catalog, combinators, JSON Schema export, and optional `routing`. |
+| 1 | `crates/symbiote-kernel` | Witnessed state-transition kernel, replay-derived `ExecutionState`, scoped composites, and retry safety. |
+| 1 | `crates/symbiote-scheduler` | Pure read-only capacity planner, deterministic `(rank, causal_depth, job_id)` ordering, and `SessionDisposition`. |
+| 2 | `crates/symbiote-plan` | Pure `dag-chart` `plan.yaml` parser, acyclic `TaskGraph` validator, and `WorkflowNet` compiler. |
+| 2 | `crates/symbiote-runtime` | Steppable `Coordinator`, durable persistence stores, `ProducerDescriptor` provenance, and injectable effect ports. |
+| 2 | `crates/symbiote-provider-contract` | Shared provider wire DTOs, strict JSON Schema rendering, prompt bounds, and fail-closed ACL validation. |
+| 3 | `crates/symbiote-adapter-cli` | Local CLI provider adapter (`agy`, `codex`) behind injectable process and cgroup v2 containment seams. |
+| 3 | `crates/symbiote-adapter-llm` | `OpenResponses` `/responses` HTTP provider adapter behind injectable HTTP transport seams. |
+| 4 | `crates/symbiote-sim` | Seeded Deterministic Simulation Testing (DST) world implementing all 16 injectable `Port` traits. |
+| 5 | `apps/symbiote` (`sym`, `symbiote`) | Application composition root, CLI parser, durable `Session` runner, status inspection, and reconciliation. |
+
+## CLI Usage
+
+The composition root in `apps/symbiote` builds the `sym` (and `symbiote`) CLI
+binaries:
+
+```bash
+# Run the hierarchical WorkflowNet dynamic Splice simulation demo
+cargo run -p symbiote --bin sym -- demo --seed 1 --chaos --json
+
+# Run a multi-seed chaos Deterministic Simulation Testing sweep
+cargo run -p symbiote --bin sym -- dst --start-seed 1 --seeds 25 --json
+
+# Emit the structured provider response JSON Schema
+cargo run -p symbiote --bin sym -- schema
+
+# Run a live provider Session (agy, codex, or openresponses)
+cargo run -p symbiote --bin sym -- run \
+  --provider codex \
+  --goal "Verify workspace invariants" \
+  --worker-mode read-only \
+  --max-ticks 128
+
+# Compile and execute a dag-chart plan.yaml with concurrent CLI workers
+cargo run -p symbiote --bin sym -- run-plan plan.yaml \
+  --provider codex \
+  --worker-mode read-only \
+  --capacity 2 \
+  --filter runnable \
+  --catalog starter \
+  --state-dir .symbiote-state \
+  --dry-run
+
+# Inspect durable Session disposition read-only
+cargo run -p symbiote --bin sym -- status .symbiote-state --json
+
+# Reconcile stranded InDoubt Jobs with operator retry evidence
+cargo run -p symbiote --bin sym -- reconcile \
+  --state-dir .symbiote-state \
+  --all \
+  --evidence "Verified external worker process exited cleanly"
+```
+
+## Verification
+
+Repository automation lives in the self-hosted `xtask` crate (`xtask/`) and is
+organized into tiered verification commands:
+
+- **Fast dev loop:**
+    - `cargo xtask fmt-check` — verify Rust formatting across workspace and `xtask`.
+    - `cargo xtask check` — type-check default, unified, and isolated feature builds.
+    - `cargo xtask lint` — run Clippy with warnings denied across all targets.
+    - `cargo xtask test` — run `cargo-nextest` suites and workspace doctests.
+    - `cargo xtask docs` — lint Markdown documents with `mado`.
+    - `cargo xtask verify` — enforce `#![forbid(unsafe_code)]`, no-Python,
+        Tier 0 isolation, Verus zero-escape hygiene, port parity, Gherkin tag
+        parity, plan/archive provenance, and documentation path checks.
+- **PR and milestone gates:**
+    - `cargo xtask ci` — run `fmt-check`, `check`, `lint`, `test`, `docs`,
+        `doc-build`, `verify`, `commit-msg`, and `verus`.
+    - `cargo xtask verus` — run Verus formal verification across all 14
+        verified packages with per-package verified-obligation minimum floors
+        and core `ensures` snapshot checks.
+    - `cargo xtask coverage --floor` — run 4-axis LLVM-cov coverage (regions,
+        functions, lines, branches) against checked-in regression floors.
+    - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
+    - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
+- **Opt-in deep checks:** `cargo xtask dst-cov`, `cargo xtask rti-all`, and
+    `cargo xtask primitive-audit`.
+
+## Key Documentation
+
+- [docs/architecture.md](docs/architecture.md) — design principles, crate
+    dependency DAG, and injectable port inventory.
+- [docs/verification.md](docs/verification.md) — Verus proof surface, TCB
+    boundaries, zero-escape policy, and clean-room rebuild drill findings.
+- [spec/GLOSSARY.md](spec/GLOSSARY.md) — canonical domain vocabulary and
+    forbidden synonyms.
+- [spec/PREFERENCES.md](spec/PREFERENCES.md) — ratified engineering preferences
+    with structured constraint provenance.
+- `spec/features/` — observable Gherkin behavioral contracts bound to
+    executable tests.
+- [docs/plan-archive.yaml](docs/plan-archive.yaml) — tracked archive for
+    completed historical tasks compacted out of `plan.yaml`.
+- [AGENTS.md](AGENTS.md) — repository invariants, commit rules, and tiered
+    verification workflow.
