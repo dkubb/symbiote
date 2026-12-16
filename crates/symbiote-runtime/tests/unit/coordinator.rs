@@ -3415,10 +3415,52 @@ pub(in crate::coordinator) mod coordinator {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn rejects_foreign_bound_worker() {
+            let checked = (|| -> Option<()> {
+                let mut a = make_running_durable_session(SessionId::const_new::<120>(), "goal-a")?;
+                let b = make_running_durable_session(SessionId::const_new::<121>(), "goal-b")?;
+                let binding_a = a.session_binding()?;
+                let binding_b = b.session_binding()?;
+                *a.worker_mut() = b.worker().clone();
+                assert_eq!(
+                    a.retry_job(JobId::const_new::<1>(), EventId::try_new(1, 1).ok()?),
+                    Err(RuntimeError::WorkerSessionMismatch {
+                        expected: Some(binding_a),
+                        actual: binding_b,
+                    })
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod record_retry_evidence {
         use super::*;
+
+        #[test]
+        fn rejects_foreign_bound_worker() {
+            let checked = (|| -> Option<()> {
+                let mut a = make_running_durable_session(SessionId::const_new::<122>(), "goal-a")?;
+                let b = make_running_durable_session(SessionId::const_new::<123>(), "goal-b")?;
+                let binding_a = a.session_binding()?;
+                let binding_b = b.session_binding()?;
+                *a.worker_mut() = b.worker().clone();
+                let evidence =
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<12>());
+                assert_eq!(
+                    a.record_retry_evidence(JobId::const_new::<1>(), evidence),
+                    Err(RuntimeError::WorkerSessionMismatch {
+                        expected: Some(binding_a),
+                        actual: binding_b,
+                    })
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
         #[test]
         fn persists_evidence_for_in_doubt_job_and_enforces_preconditions() {
@@ -3750,6 +3792,118 @@ pub(in crate::coordinator) mod coordinator {
                 assert!(coord.store().is_empty());
                 assert_eq!(coord.contexts().len(), 0);
                 assert_eq!(coord.session_binding(), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn propagates_snapshot_load_post_start_bind_and_ensure_persisted_errors() {
+            use symbiote_context::ContextId;
+
+            use crate::ContextStoreSink;
+
+            struct FailingEnsureSink;
+            impl ContextStoreSink<String> for FailingEnsureSink {
+                fn persist_context(
+                    &mut self,
+                    _id: ContextId,
+                    _context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+                fn ensure_persisted(
+                    &mut self,
+                    _id: ContextId,
+                    _context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    Err(StoreError::Backend("ensure_persisted failed".to_owned()))
+                }
+            }
+            struct RejectBindWorker;
+            impl WorkerPort<String> for RejectBindWorker {
+                fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+                fn send_cancel(&mut self, _job: JobId) {}
+                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                    None
+                }
+                fn producer_provenance(
+                    &self,
+                    _job: &DispatchedJob<String>,
+                ) -> crate::ProducerProvenance {
+                    crate::ProducerProvenance::Synthetic
+                }
+                fn bind_session(
+                    &mut self,
+                    _binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    Err(WorkerSessionError::DirtyUnbound)
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+
+                // 1. Failing load_snapshot during fresh-start check propagates StoreError.
+                let mut load_fail = Coordinator::new(
+                    FailingStore::new(true, false, false),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                assert!(matches!(
+                    load_fail.start_session(
+                        SessionId::const_new::<110>(),
+                        wf.clone(),
+                        Context::empty(),
+                        tag,
+                    ),
+                    Err(RuntimeError::Store(_))
+                ));
+
+                // 2. Failing ensure_persisted during intern_and_persist_context propagates StoreError.
+                let mut sink_fail = Coordinator::with_context_sink(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                    FailingEnsureSink,
+                );
+                assert!(matches!(
+                    sink_fail.start_session(
+                        SessionId::const_new::<111>(),
+                        wf.clone(),
+                        Context::empty(),
+                        tag,
+                    ),
+                    Err(RuntimeError::Store(_))
+                ));
+
+                // 3. Failing post-start bind_session returns DirtyUnboundWorker.
+                let mut bind_fail = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    RejectBindWorker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                assert!(matches!(
+                    bind_fail.start_session(
+                        SessionId::const_new::<112>(),
+                        wf,
+                        Context::empty(),
+                        tag,
+                    ),
+                    Err(RuntimeError::DirtyUnboundWorker { expected: Some(_) })
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -5412,70 +5566,101 @@ pub(in crate::coordinator) mod coordinator {
                     ),
                     Ok(None)
                 );
+                assert!(matches!(
+                    Coordinator::<
+                        String,
+                        FailingStore,
+                        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                        DurableMockWorker,
+                        DeterministicEnv,
+                        CausalFifoRanker,
+                    >::verify_worker_binding(
+                        &FailingStore::new(true, false, false),
+                        &ContextStore::new(),
+                        &DurableMockWorker::default(),
+                    ),
+                    Err(RuntimeError::Store(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
         }
 
-        #[test]
-        fn verify_or_bind_worker_reports_bind_errors_and_post_bind_mismatch() {
-            enum BindBehavior {
-                AlreadyBound(SessionBinding),
-                DirtyUnbound,
-                MismatchedAfterBind(SessionBinding),
+        enum BindBehavior {
+            AlreadyBound(SessionBinding),
+            DirtyUnbound,
+            MismatchedAfterBind(SessionBinding),
+            MismatchedContextAfterBind(SessionBinding, Context<String>),
+        }
+
+        struct BindEdgeWorker {
+            behavior: BindBehavior,
+            bound: Option<SessionBinding>,
+            bound_ctx: Option<Context<String>>,
+        }
+
+        impl WorkerPort<String> for BindEdgeWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                Ok(())
             }
 
-            struct BindEdgeWorker {
-                behavior: BindBehavior,
-                bound: Option<SessionBinding>,
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
             }
 
-            impl WorkerPort<String> for BindEdgeWorker {
-                fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
-                    Ok(())
-                }
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                None
+            }
 
-                fn send_cancel(&mut self, _job: JobId) {}
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.bound
+            }
 
-                fn producer_provenance(
-                    &self,
-                    _job: &DispatchedJob<String>,
-                ) -> crate::ProducerProvenance {
-                    crate::ProducerProvenance::Synthetic
-                }
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.bound_ctx.as_ref()
+            }
 
-                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-                    None
-                }
+            fn verify_session_binding(
+                &self,
+                _expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
 
-                fn session_binding(&self) -> Option<SessionBinding> {
-                    self.bound
-                }
+            fn verify_session_binding_with_context(
+                &self,
+                _expected: SessionBinding,
+                _initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
 
-                fn verify_session_binding(
-                    &self,
-                    _expected: SessionBinding,
-                ) -> Result<(), WorkerSessionError> {
-                    Ok(())
-                }
-
-                fn bind_session(
-                    &mut self,
-                    _binding: SessionBinding,
-                ) -> Result<(), WorkerSessionError> {
-                    match self.behavior {
-                        BindBehavior::AlreadyBound(other) => {
-                            Err(WorkerSessionError::AlreadyBound(other))
-                        }
-                        BindBehavior::DirtyUnbound => Err(WorkerSessionError::DirtyUnbound),
-                        BindBehavior::MismatchedAfterBind(other) => {
-                            self.bound = Some(other);
-                            Ok(())
-                        }
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                match &self.behavior {
+                    BindBehavior::AlreadyBound(other) => {
+                        Err(WorkerSessionError::AlreadyBound(*other))
+                    }
+                    BindBehavior::DirtyUnbound => Err(WorkerSessionError::DirtyUnbound),
+                    BindBehavior::MismatchedAfterBind(other) => {
+                        self.bound = Some(*other);
+                        Ok(())
+                    }
+                    BindBehavior::MismatchedContextAfterBind(expected, other_ctx) => {
+                        self.bound = Some(*expected);
+                        self.bound_ctx = Some(other_ctx.clone());
+                        Ok(())
                     }
                 }
             }
+        }
 
+        #[test]
+        fn verify_or_bind_worker_reports_bind_errors_and_post_bind_mismatch() {
             let expected = SessionBinding::new(
                 SessionId::const_new::<82>(),
                 SessionOriginDigest::from_bytes(b"expected-bind"),
@@ -5486,8 +5671,13 @@ pub(in crate::coordinator) mod coordinator {
             );
 
             let empty_ctx = Context::<String>::empty();
-            let mut already =
-                BindEdgeWorker { behavior: BindBehavior::AlreadyBound(other), bound: None };
+            let other_ctx =
+                Context::try_new(vec!["other".to_owned()]).unwrap_or_else(|_| Context::empty());
+            let mut already = BindEdgeWorker {
+                behavior: BindBehavior::AlreadyBound(other),
+                bound: None,
+                bound_ctx: None,
+            };
             assert_eq!(
                 crate::coordinator::verify_or_bind_worker(
                     &mut already,
@@ -5499,14 +5689,21 @@ pub(in crate::coordinator) mod coordinator {
                 })
             );
 
-            let mut dirty = BindEdgeWorker { behavior: BindBehavior::DirtyUnbound, bound: None };
+            let mut dirty = BindEdgeWorker {
+                behavior: BindBehavior::DirtyUnbound,
+                bound: None,
+                bound_ctx: None,
+            };
             assert_eq!(
                 crate::coordinator::verify_or_bind_worker(&mut dirty, Some((expected, &empty_ctx))),
                 Err(RuntimeError::DirtyUnboundWorker { expected: Some(expected) })
             );
 
-            let mut mismatched =
-                BindEdgeWorker { behavior: BindBehavior::MismatchedAfterBind(other), bound: None };
+            let mut mismatched = BindEdgeWorker {
+                behavior: BindBehavior::MismatchedAfterBind(other),
+                bound: None,
+                bound_ctx: None,
+            };
             assert_eq!(
                 crate::coordinator::verify_or_bind_worker(
                     &mut mismatched,
@@ -5515,6 +5712,34 @@ pub(in crate::coordinator) mod coordinator {
                 Err(RuntimeError::WorkerSessionMismatch {
                     expected: Some(expected),
                     actual: other,
+                })
+            );
+
+            // Unbound worker carrying an initial context fails pre-start compatibility check.
+            let unbound_with_ctx = BindEdgeWorker {
+                behavior: BindBehavior::DirtyUnbound,
+                bound: None,
+                bound_ctx: Some(other_ctx.clone()),
+            };
+            assert_eq!(
+                crate::coordinator::check_worker_binding_compatible(&unbound_with_ctx, None),
+                Err(RuntimeError::DirtyUnboundWorker { expected: None })
+            );
+
+            // Worker whose post-bind initial context differs from expected fails closed.
+            let mut mismatched_ctx = BindEdgeWorker {
+                behavior: BindBehavior::MismatchedContextAfterBind(expected, other_ctx),
+                bound: None,
+                bound_ctx: None,
+            };
+            assert_eq!(
+                crate::coordinator::verify_or_bind_worker(
+                    &mut mismatched_ctx,
+                    Some((expected, &empty_ctx)),
+                ),
+                Err(RuntimeError::WorkerSessionMismatch {
+                    expected: Some(expected),
+                    actual: expected,
                 })
             );
         }
@@ -8758,6 +8983,53 @@ pub(in crate::coordinator) mod coordinator {
 
     mod resolve_in_doubt_cancelled {
         use super::*;
+
+        #[test]
+        fn rejects_foreign_bound_worker_and_propagates_store_persistence_error() {
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let mut a = make_running_durable_session(SessionId::const_new::<124>(), "goal-a")?;
+                let b = make_running_durable_session(SessionId::const_new::<125>(), "goal-b")?;
+                let binding_a = a.session_binding()?;
+                let binding_b = b.session_binding()?;
+                *a.worker_mut() = b.worker().clone();
+                assert_eq!(
+                    a.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::WorkerSessionMismatch {
+                        expected: Some(binding_a),
+                        actual: binding_b,
+                    })
+                );
+
+                // Store persistence error propagates from resolve_in_doubt_cancelled.
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<126>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(coord.request_cancel(j1).ok()?);
+                drop(coord.mark_in_doubt(j1).ok()?);
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(
+                    coord.resolve_in_doubt_cancelled(j1),
+                    Err(RuntimeError::Store(_))
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
         #[test]
         fn resolves_orphaned_cancelled_in_doubt_job_and_frees_capacity() {
@@ -12457,6 +12729,122 @@ pub(in crate::coordinator) mod coordinator {
                     coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
                     Ok(TickKind::Stuck)
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn avoids_duplicating_already_queued_pending_report_on_worker_mut_and_tracks_fresh_swap() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                // 1. Transient store failure queues pending report; worker_mut keeps identical
+                //    unacknowledged report, and next tick deduplicates it instead of pushing twice.
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<127>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(coord.pending_reports.len(), 1);
+                coord.store_mut().fail_accept = false;
+                // Access worker_mut() to trigger needs_cancel_redelivery while keeping unacked report.
+                let _ = coord.worker_mut();
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(coord.pending_reports.is_empty());
+
+                // 2. Swapping a previously bound worker for a fresh unbound worker marks active
+                //    jobs as recovered orphans so the next tick transitions j1 to InDoubt.
+                let mut fresh_swap =
+                    make_running_durable_session(SessionId::const_new::<128>(), "fresh-swap-goal")?;
+                *fresh_swap.worker_mut() = DurableMockWorker::default();
+                assert_eq!(fresh_swap.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(fresh_swap.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn succeeded_report_propagates_context_sink_ensure_persisted_error() {
+            use symbiote_context::ContextId;
+
+            use crate::ContextStoreSink;
+
+            struct FailAfterStartEnsureSink {
+                fail_ensure: bool,
+            }
+            impl ContextStoreSink<String> for FailAfterStartEnsureSink {
+                fn persist_context(
+                    &mut self,
+                    _id: ContextId,
+                    _context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+                fn ensure_persisted(
+                    &mut self,
+                    _id: ContextId,
+                    _context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    if self.fail_ensure {
+                        return Err(StoreError::Backend("ensure failed on succeeded".to_owned()));
+                    }
+                    Ok(())
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::with_context_sink(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                    FailAfterStartEnsureSink { fail_ensure: false },
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<129>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                coord.context_sink.fail_ensure = true;
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["delta".to_owned()],
+                    expansion: None,
+                });
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
