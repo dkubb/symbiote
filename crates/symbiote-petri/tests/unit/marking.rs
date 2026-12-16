@@ -151,4 +151,11 @@ fn marking_deserialize_rejects_duplicate_place_keys_and_preserves_multiplicity()
     expected_mult.push(p1, 7u8);
     expected_mult.push(p1, 7u8);
     assert_eq!(Marking::<u8>::deserialize(outer_mult), Ok(expected_mult));
+
+    let bad_entry = vec![(0u16, SeqDeserializer::new(Vec::<u8>::new().into_iter()))];
+    let outer_bad_entry = MapDeserializer::<_, ValueError>::new(core::iter::once((
+        "places",
+        MapDeserializer::<_, ValueError>::new(bad_entry.into_iter()),
+    )));
+    assert!(Marking::<u8>::deserialize(outer_bad_entry).is_err());
 }

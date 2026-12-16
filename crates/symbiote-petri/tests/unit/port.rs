@@ -82,6 +82,20 @@ fn serde_round_trip_distinguishes_absent_guard_from_present_nullable_and_unit_gu
         )
         .is_err()
     );
+    for invalid in [
+        "{1: 2}",
+        r#"{"place":"bad","kind":"dependency"}"#,
+        r#"{"place":1,"place":2,"kind":"dependency"}"#,
+        r#"{"place":1,"kind":"dependency","kind":"control"}"#,
+        r#"{"place":1,"kind":"bogus"}"#,
+        r#"{"place":1,"kind":"dependency","guard":1,"guard":2}"#,
+        r#"{"place":1,"kind":"dependency","guard":"bad"}"#,
+        r#"{"place":1,"kind":"dependency","extra":1}"#,
+        r#"{"kind":"dependency"}"#,
+        r#"{"place":1}"#,
+    ] {
+        assert!(serde_json::from_str::<InputPort<GuardTag>>(invalid).is_err());
+    }
 }
 
 #[cfg(feature = "schemars")]

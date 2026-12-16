@@ -736,7 +736,6 @@ where
 }
 
 #[cfg(test)]
-#[cfg(feature = "schemars")]
 #[path = "../tests/unit/net.rs"]
 mod tests;
 

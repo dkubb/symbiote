@@ -15,8 +15,8 @@ fn colored_token_exposes_parts_and_matches_guard() {
     assert_eq!(token.into_parts(), (10, 20, g1));
 }
 
-#[cfg(feature = "schemars")]
 mod colored_token {
+    #[cfg(feature = "schemars")]
     mod json_schema {
         mod schema_id {
             use alloc::borrow::Cow;
@@ -182,6 +182,47 @@ mod colored_token {
                     value.get("required"),
                     Some(&serde_json::json!(["origin", "data", "tag"]))
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use crate::id::GuardTag;
+            use crate::token::ColoredToken;
+
+            #[test]
+            fn round_trips_and_rejects_malformed_duplicate_or_missing_fields() {
+                let valid = r#"{"origin":1,"data":2,"tag":3}"#;
+                let decoded = serde_json::from_str::<ColoredToken<u64, u64, GuardTag>>(valid);
+                assert_eq!(
+                    decoded.ok(),
+                    Some(ColoredToken::new(1u64, 2u64, GuardTag::const_new::<3>()))
+                );
+
+                for invalid in [
+                    "123",
+                    "{1: 2}",
+                    r#"{"origin":1,"origin":2,"data":2,"tag":3}"#,
+                    r#"{"origin":"bad","data":2,"tag":3}"#,
+                    r#"{"origin":1,"data":2,"data":3,"tag":3}"#,
+                    r#"{"origin":1,"data":"bad","tag":3}"#,
+                    r#"{"origin":1,"data":2,"tag":3,"tag":4}"#,
+                    r#"{"origin":1,"data":2,"tag":"bad"}"#,
+                    r#"{"origin":1,"data":2,"tag":3,"extra":1}"#,
+                    r#"{"data":2,"tag":3}"#,
+                    r#"{"origin":1,"tag":3}"#,
+                    r#"{"origin":1,"data":2}"#,
+                ] {
+                    assert!(
+                        serde_json::from_str::<ColoredToken<u64, u64, GuardTag>>(invalid).is_err()
+                    );
+                }
             }
         }
     }

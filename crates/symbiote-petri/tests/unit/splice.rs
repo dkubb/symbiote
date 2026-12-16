@@ -792,6 +792,40 @@ mod workflow_net {
                 }
             }
         }
+
+        #[test]
+        fn propagates_output_port_limit_exceeded_from_rewrite_child_outputs_during_assembly() {
+            use crate::{TransitionMap, splice::assemble_spliced_workflow};
+
+            let checked = multi_mid_target_parent_wf(1).zip(multi_exit_child_wf(33)).map(
+                |(parent, child)| {
+                    let p_exit = PlaceId::const_new::<2>();
+                    let target_outputs = [p_exit, p_exit];
+                    let mut place_map = PlaceMap::new();
+                    let _ = place_map.insert(child.entry(), PlaceId::const_new::<10>());
+                    let mut transition_map = TransitionMap::new();
+                    let _ = transition_map
+                        .insert(TransitionId::const_new::<1>(), TransitionId::const_new::<10>());
+                    assert_eq!(
+                        assemble_spliced_workflow(
+                            &parent,
+                            TransitionId::const_new::<1>(),
+                            &target_outputs,
+                            &child,
+                            vec![PlaceId::const_new::<10>()],
+                            place_map,
+                            transition_map,
+                        ),
+                        Err(SpliceError::OutputPortLimitExceeded {
+                            transition: TransitionId::const_new::<1>(),
+                            count: 66,
+                            max: MAX_OUTPUT_PLACES,
+                        })
+                    );
+                },
+            );
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod splice_isolated {
@@ -1022,6 +1056,33 @@ mod workflow_net {
                     assert_eq!(err_checked, Some(()));
                 }
             }
+        }
+
+        #[test]
+        fn rejects_colliding_remapped_entry_and_exit_endpoints_during_assembly() {
+            use crate::{TransitionMap, splice::assemble_isolated_splice};
+
+            let checked = multi_exit_child_wf(1).map(|child| {
+                let p_same = PlaceId::const_new::<10>();
+                let mut place_map = PlaceMap::new();
+                let _ = place_map.insert(child.entry(), p_same);
+                let _ = place_map.insert(child.exit(), p_same);
+                let mut transition_map = TransitionMap::new();
+                let _ = transition_map
+                    .insert(TransitionId::const_new::<1>(), TransitionId::const_new::<10>());
+                assert_eq!(
+                    assemble_isolated_splice(
+                        &child,
+                        &[PlaceId::const_new::<2>()],
+                        2,
+                        vec![p_same],
+                        place_map,
+                        transition_map,
+                    ),
+                    Err(SpliceError::PlaceLimitExceeded { total: 4, max: MAX_PLACES })
+                );
+            });
+            assert_eq!(checked, Some(()));
         }
     }
 }

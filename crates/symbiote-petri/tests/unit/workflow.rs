@@ -1,11 +1,13 @@
+#[cfg(feature = "schemars")]
 use alloc::borrow::Cow;
+#[cfg(feature = "schemars")]
 use alloc::string::String;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 
-use super::WorkflowNet;
-use crate::id::GuardTag;
-
+#[cfg(feature = "schemars")]
 struct PartA;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartA {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartA")
@@ -18,7 +20,9 @@ impl JsonSchema for PartA {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartBc;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartBc {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartBc")
@@ -31,7 +35,9 @@ impl JsonSchema for PartBc {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartAb;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartAb {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartAb")
@@ -44,7 +50,9 @@ impl JsonSchema for PartAb {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartC;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartC {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartC")
@@ -57,7 +65,9 @@ impl JsonSchema for PartC {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct CommaLeft;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaLeft {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaLeft")
@@ -70,7 +80,9 @@ impl JsonSchema for CommaLeft {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct CommaRight;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaRight {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaRight")
@@ -83,7 +95,9 @@ impl JsonSchema for CommaRight {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct FramedLeft;
+#[cfg(feature = "schemars")]
 impl JsonSchema for FramedLeft {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("FramedLeft")
@@ -96,7 +110,9 @@ impl JsonSchema for FramedLeft {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct FramedRight;
+#[cfg(feature = "schemars")]
 impl JsonSchema for FramedRight {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("FramedRight")
@@ -110,9 +126,17 @@ impl JsonSchema for FramedRight {
 }
 
 mod workflow_net {
+    #[cfg(feature = "schemars")]
     mod json_schema {
         mod schema_id {
-            use super::super::super::*;
+            use alloc::string::String;
+            use schemars::JsonSchema;
+
+            use super::super::super::{
+                CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
+            };
+            use crate::id::GuardTag;
+            use crate::workflow::WorkflowNet;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -139,6 +163,56 @@ mod workflow_net {
                     <WorkflowNet<FramedLeft, PartC> as JsonSchema>::schema_id(),
                     <WorkflowNet<PartA, FramedRight> as JsonSchema>::schema_id()
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use crate::id::GuardTag;
+            use crate::workflow::WorkflowNet;
+
+            #[test]
+            fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
+                let net = r#"{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}]}"#;
+                let valid = alloc::format!(r#"{{"net":{net},"entry":1,"exit":2,"terminals":[]}}"#);
+                assert!(serde_json::from_str::<WorkflowNet<u8, GuardTag>>(&valid).is_ok());
+
+                for invalid in [
+                    alloc::string::String::from("123"),
+                    alloc::string::String::from("{1: 2}"),
+                    alloc::format!(
+                        r#"{{"net":{net},"net":{net},"entry":1,"exit":2,"terminals":[]}}"#
+                    ),
+                    alloc::string::String::from(
+                        r#"{"net":"bad","entry":1,"exit":2,"terminals":[]}"#,
+                    ),
+                    alloc::format!(
+                        r#"{{"net":{net},"entry":1,"entry":1,"exit":2,"terminals":[]}}"#
+                    ),
+                    alloc::format!(r#"{{"net":{net},"entry":"bad","exit":2,"terminals":[]}}"#),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"exit":2,"exit":2,"terminals":[]}}"#),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"exit":"bad","terminals":[]}}"#),
+                    alloc::format!(
+                        r#"{{"net":{net},"entry":1,"exit":2,"terminals":[],"terminals":[]}}"#
+                    ),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"exit":2,"terminals":"bad"}}"#),
+                    alloc::format!(
+                        r#"{{"net":{net},"entry":1,"exit":2,"terminals":[],"extra":1}}"#
+                    ),
+                    alloc::string::String::from(r#"{"entry":1,"exit":2,"terminals":[]}"#),
+                    alloc::format!(r#"{{"net":{net},"exit":2,"terminals":[]}}"#),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"terminals":[]}}"#),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"exit":2}}"#),
+                    alloc::format!(r#"{{"net":{net},"entry":1,"exit":1,"terminals":[]}}"#),
+                ] {
+                    assert!(serde_json::from_str::<WorkflowNet<u8, GuardTag>>(&invalid).is_err());
+                }
             }
         }
     }

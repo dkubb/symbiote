@@ -487,7 +487,6 @@ where
 }
 
 #[cfg(test)]
-#[cfg(feature = "schemars")]
 #[path = "../tests/unit/workflow.rs"]
 mod tests;
 

@@ -1,11 +1,13 @@
+#[cfg(feature = "schemars")]
 use alloc::borrow::Cow;
+#[cfg(feature = "schemars")]
 use alloc::string::String;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 
-use super::{PetriNet, Transition, TransitionBody};
-use crate::id::GuardTag;
-
+#[cfg(feature = "schemars")]
 struct PartA;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartA {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartA")
@@ -18,7 +20,9 @@ impl JsonSchema for PartA {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartBc;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartBc {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartBc")
@@ -31,7 +35,9 @@ impl JsonSchema for PartBc {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartAb;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartAb {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartAb")
@@ -44,7 +50,9 @@ impl JsonSchema for PartAb {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct PartC;
+#[cfg(feature = "schemars")]
 impl JsonSchema for PartC {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("PartC")
@@ -57,7 +65,9 @@ impl JsonSchema for PartC {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct CommaLeft;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaLeft {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaLeft")
@@ -70,7 +80,9 @@ impl JsonSchema for CommaLeft {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct CommaRight;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaRight {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaRight")
@@ -83,7 +95,9 @@ impl JsonSchema for CommaRight {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct FramedLeft;
+#[cfg(feature = "schemars")]
 impl JsonSchema for FramedLeft {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("FramedLeft")
@@ -96,7 +110,9 @@ impl JsonSchema for FramedLeft {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct FramedRight;
+#[cfg(feature = "schemars")]
 impl JsonSchema for FramedRight {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("FramedRight")
@@ -109,10 +125,18 @@ impl JsonSchema for FramedRight {
     }
 }
 
+#[cfg(feature = "schemars")]
 mod transition_body {
     mod json_schema {
         mod schema_id {
-            use super::super::super::*;
+            use alloc::string::String;
+            use schemars::JsonSchema;
+
+            use super::super::super::{
+                CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
+            };
+            use crate::id::GuardTag;
+            use crate::net::TransitionBody;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -145,9 +169,17 @@ mod transition_body {
 }
 
 mod transition {
+    #[cfg(feature = "schemars")]
     mod json_schema {
         mod schema_id {
-            use super::super::super::*;
+            use alloc::string::String;
+            use schemars::JsonSchema;
+
+            use super::super::super::{
+                CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
+            };
+            use crate::id::GuardTag;
+            use crate::net::Transition;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -177,12 +209,153 @@ mod transition {
             }
         }
     }
+
+    mod try_new {
+        use alloc::boxed::Box;
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        use crate::id::{GuardTag, PlaceId, TransitionId};
+        use crate::net::{
+            MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, PetriNet, Transition,
+            TransitionBody, TransitionError,
+        };
+        use crate::port::InputPort;
+        use crate::workflow::WorkflowNet;
+
+        #[test]
+        fn validates_inputs_outputs_and_composite_depth_bounds() {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+
+            assert_eq!(
+                Transition::<u8, GuardTag>::try_new(
+                    t1,
+                    Vec::new(),
+                    vec![p2],
+                    TransitionBody::Atomic(1)
+                ),
+                Err(TransitionError::EmptyInputs)
+            );
+            assert_eq!(
+                Transition::<u8, GuardTag>::try_new(
+                    t1,
+                    vec![InputPort::dependency(p1, None); MAX_INPUT_PORTS + 1],
+                    vec![p2],
+                    TransitionBody::Atomic(1),
+                ),
+                Err(TransitionError::TooManyInputs {
+                    count: MAX_INPUT_PORTS + 1,
+                    max: MAX_INPUT_PORTS,
+                })
+            );
+            assert_eq!(
+                Transition::<u8, GuardTag>::try_new(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2; MAX_OUTPUT_PLACES + 1],
+                    TransitionBody::Atomic(1),
+                ),
+                Err(TransitionError::TooManyOutputs {
+                    count: MAX_OUTPUT_PLACES + 1,
+                    max: MAX_OUTPUT_PLACES,
+                })
+            );
+
+            let leaf_tr = Transition::<u8, GuardTag>::try_new(
+                t1,
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                TransitionBody::Atomic(1),
+            );
+            let mut wf = leaf_tr
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+            for _ in 0..MAX_COMPOSITE_DEPTH {
+                wf = wf.and_then(|child| {
+                    let tr = Transition::try_new(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        TransitionBody::Composite(Box::new(child)),
+                    )
+                    .ok()?;
+                    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+                });
+            }
+            assert!(wf.is_some());
+            if let Some(deepest) = wf {
+                assert_eq!(
+                    Transition::try_new(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        TransitionBody::Composite(Box::new(deepest)),
+                    ),
+                    Err(TransitionError::CompositeDepthExceeded {
+                        depth: MAX_COMPOSITE_DEPTH + 1,
+                        max: MAX_COMPOSITE_DEPTH,
+                    })
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use crate::id::GuardTag;
+            use crate::net::Transition;
+
+            #[test]
+            fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
+                let valid = r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}"#;
+                assert!(serde_json::from_str::<Transition<u8, GuardTag>>(valid).is_ok());
+
+                for invalid in [
+                    "123",
+                    "{1: 2}",
+                    r#"{"id":1,"id":2,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":"bad","inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"inputs":[],"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":"bad","outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":"bad","body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7},"body":{"Atomic":8}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":"bad"}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7},"extra":1}"#,
+                    r#"{"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"outputs":[2],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"body":{"Atomic":7}}"#,
+                    r#"{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2]}"#,
+                    r#"{"id":1,"inputs":[],"outputs":[2],"body":{"Atomic":7}}"#,
+                ] {
+                    assert!(serde_json::from_str::<Transition<u8, GuardTag>>(invalid).is_err());
+                }
+            }
+        }
+    }
 }
 
 mod petri_net {
+    #[cfg(feature = "schemars")]
     mod json_schema {
         mod schema_id {
-            use super::super::super::*;
+            use alloc::string::String;
+            use schemars::JsonSchema;
+
+            use super::super::super::{
+                CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
+            };
+            use crate::id::GuardTag;
+            use crate::net::PetriNet;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -209,6 +382,108 @@ mod petri_net {
                     <PetriNet<FramedLeft, PartC> as JsonSchema>::schema_id(),
                     <PetriNet<PartA, FramedRight> as JsonSchema>::schema_id()
                 );
+            }
+        }
+    }
+
+    mod try_new {
+        use alloc::vec;
+
+        use crate::id::{GuardTag, PlaceId, TransitionId};
+        use crate::net::{PetriNet, PetriNetError, Transition};
+        use crate::port::InputPort;
+
+        #[test]
+        fn rejects_guarded_against_unguarded_conflict_and_duplicate_guards() {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+            let t2 = TransitionId::const_new::<2>();
+            let g1 = GuardTag::const_new::<1>();
+            let g2 = GuardTag::const_new::<2>();
+
+            let guarded_t1 = Transition::try_atomic(
+                t1,
+                vec![InputPort::dependency(p1, Some(g1))],
+                vec![p2],
+                1u8,
+            );
+            let unguarded_t2 =
+                Transition::try_atomic(t2, vec![InputPort::dependency(p1, None)], vec![p2], 2u8);
+            let unguarded_t1 =
+                Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], 1u8);
+            let same_guard_t2 = Transition::try_atomic(
+                t2,
+                vec![InputPort::dependency(p1, Some(g1))],
+                vec![p2],
+                2u8,
+            );
+            let distinct_guard_t2 = Transition::try_atomic(
+                t2,
+                vec![InputPort::dependency(p1, Some(g2))],
+                vec![p2],
+                2u8,
+            );
+
+            let checked = guarded_t1
+                .ok()
+                .zip(unguarded_t2.ok())
+                .zip(unguarded_t1.ok())
+                .zip(same_guard_t2.ok())
+                .zip(distinct_guard_t2.ok())
+                .map(|((((gt1, ut2), ut1), st2), dt2)| {
+                    // Guarded first, unguarded second hits `a.2.is_none() == false && b.2.is_none() == true`.
+                    assert_eq!(
+                        PetriNet::try_new(vec![p1, p2], vec![gt1.clone(), ut2.clone()]),
+                        Err(PetriNetError::UnguardedConflict { place: p1, first: t1, second: t2 })
+                    );
+                    assert_eq!(
+                        PetriNet::try_new(vec![p1, p2], vec![ut1, ut2]),
+                        Err(PetriNetError::UnguardedConflict { place: p1, first: t1, second: t2 })
+                    );
+                    assert_eq!(
+                        PetriNet::try_new(vec![p1, p2], vec![gt1.clone(), st2]),
+                        Err(PetriNetError::DuplicateConflictGuard {
+                            place: p1,
+                            first: t1,
+                            second: t2,
+                        })
+                    );
+                    assert!(PetriNet::try_new(vec![p1, p2], vec![gt1, dt2]).is_ok());
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use crate::id::GuardTag;
+            use crate::net::PetriNet;
+
+            #[test]
+            fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
+                let valid = r#"{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7}}]}"#;
+                assert!(serde_json::from_str::<PetriNet<u8, GuardTag>>(valid).is_ok());
+
+                for invalid in [
+                    "123",
+                    "{1: 2}",
+                    r#"{"places":[1,2],"places":[1,2],"transitions":[]}"#,
+                    r#"{"places":"bad","transitions":[]}"#,
+                    r#"{"places":[1,2],"transitions":[],"transitions":[]}"#,
+                    r#"{"places":[1,2],"transitions":"bad"}"#,
+                    r#"{"places":[1,2],"transitions":[],"extra":1}"#,
+                    r#"{"transitions":[]}"#,
+                    r#"{"places":[1,2]}"#,
+                    r#"{"places":[],"transitions":[]}"#,
+                ] {
+                    assert!(serde_json::from_str::<PetriNet<u8, GuardTag>>(invalid).is_err());
+                }
             }
         }
     }
