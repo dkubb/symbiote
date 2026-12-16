@@ -237,4 +237,156 @@ mod file_artifact_store {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn dedup_hit_syncs_directory_after_prior_sync_failure_and_caches_verified_digest() {
+        let dir = TempDir::new("dedup-sync-durability");
+        let checked = (|| -> Option<()> {
+            let mut store = FileArtifactStore::open(&dir.path).ok()?;
+            let payload = b"durable-dedup-payload";
+            let expected = ArtifactDigest::from_bytes(payload).ok()?;
+
+            // 1. First write renames blob into place, then simulated sync_dir fails.
+            let mut fail_calls = 0usize;
+            let first = store.put_with_sync_dir(payload, &mut |_| {
+                fail_calls += 1;
+                Err(crate::event_store::StoreError::Backend("simulated dir sync outage".to_owned()))
+            });
+            assert!(matches!(
+                first,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("simulated dir sync outage")
+            ));
+            assert_eq!(fail_calls, 1);
+            assert!(store.artifact_path(&expected).is_file());
+
+            // 2. Retrying put hits existing == bytes, MUST still call sync_dir and fail closed.
+            let second = store.put_with_sync_dir(payload, &mut |_| {
+                fail_calls += 1;
+                Err(crate::event_store::StoreError::Backend("still failing sync".to_owned()))
+            });
+            assert!(matches!(
+                second,
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("still failing sync")
+            ));
+            assert_eq!(fail_calls, 2);
+
+            // 3. Once sync_dir recovers, retry succeeds and records digest as verified-synced.
+            let mut ok_calls = 0usize;
+            let third = store.put_with_sync_dir(payload, &mut |_| {
+                ok_calls += 1;
+                Ok(())
+            });
+            assert_eq!(third, Ok(expected.clone()));
+            assert_eq!(ok_calls, 1);
+
+            // 4. Subsequent dedup hit on the same handle skips redundant directory fsync.
+            let fourth = store.put_with_sync_dir(payload, &mut |_| {
+                ok_calls += 1;
+                Ok(())
+            });
+            assert_eq!(fourth, Ok(expected.clone()));
+            assert_eq!(ok_calls, 1);
+
+            // 5. A freshly reopened handle does not assume unsynced pre-existing entries are synced.
+            let mut reopened = FileArtifactStore::open(&dir.path).ok()?;
+            let mut reopen_sync_calls = 0usize;
+            let fifth = reopened.put_with_sync_dir(payload, &mut |_| {
+                reopen_sync_calls += 1;
+                Ok(())
+            });
+            assert_eq!(fifth, Ok(expected));
+            assert_eq!(reopen_sync_calls, 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn check_directory_health_accepts_absent_or_valid_dir_and_rejects_empty_or_file() {
+        let dir = TempDir::new("dir-health");
+        let checked = (|| -> Option<()> {
+            // Empty path fails closed.
+            let empty_store = FileArtifactStore::open_readonly("");
+            assert!(empty_store.check_directory_health().is_err());
+
+            // Absent directory is healthy and never created.
+            let absent_path = dir.path.join("absent-artifacts");
+            let absent_store = FileArtifactStore::open_readonly(&absent_path);
+            assert!(absent_store.check_directory_health().is_ok());
+            assert!(!absent_path.exists());
+
+            // Valid directory is healthy.
+            fs::create_dir_all(&dir.path).ok()?;
+            let ok_dir = dir.path.join("valid-artifacts");
+            fs::create_dir(&ok_dir).ok()?;
+            assert!(FileArtifactStore::open_readonly(&ok_dir).check_directory_health().is_ok());
+
+            // Regular file occupying artifacts path fails closed.
+            let file_path = dir.path.join("file-artifacts");
+            fs::write(&file_path, b"not a directory").ok()?;
+            assert!(FileArtifactStore::open_readonly(&file_path).check_directory_health().is_err());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_directory_health_rejects_dangling_symlink_and_unreadable_or_unsearchable_dirs() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new("dir-health-unix");
+        let checked = (|| -> Option<()> {
+            fs::create_dir_all(&dir.path).ok()?;
+
+            // Dangling symlink fails closed.
+            let dangling = dir.path.join("dangling-artifacts");
+            symlink(dir.path.join("missing-target"), &dangling).ok()?;
+            assert!(FileArtifactStore::open_readonly(&dangling).check_directory_health().is_err());
+
+            // Symlink to regular file fails closed.
+            let target_file = dir.path.join("target-file");
+            fs::write(&target_file, b"blob").ok()?;
+            let link_to_file = dir.path.join("link-to-file");
+            symlink(&target_file, &link_to_file).ok()?;
+            assert!(
+                FileArtifactStore::open_readonly(&link_to_file).check_directory_health().is_err()
+            );
+
+            // Unreadable (0o000) directory fails closed.
+            let no_perm = dir.path.join("no-perm-dir");
+            fs::create_dir(&no_perm).ok()?;
+            fs::set_permissions(&no_perm, fs::Permissions::from_mode(0o000)).ok()?;
+            let res_000 = FileArtifactStore::open_readonly(&no_perm).check_directory_health();
+            fs::set_permissions(&no_perm, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(res_000.is_err());
+
+            // Read-only without execute (0o400) directory fails traversal check.
+            let no_exec = dir.path.join("no-exec-dir");
+            fs::create_dir(&no_exec).ok()?;
+            fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o400)).ok()?;
+            let res_400 = FileArtifactStore::open_readonly(&no_exec).check_directory_health();
+            fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(res_400.is_err());
+
+            // Unsearchable parent makes symlink_metadata fail with PermissionDenied.
+            let locked_parent = dir.path.join("locked-parent");
+            let child = locked_parent.join("artifacts");
+            fs::create_dir_all(&child).ok()?;
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).ok()?;
+            let res_parent = FileArtifactStore::open_readonly(&child).check_directory_health();
+            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(res_parent.is_err());
+
+            // Read + execute (0o500) directory passes read-only health check.
+            let ro_dir = dir.path.join("ro-dir");
+            fs::create_dir(&ro_dir).ok()?;
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).ok()?;
+            let res_500 = FileArtifactStore::open_readonly(&ro_dir).check_directory_health();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(res_500.is_ok());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

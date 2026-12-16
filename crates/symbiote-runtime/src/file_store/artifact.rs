@@ -1,5 +1,6 @@
 //! Durable content-addressed on-disk [`ArtifactStore`] backed by `<session_dir>/artifacts/<digest>`.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ pub struct FileArtifactStore {
     max_bytes: usize,
     mode: ArtifactStoreAccessMode,
     next_tmp_seq: u64,
+    synced_digests: BTreeSet<ArtifactDigest>,
 }
 
 impl FileArtifactStore {
@@ -59,7 +61,15 @@ impl FileArtifactStore {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
         sync_dir(&dir)?;
-        Ok(Self { dir, max_bytes, mode: ArtifactStoreAccessMode::ReadWrite, next_tmp_seq: 0 })
+        let store = Self {
+            dir,
+            max_bytes,
+            mode: ArtifactStoreAccessMode::ReadWrite,
+            next_tmp_seq: 0,
+            synced_digests: BTreeSet::new(),
+        };
+        store.check_directory_health()?;
+        Ok(store)
     }
 
     /// Open a lock-free read-only [`FileArtifactStore`] rooted at `dir` without
@@ -84,7 +94,66 @@ impl FileArtifactStore {
             max_bytes,
             mode: ArtifactStoreAccessMode::ReadOnly,
             next_tmp_seq: 0,
+            synced_digests: BTreeSet::new(),
         }
+    }
+
+    /// Validate that the artifact root directory is either absent or a readable,
+    /// traversable directory without mutating disk state.
+    ///
+    /// Absent directories return `Ok(())` so read-only inspection accepts a
+    /// `Session` whose `artifacts` directory has not yet been initialized.
+    /// Regular files, dangling links, non-directory entries, and unreadable or
+    /// non-traversable directories fail closed with [`StoreError::Backend`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when the root path is empty, exists as a
+    /// non-directory or dangling link, or cannot be read and traversed.
+    pub fn check_directory_health(&self) -> Result<(), StoreError> {
+        if self.dir.as_os_str().is_empty() {
+            return Err(StoreError::Backend(
+                "artifact directory path must not be empty".to_owned(),
+            ));
+        }
+        match fs::symlink_metadata(&self.dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to inspect artifact directory `{}`: {err}",
+                    self.dir.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+        let meta = fs::metadata(&self.dir).map_err(|err| {
+            StoreError::Backend(format!(
+                "failed to resolve artifact directory `{}`: {err}",
+                self.dir.display()
+            ))
+        })?;
+        if !meta.is_dir() {
+            return Err(StoreError::Backend(format!(
+                "artifact path `{}` is not a directory",
+                self.dir.display()
+            )));
+        }
+        let _entries = fs::read_dir(&self.dir).map_err(|err| {
+            StoreError::Backend(format!(
+                "failed to read artifact directory `{}`: {err}",
+                self.dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            let _dot = fs::symlink_metadata(self.dir.join(".")).map_err(|err| {
+                StoreError::Backend(format!(
+                    "failed to traverse artifact directory `{}`: {err}",
+                    self.dir.display()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// Borrow the root directory path holding content-addressed artifact files.
@@ -178,10 +247,11 @@ impl FileArtifactStore {
         }
         sync_dir_fn(dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))
     }
-}
-
-impl ArtifactStore for FileArtifactStore {
-    fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+    fn put_with_sync_dir(
+        &mut self,
+        bytes: &[u8],
+        sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
         if self.is_read_only() {
             return Err(ArtifactStoreError::Backend(format!(
                 "artifact store `{}` is opened read-only",
@@ -200,7 +270,14 @@ impl ArtifactStore for FileArtifactStore {
             .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
         let target = self.artifact_path(&digest);
         match self.read_bounded_file(&target) {
-            Ok(existing) if existing == bytes => return Ok(digest),
+            Ok(existing) if existing == bytes => {
+                if !self.synced_digests.contains(&digest) {
+                    sync_dir_fn(&self.dir)
+                        .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
+                    let _ = self.synced_digests.insert(digest.clone());
+                }
+                return Ok(digest);
+            }
             Ok(_) => {
                 return Err(ArtifactStoreError::Backend(format!(
                     "existing artifact `{}` does not match content for digest {digest}",
@@ -232,9 +309,16 @@ impl ArtifactStore for FileArtifactStore {
             bytes,
             &mut |file, data| file.write_all(data).and_then(|()| file.sync_all()),
             &mut |src, dst| fs::rename(src, dst),
-            &mut sync_dir,
+            sync_dir_fn,
         )?;
+        let _ = self.synced_digests.insert(digest.clone());
         Ok(digest)
+    }
+}
+
+impl ArtifactStore for FileArtifactStore {
+    fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+        self.put_with_sync_dir(bytes, &mut sync_dir)
     }
 
     fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {

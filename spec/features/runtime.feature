@@ -317,3 +317,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And the version 1 Job-submitted log replays its exact producer descriptor digest and resolves the matching version 1 ProducerDescriptor with absent prompt digest plus its stored instruction artifact through durable ArtifactStore
       And the version 2 Job-submitted log replays its exact producer descriptor digest and resolves the matching version 2 ProducerDescriptor plus its stored instruction and prompt artifacts through durable ArtifactStore
       And overwriting the persisted artifact file with mismatched bytes reports an invalid availability classification while an unsupported future ProducerDescriptor fails closed with an unsupported FormatVersion error
+
+  Rule: Durable ArtifactStore guarantees directory durability on deduplication hits and validates directory health
+
+    @RT-31
+    Scenario: Durable ArtifactStore retries directory sync on deduplication hits after a failed sync and rejects unhealthy artifact directories fail-closed
+      Given a durable ArtifactStore whose initial artifact write renamed the blob into place before directory sync failed
+      When the caller retries storing the identical artifact bytes while directory sync still fails
+      Then ArtifactStore fails closed without returning a durable digest
+      When directory sync recovers and the caller retries storing the identical artifact bytes
+      Then ArtifactStore syncs the artifact directory and returns the exact content-addressed ArtifactDigest
+      And checking read-only artifact directory health accepts an absent or readable directory and fails closed when the path is a regular file, a dangling link, or an unreadable directory

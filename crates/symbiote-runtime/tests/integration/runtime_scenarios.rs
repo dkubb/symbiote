@@ -6959,3 +6959,83 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_co
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-31`).
+#[test]
+fn rt_31_durable_artifact_store_syncs_dedup_hits_and_rejects_unhealthy_artifact_dirs() {
+    use std::fs;
+
+    use symbiote_runtime::{ArtifactLookup, ArtifactStore, FileArtifactStore, SessionPersistence};
+
+    let checked = (|| -> Option<()> {
+        let base = std::env::temp_dir()
+            .join(format!("symbiote-rt31-artifact-durability-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+
+        // 1. Absent artifacts directory passes read-only health check without creating anything.
+        let session_dir = base.join("session");
+        fs::create_dir_all(&session_dir).ok()?;
+        let ro_persistence = SessionPersistence::open_readonly(&session_dir).ok()?;
+        let ro_absent = ro_persistence.open_readonly_artifact_store();
+        assert!(ro_absent.check_directory_health().is_ok());
+        assert!(!ro_persistence.artifacts_dir().exists());
+
+        // 2. Writable store persists and deduplicates cleanly across reopen.
+        let persistence = SessionPersistence::open(&session_dir).ok()?;
+        let mut store = persistence.open_artifact_store().ok()?;
+        assert!(store.check_directory_health().is_ok());
+        let payload = b"durable-standing-instructions";
+        let digest = store.put(payload).ok()?;
+        assert_eq!(store.put(payload), Ok(digest.clone()));
+        let mut reopened = persistence.open_artifact_store().ok()?;
+        assert_eq!(reopened.put(payload), Ok(digest.clone()));
+        assert_eq!(
+            persistence.open_readonly_artifact_store().get(&digest),
+            ArtifactLookup::Available(payload.to_vec())
+        );
+
+        // 3. Regular file at artifacts/ fails health check and writable open identically.
+        let file_session = base.join("file-session");
+        fs::create_dir_all(&file_session).ok()?;
+        fs::write(file_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME), b"blocker").ok()?;
+        let file_ro = SessionPersistence::open_readonly(&file_session).ok()?;
+        assert!(file_ro.open_readonly_artifact_store().check_directory_health().is_err());
+        assert!(SessionPersistence::open(&file_session).ok()?.open_artifact_store().is_err());
+
+        // 4. Unreadable artifacts/ directory fails health check and writable open on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let dangling_session = base.join("dangling-session");
+            fs::create_dir_all(&dangling_session).ok()?;
+            symlink(
+                dangling_session.join("missing"),
+                dangling_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME),
+            )
+            .ok()?;
+            assert!(
+                FileArtifactStore::open_readonly(
+                    dangling_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME)
+                )
+                .check_directory_health()
+                .is_err()
+            );
+
+            let unreadable_session = base.join("unreadable-session");
+            let unreadable_dir = unreadable_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME);
+            fs::create_dir_all(&unreadable_dir).ok()?;
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).ok()?;
+            let readonly_health =
+                FileArtifactStore::open_readonly(&unreadable_dir).check_directory_health();
+            let writable_open = FileArtifactStore::open(&unreadable_dir);
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o700)).ok()?;
+            assert!(readonly_health.is_err());
+            assert!(writable_open.is_err());
+        }
+
+        drop(fs::remove_dir_all(&base));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

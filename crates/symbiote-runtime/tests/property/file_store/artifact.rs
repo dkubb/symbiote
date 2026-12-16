@@ -71,5 +71,38 @@ mod file_artifact_store {
                 }
             }
         }
+
+        #[test]
+        fn dedup_put_never_returns_ok_while_directory_sync_fails(
+            payload in prop::collection::vec(any::<u8>(), 0..=256),
+            fail_count in 1usize..=4,
+        ) {
+            let dir = PropTempDir::new();
+            let opened = FileArtifactStore::open(&dir.path);
+            prop_assert!(opened.is_ok());
+            if let Ok(mut store) = opened {
+                let mut calls = 0usize;
+                for attempt in 1..=fail_count {
+                    let res = store.put_with_sync_dir(&payload, &mut |_| {
+                        calls += 1;
+                        Err(crate::event_store::StoreError::Backend("injected sync failure".to_owned()))
+                    });
+                    prop_assert!(res.is_err());
+                    prop_assert_eq!(calls, attempt);
+                }
+                let recovered = store.put_with_sync_dir(&payload, &mut |_| {
+                    calls += 1;
+                    Ok(())
+                });
+                prop_assert_eq!(recovered.ok(), ArtifactDigest::from_bytes(&payload).ok());
+                prop_assert_eq!(calls, fail_count + 1);
+                let cached = store.put_with_sync_dir(&payload, &mut |_| {
+                    calls += 1;
+                    Ok(())
+                });
+                prop_assert_eq!(cached.ok(), ArtifactDigest::from_bytes(&payload).ok());
+                prop_assert_eq!(calls, fail_count + 1);
+            }
+        }
     }
 }
