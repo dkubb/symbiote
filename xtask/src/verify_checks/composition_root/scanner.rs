@@ -15,8 +15,8 @@ use crate::verify_checks::cfg_resolver::{
 use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_aliases};
 use crate::verify_checks::port_parity::PortTraitCatalog;
 use crate::verify_checks::syn_helpers::{
-    is_inert_macro_path, is_macro_rules_path, item_attrs, module_search_dirs_for_known_root,
-    unraw_ident,
+    extract_macro_rules_expansion_bodies, is_inert_macro_path, is_macro_rules_path, item_attrs,
+    module_search_dirs_for_known_root, rewrite_dollar_crate_tokens, unraw_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +319,19 @@ fn extract_impl_self_type_name(item_impl: &syn::ItemImpl) -> Option<String> {
     }
 }
 
+fn is_default_trait_path(raw_segs: &[String], resolved: &[Vec<String>]) -> bool {
+    if !resolved.is_empty() {
+        return resolved.iter().any(|path| {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            matches!(
+                refs.as_slice(),
+                ["core" | "std", "default", "Default"] | ["core" | "std", "prelude", .., "Default"]
+            )
+        });
+    }
+    raw_segs.len() == 1 && raw_segs[0] == "Default"
+}
+
 fn scan_impl_items_for_concrete_ports(
     item_impl: &syn::ItemImpl,
     scope: &ImportScope,
@@ -354,6 +367,22 @@ fn scan_impl_items_for_concrete_ports(
         }
         _ => None,
     };
+    if let Some(port) = impl_self_port
+        && let Some((trait_path, _)) = &item_impl.trait_
+    {
+        let raw_segs: Vec<String> =
+            trait_path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        let resolved: Vec<Vec<String>> =
+            scope.resolve_path(trait_path, item_cfg)?.into_iter().map(|(path, _)| path).collect();
+        if is_default_trait_path(&raw_segs, &resolved) {
+            let line = trait_path.segments.first().map_or(1, |s| s.ident.span().start().line);
+            ctx.violation = Some(format!(
+                "composition-root violation in `{}:{line}`: concrete real-world port `{}::{}` must not implement `Default` (enables non-root construction via `Default::default()` or `#[derive(Default)]`)",
+                ctx.rel_file, port.crate_name, port.type_name
+            ));
+            return Ok(());
+        }
+    }
     for impl_item in &item_impl.items {
         if ctx.violation.is_some() {
             return Ok(());
@@ -972,6 +1001,28 @@ fn scan_macro_tokens_for_concrete_ports(
     Ok(())
 }
 
+fn is_standalone_equals(tokens: &[TokenTree], idx: usize) -> bool {
+    let TokenTree::Punct(p) = &tokens[idx] else {
+        return false;
+    };
+    if p.as_char() != '=' {
+        return false;
+    }
+    let prev_joins = idx > 0
+        && matches!(
+            &tokens[idx - 1],
+            TokenTree::Punct(prev)
+                if prev.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(
+                        prev.as_char(),
+                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                    )
+        );
+    let next_joins = p.spacing() == proc_macro2::Spacing::Joint
+        && matches!(tokens.get(idx + 1), Some(TokenTree::Punct(next)) if matches!(next.as_char(), '=' | '>'));
+    !prev_joins && !next_joins
+}
+
 fn scan_macro_fallback_chunk(
     chunk: Vec<TokenTree>,
     scope: &ImportScope,
@@ -985,6 +1036,19 @@ fn scan_macro_fallback_chunk(
     let chunk_stream: TokenStream = chunk.iter().cloned().collect();
     if let Ok(expr) = syn::parse2::<syn::Expr>(chunk_stream) {
         return scan_expr_for_concrete_ports(&expr, scope, self_port, inherited_cfg, ctx);
+    }
+    // Split metavariable-mixed statements such as `let $x = SystemClock::new()`
+    // on standalone `=` so the RHS expression can still parse and resolve.
+    if let Some(eq_idx) = (0..chunk.len()).find(|&idx| is_standalone_equals(&chunk, idx)) {
+        let lhs = chunk[..eq_idx].to_vec();
+        let rhs = chunk[eq_idx + 1..].to_vec();
+        if !lhs.is_empty() {
+            scan_macro_fallback_chunk(lhs, scope, self_port, inherited_cfg, ctx)?;
+        }
+        if !rhs.is_empty() {
+            scan_macro_fallback_chunk(rhs, scope, self_port, inherited_cfg, ctx)?;
+        }
+        return Ok(());
     }
     for tt in chunk {
         if let TokenTree::Group(group) = tt {
@@ -1007,7 +1071,17 @@ fn scan_macro_for_concrete_ports(
     inherited_cfg: &CfgExpr,
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
-    if is_inert_macro_path(&mac.path) || is_macro_rules_path(&mac.path) {
+    if is_inert_macro_path(&mac.path) {
+        return Ok(());
+    }
+    if is_macro_rules_path(&mac.path) {
+        for body in extract_macro_rules_expansion_bodies(mac.tokens.clone()) {
+            let normalized = rewrite_dollar_crate_tokens(body);
+            scan_macro_tokens_for_concrete_ports(normalized, scope, self_port, inherited_cfg, ctx)?;
+            if ctx.violation.is_some() {
+                return Ok(());
+            }
+        }
         return Ok(());
     }
     if let Some(inc_file) =

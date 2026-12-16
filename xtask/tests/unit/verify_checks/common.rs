@@ -73,7 +73,7 @@ pub(super) fn setup_composition_root_fixture(label: &str) -> Result<TempDir, Str
         "crates/demo-rt/src/clock.rs",
         concat!(
             "pub trait ClockPort { fn now(&self) -> u64; }\n",
-            "#[derive(Clone, Default)]\n",
+            "#[derive(Clone)]\n",
             "pub struct SystemClock;\n",
             "impl SystemClock {\n",
             "    pub fn new() -> Self { SystemClock }\n",

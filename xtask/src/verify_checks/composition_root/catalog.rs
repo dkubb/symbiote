@@ -384,6 +384,7 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
     }
     let mut constructors = BTreeSet::new();
     let mut non_constructors = BTreeSet::new();
+    let mut derives_default = false;
     let self_aliases = SelfAliasTable::from_items(&parsed.items, entry.type_name, &CfgExpr::True);
     collect_type_associated_api(
         &parsed.items,
@@ -393,8 +394,15 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
         &CfgExpr::True,
         &mut constructors,
         &mut non_constructors,
+        &mut derives_default,
     );
-    for std_ctor in ["from", "try_from", "from_str"] {
+    if derives_default {
+        return Err(format!(
+            "composition-root violation in `{}`: concrete real-world port `{}::{}` must not derive `Default` (enables non-root construction via `Default::default()` or `#[derive(Default)]`)",
+            entry.defining_file, entry.crate_name, entry.type_name
+        ));
+    }
+    for std_ctor in ["default", "from", "try_from", "from_str"] {
         if !non_constructors.contains(std_ctor) {
             constructors.insert(std_ctor.to_owned());
         }
@@ -406,9 +414,11 @@ fn record_derived_trait_methods(
     trait_name: &str,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
+    derives_default: &mut bool,
 ) {
     match trait_name {
         "Default" => {
+            *derives_default = true;
             constructors.insert("default".to_owned());
         }
         "PartialEq" => {
@@ -448,6 +458,7 @@ fn collect_derived_trait_api_from_meta(
     inherited_cfg: &CfgExpr,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
+    derives_default: &mut bool,
 ) {
     let segs: Vec<String> =
         meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
@@ -464,6 +475,7 @@ fn collect_derived_trait_api_from_meta(
                         &unraw_ident(&last.ident),
                         constructors,
                         non_constructors,
+                        derives_default,
                     );
                 }
             }
@@ -481,6 +493,7 @@ fn collect_derived_trait_api_from_meta(
                     &combined,
                     constructors,
                     non_constructors,
+                    derives_default,
                 );
             }
         }
@@ -692,6 +705,10 @@ fn impl_targets_type_name(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive AST pass threads module path, target type, alias table, cfg, constructor/non-constructor sets, and Default-derive flag"
+)]
 fn collect_type_associated_api(
     items: &[syn::Item],
     mod_path: &[String],
@@ -700,6 +717,7 @@ fn collect_type_associated_api(
     inherited_cfg: &CfgExpr,
     constructors: &mut BTreeSet<String>,
     non_constructors: &mut BTreeSet<String>,
+    derives_default: &mut bool,
 ) {
     for item in items {
         let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
@@ -713,6 +731,7 @@ fn collect_type_associated_api(
                         &item_cfg,
                         constructors,
                         non_constructors,
+                        derives_default,
                     );
                 }
             }
@@ -723,6 +742,7 @@ fn collect_type_associated_api(
                         &item_cfg,
                         constructors,
                         non_constructors,
+                        derives_default,
                     );
                 }
             }
@@ -787,6 +807,7 @@ fn collect_type_associated_api(
                         &item_cfg,
                         constructors,
                         non_constructors,
+                        derives_default,
                     );
                 }
             }

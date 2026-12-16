@@ -693,7 +693,7 @@ fn constructor_scan_resolves_type_aliases_in_return_types() -> Result<(), String
         "crates/demo-rt/src/clock.rs",
         concat!(
             "pub trait ClockPort { fn now(&self) -> u64; }\n",
-            "#[derive(Clone, Default)]\n",
+            "#[derive(Clone)]\n",
             "pub struct SystemClock;\n",
             "pub type ClockAlias = SystemClock;\n",
             "pub type ClockResult = Result<ClockAlias, ()>;\n",
@@ -759,7 +759,7 @@ fn constructor_scan_classifies_derived_non_constructors_and_unresolved_calls() -
         "crates/demo-rt/src/clock.rs",
         concat!(
             "pub trait ClockPort { fn now(&self) -> u64; }\n",
-            "#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n",
             "pub struct SystemClock;\n",
             "impl SystemClock {\n",
             "    pub fn new() -> Self { SystemClock }\n",
@@ -856,7 +856,7 @@ fn constructor_scan_resolves_namespace_qualified_return_type_aliases() -> Result
         "crates/demo-rt/src/clock.rs",
         concat!(
             "pub trait ClockPort { fn now(&self) -> u64; }\n",
-            "#[derive(Clone, Default)]\n",
+            "#[derive(Clone)]\n",
             "pub struct SystemClock;\n",
             "mod aliases {\n",
             "    pub type Clock = super::SystemClock;\n",
@@ -990,6 +990,208 @@ fn trait_alias_cannot_suppress_known_constructor_in_qualified_call() -> Result<(
     assert_eq!(
         super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
         Ok(())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_rejects_macro_rules_wrapping_concrete_ports() -> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-macro-rules")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, snippet, expected_port) in [
+        (
+            "macro_rules wrapping SystemClock::new",
+            "macro_rules! make_clock { () => { demo_rt::SystemClock::new() }; }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "macro_rules wrapping imported StdProcessRunner::new",
+            "use demo_cli::StdProcessRunner;\nmacro_rules! make_runner { () => { StdProcessRunner::new() }; }\n",
+            "demo-cli::StdProcessRunner",
+        ),
+        (
+            "macro_rules with metavariable binding to SystemClock::new",
+            "macro_rules! bind_clock { ($v:ident) => { let $v = demo_rt::SystemClock::new(); }; }\n",
+            "demo-rt::SystemClock",
+        ),
+        (
+            "nested macro_rules emitting StdProcessRunner::new",
+            concat!(
+                "macro_rules! outer {\n",
+                "    () => {\n",
+                "        macro_rules! inner { () => { demo_cli::StdProcessRunner::new() }; }\n",
+                "    };\n",
+                "}\n",
+            ),
+            "demo-cli::StdProcessRunner",
+        ),
+    ] {
+        dir.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition-root isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains(expected_port),
+            "case `{label}` expected path and `{expected_port}`, got: {err}"
+        );
+    }
+
+    // `$crate::clock::SystemClock::new()` inside a non-defining module in `demo-rt` must fail.
+    dir.write("crates/demo-core/src/lib.rs", "pub fn ok() {}\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub mod clock;\nmod helper;\npub use clock::SystemClock;\n",
+    )?;
+    dir.write(
+        "crates/demo-rt/src/helper.rs",
+        "macro_rules! make_local_clock { () => { $crate::clock::SystemClock::new() }; }\n",
+    )?;
+    let dollar_crate_err =
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected `$crate` macro_rules! construction to fail".to_owned())?;
+    assert!(
+        dollar_crate_err.contains("crates/demo-rt/src/helper.rs")
+            && dollar_crate_err.contains("demo-rt::SystemClock"),
+        "unexpected error for `$crate` macro_rules!: {dollar_crate_err}"
+    );
+
+    // Non-constructing calls inside `macro_rules!` outside roots stay allowed,
+    // and `macro_rules!` wrapping constructors inside an allowlisted root stays allowed.
+    dir.write("crates/demo-rt/src/lib.rs", "pub mod clock;\npub use clock::SystemClock;\n")?;
+    dir.write(
+        "crates/demo-core/src/lib.rs",
+        "use demo_rt::SystemClock;\nmacro_rules! read_only { () => { SystemClock::read_readonly() }; }\n",
+    )?;
+    dir.write(
+        "apps/demo-app/src/lib.rs",
+        concat!(
+            "macro_rules! wire_ports {\n",
+            "    () => { (demo_rt::SystemClock::new(), demo_cli::StdProcessRunner::new()) };\n",
+            "}\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_isolation_forbids_default_impls_on_concrete_real_world_ports()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("composition-root-no-default")?;
+    dir.write("crates/demo-core/src/lib.rs", "pub fn ok() {}\n")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, clock_src, expected_fragment) in [
+        (
+            "derive(Default)",
+            concat!(
+                "#[derive(Clone, Default)]\n",
+                "pub struct SystemClock;\n",
+                "impl SystemClock { pub fn new() -> Self { Self } pub fn read_readonly() -> u64 { 0 } }\n",
+            ),
+            "must not derive `Default`",
+        ),
+        (
+            "cfg_attr derive(Default)",
+            concat!(
+                "#[cfg_attr(not(test), derive(Default))]\n",
+                "pub struct SystemClock;\n",
+                "impl SystemClock { pub fn new() -> Self { Self } pub fn read_readonly() -> u64 { 0 } }\n",
+            ),
+            "must not derive `Default`",
+        ),
+        (
+            "impl Default in defining file",
+            concat!(
+                "pub struct SystemClock;\n",
+                "impl SystemClock { pub fn new() -> Self { Self } pub fn read_readonly() -> u64 { 0 } }\n",
+                "impl Default for SystemClock { fn default() -> Self { Self::new() } }\n",
+            ),
+            "must not implement `Default`",
+        ),
+        (
+            "aliased impl core::default::Default",
+            concat!(
+                "use core::default::Default as D;\n",
+                "pub struct SystemClock;\n",
+                "impl SystemClock { pub fn new() -> Self { Self } pub fn read_readonly() -> u64 { 0 } }\n",
+                "impl D for SystemClock { fn default() -> Self { Self::new() } }\n",
+            ),
+            "must not implement `Default`",
+        ),
+    ] {
+        dir.write("crates/demo-rt/src/clock.rs", clock_src)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition-root isolation"))?;
+        assert!(
+            err.contains("demo-rt::SystemClock") && err.contains(expected_fragment),
+            "case `{label}` expected `{expected_fragment}`, got: {err}"
+        );
+    }
+
+    // `impl Default` in a sibling module outside the defining file also fails.
+    dir.write(
+        "crates/demo-rt/src/clock.rs",
+        "pub struct SystemClock;\nimpl SystemClock { pub fn new() -> Self { Self } pub fn read_readonly() -> u64 { 0 } }\n",
+    )?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub mod clock;\nmod ext;\npub use clock::SystemClock;\n",
+    )?;
+    dir.write(
+        "crates/demo-rt/src/ext.rs",
+        "impl core::default::Default for crate::clock::SystemClock { fn default() -> Self { loop {} } }\n",
+    )?;
+    let ext_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected sibling-module `impl Default` to fail".to_owned())?;
+    assert!(
+        ext_err.contains("crates/demo-rt/src/ext.rs")
+            && ext_err.contains("demo-rt::SystemClock")
+            && ext_err.contains("must not implement `Default`"),
+        "unexpected error for sibling-module impl Default: {ext_err}"
     );
 
     Ok(())
